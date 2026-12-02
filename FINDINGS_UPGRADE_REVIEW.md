@@ -17,7 +17,7 @@
 
 ## Open Hardcoded-part inventory (file:line → value → why it must change)
 
-*(All 21 initial hardcoded items resolved and verified)*
+*(21 initial hardcoded items resolved and verified; additional env-var conversions landed in the 2026-12-02 cleanup pass)*
 
 ### Verification Status Across All Layers
 - **Hardcode Guard Tests:** 31 / 31 test suites passing in `tools/test_no_hardcoded_*.py`

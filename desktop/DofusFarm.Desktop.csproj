@@ -11,7 +11,7 @@
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
-    <DefineConstants>$(DefineConstants);DOTNET_CORE</DefineConstants>
+    <DefineConstants>$(DefineConstants);DOTNET_CORE;MAJORSILENCE_FORMS</DefineConstants>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
@@ -28,6 +28,7 @@
   <ItemGroup>
     <PackageReference Include="Photino.NET" Version="4.0.16" />
     <PackageReference Include="Microsoft.Extensions.Configuration" Version="10.0.0" />
+    <PackageReference Include="Majorsilence.Forms" Version="26.11.20" />
     <PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="10.0.0" />
   </ItemGroup>
 
@@ -62,6 +63,9 @@
     <Compile Include="Linux/LinuxProgram.cs" />
     <Compile Include="Linux/LinuxClientWindow.cs" />
     <Compile Include="Linux/LinuxWebViewBackend.cs" />
+    <Compile Include="aipanel.cs" />
+    <Compile Include="mainform.cs" />
+    <Compile Include="pages.cs" />
   </ItemGroup>
 
   <!-- Windows build: all original desktop files -->

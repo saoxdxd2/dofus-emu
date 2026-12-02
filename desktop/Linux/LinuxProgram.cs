@@ -82,7 +82,7 @@ namespace DofusFarm
                                 "[FATAL] Control Center failed to start: " + ex + "\n" +
                                 "Falling back to headless mode.\n", Encoding.UTF8);
                         }
-                        catch { }
+                        catch (Exception ex2) { Console.WriteLine($"[WARN] LinuxProgram.CatchAll error: {ex2.Message}"); }
                         Console.Error.WriteLine("[FATAL] Control Center failed: " + ex);
                         Console.WriteLine("[DofusFarm.Linux] Falling back to headless mode.");
                     }
@@ -166,8 +166,8 @@ namespace DofusFarm
             {
                 _webServer.OutputDataReceived += (_, e) => { if (e.Data != null) Console.WriteLine("[web] " + e.Data); };
                 _webServer.ErrorDataReceived += (_, e) => { if (e.Data != null) Console.WriteLine("[web:err] " + e.Data); };
-                try { _webServer.BeginOutputReadLine(); } catch { }
-                try { _webServer.BeginErrorReadLine(); } catch { }
+                try { _webServer.BeginOutputReadLine(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxProgram.BeginOutputReadLine error: {ex.Message}"); }
+                try { _webServer.BeginErrorReadLine(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxProgram.BeginErrorReadLine error: {ex.Message}"); }
                 Console.WriteLine("[DofusFarm.Linux] web server starting on :" + webPort);
                 // Give it a moment
                 Thread.Sleep(1000);
@@ -445,9 +445,9 @@ namespace DofusFarm
                     if (p == null) return -1;
                     p.OutputDataReceived += (_, e) => { if (e.Data != null) Console.WriteLine("[DEPS] " + e.Data); };
                     p.ErrorDataReceived += (_, e) => { if (e.Data != null) Console.WriteLine("[DEPS:err] " + e.Data); };
-                    try { p.BeginOutputReadLine(); } catch { }
-                    try { p.BeginErrorReadLine(); } catch { }
-                    if (!p.WaitForExit(timeoutMs)) { try { p.Kill(); } catch { } return -1; }
+                    try { p.BeginOutputReadLine(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxProgram ProcBeginOutputReadLine error: {ex.Message}"); }
+                    try { p.BeginErrorReadLine(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxProgram ProcBeginErrorReadLine error: {ex.Message}"); }
+                    if (!p.WaitForExit(timeoutMs)) { try { p.Kill(); } catch (Exception ex2) { Console.WriteLine($"[WARN] LinuxProgram ProcKill error: {ex2.Message}"); } return -1; }
                     return p.ExitCode;
                 }
             }
@@ -475,9 +475,9 @@ namespace DofusFarm
 
         private static void Shutdown()
         {
-            try { _bridge?.Dispose(); } catch { }
-            try { _backend?.Dispose(); } catch { }
-            try { if (_webServer != null && !_webServer.HasExited) _webServer.Kill(); } catch { }
+            try { _bridge?.Dispose(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxProgram.BridgeDispose error: {ex.Message}"); }
+            try { _backend?.Dispose(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxProgram.BackendDispose error: {ex.Message}"); }
+            try { if (_webServer != null && !_webServer.HasExited) _webServer.Kill(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxProgram.WebServerKill error: {ex.Message}"); }
         }
 
         private static string GetArg(string[] args, string name)

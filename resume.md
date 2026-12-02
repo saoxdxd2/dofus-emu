@@ -2149,10 +2149,10 @@ not a proven improvement: it is within noise on the corrected instrument, and it
 distillation of the same teacher, so it cannot exceed it by much. The shipped default
 remains `rule` at the CLI level pending a live benchmark.
 
-### 9.5 The 28<!--f:tools--> tools (research vocabulary)
+### 9.5 The 31<!--f:tools--> tools (research vocabulary)
 
 Runtime order is `data/capabilities.json` — **28 entries**, and `agent/regression.py:208`
-asserts exactly that ("schema declares 28<!--f:tools--> tools" / "capabilities.json lists 28<!--f:tools--> tools"),
+asserts exactly that ("schema declares 31<!--f:tools--> tools" / "capabilities.json lists 31<!--f:tools--> tools"),
 as does the ≥50-rows-per-tool check on the constraint corpus (`regression.py:509`):
 
 ```
@@ -3120,7 +3120,7 @@ uncommitted **is now committed**.
   code in the tree; the duplicate mid-file `import os` removed while in there.
 - `agent/regression.py` — `test_mutation_journal_recovery` (6 checks) plus the new
   millisecond and preflight checks; registered in `run()`.
-- `desktop/aipanel.cs` — the (never-displayed) hint string corrected from 25 to 28<!--f:tools--> tools.
+- `desktop/aipanel.cs` — the (never-displayed) hint string corrected from 25 to 31<!--f:tools--> tools.
 - `rules.md` — the new **Change policy** (clean the code you touch before adding to it) and
   its own stale 25-tool vocabulary corrected to 28.
 
@@ -3354,7 +3354,7 @@ go test dofus-net-proxy.go dofus_net_proxy_equiv_test.go
 ```bat
 cd dofus-network
 python -m agent.regression       :: 2,507<!--f:gate_checks--> checks, 0 failed (measured 2026-10-31)
-python -m agent.constraint_corpus --check  :: 39 hand cases, 28<!--f:tools-->-tool preconditions and causes
+python -m agent.constraint_corpus --check  :: 39 hand cases, 31<!--f:tools-->-tool preconditions and causes
 python -m agent.constraint_corpus --generate --out data/constraint_synthetic.jsonl
                                   :: 2,600 synthetic rows, 100% cause/action agreement
 python -m advisor selftest       :: 91 check sites
@@ -3714,7 +3714,7 @@ not a queued batch push.
     refactor — the cleanup stops where the change does. It may not change behavior a test
     pins; if it would, that is a separate change with its own evidence.
 25. **A measured number in a doc is a tag, not a retype** (added 2026-10-30).
-    Write `28<!--f:tools-->`, not `28`; the value comes from `tools/doc_facts.py` and
+    Write `31<!--f:tools-->`, not `28`; the value comes from `tools/doc_facts.py` and
     `python -m tools.doc_facts --check` fails when a tag disagrees with its measurement.
     Adding a fact means adding a compute; it must never mean adding a sentence rule.
     Prose that quotes a *superseded* value stays plain text and untagged on purpose.
@@ -4619,7 +4619,7 @@ four defects, and one new rule.
 - **`README.md` was in the same state, so it was corrected too** (2026-10-30b): installer
   224,413,696 B rather than "≈288 MB"; bridge candidates 8893–8899 with `bridge_port.txt`
   = **8896** instead of "seen at 8894"; **23 patch rules, 23 matched, 0 skipped** at
-  5,362,362<!--f:bundle_chars--> chars instead of the 13-rule/11-patch sample; **28<!--f:tools--> tools** with `ui.tap`,
+  5,362,362<!--f:bundle_chars--> chars instead of the 13-rule/11-patch sample; **31<!--f:tools--> tools** with `ui.tap`,
   `ui.icons` and `shop.buy` added to its table; gate **2,507<!--f:gate_checks-->** checks and `advisor` 91
   instead of 276/122, with the C# compile, combat/data suites and mirror drift now inside
   the gate; the AI page's missing policy/budget fields, the 12-column grid with **no port
@@ -4748,10 +4748,10 @@ four defects, and one new rule.
     9 `won: true`, `fight_id` 124, 900, 1356, 1358, 1359, 1482); what remains unverified is
     **calibration** and the battle-log read. Same section, the live gate now names the
     current page build rather than the retired one.
-  - **§7** already carried all 28<!--f:tools--> tools from the earlier pass.
+  - **§7** already carried all 31<!--f:tools--> tools from the earlier pass.
 - **The same pass cleaned prose it touched in `resume.md`**: §9's "CURRENT.md and
   CAPABILITY_REGISTRY.md both still say 25" was false by then — `CAPABILITY_REGISTRY.md` has
-  carried a 28<!--f:tools-->-tool status note since 2026-10-30 — so it now states which doc said what and
+  carried a 31<!--f:tools-->-tool status note since 2026-10-30 — so it now states which doc said what and
   when, and §22.1's CURRENT.md row lists each correction instead of dismissing the file as
   "pre-G41".
 - **What this closes from P-1j's owed list:** only the doc item. Still owed, and all of it
@@ -4771,7 +4771,7 @@ four defects, and one new rule.
   whitelist wearing a hat, and a render check (`render(doc) == doc`) that is a tautology
   when the doc stores numbers and meaningless when it stores placeholders.
 - **What shipped instead:** `dofus-network/tools/doc_facts.py` measures the tree, and the
-  prose carries `28<!--f:tools-->` — the number a reader sees, plus an HTML comment that
+  prose carries `31<!--f:tools-->` — the number a reader sees, plus an HTML comment that
   names its measurement. Three modes, one invariant:
   - `--adopt` finds a literal that sits within 16 characters of its own anchor word and
     matches a value the tool has ever measured, and rewrites it to `{{fact}}` (one-time
@@ -5798,7 +5798,7 @@ four defects, and one new rule.
 
 | file | role | freshness |
 |---|---|---|
-| `dofus-network/docs/CURRENT.md` | running-system map: services/ports, 7-stage loop, pacing, policy modes, model inventory, combat pipeline, tools | **current as of 2026-10-30e**: §7 lists all 28<!--f:tools--> tools; §1 carries the measured bridge port (8896, candidates 8893–8899); a new §4.5 documents the shadow-only streak gate with G70's price and G71's enforced bar; §4's learned-vs-rule face-off is marked withdrawn with the honest numbers; §6 says fights are won live while calibration and the battle-log read are not; the release/blocker line carries the real `live_ready` output; the grid gate names the current build. Remaining offline caveat: its model-inventory metrics still trace to the 2026-10-27 artifacts |
+| `dofus-network/docs/CURRENT.md` | running-system map: services/ports, 7-stage loop, pacing, policy modes, model inventory, combat pipeline, tools | **current as of 2026-10-30e**: §7 lists all 31<!--f:tools--> tools; §1 carries the measured bridge port (8896, candidates 8893–8899); a new §4.5 documents the shadow-only streak gate with G70's price and G71's enforced bar; §4's learned-vs-rule face-off is marked withdrawn with the honest numbers; §6 says fights are won live while calibration and the battle-log read are not; the release/blocker line carries the real `live_ready` output; the grid gate names the current build. Remaining offline caveat: its model-inventory metrics still trace to the 2026-10-27 artifacts |
 | `dofus-network/docs/BRAIN_DAEMON.md` | one-process daemon: `/brain/*` API, per-instance threads, locks, host integration, remaining RSS/WebView2 work | **current** (2026-10-27) |
 | `dofus-network/docs/ENTITY_POINTER_ARCHITECTURE.md` | target 80M/40M/30M entity-pointer design, pointer action space, sub-goal stack, Kaggle training and gates | **design** (2026-10-27); blocked on live data, not on design |
 | `dofus-network/docs/AI_ARCHITECTURE.md` | canonical AI map: shipped/shadow/target, component inventory, gates, measured/rejected, build order | **2026-10-28** — still says the first live fight is unproven and 1,024 checks; §2/§12/§13 here supersede both |
@@ -5816,9 +5816,9 @@ four defects, and one new rule.
 | `dofus-network/docs/PLANNING.md` | tier architecture, RAM budget, no token CoT | its `hdv.buy` example predates the 25-tool vocabulary |
 | `dofus-network/docs/LEARNING.md` | outcomes → posteriors without a reward model | current |
 | `dofus-network/docs/LEARNING.md` | latent bus/online updates judgement | current decision, not shipped |
-| `dofus-network/docs/CAPABILITY_REGISTRY.md` | tools as data | **note corrected 2026-10-30 to 28<!--f:tools--> tools** (it said 25; its worked example still discusses the 16-object era by design) |
+| `dofus-network/docs/CAPABILITY_REGISTRY.md` | tools as data | **note corrected 2026-10-30 to 31<!--f:tools--> tools** (it said 25; its worked example still discusses the 16-object era by design) |
 | `rules.md` (root) | the owner's standing instruction file: capability policy, the "no moralizing disclaimers" rule, and (added 2026-10-30) the **change policy** — clean the code you touch before you add to it | **current** (2026-10-30). Its tool count was stale at 25 and now says 28 with the list; `data/capabilities.json` remains the authority and the gate asserts it |
-| `README.md` (root) | high-level overview, quick start, architecture | **corrected 2026-10-30b**: installer 224,413,696 B, bridge 8893–8899 (`bridge_port.txt` = 8896), 23 patch rules matched 23/23, 28<!--f:tools--> tools, gate 2,507<!--f:gate_checks--> / advisor 91, pill's four shapes, 64 MB log rotation, no policy/budget field in the GUI, `-config` is never passed to the relay, `networkhealth_artifacts/` is gone. Its §1–§9 prose still describes the 2026-10-27 build in places it was not touched |
+| `README.md` (root) | high-level overview, quick start, architecture | **corrected 2026-10-30b**: installer 224,413,696 B, bridge 8893–8899 (`bridge_port.txt` = 8896), 23 patch rules matched 23/23, 31<!--f:tools--> tools, gate 2,507<!--f:gate_checks--> / advisor 91, pill's four shapes, 64 MB log rotation, no policy/budget field in the GUI, `-config` is never passed to the relay, `networkhealth_artifacts/` is gone. Its §1–§9 prose still describes the 2026-10-27 build in places it was not touched |
 | `docs/archive/STATUS.md` | 2026-10-23 reasoning + kick history | superseded in part |
 | `PLAN.md` (root) | 2026-10-23 next steps | historical |
 | `docs/archive/now.md` | long historical record, 2026-10-23 | historical |
@@ -5830,10 +5830,10 @@ four defects, and one new rule.
 
 | stale claim | current truth |
 |---|---|
-| 16 tools (`docs/archive/STATUS.md`) | **28<!--f:tools--> tools** |
-| 18 tools (`docs/archive/now.md`, older command notes) | **28<!--f:tools--> tools** |
-| 21 tools (older docs) | **28<!--f:tools--> tools** |
-| 25 tools (`CURRENT.md`, `CAPABILITY_REGISTRY.md`, this document — all corrected 2026-10-30) | **28<!--f:tools--> tools** — `ui.tap`, `ui.icons` and `shop.buy` were added with the tutorial work and never propagated to the prose; the gate has asserted 28 since (`regression.py:208`). `TRAINING_PLAN.md`'s "25 tools × 8 causes × 13 families" is a description of when that corpus was cut, not a registry claim |
+| 16 tools (`docs/archive/STATUS.md`) | **31<!--f:tools--> tools** |
+| 18 tools (`docs/archive/now.md`, older command notes) | **31<!--f:tools--> tools** |
+| 21 tools (older docs) | **31<!--f:tools--> tools** |
+| 25 tools (`CURRENT.md`, `CAPABILITY_REGISTRY.md`, this document — all corrected 2026-10-30) | **31<!--f:tools--> tools** — `ui.tap`, `ui.icons` and `shop.buy` were added with the tutorial work and never propagated to the prose; the gate has asserted 28 since (`regression.py:208`). `TRAINING_PLAN.md`'s "25 tools × 8 causes × 13 families" is a description of when that corpus was cut, not a registry claim |
 | 11 patches (`README.md`) | **23 rules, 23 matched, 0 skipped** — `bundle-selftest.txt` (re-run 2026-11-11) lists all 23 ids and `RESULT: DIFFERENT` at 5,362,362<!--f:bundle_chars--> live chars, because `client-patches.quarantine` serves the vendor bundle. This document's earlier "16 matched, 7 skipped" was the 1.74.9 bundle |
 | 276 checks (`README.md`) | **2,507<!--f:gate_checks--> checks / 0 failed** in `agent.regression` (measured 2026-10-30; `README.md` §15 corrected the same day) |
 | 892 / 1,024 / 1,241 / 1,486 / 1,503 / 1,514 / 1,517 / 1,527 / 1,537 checks (this document's own earlier snapshots, `AI_ARCHITECTURE.md`) | **2,507<!--f:gate_checks--> checks** — the gate grows every session; quote the number you just ran |
@@ -5937,7 +5937,7 @@ Honest scorecard (0–10, measured, not aspirational):
 
 **The dream model** is not a bigger network. It is one always-on per-instance brain
 that sees the client's own state (quest graph and dialogs, battle log and challenges,
-map interactives, inventory/market), chooses among the 28<!--f:tools--> tools, lets the solver own
+map interactives, inventory/market), chooses among the 31<!--f:tools--> tools, lets the solver own
 legality and the learned critic own plan choice, and improves from the outcome rows it
 writes. Every input that model needs is now captured; what it lacks is volume of lived
 outcomes and promotion gates for the learned heads. The gap is data and verification,

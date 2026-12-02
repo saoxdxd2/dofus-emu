@@ -8,6 +8,7 @@ and the caller must obtain a new authorization code.
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -16,6 +17,9 @@ import requests
 ROOT = Path(__file__).resolve().parent.parent
 TOKEN_FILE = ROOT / "auth" / "token.json"
 UA = "Mozilla/5.0 (Linux; Android 10; SM-A515F Build/QP1A.190711.020) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.5615.137 Mobile Safari/537.36"
+
+ANKAMA_TOKEN_URL = os.environ.get("ANKAMA_TOKEN_URL", "https://auth.ankama.com/token")
+DOFUS_ORIGIN_URL = os.environ.get("DOFUS_ORIGIN_URL", "https://www.dofus-touch.com")
 
 
 def main() -> int:
@@ -33,11 +37,11 @@ def main() -> int:
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
         "User-Agent": UA,
-        "Origin": "https://www.dofus-touch.com",
-        "Referer": "https://www.dofus-touch.com/",
+        "Origin": DOFUS_ORIGIN_URL,
+        "Referer": DOFUS_ORIGIN_URL + "/",
         "X-Requested-With": "com.ankama.dofustouch",
     }
-    resp = requests.post("https://auth.ankama.com/token", data=form, headers=headers, timeout=30)
+    resp = requests.post(ANKAMA_TOKEN_URL, data=form, headers=headers, timeout=30)
     if resp.status_code != 200:
         raise SystemExit(f"refresh failed HTTP {resp.status_code}: {resp.text[:500]}")
     data = resp.json()

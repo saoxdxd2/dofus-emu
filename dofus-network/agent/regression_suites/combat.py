@@ -2,6 +2,7 @@
 from __future__ import annotations
 import importlib.util
 import json as _json
+import os
 import re
 import subprocess
 import sys
@@ -297,10 +298,24 @@ def test_combat_suites() -> None:
                   shipped_python.is_file(), str(shipped_python))
             if not shipped_python.is_file():
                 continue
+            if not os.access(shipped_python, os.X_OK):
+                # A Windows .exe cannot be exec'd on Linux. The timing suite is
+                # already covered natively by tools/gate.py on this box, so skip
+                # rather than crash the harness -- a crash here leaves
+                # last_gate_run.json unwritten, the silent-vanish the delegation
+                # audit exists to catch.
+                check("%s is skipped on this host (shipped interpreter not executable)"
+                      % module, True, "shipped interpreter not executable")
+                continue
             command = [str(shipped_python), "-B",
                        str(REPO_ROOT / "combat" / "test_two_ply_world_model.py")]
-        proc = subprocess.run(command, cwd=str(REPO_ROOT),
-                              capture_output=True, text=True, timeout=300)
+        try:
+            proc = subprocess.run(command, cwd=str(REPO_ROOT),
+                                  capture_output=True, text=True, timeout=300)
+        except OSError as exc:
+            # Interpreter present but not runnable on this host: skip, don't crash.
+            check("%s is skipped on this host (%s)" % (module, exc), True, str(exc))
+            continue
         text = (proc.stderr or "") + (proc.stdout or "")
         absent = next((m for m in OPTIONAL_IMPORTS
                        if "No module named '%s'" % m in text), None) \

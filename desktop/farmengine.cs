@@ -702,7 +702,10 @@ namespace DofusFarm.Engine {
             try {
                 try {
                     ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
-                } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); }
+                } catch (Exception ex) {
+                    error = $"security protocol error: {ex.Message}";
+                    Debug.WriteLine($"[WARN] farmengine: {ex.Message}");
+                }
                 var req = (HttpWebRequest)WebRequest.Create(Environment.GetEnvironmentVariable("DOFUS_IP_API_URL") ?? "https://api.ipify.org");
                 req.Proxy = new WebProxy(proxyUrl);
                 req.Timeout = timeoutMs;
@@ -1906,12 +1909,15 @@ namespace DofusFarm.Engine {
                     try { fsi.Attributes = FileAttributes.Normal; } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); }
                 }
                 di.Delete(true);
-            } catch {
+            } catch (Exception ex) {
+                Debug.WriteLine($"[WARN] farmengine ForceDeleteDirectory initial error: {ex.Message}");
                 try {
                     foreach (string f in Directory.GetFiles(dirPath)) SafeDeleteFile(f);
                     foreach (string d in Directory.GetDirectories(dirPath)) ForceDeleteDirectory(d);
                     Directory.Delete(dirPath, true);
-                } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); }
+                } catch (Exception ex2) {
+                    Debug.WriteLine($"[WARN] farmengine ForceDeleteDirectory fallback error: {ex2.Message}");
+                }
             }
         }
 

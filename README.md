@@ -1032,7 +1032,7 @@ python -m advisor selftest
 > The previous three-command gate — `agent.smoke_verifier`, `agent.selftest`,
 > `networkhealth.selftest` — no longer exists; all three were removed 2026-10-25.
 > `agent.regression` rebuilds the loop/verifier contract (verdicts,
-> nested-alias changes, the claim-proof, the **28<!--f:tools-->**-tool vocabulary equality, dialog
+> nested-alias changes, the claim-proof, the **31<!--f:tools-->**-tool vocabulary equality, dialog
 > question tie-break, prompt/named-mob fidelity, the verifier-model
 > guard, the recovery layer's no-repeat/terminate invariant, the failure-cause
 > labels, absent-client rescue, repair credit, idle waits, dialog outcome labels, the settle
@@ -1071,7 +1071,7 @@ python -m advisor selftest
 
 | file | what is in it |
 |---|---|
-| `dofus-network/docs/CURRENT.md` | **the running-system map** — services/ports, the 7-stage loop, think-token pacing, model inventory, combat pipeline, the 28<!--f:tools--> tools |
+| `dofus-network/docs/CURRENT.md` | **the running-system map** — services/ports, the 7-stage loop, think-token pacing, model inventory, combat pipeline, the 31<!--f:tools--> tools |
 | `dofus-network/docs/KNOWN_GAPS.md` | **honest limits, G1–G69** — keep-alive fixed live (G1), equip shipped and its tutorial wall explained (G2/G62), refusal text now read (G64), no vision (G4), forecaster dark (G5), live fight proven (G7), tests restored (G8) |
 | `dofus-network/docs/AI_ARCHITECTURE.md` | the map of the learned agent: what a default run loads, the opt-in lanes, and the frozen research |
 | `dofus-network/docs/BASELINE.md` | the recorded live baseline (criterion 5 of Full Auto), measured before changes |

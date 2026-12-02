@@ -705,7 +705,7 @@ namespace DofusFarm.Engine
             if (!string.IsNullOrEmpty(_directIp)) return _directIp;
             try
             {
-                var req = (HttpWebRequest)WebRequest.Create("https://api.ipify.org");
+                var req = (HttpWebRequest)WebRequest.Create(Environment.GetEnvironmentVariable("DOFUS_IP_API_URL") ?? "https://api.ipify.org");
                 req.Proxy = null;
                 req.Timeout = 6000;
                 req.ReadWriteTimeout = 6000;

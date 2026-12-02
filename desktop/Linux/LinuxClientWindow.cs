@@ -49,8 +49,8 @@ namespace DofusFarm.Engine
                     .SetResizable(true)
                     .SetLogVerbosity(0);
 
-                try { _window.SetDevToolsEnabled(true); } catch { }
-                try { _window.Center(); } catch { }
+                try { _window.SetDevToolsEnabled(true); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxClientWindow.SetDevToolsEnabled error: {ex.Message}"); }
+                try { _window.Center(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxClientWindow.Center error: {ex.Message}"); }
 
                 _window.RegisterWebMessageReceivedHandler(OnWebMessage);
 
@@ -58,7 +58,7 @@ namespace DofusFarm.Engine
                 {
                     _closed = true;
                     _ready = false;
-                    try { OnClosed?.Invoke(_options.InstanceId); } catch { }
+                    try { OnClosed?.Invoke(_options.InstanceId); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxClientWindow.OnClosed error: {ex.Message}"); }
                     return false;
                 });
 
@@ -67,7 +67,7 @@ namespace DofusFarm.Engine
                 _window.Load(url);
 
                 // Maximize after load for proper canvas sizing on Linux.
-                try { _window.SetMaximized(true); } catch { }
+                try { _window.SetMaximized(true); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxClientWindow.SetMaximized error: {ex.Message}"); }
 
                 _ready = true;
                 _window.WaitForClose();
@@ -195,7 +195,7 @@ namespace DofusFarm.Engine
                 tcs.Task.ContinueWith(_ => _pendingEvals.TryRemove(id, out TaskCompletionSource<string> dummy));
                 Task.Delay(2000).ContinueWith(_ => tcs.TrySetResult(null));
             }
-            catch { }
+            catch (Exception ex) { Console.WriteLine($"[WARN] LinuxClientWindow.SendWebMessage error: {ex.Message}"); }
         }
 
         public void Close()
@@ -204,22 +204,22 @@ namespace DofusFarm.Engine
             {
                 if (_window != null && !_closed)
                 {
-                    _window.Invoke(() => { try { _window.Close(); } catch { } });
+                    _window.Invoke(() => { try { _window.Close(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxClientWindow.InvokeClose error: {ex.Message}"); } });
                 }
             }
-            catch { }
+            catch (Exception ex) { Console.WriteLine($"[WARN] LinuxClientWindow.Close error: {ex.Message}"); }
         }
 
         public void SetMaximized(bool maximized)
         {
-            try { if (_window != null && !_closed) _window.Invoke(() => { try { _window.SetMaximized(maximized); } catch { } }); } catch { }
+            try { if (_window != null && !_closed) _window.Invoke(() => { try { _window.SetMaximized(maximized); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxClientWindow.SetMaximizedInvoke error: {ex.Message}"); } }); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxClientWindow.SetMaximized error: {ex.Message}"); }
         }
 
         private void Log(string msg)
         {
             string line = "[" + (_options.InstanceId ?? "?") + "] " + msg;
-            try { _log?.Invoke(line); } catch { }
-            try { OnLog?.Invoke(_options.InstanceId, line); } catch { }
+            try { _log?.Invoke(line); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxClientWindow.Log _log error: {ex.Message}"); }
+            try { OnLog?.Invoke(_options.InstanceId, line); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxClientWindow.Log OnLog error: {ex.Message}"); }
         }
 
         private static string JsonQuote(string s)

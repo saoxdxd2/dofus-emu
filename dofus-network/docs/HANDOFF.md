@@ -18,7 +18,7 @@ DofusFarm runs **Dofus Touch** (Ankama) on Windows as the *real* Cordova bundle 
 WebView2, served from disk under the virtual origin `https://dofus.local/`, with an injected script
 that disguises the browser as a phone. It is **not** an emulator: no Android, no APK, no QEMU.
 Every packet goes through a local Go relay that owns a pinned egress and an asset cache. A Python
-agent (`dofus-network/`) drives the game through a 28<!--f:tools-->-tool API and is the thing being built; the
+agent (`dofus-network/`) drives the game through a 31<!--f:tools-->-tool API and is the thing being built; the
 host (`DofusFarm.exe`, C# WinForms) is a window manager and log viewer. The operator is one person,
 the output is not redistributed, and the project's own rule is the correct summary: **the harness is
 not an AI — the harness supplies data and tools, the AI makes decisions.**
@@ -225,7 +225,7 @@ loop than in the per-turn planner, and the plan says so itself.
 
 ## 8. Non-negotiables (`rules.md`, condensed)
 
-- 28<!--f:tools--> tools, authoritative in `data/capabilities.json`, asserted by `test_tool_vocabulary`. Never add
+- 31<!--f:tools--> tools, authoritative in `data/capabilities.json`, asserted by `test_tool_vocabulary`. Never add
   `FORBIDDEN_TOOLS`, never delete a capability, never add a "will not do" section or a disclaimer to
   markdown. Measured/unmeasured labels and known-gap evidence are required and are not disclaimers.
 - **Before adding a feature, clean the code you touch** — the stray import, the dead branch, the

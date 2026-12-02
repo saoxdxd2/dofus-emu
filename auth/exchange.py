@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -27,6 +28,10 @@ ROOT = Path(__file__).resolve().parent.parent
 AUTH_DIR = ROOT / "auth"
 TOKEN_FILE = AUTH_DIR / "token.json"
 UA = "Mozilla/5.0 (Linux; Android 10; SM-A515F Build/QP1A.190711.020) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.5615.137 Mobile Safari/537.36"
+
+ANKAMA_TOKEN_URL = os.environ.get("ANKAMA_TOKEN_URL", "https://auth.ankama.com/token")
+DOFUS_ORIGIN_URL = os.environ.get("DOFUS_ORIGIN_URL", "https://www.dofus-touch.com")
+DOFUS_REDIRECT_URI = os.environ.get("DOFUS_REDIRECT_URI", "dofustouch://authorized")
 
 
 def parse_code(arg: str) -> str:
@@ -44,7 +49,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--code", required=True, help="authorization code or full deeplink URL")
     ap.add_argument("--verifier", required=True, help="PKCE code_verifier used to start login")
-    ap.add_argument("--redirect-uri", default="dofustouch://authorized")
+    ap.add_argument("--redirect-uri", default=DOFUS_REDIRECT_URI)
     args = ap.parse_args()
 
     code = parse_code(args.code)
@@ -58,11 +63,11 @@ def main() -> int:
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
         "User-Agent": UA,
-        "Origin": "https://www.dofus-touch.com",
-        "Referer": "https://www.dofus-touch.com/",
+        "Origin": DOFUS_ORIGIN_URL,
+        "Referer": DOFUS_ORIGIN_URL + "/",
         "X-Requested-With": "com.ankama.dofustouch",
     }
-    resp = requests.post("https://auth.ankama.com/token", data=form, headers=headers, timeout=30)
+    resp = requests.post(ANKAMA_TOKEN_URL, data=form, headers=headers, timeout=30)
     if resp.status_code != 200:
         raise SystemExit(f"exchange failed HTTP {resp.status_code}: {resp.text[:500]}")
     data = resp.json()

@@ -9,8 +9,12 @@ using System.ComponentModel;
 using System.Diagnostics;
 
 using System.Drawing;
+using ContentAlignment = Majorsilence.Forms.ContentAlignment;
+#if MAJORSILENCE_FORMS
+using Majorsilence.Forms.Drawing;
+#endif
 
-using System.Drawing.Drawing2D;
+using Majorsilence.Forms.Drawing.Drawing2D;
 
 using System.IO;
 
@@ -28,7 +32,11 @@ using System.Threading;
 
 using System.Threading.Tasks;
 
+#if MAJORSILENCE_FORMS
+using Majorsilence.Forms;
+#else
 using System.Windows.Forms;
+#endif
 
 using DofusFarm.Engine;
 
@@ -124,7 +132,7 @@ namespace DofusFarm.UI
 
         private EmulatorBackend _emulatorBackend;
 
-        private WebView2Backend _webViewBackend;
+        private IClientBackend _webViewBackend;
 
         private AgentDirectiveBridge _agentBridge;
 
@@ -218,9 +226,9 @@ namespace DofusFarm.UI
 
         private SettingsPage _pageSettings;
         private Label _aiLive;
-        private System.Windows.Forms.Timer _aiLiveTimer;
+        private Majorsilence.Forms.Timer _aiLiveTimer;
         private Label _netLive;
-        private System.Windows.Forms.Timer _netLiveTimer;
+        private Majorsilence.Forms.Timer _netLiveTimer;
         private int _netBusy;
         // Same port as AiPanel.BrainPort, restated because that const is private to another
         // class. If the two ever part, the file fallback still paints the pipeline's last real
@@ -246,7 +254,7 @@ namespace DofusFarm.UI
 
 
 
-        private System.Windows.Forms.Timer _syncTimer;
+        private Majorsilence.Forms.Timer _syncTimer;
 
         private string _lastStateSignature = "";
 
@@ -383,7 +391,7 @@ namespace DofusFarm.UI
 
         }
 
-        private System.Windows.Forms.Timer _launchRequestTimer;
+        private Majorsilence.Forms.Timer _launchRequestTimer;
 
         // A second `DofusFarm.exe --launch <name>` forwards the name through this
         // file (see Program.WriteLaunchRequest) instead of having it dropped by the
@@ -402,7 +410,7 @@ namespace DofusFarm.UI
                     Environment.SpecialFolder.LocalApplicationData), "DofusFarm");
                 string path = Path.Combine(dir, "launch_request.txt");
                 string deepLinkPath = Path.Combine(dir, "oauth_deeplink.txt");
-                _launchRequestTimer = new System.Windows.Forms.Timer();
+                _launchRequestTimer = new Majorsilence.Forms.Timer();
                 _launchRequestTimer.Interval = 1000;
                 _launchRequestTimer.Tick += delegate
                 {
@@ -962,7 +970,7 @@ namespace DofusFarm.UI
 
             int refreshMs = RuntimeSettings.Current.RefreshMs;
 
-            _syncTimer = new System.Windows.Forms.Timer { Interval = refreshMs > 0 ? refreshMs : 4000 };
+            _syncTimer = new Majorsilence.Forms.Timer { Interval = refreshMs > 0 ? refreshMs : 4000 };
 
             _syncTimer.Tick += OnSyncTimerTick;
 
@@ -1284,7 +1292,7 @@ namespace DofusFarm.UI
             _aiLive.Font = new Font("Consolas", 8.5f);
             _navPanel.Controls.Add(_aiLive);
 
-            _aiLiveTimer = new System.Windows.Forms.Timer();
+            _aiLiveTimer = new Majorsilence.Forms.Timer();
             _aiLiveTimer.Interval = 1000;
             _aiLiveTimer.Tick += delegate { RefreshAiLive(); };
             _aiLiveTimer.Start();
@@ -1304,7 +1312,7 @@ namespace DofusFarm.UI
             _netLive.Font = new Font("Consolas", 8.5f);
             _navPanel.Controls.Add(_netLive);
 
-            _netLiveTimer = new System.Windows.Forms.Timer();
+            _netLiveTimer = new Majorsilence.Forms.Timer();
             _netLiveTimer.Interval = 15000;
             _netLiveTimer.Tick += delegate { RefreshNetLive(); };
             _netLiveTimer.Start();
@@ -1606,7 +1614,11 @@ namespace DofusFarm.UI
 
             if (inst == null) return;
 
+#if WINDOWS
             if (_activeBackend is WebView2Backend || (_webViewBackend != null && _webViewBackend.GetState(inst.Name) == ClientInstanceState.Running))
+#else
+            if (_webViewBackend != null && _webViewBackend.GetState(inst.Name) == ClientInstanceState.Running)
+#endif
 
             {
 
@@ -1907,7 +1919,11 @@ namespace DofusFarm.UI
 
 
 
+#if WINDOWS
                 _webViewBackend = new WebView2Backend();
+#else
+                _webViewBackend = new LinuxWebViewBackend(repoRoot);
+#endif
 
                 _webViewBackend.OnLog += Log;
 
@@ -2995,7 +3011,11 @@ namespace DofusFarm.UI
 
                             // WebView2 windows share the host process; the AVD
                             // config's emulator RAM/cores are stale and would lie.
+#if WINDOWS
                             bool hostShared = _activeBackend is WebView2Backend;
+#else
+                            bool hostShared = false;
+#endif
 
                             // Reuse the existing rows when the count is unchanged:
 

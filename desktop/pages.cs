@@ -12,11 +12,18 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+#if MAJORSILENCE_FORMS
+using Majorsilence.Forms.Drawing;
+#endif
 using System.IO;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+#if MAJORSILENCE_FORMS
+using Majorsilence.Forms;
+#else
 using System.Windows.Forms;
+#endif
 using DofusFarm.Engine;
 
 namespace DofusFarm.UI
@@ -111,7 +118,7 @@ namespace DofusFarm.UI
         {
             // Fully qualified: inside UiKit, the bare name "TextBox" also matches
             // the RichTextBox factory below.
-            var t = new System.Windows.Forms.TextBox();
+            var t = new Majorsilence.Forms.TextBox();
             t.Text = text ?? "";
             t.Location = new Point(x, y);
             t.Size = new Size(w, 24);
@@ -973,7 +980,7 @@ namespace DofusFarm.UI
         private readonly string _baseDir;
         private readonly RichTextBox _app;
         private readonly RichTextBox _ai;
-        private readonly System.Windows.Forms.Timer _timer;
+        private readonly Majorsilence.Forms.Timer _timer;
 
         public LogsPage(string baseDir)
         {
@@ -1014,7 +1021,7 @@ namespace DofusFarm.UI
             open.Location = new Point(770, 340);
             Controls.Add(open);
 
-            _timer = new System.Windows.Forms.Timer();
+            _timer = new Majorsilence.Forms.Timer();
             _timer.Interval = 4000;
             _timer.Tick += delegate { if (Visible) Reload(); };
             _timer.Start();

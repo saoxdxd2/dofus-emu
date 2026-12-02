@@ -9,9 +9,24 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
+
+var (
+	ankamaTokenURL = os.Getenv("ANKAMA_TOKEN_URL")
+	ankamaLoginURL = os.Getenv("ANKAMA_LOGIN_URL")
+	dofusOriginURL = os.Getenv("DOFUS_ORIGIN_URL")
+	dofusRedirect  = os.Getenv("DOFUS_REDIRECT_URI")
+)
+
+func init() {
+	if ankamaTokenURL == "" { ankamaTokenURL = "https://auth.ankama.com/token" }
+	if ankamaLoginURL == "" { ankamaLoginURL = "https://auth.ankama.com/login" }
+	if dofusOriginURL == "" { dofusOriginURL = "https://www.dofus-touch.com" }
+	if dofusRedirect == "" { dofusRedirect = "dofustouch://authorized" }
+}
 
 func genPKCE() (string, string) {
 	b := make([]byte, 32)
@@ -38,14 +53,14 @@ func main() {
 	fmt.Println("==========================================================")
 
 	// Step 1: create-guest token
-	fmt.Println("\n[1/3] Calling https://auth.ankama.com/token/create-guest...")
+	fmt.Println("\n[1/3] Calling " + ankamaTokenURL + "/create-guest...")
 	form := url.Values{}
 	form.Set("client_id", "18")
-	req, _ := http.NewRequest("POST", "https://auth.ankama.com/token/create-guest", strings.NewReader(form.Encode()))
+	req, _ := http.NewRequest("POST", ankamaTokenURL+"/create-guest", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 10; SM-A515F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36")
-	req.Header.Set("Origin", "https://www.dofus-touch.com")
-	req.Header.Set("Referer", "https://www.dofus-touch.com/")
+	req.Header.Set("Origin", dofusOriginURL)
+	req.Header.Set("Referer", dofusOriginURL + "/")
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -81,7 +96,7 @@ func main() {
 	fmt.Printf("[+] Generated PKCE challenge: %s (verifier: %s)\n", challenge, verifier)
 
 	step2Url := fmt.Sprintf(
-		"https://auth.ankama.com/login/ankama-guest?client_id=18&code_challenge=%s&redirect_uri=dofustouch://authorized&origin_tracker=https://www.dofus-touch.com/&token=%s",
+		"%s/login/ankama-guest?client_id=18&code_challenge=%s&redirect_uri=%s&origin_tracker=%s/&token=%s",
 		challenge, guestToken,
 	)
 

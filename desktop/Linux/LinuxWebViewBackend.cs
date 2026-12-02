@@ -94,8 +94,8 @@ namespace DofusFarm.Engine
             StopAutopilot(instanceId, "instance stop");
             if (_windows.TryRemove(instanceId, out var win))
             {
-                try { win.Close(); } catch { }
-                try { win.Dispose(); } catch { }
+                try { win.Close(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxWebViewBackend.WinClose error: {ex.Message}"); }
+                try { win.Dispose(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxWebViewBackend.WinDispose error: {ex.Message}"); }
             }
             SetState(instanceId, ClientInstanceState.Stopped);
         }
@@ -153,7 +153,7 @@ namespace DofusFarm.Engine
         private void HandleAiRequest(string instanceId, string action)
         {
             Log("[" + instanceId + "] AI_REQUEST " + action);
-            try { OnAiRequest?.Invoke(instanceId, action); } catch { }
+            try { OnAiRequest?.Invoke(instanceId, action); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxWebViewBackend.OnAiRequest error: {ex.Message}"); }
 
             if (string.Equals(action, "start_one", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(action, "start_auto", StringComparison.OrdinalIgnoreCase))
@@ -266,8 +266,8 @@ namespace DofusFarm.Engine
                 string logFile = Path.Combine(logDir, "autopilot." + instanceId + ".jsonl");
                 string stopFile = Path.Combine(logDir, "AUTOPILOT_STOP." + instanceId);
                 string goalsFile = Path.Combine(logDir, "ai_goals." + instanceId + ".txt");
-                try { if (File.Exists(stopFile)) File.Delete(stopFile); } catch { }
-                try { File.WriteAllText(goalsFile, "auto"); } catch { }
+                try { if (File.Exists(stopFile)) File.Delete(stopFile); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxWebViewBackend.DeleteStopFile error: {ex.Message}"); }
+                try { File.WriteAllText(goalsFile, "auto"); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxWebViewBackend.WriteGoals error: {ex.Message}"); }
 
                 var psi = new ProcessStartInfo();
                 psi.FileName = python;
@@ -292,8 +292,8 @@ namespace DofusFarm.Engine
                     _autopilot[instanceId] = proc;
                     proc.OutputDataReceived += (_, e) => { if (e.Data != null) Log("[autopilot:" + instanceId + "] " + e.Data); };
                     proc.ErrorDataReceived += (_, e) => { if (e.Data != null) Log("[autopilot:" + instanceId + ":err] " + e.Data); };
-                    try { proc.BeginOutputReadLine(); } catch { }
-                    try { proc.BeginErrorReadLine(); } catch { }
+                    try { proc.BeginOutputReadLine(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxWebViewBackend.BeginOutputReadLine error: {ex.Message}"); }
+                    try { proc.BeginErrorReadLine(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxWebViewBackend.BeginErrorReadLine error: {ex.Message}"); }
                     proc.EnableRaisingEvents = true;
                     proc.Exited += (_, __) =>
                     {
@@ -316,13 +316,13 @@ namespace DofusFarm.Engine
             {
                 string logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DofusFarm");
                 string stopFile = Path.Combine(logDir, "AUTOPILOT_STOP." + instanceId);
-                try { Directory.CreateDirectory(logDir); File.WriteAllText(stopFile, reason ?? "stop"); } catch { }
+                try { Directory.CreateDirectory(logDir); File.WriteAllText(stopFile, reason ?? "stop"); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxWebViewBackend.CreateStopFile error: {ex.Message}"); }
 
                 if (_autopilot.TryRemove(instanceId, out var proc) && proc != null)
                 {
-                    try { if (!proc.HasExited) proc.WaitForExit(3000); } catch { }
-                    try { if (!proc.HasExited) proc.Kill(); } catch { }
-                    try { proc.Dispose(); } catch { }
+                    try { if (!proc.HasExited) proc.WaitForExit(3000); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxWebViewBackend.WaitForExit error: {ex.Message}"); }
+                    try { if (!proc.HasExited) proc.Kill(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxWebViewBackend.Kill error: {ex.Message}"); }
+                    try { proc.Dispose(); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxWebViewBackend.Dispose error: {ex.Message}"); }
                 }
                 Log("[" + instanceId + "] autopilot stopped: " + reason);
             }
@@ -378,13 +378,13 @@ namespace DofusFarm.Engine
         private void SetState(string instanceId, ClientInstanceState state)
         {
             _states[instanceId] = state;
-            try { OnStateChanged?.Invoke(instanceId, state); } catch { }
+            try { OnStateChanged?.Invoke(instanceId, state); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxWebViewBackend.SetState error: {ex.Message}"); }
         }
 
         private void Log(string msg)
         {
-            try { _externalLog?.Invoke(msg); } catch { }
-            try { OnLog?.Invoke(msg); } catch { }
+            try { _externalLog?.Invoke(msg); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxWebViewBackend.ExternalLog error: {ex.Message}"); }
+            try { OnLog?.Invoke(msg); } catch (Exception ex) { Console.WriteLine($"[WARN] LinuxWebViewBackend.Log error: {ex.Message}"); }
         }
 
         public void Dispose()

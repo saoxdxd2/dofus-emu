@@ -57,7 +57,7 @@ namespace DofusFarm
                     dashPort = p;
                     break;
                 }
-                catch { listener.Prefixes.Clear(); }
+                catch (Exception ex) { Console.WriteLine($"[WARN] ControlCenter Prefixes.Clear error: {ex.Message}"); listener.Prefixes.Clear(); }
             }
             if (dashPort == 0)
                 throw new Exception("Could not bind a local port for the Control Center dashboard.");
@@ -76,7 +76,7 @@ namespace DofusFarm
                         await ctx.Response.OutputStream.WriteAsync(buf, 0, buf.Length);
                         ctx.Response.OutputStream.Close();
                     }
-                    catch { }
+                    catch (Exception ex) { Console.WriteLine($"[WARN] ControlCenter HTTP handler error: {ex.Message}"); }
                 }
             }, dashCts.Token);
 
@@ -102,8 +102,8 @@ namespace DofusFarm
 
             Console.WriteLine("[DofusFarm] Control Center on " + dashUrl);
             _window.WaitForClose();
-            try { dashCts.Cancel(); } catch { }
-            try { listener.Stop(); listener.Close(); } catch { }
+            try { dashCts.Cancel(); } catch (Exception ex) { Console.WriteLine($"[WARN] ControlCenter Cancel error: {ex.Message}"); }
+            try { listener.Stop(); listener.Close(); } catch (Exception ex) { Console.WriteLine($"[WARN] ControlCenter Stop/Close error: {ex.Message}"); }
             return 0;
         }
 
@@ -180,7 +180,7 @@ namespace DofusFarm
             "</table>" +
             "<div class='status' id='log'>Starting…</div>" +
             "<script>" +
-            "var instances=['dofus-01','dofus-02','dofus-03','dofus-04','dofus-05','dofus-06'];" +
+            "var instances=" + JsonInstanceList() + ";" +
             "function send(a,i){window.external.send(a+'|'+i);}" +
             "function refreshProxy(){fetch('/proxy/state').then(r=>r.text()).then(t=>{" +
             "document.getElementById('proxy').textContent='proxy: '+t;});}" +
@@ -212,6 +212,24 @@ namespace DofusFarm
             }
             string v = Environment.GetEnvironmentVariable(name);
             return v != null && int.TryParse(v, out int n2) && n2 > 0 ? n2 : def;
+        }
+
+        private static string JsonInstanceList()
+        {
+            var env = Environment.GetEnvironmentVariable("DOFUS_INSTANCES");
+            if (!string.IsNullOrEmpty(env))
+            {
+                var parts = env.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                var sb = new System.Text.StringBuilder("[");
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append('"').Append(parts[i]).Append('"');
+                }
+                sb.Append(']');
+                return sb.ToString();
+            }
+            return "['dofus-01','dofus-02','dofus-03','dofus-04','dofus-05','dofus-06']";
         }
     }
 }
