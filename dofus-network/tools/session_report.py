@@ -13,7 +13,7 @@ Usage:
     python -m tools.session_report [paths...] [--gap 180] [--json]
 
 With no path it reads dofus-network/trajectories/default.jsonl and
-%LOCALAPPDATA%/DofusFarm/autopilot.jsonl when they exist. Each file is
+autopilot.jsonl under the shared app-data root when they exist. Each file is
 summarised separately so the two views of one run are never double-counted.
 """
 
@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from collections import Counter
 from datetime import datetime, timezone
@@ -39,8 +38,10 @@ try:
 except Exception:      # run as a script: tools/ is sys.path[0], not the repo root
     from quest_advance_shapes import _page_answer, shape as quest_shape
 
+from agent.paths import app_data_root
+
 DEFAULT_TRAJECTORY = REPO_ROOT / "trajectories" / "default.jsonl"
-DEFAULT_AUTOPILOT = Path(os.environ.get("LOCALAPPDATA", "")) / "DofusFarm" / "autopilot.jsonl"
+DEFAULT_AUTOPILOT = app_data_root() / "autopilot.jsonl"
 RECOVERY_ACTIONS = {"recover", "replan", "retry"}
 
 

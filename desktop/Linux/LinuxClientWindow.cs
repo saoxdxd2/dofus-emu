@@ -9,6 +9,7 @@ namespace DofusFarm.Engine
 {
     public class LinuxClientWindow : IDisposable
     {
+        private static readonly SemaphoreSlim OAuthFlowGate = new SemaphoreSlim(1, 1);
         private readonly ClientLaunchOptions _options;
         private readonly Action<string> _log;
         private readonly object _lifecycleGate = new object();
@@ -40,11 +41,19 @@ namespace DofusFarm.Engine
 
         public void Start()
         {
+#if LINUX
+            // Bundle repair and CDN checks can take seconds. Keep launch callers
+            // (including MainForm's UI thread) responsive, then create the native
+            // Photino window on its owning GTK thread.
+            Task.Run(delegate
+            {
+                try { ClientBundle.EnsureUpToDate(_options.ProxyPort, _log); }
+                catch (Exception ex) { Log("[UPDATER] EnsureUpToDate error: " + ex.Message); }
+                PhotinoUiLoop.Post(ThreadMain, FailWindow);
+            });
+#else
             try { ClientBundle.EnsureUpToDate(_options.ProxyPort, _log); }
             catch (Exception ex) { Log("[UPDATER] EnsureUpToDate error: " + ex.Message); }
-#if LINUX
-            PhotinoUiLoop.Post(ThreadMain, FailWindow);
-#else
             _thread = new Thread(ThreadMain);
             _thread.IsBackground = true;
             _thread.Name = "Photino-" + (_options.InstanceId ?? "client");
@@ -395,7 +404,7 @@ namespace DofusFarm.Engine
         /// for; OAuthLoginForm.cs forces the clean desktop UA for guest URLs), and
         /// the instance proxy when one is wired. The code is captured three ways so
         /// the "Continue" step stops doing nothing:
-        ///   1. the OS dofustouch:// handler writes /tmp/dofustouch_oauth_callback.txt
+        ///   1. the OS dofustouch:// handler writes the per-user app-data callback file
         ///      (LinuxProgram.cs --oauth-callback);
         ///   2. a curl-style handler deposits it at the local /__oauth_poll;
         ///   3. the page reaches login-authorized?...code= and the DevTools tab
@@ -408,101 +417,111 @@ namespace DofusFarm.Engine
         {
             var t = new Thread(() =>
             {
-                string cbFile = "/tmp/dofustouch_oauth_callback.txt";
-                try { if (System.IO.File.Exists(cbFile)) System.IO.File.Delete(cbFile); } catch { }
-
-                System.Diagnostics.Process chromeProc = null;
-                int debugPort = 0;
-
+                // The protocol handler and /__oauth_poll both deliver to one
+                // per-user callback slot. Serialize flows so one instance cannot
+                // consume another instance's authorization code.
+                OAuthFlowGate.Wait();
                 try
                 {
-                    string chrome = ResolveOAuthBrowser();
-                    if (chrome != null)
+                    string callbackDir = System.IO.Path.Combine(PlatformPaths.AppDataRoot, "oauth");
+                    string cbFile = System.IO.Path.Combine(callbackDir, "callback.txt");
+                    try { System.IO.Directory.CreateDirectory(callbackDir); } catch { }
+                    try { if (System.IO.File.Exists(cbFile)) System.IO.File.Delete(cbFile); } catch { }
+
+                    System.Diagnostics.Process chromeProc = null;
+                    int debugPort = 0;
+
+                    try
                     {
-                        string profileDir = OAuthProfileDir();
-                        try { System.IO.Directory.CreateDirectory(profileDir); } catch { }
-                        debugPort = FindFreePort();
+                        string chrome = ResolveOAuthBrowser();
+                        if (chrome != null)
+                        {
+                            string profileDir = OAuthProfileDir();
+                            try { System.IO.Directory.CreateDirectory(profileDir); } catch { }
+                            debugPort = FindFreePort();
 
-                        var psi = new System.Diagnostics.ProcessStartInfo
-                        {
-                            FileName = chrome,
-                            UseShellExecute = false
-                        };
-                        psi.ArgumentList.Add("--user-data-dir=" + profileDir);
-                        psi.ArgumentList.Add("--remote-debugging-port=" + debugPort);
-                        psi.ArgumentList.Add("--no-first-run");
-                        psi.ArgumentList.Add("--no-default-browser-check");
-                        psi.ArgumentList.Add("--window-size=520,760");
-                        int oauthProxyPort = _options != null ? _options.ProxyPort : 0;
-                        if (oauthProxyPort > 0)
-                        {
-                            psi.ArgumentList.Add("--proxy-server=http://127.0.0.1:" + oauthProxyPort);
-                        }
-                        else if (_options != null && !string.IsNullOrEmpty(_options.Proxy) &&
-                                 _options.Proxy.IndexOf("DIRECT", StringComparison.OrdinalIgnoreCase) < 0)
-                        {
-                            psi.ArgumentList.Add("--proxy-server=" + _options.Proxy);
-                        }
-                        psi.ArgumentList.Add("--app=" + oauthUrl);
-                        chromeProc = System.Diagnostics.Process.Start(psi);
-                    }
-                    else
-                    {
-                        var psi = new System.Diagnostics.ProcessStartInfo
-                        {
-                            FileName = "xdg-open",
-                            UseShellExecute = false
-                        };
-                        psi.ArgumentList.Add(oauthUrl);
-                        System.Diagnostics.Process.Start(psi);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Log("OpenOAuthWindow launch error: " + ex.Message);
-                }
-
-                try
-                {
-                    for (int i = 0; i < 360; i++) // up to 3 minutes for a human to pass the check
-                    {
-                        Thread.Sleep(500);
-
-                        string url = null;
-
-                        // 1) OS protocol handler -> file
-                        try
-                        {
-                            if (System.IO.File.Exists(cbFile))
+                            var psi = new System.Diagnostics.ProcessStartInfo
                             {
-                                url = System.IO.File.ReadAllText(cbFile).Trim();
-                                try { System.IO.File.Delete(cbFile); } catch { }
+                                FileName = chrome,
+                                UseShellExecute = false
+                            };
+                            psi.ArgumentList.Add("--user-data-dir=" + profileDir);
+                            psi.ArgumentList.Add("--remote-debugging-port=" + debugPort);
+                            psi.ArgumentList.Add("--no-first-run");
+                            psi.ArgumentList.Add("--no-default-browser-check");
+                            psi.ArgumentList.Add("--window-size=520,760");
+                            int oauthProxyPort = _options != null ? _options.ProxyPort : 0;
+                            if (oauthProxyPort > 0)
+                            {
+                                psi.ArgumentList.Add("--proxy-server=http://127.0.0.1:" + oauthProxyPort);
+                            }
+                            else if (_options != null && !string.IsNullOrEmpty(_options.Proxy) &&
+                                     _options.Proxy.IndexOf("DIRECT", StringComparison.OrdinalIgnoreCase) < 0)
+                            {
+                                psi.ArgumentList.Add("--proxy-server=" + _options.Proxy);
+                            }
+                            psi.ArgumentList.Add("--app=" + oauthUrl);
+                            chromeProc = System.Diagnostics.Process.Start(psi);
+                        }
+                        else
+                        {
+                            var psi = new System.Diagnostics.ProcessStartInfo
+                            {
+                                FileName = "xdg-open",
+                                UseShellExecute = false
+                            };
+                            psi.ArgumentList.Add(oauthUrl);
+                            System.Diagnostics.Process.Start(psi);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("OpenOAuthWindow launch error: " + ex.Message);
+                    }
+
+                    try
+                    {
+                        for (int i = 0; i < 360; i++) // up to 3 minutes for a human to pass the check
+                        {
+                            Thread.Sleep(500);
+
+                            string url = null;
+
+                            // 1) OS protocol handler -> file
+                            try
+                            {
+                                if (System.IO.File.Exists(cbFile))
+                                {
+                                    url = System.IO.File.ReadAllText(cbFile).Trim();
+                                    try { System.IO.File.Delete(cbFile); } catch { }
+                                }
+                            }
+                            catch { }
+
+                            // 2) local web-server pending callback (curl handler)
+                            if (string.IsNullOrEmpty(url)) url = TryPollOAuthServer();
+
+                            // 3) DevTools tab URL (login-authorized?...code=)
+                            if (string.IsNullOrEmpty(url) && debugPort > 0) url = TryPollBrowserUrl(debugPort);
+
+                            if (!string.IsNullOrEmpty(url) && url.IndexOf("code=", StringComparison.Ordinal) >= 0)
+                            {
+                                DispatchOAuthCallback(url);
+                                break;
                             }
                         }
-                        catch { }
-
-                        // 2) local web-server pending callback (curl handler)
-                        if (string.IsNullOrEmpty(url)) url = TryPollOAuthServer();
-
-                        // 3) DevTools tab URL (login-authorized?...code=)
-                        if (string.IsNullOrEmpty(url) && debugPort > 0) url = TryPollBrowserUrl(debugPort);
-
-                        if (!string.IsNullOrEmpty(url) && url.IndexOf("code=", StringComparison.Ordinal) >= 0)
-                        {
-                            DispatchOAuthCallback(url);
-                            break;
-                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("OpenOAuthWindow error: " + ex.Message);
+                    }
+                    finally
+                    {
+                        // The dedicated browser has served its purpose.
+                        try { if (chromeProc != null && !chromeProc.HasExited) chromeProc.Kill(); } catch { }
                     }
                 }
-                catch (Exception ex)
-                {
-                    Log("OpenOAuthWindow error: " + ex.Message);
-                }
-                finally
-                {
-                    // The dedicated browser has served its purpose.
-                    try { if (chromeProc != null && !chromeProc.HasExited) chromeProc.Kill(); } catch { }
-                }
+                finally { OAuthFlowGate.Release(); }
             });
             t.IsBackground = true;
             t.Start();

@@ -6,7 +6,7 @@ payload does is not a question about the model -- it is a question about the fie
 emits -- so it can be answered from the snapshots the loop already recorded.
 
 Reads only. The board rows come from ``Autopilot._record_fight_board``
-(``%LOCALAPPDATA%\\DofusFarm\\fight_boards.jsonl``); each carries the contract the loop
+(``fight_boards.jsonl`` under the shared app-data root); each carries the contract the loop
 computed when it took the snapshot. A row without one is rebuilt through
 ``combat.observation`` when that import is available.
 
@@ -19,14 +19,17 @@ from __future__ import annotations
 import argparse
 import collections
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-DEFAULT_LOG = Path(os.environ.get("DOFUS_FIGHT_BOARDS_LOG",
-                 os.path.expandvars(r"%LOCALAPPDATA%\DofusFarm\fight_boards.jsonl")))
 REPO_ROOT = Path(__file__).resolve().parent.parent      # .../dofus-network
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from agent.paths import app_data_root
+
+DEFAULT_LOG = Path(os.environ.get("DOFUS_FIGHT_BOARDS_LOG", "").strip()
+                   or str(app_data_root() / "fight_boards.jsonl"))
 # The fields the contract needs per fighter, in the order a reader should fix them.
 REQUIRED = ("max_hp", "ap", "max_ap", "mp", "max_mp", "initiative")
 

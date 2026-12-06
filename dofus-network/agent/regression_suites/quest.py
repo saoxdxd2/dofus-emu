@@ -230,8 +230,12 @@ def test_objective_parameter_table() -> None:
           all(c["tool"] not in ("fight.join", "farm.start") for c in nn_planned),
           nn_planned)
     nn_hunt = head.plan_objective({"id": 3841}, 0, hunt, obs)
+    # fight.join is plumbing-identical, so the learned path filters the rule
+    # call and re-proposes it (no 'why'); zero-score buildable tools may
+    # follow it under the proposal cap. The contract is the hunt itself:
+    # declared monster, real id, first.
     check("and still hunts a declared monster with its real id",
-          [c["tool"] for c in nn_hunt] == ["fight.join"]
+          bool(nn_hunt) and nn_hunt[0]["tool"] == "fight.join"
           and nn_hunt[0]["args"] == {"monster": 4194}, nn_hunt)
 
     class _NavModel:

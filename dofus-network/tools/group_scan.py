@@ -18,22 +18,22 @@ from __future__ import annotations
 
 import argparse
 import collections
-import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-DEFAULT_LOG = Path("trajectories/default.jsonl")
 REPO_ROOT = Path(__file__).resolve().parent.parent
 # `python tools/x.py` puts tools/ on sys.path and the repo root nowhere, so the agent
 # package is only importable once the root is inserted explicitly.
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+from agent.paths import app_data_root
+
+DEFAULT_LOG = REPO_ROOT / "trajectories" / "default.jsonl"
 # The loop's own log holds the decision rows, and they are not in the trajectory file. Reading
 # only the default corpus would answer "the census says nothing" while the run's refusals -- the
 # other half of the same question -- sat unread in another directory.
-AGENT_LOG = (Path(os.environ.get("LOCALAPPDATA", "")) / "DofusFarm" / "autopilot.jsonl"
-             if os.environ.get("LOCALAPPDATA") else None)
+AGENT_LOG = app_data_root() / "autopilot.jsonl"
 GROUP_TYPE = "GameRolePlayGroupMonsterInformations"
 # The two calls that ask the client to find a group. Their refusals are the other half of the
 # census: the scan says what the page could see, the decision rows say what the loop did about it.
@@ -125,7 +125,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("paths", nargs="*", type=Path, default=None)
     args = parser.parse_args(argv)
     paths = [Path(p) for p in (args.paths or [])] or [DEFAULT_LOG]
-    if not args.paths and AGENT_LOG is not None and AGENT_LOG.exists():
+    if not args.paths and AGENT_LOG.exists():
         paths.append(AGENT_LOG)
     maps = _observations(paths)
     refusals = _refusals(paths)

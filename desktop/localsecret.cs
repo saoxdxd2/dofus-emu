@@ -69,6 +69,7 @@ namespace DofusFarm.Engine
                     {
                         if (File.Exists(FilePath))
                         {
+                            RestrictSecretPermissions();
                             string existing = File.ReadAllText(FilePath, Encoding.UTF8).Trim();
                             if (existing.Length > 0)
                             {
@@ -85,7 +86,7 @@ namespace DofusFarm.Engine
                         Directory.CreateDirectory(DirectoryPath);
                         // CreateNew is O_CREAT|O_EXCL: two processes starting at
                         // the same moment agree on the winner's value.
-                        using (var fs = new FileStream(FilePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        using (var fs = CreateSecretFile())
                         using (var writer = new StreamWriter(fs, new UTF8Encoding(false)))
                         {
                             writer.Write(candidate);
@@ -97,6 +98,7 @@ namespace DofusFarm.Engine
                     {
                         try
                         {
+                            RestrictSecretPermissions();
                             string existing = File.ReadAllText(FilePath, Encoding.UTF8).Trim();
                             if (existing.Length > 0)
                             {
@@ -121,9 +123,43 @@ namespace DofusFarm.Engine
             }
         }
 
+        private static FileStream CreateSecretFile()
+        {
+#if LINUX
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+            };
+            return new FileStream(FilePath, options);
+#else
+            return new FileStream(FilePath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+#endif
+        }
+
+        private static void RestrictSecretPermissions()
+        {
+#if LINUX
+            UnixFileMode mode = File.GetUnixFileMode(FilePath);
+            UnixFileMode sharedAccess = UnixFileMode.GroupRead | UnixFileMode.GroupWrite
+                | UnixFileMode.GroupExecute | UnixFileMode.OtherRead
+                | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+            if ((mode & sharedAccess) != 0)
+                File.SetUnixFileMode(FilePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+#endif
+        }
+
         public static string Bearer
         {
             get { return "Bearer " + Value; }
+        }
+
+        /// <summary>Materialize or read the shared token without returning it to a caller.</summary>
+        public static bool EnsureAvailable
+        {
+            get { return !string.IsNullOrEmpty(Value); }
         }
 
         public static bool IsLoopbackUrl(string url)

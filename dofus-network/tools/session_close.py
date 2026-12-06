@@ -28,7 +28,7 @@ Steps, in this order because each one feeds the next:
 6. **ledger** - one JSON line in `data/session_closes.jsonl`, plus per-log offsets
    and the last summary in `data/session_close_state.json`.
 7. **evidence** - the same summariser over the *live* per-instance logs under
-   `%LOCALAPPDATA%/DofusFarm`. Those four files are what §12.2's budget numbers are read
+   the shared app-data root. Those four files are what §12.2's budget numbers are read
    from and they are not in the repository (G96), so one row per capture -- whole-file
    totals per instance, the aggregate, and the size/mtime each number came from -- is
    appended to `data/evidence/live_sessions.jsonl`. This runs before the no-new-rows
@@ -66,6 +66,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+from agent.paths import app_data_root
 
 VERSION = 1
 DEFAULT_LOGS = REPO_ROOT / "trajectories"
@@ -77,11 +78,10 @@ DEFAULT_STATE = REPO_ROOT / "data" / "session_close_state.json"
 DEFAULT_MOVE_OUT = REPO_ROOT / "models" / "foresight_live_v1"
 DEFAULT_LOCK = REPO_ROOT / "data" / "session_close.lock"
 # G96: the numbers §12.2 is built from come from the per-instance logs the loop writes into
-# %LOCALAPPDATA%, which is outside the repository and untracked, so a disk cleanup makes the
+# the shared app-data root, which is outside the repository and untracked, so a disk cleanup makes the
 # headline budget unfalsifiable. Each close copies the *derived* totals -- not 82 MB of rows --
 # into a tracked file, and the size/mtime signature says which capture they came from.
-DEFAULT_EVIDENCE = (Path(os.environ["LOCALAPPDATA"]) / "DofusFarm"
-                    if os.environ.get("LOCALAPPDATA") else None)
+DEFAULT_EVIDENCE = app_data_root()
 DEFAULT_EVIDENCE_OUT = REPO_ROOT / "data" / "evidence" / "live_sessions.jsonl"
 EVIDENCE_PATTERN = "autopilot.dofus-*.jsonl"
 EVIDENCE_FIELDS = ("sessions", "wall_minutes", "steps", "ok", "failed",

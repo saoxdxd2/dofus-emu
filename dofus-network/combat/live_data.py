@@ -18,25 +18,22 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.paths import app_data_root
+
 import logging
 logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PLAY_LOG = REPO_ROOT / "trajectories" / "play_dofus-05.jsonl"
-# Where the autopilot writes boards: `self.log_path.with_name("fight_boards.jsonl")`,
-# and the app's log_path is under LOCALAPPDATA. This pointed at the repo's
-# `trajectories/` copy, which is an untracked leftover holding 8 boards against the
-# live file's 333 -- so the default command built from 2.4% of the corpus and said
-# nothing about it. Resolved the same way as combat/grid_dataset.py and grid_probe.py.
-DEFAULT_BOARDS = (Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
-                  / "DofusFarm" / "fight_boards.jsonl")
+# The autopilot stores boards beside its app-data logs. Resolve that location through
+# the shared helper so Linux and custom app-data roots find the live corpus.
+DEFAULT_BOARDS = app_data_root() / "fight_boards.jsonl"
 DEFAULT_OUT = REPO_ROOT / "trajectories" / "live"
 
 # How much damage the boards carried, and how much of it could be tied to the cast

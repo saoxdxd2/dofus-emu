@@ -17,7 +17,6 @@ import json
 import logging
 import os
 import secrets
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -28,7 +27,25 @@ from agent.paths import app_data_root
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_PORT = int(os.environ.get("DOFUS_BRIDGE_PORT", "8893"))
+
+def _default_port() -> int:
+    ports = os.environ.get("DOFUS_BRIDGE_PORTS", "")
+    for candidate in ports.split(","):
+        try:
+            port = int(candidate.strip())
+        except (TypeError, ValueError):
+            continue
+        if 0 < port < 65536:
+            return port
+
+    try:
+        port = int(os.environ.get("DOFUS_BRIDGE_BASE_PORT", "8893"))
+    except (TypeError, ValueError):
+        return 8893
+    return port if 0 < port < 65536 else 8893
+
+
+DEFAULT_PORT = _default_port()
 
 # Direct opener for loopback calls. urllib.request.urlopen honours HTTP_PROXY from
 # the environment; a globally-set proxy (e.g. VPN client) would route 127.0.0.1
@@ -80,11 +97,17 @@ def ensure_local_secret() -> str:
         return env
     path = _secret_path()
     try:
+        if os.name != "nt":
+            if path.stat().st_mode & 0o077:
+                path.chmod(0o600)
         existing = path.read_text(encoding="utf-8").strip()
         if existing:
             return existing
+    except FileNotFoundError:
+        pass
     except OSError as exc:
         logger.debug("[bridge] secret read failed: %s", exc)
+        return ""
     candidate = secrets.token_hex(32)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -96,6 +119,9 @@ def ensure_local_secret() -> str:
         return candidate
     except FileExistsError:
         try:
+            if os.name != "nt":
+                if path.stat().st_mode & 0o077:
+                    path.chmod(0o600)
             return path.read_text(encoding="utf-8").strip()
         except OSError:
             return ""
@@ -136,19 +162,13 @@ def base_url(host: str = "127.0.0.1") -> str:
 
 
 def reachable(host: str = "127.0.0.1", timeout: float = 1.5) -> bool:
-    """Is anything answering at the bridge's advertised port?
+    """Is the authenticated Dofus bridge answering at its advertised port?
 
-    TCP connect is insufficient: a force-killed host can leave a socket the kernel
-    still accepts on. Demand an HTTP response.
+    A generic HTTP response is not enough: after a forced exit, another local
+    service may own the stale advertised port and return a 404. Require the
+    bridge's health schema so startup fails closed when the owner is wrong.
     """
-    try:
-        request = urllib.request.Request(base_url(host), headers=local_headers())
-        local_opener().open(request, timeout=timeout)
-        return True
-    except urllib.error.HTTPError:
-        return True
-    except Exception:  # noqa: BLE001 - timeout/refused/reset all mean "not there"
-        return False
+    return client_count(host, timeout) is not None
 
 
 def client_count(host: str = "127.0.0.1", timeout: float = 2.0) -> Optional[int]:

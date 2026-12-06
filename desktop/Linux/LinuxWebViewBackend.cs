@@ -287,12 +287,21 @@ namespace DofusFarm.Engine
 
                 var psi = new ProcessStartInfo();
                 psi.FileName = python;
-                psi.Arguments = "\"" + script + "\""
-                    + " --goals-file \"" + goalsFile + "\""
-                    + " --steps 0 --interval 0 --policy planner"
-                    + " --instance \"" + instanceId + "\""
-                    + " --log \"" + logFile + "\""
-                    + " --stop-file \"" + stopFile + "\"";
+                psi.ArgumentList.Add(script);
+                psi.ArgumentList.Add("--goals-file");
+                psi.ArgumentList.Add(goalsFile);
+                psi.ArgumentList.Add("--steps");
+                psi.ArgumentList.Add("0");
+                psi.ArgumentList.Add("--interval");
+                psi.ArgumentList.Add("0");
+                psi.ArgumentList.Add("--policy");
+                psi.ArgumentList.Add("planner");
+                psi.ArgumentList.Add("--instance");
+                psi.ArgumentList.Add(instanceId);
+                psi.ArgumentList.Add("--log");
+                psi.ArgumentList.Add(logFile);
+                psi.ArgumentList.Add("--stop-file");
+                psi.ArgumentList.Add(stopFile);
                 psi.WorkingDirectory = Path.Combine(_repoRoot, "dofus-network");
                 psi.UseShellExecute = false;
                 psi.RedirectStandardOutput = true;

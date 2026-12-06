@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -24,22 +25,34 @@ namespace DofusFarm
     {
         private static Mutex _singleInstanceMutex = null;
 
+        private static string SingleInstanceMutexName()
+        {
+            // The handoff files and all runtime state are scoped to AppDataRoot.
+            // Key the global mutex the same way so one Windows user cannot block
+            // another user's independent DofusFarm instance.
+            byte[] digest;
+            using (var sha = SHA256.Create())
+                digest = sha.ComputeHash(Encoding.UTF8.GetBytes(PlatformPaths.AppDataRoot.ToUpperInvariant()));
+            var suffix = new StringBuilder(digest.Length * 2);
+            foreach (byte value in digest) suffix.Append(value.ToString("x2"));
+            return @"Global\DofusFarmManager_SingleInstance_Mutex_2026_" + suffix;
+        }
+
         private static void SafeLogFatal(string prefix, string msg)
         {
             string line = string.Format("[{0:yyyy-MM-dd HH:mm:ss}] {1}: {2}\r\n", DateTime.Now, prefix, msg);
             try
             {
-                string baseLog = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "DofusFarm.log");
-                File.AppendAllText(baseLog, line);
+                Directory.CreateDirectory(PlatformPaths.AppDataRoot);
+                string appLog = Path.Combine(PlatformPaths.AppDataRoot, "DofusFarm.log");
+                File.AppendAllText(appLog, line);
                 return;
             }
             catch (Exception ex) { Debug.WriteLine("[WARN] program: " + ex.Message); }
 
             try
             {
-                string fallbackDir = PlatformPaths.AppDataRoot;
-                if (!Directory.Exists(fallbackDir)) Directory.CreateDirectory(fallbackDir);
-                File.AppendAllText(Path.Combine(fallbackDir, "DofusFarm.log"), line);
+                File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "DofusFarm.log"), line);
             }
             catch (Exception ex) { Debug.WriteLine("[WARN] program: " + ex.Message); }
         }
@@ -74,38 +87,49 @@ namespace DofusFarm
         {
             try
             {
-                string dir = Path.Combine(Environment.GetFolderPath(
-                    Environment.SpecialFolder.LocalApplicationData), "DofusFarm");
+                string dir = PlatformPaths.AppDataRoot;
                 Directory.CreateDirectory(dir);
-                string path = Path.Combine(dir, "launch_request.txt");
-                string temp = path + ".tmp";
-                File.WriteAllText(temp, name);
-                MoveFileEx(temp, path, 0x1);   // MOVEFILE_REPLACE_EXISTING
+                WriteQueuedRequest(dir, "launch_request", name);
             }
             catch (Exception ex) { Debug.WriteLine("[WARN] program: " + ex.Message); }
+        }
+
+        private static string WriteQueuedRequest(string directory, string prefix, string value)
+        {
+            string name = prefix + "_" + DateTime.UtcNow.Ticks.ToString("D19")
+                + "_" + Guid.NewGuid().ToString("N") + ".txt";
+            string path = Path.Combine(directory, name);
+            string temp = path + ".tmp";
+            try
+            {
+                File.WriteAllText(temp, value);
+                if (!MoveFileEx(temp, path, 0))
+                    throw new IOException("Could not publish request file " + path);
+                return path;
+            }
+            finally
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch (Exception ex) { Debug.WriteLine("[WARN] program: " + ex.Message); }
+            }
         }
 
         /// <summary>Hand an OAuth callback to the running app, through its own channel.
         ///
         /// The `dofustouch://` protocol handler starts THIS exe with the URL as argv, and
         /// the single-instance mutex would then drop it on the floor -- the browser's
-        /// redirect would arrive nowhere. A second file, not `launch_request.txt`: that
-        /// one carries a launch name and is parsed as one, and a URL is not a name. The
-        /// running app polls both (MainForm.StartLaunchRequestPoller).
+        /// redirect would arrive nowhere. A separate queue, rather than the launch
+        /// request queue: those entries are instance names, and a URL is a different
+        /// payload. The running app polls both (MainForm.StartLaunchRequestPoller).
         /// </summary>
-        private static void WriteDeepLinkRequest(string url)
+        private static string WriteDeepLinkRequest(string url)
         {
             try
             {
-                string dir = Path.Combine(Environment.GetFolderPath(
-                    Environment.SpecialFolder.LocalApplicationData), "DofusFarm");
+                string dir = PlatformPaths.AppDataRoot;
                 Directory.CreateDirectory(dir);
-                string path = Path.Combine(dir, "oauth_deeplink.txt");
-                string temp = path + ".tmp";
-                File.WriteAllText(temp, url);
-                MoveFileEx(temp, path, 0x1);   // MOVEFILE_REPLACE_EXISTING
+                return WriteQueuedRequest(dir, "oauth_deeplink", url);
             }
-            catch (Exception ex) { Debug.WriteLine("[WARN] program: " + ex.Message); }
+            catch (Exception ex) { Debug.WriteLine("[WARN] program: " + ex.Message); return null; }
         }
 
         private static string DeepLinkFromArgs(string[] args)
@@ -280,11 +304,9 @@ namespace DofusFarm
 
                 // The hand-off file, both directions. The running app deletes it when it
                 // reads it, so this leaves nothing behind.
-                string dir = Path.Combine(Environment.GetFolderPath(
-                    Environment.SpecialFolder.LocalApplicationData), "DofusFarm");
-                string file = Path.Combine(dir, "oauth_deeplink.txt");
+                string dir = PlatformPaths.AppDataRoot;
                 string probe = "dofustouch://authorized?code=SELFTEST-" + Guid.NewGuid().ToString("N");
-                WriteDeepLinkRequest(probe);
+                string file = WriteDeepLinkRequest(probe);
                 string read = File.Exists(file) ? File.ReadAllText(file).Trim() : null;
                 check(read == probe, "the callback file round-trips unchanged");
                 try { if (File.Exists(file)) File.Delete(file); } catch (Exception ex) { Debug.WriteLine("[WARN] program: " + ex.Message); }
@@ -481,7 +503,7 @@ namespace DofusFarm
             if (!string.IsNullOrEmpty(deepLink)) WriteDeepLinkRequest(deepLink);
 
             bool createdNew;
-            _singleInstanceMutex = new Mutex(true, @"Global\DofusFarmManager_SingleInstance_Mutex_2026", out createdNew);
+            _singleInstanceMutex = new Mutex(true, SingleInstanceMutexName(), out createdNew);
             if (!createdNew)
             {
                 string forwarded = null;
@@ -500,7 +522,7 @@ namespace DofusFarm
             // rotation for this launch.
             try
             {
-                string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "DofusFarm.log");
+                string logPath = Path.Combine(PlatformPaths.AppDataRoot, "DofusFarm.log");
                 var logInfo = new FileInfo(logPath);
                 if (logInfo.Exists && logInfo.Length > 10 * 1024 * 1024)
                 {

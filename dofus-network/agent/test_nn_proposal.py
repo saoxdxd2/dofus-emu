@@ -81,8 +81,10 @@ class TestNNProposal(unittest.TestCase):
         self.assertEqual(tools[:2], ["nav.goto", "inv.equip"])
         self.assertNotIn("ui.tap", tools)
         self.assertEqual(planned[1]["args"], {"object_uid": 777})
-        # The rule-offered hunt is still there, ranked by its own score.
-        self.assertIn("fight.join", tools)
+        # fight.join scores 0 here: its plumbing-identical rule call is
+        # filtered (kill retirement) and the cap fills with the higher-scored
+        # buildable proposals (nav.goto, inv.equip, quest.advance) first.
+        self.assertNotIn("fight.join", tools)
 
     def test_never_proposes_unbuildable_top_tools(self):
         planned = _head({"fight.join": 10.0, "farm.start": 9.0}).plan_objective(QUEST, 0, FREEFORM, OBS)
@@ -154,6 +156,111 @@ class TestNNProposal(unittest.TestCase):
         planned = QuestPlanner().plan_objective(QUEST, 0, DELIVER, held)
         self.assertEqual(planned[0]["tool"], "quest.advance")
         self.assertEqual(planned[0]["args"], {"quest_id": 3841, "npc_id": 3888})
+
+    def test_talk_advance_is_redecided_by_the_model(self):
+        # Same layering as the deliver farm.start retirement: QuestPlanner
+        # (teacher) still appends quest.advance for talk objectives; the
+        # learned path drops the plumbing-identical rule call and re-offers
+        # it only when the head rates it at/above the surviving travel call.
+        from agent.planner import QuestPlanner
+
+        talk = {"id": 14080, "type_id": 1, "type": "QuestObjectiveGoToNpc",
+                "params": {"parameter0": 3892}, "map_id": 145489923,
+                "text": "Talk to the Great Jarl"}
+        rule_calls = QuestPlanner().plan_objective(QUEST, 0, talk, OBS)
+        advance = [c for c in rule_calls if c["tool"] == "quest.advance"]
+        self.assertEqual(len(advance), 1)
+        self.assertEqual(advance[0]["args"], {"quest_id": 3841, "npc_id": 3892})
+
+        planned = _head({"quest.advance": 10.0}).plan_objective(QUEST, 0, talk, OBS)
+        self.assertEqual(planned[0]["tool"], "quest.advance")
+        self.assertEqual(planned[0]["args"], {"quest_id": 3841, "npc_id": 3892})
+
+        planned = _head({"nav.goto": 10.0, "quest.advance": 1.0}).plan_objective(
+            QUEST, 0, talk, OBS)
+        tools = [c["tool"] for c in planned]
+        self.assertNotIn("quest.advance", tools)
+        self.assertIn("nav.goto", tools)
+
+    def test_deliver_advance_redecided_when_item_held(self):
+        # Held-item deliver: the rule advance is filtered at this layer and
+        # re-offered only when the head rates it at/above the surviving
+        # travel call. (Missing-item states keep it as the farm anchor --
+        # covered by test_deliver_farm_start_is_redecided_by_the_model.)
+        from copy import deepcopy
+
+        deliver = dict(DELIVER, map_id=145489923)
+        held = deepcopy(DELIVER_OBS)
+        held["inventory"] = {1001: 1}
+
+        planned = _head({"quest.advance": 10.0}).plan_objective(QUEST, 0, deliver, held)
+        self.assertEqual(planned[0]["tool"], "quest.advance")
+        self.assertEqual(planned[0]["args"], {"quest_id": 3841, "npc_id": 3888})
+
+        planned = _head({"nav.goto": 10.0, "quest.advance": 1.0}).plan_objective(
+            QUEST, 0, deliver, held)
+        tools = [c["tool"] for c in planned]
+        self.assertNotIn("quest.advance", tools)
+        self.assertEqual(tools[0], "nav.goto")
+
+    def test_kill_fight_join_is_redecided_by_the_model(self):
+        # Declared hunt, target visible: the rule append is plumbing-identical
+        # ({"monster": 4194}), so the learned path drops it and re-offers it
+        # only when the head rates it at/above the surviving travel call.
+        from agent.planner import QuestPlanner
+
+        hunt = {"id": 14071, "type_id": 6, "type": "QuestObjectiveFightMonster",
+                "params": {"parameter0": 4194}, "map_id": 145489923,
+                "text": "Defeat 1 Popet"}
+        rule_calls = QuestPlanner().plan_objective(QUEST, 0, hunt, OBS)
+        self.assertIn("fight.join", [c["tool"] for c in rule_calls])
+
+        planned = _head({"fight.join": 10.0}).plan_objective(QUEST, 0, hunt, OBS)
+        self.assertEqual(planned[0]["tool"], "fight.join")
+        self.assertEqual(planned[0]["args"], {"monster": 4194})
+
+        planned = _head({"nav.goto": 10.0, "fight.join": 1.0}).plan_objective(
+            QUEST, 0, hunt, OBS)
+        tools = [c["tool"] for c in planned]
+        self.assertNotIn("fight.join", tools)
+        self.assertEqual(tools[0], "nav.goto")
+
+    def test_interior_room_join_is_never_filtered(self):
+        # Visible-False on an interior floor: the planner joins the group that
+        # is standing there with group_id args the plumbing cannot build.
+        # Args-equality keeps this planner-owned call out of the retirement.
+        from copy import deepcopy
+
+        hunt = {"id": 14071, "type_id": 6, "type": "QuestObjectiveFightMonster",
+                "params": {"parameter0": 4194}, "text": "Defeat 1 Popet"}
+        interior = deepcopy(OBS)
+        interior["map"] = {"exits": [], "groups": [
+            {"monster_ids": [999], "group_id": 7},
+            {"monster_ids": [888], "group_id": 8}]}
+        planned = _head({"nav.goto": 10.0, "fight.join": 1.0}).plan_objective(
+            QUEST, 0, hunt, interior)
+        joins = [c for c in planned if c["tool"] == "fight.join"]
+        self.assertEqual(len(joins), 1)
+        self.assertEqual(joins[0]["args"], {"group_id": 7})
+
+    def test_map_explore_is_redecided_by_the_model(self):
+        # Discover-map objective naming no place: the rule explore pick and
+        # the plumbing pick coincide on the single unblocked exit, so the
+        # learned path drops the rule call and re-proposes the identical ask.
+        # (When the memory pick differs from plumbing, args-equality keeps the
+        # rule call -- that state is planner-owned and stays.)
+        from agent.planner import QuestPlanner
+
+        discover = {"id": 14090, "type_id": 4, "type": "QuestObjectiveDiscoverMap",
+                    "params": {}, "text": "Découvrir une carte"}
+        rule_calls = QuestPlanner().plan_objective(QUEST, 0, discover, OBS)
+        self.assertEqual(rule_calls[0]["tool"], "nav.goto")
+        self.assertEqual(rule_calls[0]["args"], {"direction": "left"})
+
+        planned = _head({"nav.goto": 10.0}).plan_objective(QUEST, 0, discover, OBS)
+        self.assertEqual(planned[0]["tool"], "nav.goto")
+        self.assertEqual(planned[0]["args"], {"direction": "left"})
+        self.assertNotIn("why", planned[0])  # proposal origin, not the rule call
 
     def test_no_model_keeps_rule_order(self):
         class _Headless(NNPlanner):

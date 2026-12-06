@@ -33,8 +33,10 @@ ROOT = Path(__file__).resolve().parent.parent
 # knowledge packages are only importable once the root is inserted explicitly.
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from agent.paths import app_data_root
+
 DEFAULT_TRAJECTORY = ROOT / "trajectories" / "default.jsonl"
-DEFAULT_AUTOPILOT = Path(os.environ.get("LOCALAPPDATA", "")) / "DofusFarm" / "autopilot.jsonl"
+DEFAULT_AUTOPILOT = app_data_root() / "autopilot.jsonl"
 DEFAULT_OUT = ROOT / "data" / "knowledge" / "observed_quests.jsonl"
 DEFAULT_STORE = ROOT / "data" / "knowledge" / "dofus_knowledge.sqlite"
 

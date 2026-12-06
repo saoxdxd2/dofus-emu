@@ -2377,11 +2377,15 @@ func readLocalSecret() string {
 	}
 	dir := ""
 	if v := strings.TrimSpace(os.Getenv("DOFUS_APP_DATA_ROOT")); v != "" {
-		dir = v
-	} else if v := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); v != "" {
-		dir = filepath.Join(v, "DofusFarm")
+		abs, err := filepath.Abs(v)
+		if err != nil {
+			return ""
+		}
+		dir = abs
 	} else if runtime.GOOS == "windows" {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if v := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); v != "" {
+			dir = filepath.Join(v, "DofusFarm")
+		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
 			dir = filepath.Join(home, "AppData", "Local", "DofusFarm")
 		}
 	} else if v := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); v != "" {
@@ -2397,7 +2401,19 @@ func readLocalSecret() string {
 		strings.ContainsAny(secretFile, `/\`) {
 		secretFile = "local_secret"
 	}
-	data, err := os.ReadFile(filepath.Join(dir, secretFile))
+	path := filepath.Join(dir, secretFile)
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			return ""
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			if err := os.Chmod(path, 0o600); err != nil {
+				return ""
+			}
+		}
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return ""
 	}

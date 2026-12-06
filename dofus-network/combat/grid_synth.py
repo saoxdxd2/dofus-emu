@@ -18,13 +18,13 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-import os
 import random
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.paths import app_data_root
 from combat import grid_dataset
 import logging
 logger = logging.getLogger(__name__)
@@ -362,7 +362,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     path = args.boards
     if args.duel_games == 0 and args.curriculum == 0:
         if path is None:
-            path = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "DofusFarm" / "fight_boards.jsonl"
+            path = app_data_root() / "fight_boards.jsonl"
         if not path.is_file():
             logger.debug("boards file not found:", path)
             return 2

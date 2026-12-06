@@ -8,7 +8,7 @@ cast. This tool counts that explicitly and prints the gate instead of letting a
 trainer overfit a pass-only corpus.
 
     python -m combat.grid_probe
-    python -m combat.grid_probe --boards "%LOCALAPPDATA%/DofusFarm/fight_boards.jsonl"
+    python -m combat.grid_probe --boards "$DOFUS_APP_DATA_ROOT/fight_boards.jsonl"
     python -m combat.grid_probe --decisions trajectories/live_policy_decisions.jsonl
 """
 
@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from agent.paths import app_data_root
 from combat.battle_solver import BattleSolver, Board
 import logging
 logger = logging.getLogger(__name__)
@@ -109,7 +109,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--boards", type=Path, default=None,
-                        help="fight_boards.jsonl (default: LOCALAPPDATA/DofusFarm)")
+                        help="fight_boards.jsonl (default: shared app-data root)")
     parser.add_argument("--decisions", type=Path, default=None,
                         help="live_policy_decisions.jsonl")
     parser.add_argument("--json", action="store_true")
@@ -118,7 +118,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.boards:
         rows.extend(_board_rows(args.boards))
     elif args.decisions is None:
-        default = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "DofusFarm" / "fight_boards.jsonl"
+        default = app_data_root() / "fight_boards.jsonl"
         if default.is_file():
             rows.extend(_board_rows(default))
     if args.decisions and args.decisions.is_file():

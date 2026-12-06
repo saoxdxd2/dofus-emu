@@ -38,8 +38,8 @@ class NNPlanner(QuestPlanner, PolicyReplay):
 
     def __init__(self, level_hint: int = 60, store: Any = None,
                  stack_mode: Optional[str] = None, *, model_path: Optional[Path] = None,
-                 tool_penalty: Optional[dict] = None) -> None:
-        super().__init__(level_hint=level_hint, store=store)
+                 tool_penalty: Optional[dict] = None, ordering: str = "step") -> None:
+        super().__init__(level_hint=level_hint, store=store, ordering=ordering)
         self._explicit_replay_model = model_path is not None
         self._init_replay(model_path, stack_mode, tool_penalty)
         self._model = None
@@ -69,8 +69,11 @@ class NNPlanner(QuestPlanner, PolicyReplay):
             self._note = "rule (onnxruntime not installed)"
             return
 
+        # Host path serves the 266-wide dedicated head on the shared
+        # features.py featurizer (see _obs_to_features). The retired 42-wide
+        # tool_policy_31.onnx needed its own hand-built featurizer here and
+        # stalled the simulator at 0 quests; it is no longer loaded.
         for candidate in (
-            REPO_ROOT / "models" / "tool_policy_31.onnx",
             REPO_ROOT / "models" / "tool_policy.onnx",
         ):
             if candidate.is_file():
@@ -104,7 +107,7 @@ class NNPlanner(QuestPlanner, PolicyReplay):
 
         # Featurize the observation into a 42-dim vector for the model.
         try:
-            features = self._obs_to_features(obs, step_idx=step_idx)
+            features = self._obs_to_features(obs, obj, step_idx=step_idx)
         except Exception:  # noqa: BLE001
             return candidates
 
@@ -133,24 +136,58 @@ class NNPlanner(QuestPlanner, PolicyReplay):
                 return call.get("args") or {}
             return getattr(call, "args", {}) or {}
 
-        # Retired at this layer: the deliver branch's farm.start fallback.
-        # Its args are plumbing-identical (args_for_tool), so when a model is
-        # loaded the rule call is dropped and the proposal below re-offers
-        # farm.start exactly when the head itself rates it (measured on
-        # val.jsonl: top-3 and at/above quest.advance on 91.6% of
-        # farm-labelled deliver rows). QuestPlanner keeps the branch -- it is
-        # the simulator's teacher and the rule-only fallback.
+        # Retired at this layer: rule calls whose args are plumbing-identical
+        # (args == args_for_tool output for this objective). When a model is
+        # loaded they are dropped and the proposal below re-offers the tool
+        # exactly when the head itself rates it. Measured on val.jsonl
+        # (tool_policy_31): deliver farm.start top-3 and at/above
+        # quest.advance on 91.6% of farm-labelled rows; talk quest.advance
+        # top-3 and at/above nav.goto on 98.4% of advance-labelled talk rows;
+        # deliver quest.advance top-3 and at/above every rival on 93.7% of
+        # advance-labelled (held-item) deliver rows; kill fight.join rank-1
+        # on 100% of fight-labelled kill rows (67 rows); MAP_TYPES nav.goto
+        # rank-1 on 100% of type-4 rows (639, all nav-labelled). QuestPlanner
+        # keeps all five branches -- it is the simulator's teacher and the
+        # rule-only fallback. Args-equality is the real gate: planner-owned
+        # variants (interior-room group_id joins, text-only freeform,
+        # memory-picked explore directions that differ from the plumbing
+        # pick) never match plumbing output and are never filtered.
         try:
-            from agent.features import DELIVER_TYPES
+            from agent.features import DELIVER_TYPES, KILL_TYPES, MAP_TYPES, TALK_TYPES, _params
             from agent.planner_utils import args_for_tool as _args_for_tool
 
-            if isinstance(obj, dict) and obj.get("type_id") in DELIVER_TYPES:
-                farm_args = _args_for_tool("farm.start", quest, obj, obs)
-                if farm_args:
-                    candidates = [
-                        c for c in candidates
-                        if not (_tool_of(c) == "farm.start" and _args_of(c) == farm_args)
-                    ]
+            if isinstance(obj, dict):
+                _type_id = obj.get("type_id")
+                for _tool_name, _types in (("farm.start", DELIVER_TYPES),
+                                           ("quest.advance", TALK_TYPES),
+                                           ("fight.join", KILL_TYPES),
+                                           ("nav.goto", MAP_TYPES)):
+                    if _type_id not in _types:
+                        continue
+                    _plumbing = _args_for_tool(_tool_name, quest, obj, obs)
+                    if _plumbing:
+                        candidates = [
+                            c for c in candidates
+                            if not (_tool_of(c) == _tool_name and _args_of(c) == _plumbing)
+                        ]
+                # Deliver quest.advance is retired held-item only: with the
+                # item in the bag there is nothing left to gather, so the
+                # decision is talk-now vs travel -- the head's. In
+                # missing-item states the rule advance stays as the anchor
+                # the farm.start proposal is measured against (slice 5).
+                if _type_id in DELIVER_TYPES:
+                    _params_obj = _params(obj)
+                    _item = (_params_obj.get("parameter1") if _type_id == 3
+                             else _params_obj.get("parameter0"))
+                    _inv = obs.get("inventory") or {} if isinstance(obs, dict) else {}
+                    if _item is not None and (_inv.get(_item) or _inv.get(str(_item))):
+                        _plumbing = _args_for_tool("quest.advance", quest, obj, obs)
+                        if _plumbing:
+                            candidates = [
+                                c for c in candidates
+                                if not (_tool_of(c) == "quest.advance"
+                                        and _args_of(c) == _plumbing)
+                            ]
         except Exception:  # noqa: BLE001 -- filter is best-effort; rule candidates stand
             pass
 
@@ -185,63 +222,31 @@ class NNPlanner(QuestPlanner, PolicyReplay):
 
         return sorted(candidates, key=score, reverse=True)
 
-    def _obs_to_features(self, obs: Dict[str, Any], step_idx: int = 0) -> List[float]:
-        """Build the deployed tool-policy model's 42-dim feature vector.
+    def _obs_to_features(self, obs: Dict[str, Any], obj: Dict[str, Any],
+                         step_idx: int = 0) -> List[float]:
+        """Build the 266-wide vector for the deployed dedicated head.
 
-        Layout is PINNED by the shipped artifact (tool_policy_31.onnx /
-        tool_policy.onnx): indices 0-15 objective type by raw type id, 16-23
-        zone, 24-33 player stats, 34-41 tool hints. ``features.py``'s
-        ``objective_features`` is also 42 wide but a DIFFERENT layout
-        (OBJECTIVE_TYPES order + quest-level/step/history slots) feeding the
-        local-policy head; swapping featurisers without retraining the
-        artifact would silently permute its inputs. Unifying the two means
-        retraining tool_policy on the features.py layout first -- until then
-        this duplication is load-bearing, not drift.
+        One featurizer, shared with the corpus generator, the local-policy
+        preview and the stack: ``features.objective_features_history`` (42
+        base + 224 history block from this planner's own ObsTracker, the same
+        records ``note_result`` maintains). The retired hand-built 42-wide
+        vector fed a different layout than ``features.py``'s and stalled the
+        simulator at 0 quests; that duplication is deleted, not kept.
         """
-        feats = [0.0] * 42
+        from agent.features import objective_features_history
+        from agent.observe import flatten
 
-        # --- one-hot: objective type (indices 0-15) ---
-        obj_type = int(obs.get("objective_type", 0))
-        if 0 <= obj_type < 16:
-            feats[obj_type] = 1.0
-
-        # --- one-hot: map zone / subarea (indices 16-23) ---
-        zone = int(obs.get("zone", 0))
-        if 16 <= zone < 24:
-            feats[zone] = 1.0
-
-        # --- continuous: player stats (indices 24-33) ---
-        feats[24] = float(obs.get("hp", 0)) / max(1.0, float(obs.get("max_hp", 1)))   # HP ratio
-        feats[25] = float(obs.get("ap", 0)) / 6.0                                       # AP ratio
-        feats[26] = float(obs.get("mp", 0)) / 6.0                                       # MP ratio
-        feats[27] = min(1.0, float(obs.get("level", 1)) / 200.0)                        # level ratio
-        feats[28] = min(1.0, float(obs.get("kamas", 0)) / 1_000_000.0)                  # kamas
-        feats[29] = float(obs.get("weight", 0)) / max(1.0, float(obs.get("weight_max", 1)))  # load
-        feats[30] = 1.0 if obs.get("in_fight") else 0.0                                 # in fight
-        feats[31] = 1.0 if obs.get("connected") else 0.0                               # connected
-        feats[32] = float(obs.get("distance_to_target", 0)) / 100.0                    # distance
-        feats[33] = float(obs.get("step_idx", step_idx)) / 1000.0                      # step progress
-
-        # --- one-hot: tool context hints (indices 34-41) ---
-        hint = str(obs.get("hint", "")).lower()
-        hint_map = {
-            "fight": 34, "nav": 35, "quest": 36, "inv": 37,
-            "hdv": 38, "farm": 39, "chat": 40, "safe": 41,
-        }
-        for word, idx in hint_map.items():
-            if word in hint:
-                feats[idx] = 1.0
-
-        return feats
+        state = flatten(obs if isinstance(obs, dict) else {})
+        try:
+            level = int(state.get("level") or self.level_hint or 60)
+        except (TypeError, ValueError):
+            level = int(getattr(self, "level_hint", 60) or 60)
+        records = self.tracker.records() if getattr(self, "tracker", None) is not None else []
+        return objective_features_history(obj or {}, level, step_idx, state, {}, records)
 
     @property
     def _tools(self) -> List[str]:
-        """Tool names in model output order (31 tools, matches capabilities.json)."""
-        try:
-            import json
-            cap_path = REPO_ROOT / "data" / "capabilities.json"
-            with open(cap_path, "r", encoding="utf-8") as fh:
-                caps = json.load(fh)
-            return [c["id"] for c in caps["capabilities"]]
-        except Exception:  # noqa: BLE001
-            return [f"tool_{i}" for i in range(31)]
+        """Tool names in the dedicated head's output order (21 learned tools)."""
+        from agent.features import LEARNED_TOOLS
+
+        return list(LEARNED_TOOLS)

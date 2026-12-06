@@ -49,6 +49,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # agent import below fails unless the root is inserted first.
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+from agent.paths import app_data_root  # noqa: E402
 
 from agent.jsonio import utf8_console  # noqa: E402 - needs the path insert above
 
@@ -384,9 +385,7 @@ def resolve_captures(explicit: Optional[List[str]]) -> List[str]:
     candidates: List[str] = []
     candidates.extend(sorted(glob.glob(str(REPO_ROOT / "trajectories" / "**" / "market.json"),
                                        recursive=True)))
-    local = os.environ.get("LOCALAPPDATA")
-    if local:
-        candidates.append(os.path.join(local, "DofusFarm", "market.json"))
+    candidates.append(str(app_data_root() / "market.json"))
     return [path for path in candidates if os.path.exists(path)]
 
 

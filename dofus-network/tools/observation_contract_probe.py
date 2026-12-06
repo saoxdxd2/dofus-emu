@@ -32,9 +32,10 @@ from combat.battle_solver import Board                                # noqa: E4
 from combat.observation import (board_block, build_observation,        # noqa: E402
                                 contract_from_board, live_view,
                                 validate_observation)
+from agent.paths import app_data_root  # noqa: E402
 
-DEFAULT_LOG = Path(os.environ.get("DOFUS_FIGHT_BOARDS_LOG",
-                 os.path.expandvars(r"%LOCALAPPDATA%\DofusFarm\fight_boards.jsonl")))
+DEFAULT_LOG = Path(os.environ.get("DOFUS_FIGHT_BOARDS_LOG", "").strip()
+                   or str(app_data_root() / "fight_boards.jsonl"))
 
 
 def load_boards(paths: List[Path]) -> List[Board]:
@@ -171,7 +172,7 @@ def _write_baseline(boards: List[Board], counts: Dict[str, int],
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--logs", nargs="*", default=None,
-                        help="fight_boards.jsonl files (default: LOCALAPPDATA/DofusFarm)")
+                        help="fight_boards.jsonl files (default: shared app-data root)")
     parser.add_argument("--rounds", type=int, default=9)
     parser.add_argument("--passes", type=int, default=6)
     parser.add_argument("--parity-only", action="store_true")

@@ -21,6 +21,7 @@ namespace DofusFarm
         private static FarmEngine _engine;
         private static ProxySupervisor _proxySupervisor;
         private static FarmWatchdog _watchdog;
+        private static FileStream _instanceLock;
 
         public static int Main(string[] args)
         {
@@ -47,7 +48,7 @@ namespace DofusFarm
                 {
                     if (args[i] == "--oauth-callback" && !string.IsNullOrEmpty(args[i + 1]))
                     {
-                        File.WriteAllText("/tmp/dofustouch_oauth_callback.txt", args[i + 1]);
+                        WriteOAuthCallback(args[i + 1]);
                         return 0;
                     }
                     if (args[i] == "--oauth-window" && !string.IsNullOrEmpty(args[i + 1]))
@@ -55,6 +56,15 @@ namespace DofusFarm
                         RunOAuthWindowProcess(args[i + 1]);
                         return 0;
                     }
+                }
+
+                if (!TryAcquireSingleInstanceLock())
+                {
+                    string launch = GetArg(args, "--launch");
+                    if (!string.IsNullOrWhiteSpace(launch)) ForwardLaunchRequest(launch);
+                    Console.WriteLine("[DofusFarm.Linux] another host is already running"
+                        + (string.IsNullOrWhiteSpace(launch) ? "." : "; forwarded launch request for " + launch));
+                    return 0;
                 }
 
                 string repoRoot = FindRepoRoot();
@@ -108,8 +118,7 @@ namespace DofusFarm
                             : "The requested instance was not started because its configured desktop launcher failed.";
                         try
                         {
-                            string logDir = Path.Combine(Environment.GetFolderPath(
-                                Environment.SpecialFolder.LocalApplicationData), "DofusFarm");
+                            string logDir = PlatformPaths.AppDataRoot;
                             Directory.CreateDirectory(logDir);
                             File.WriteAllText(Path.Combine(logDir, "startup_error.txt"),
                                 "[FATAL] Majorsilence MainForm failed: " + ex + "\n" +
@@ -232,7 +241,7 @@ namespace DofusFarm
 
             var psi = new ProcessStartInfo();
             psi.FileName = "node";
-            psi.Arguments = "\"" + serverJs + "\"";
+            psi.ArgumentList.Add(serverJs);
             psi.WorkingDirectory = repoRoot;
             psi.UseShellExecute = false;
             psi.RedirectStandardOutput = true;
@@ -314,7 +323,8 @@ namespace DofusFarm
                 string python = ResolvePython(repoRoot);
                 var psi = new ProcessStartInfo();
                 psi.FileName = python;
-                psi.Arguments = "\"" + script + "\" --check-only";
+                psi.ArgumentList.Add(script);
+                psi.ArgumentList.Add("--check-only");
                 psi.WorkingDirectory = repoRoot;
                 psi.UseShellExecute = false;
                 psi.RedirectStandardOutput = true;
@@ -646,6 +656,79 @@ namespace DofusFarm
             try { ProxySupervisor.Instance.Stop(); } catch { }
             try { _backend?.Dispose(); } catch { }
             try { if (_webServer != null && !_webServer.HasExited) _webServer.Kill(); } catch { }
+            try { _instanceLock?.Dispose(); } catch { }
+            _instanceLock = null;
+        }
+
+        private static bool TryAcquireSingleInstanceLock()
+        {
+            Directory.CreateDirectory(PlatformPaths.AppDataRoot);
+            string path = Path.Combine(PlatformPaths.AppDataRoot, "host.lock");
+            var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
+            try
+            {
+                stream.Lock(0, 1);
+                _instanceLock = stream;
+                return true;
+            }
+            catch (IOException)
+            {
+                stream.Dispose();
+                return false;
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
+        }
+
+        private static void ForwardLaunchRequest(string instanceName)
+        {
+            string directory = PlatformPaths.AppDataRoot;
+            Directory.CreateDirectory(directory);
+            string name = "launch_request_" + DateTime.UtcNow.Ticks.ToString("D19")
+                + "_" + Guid.NewGuid().ToString("N") + ".txt";
+            string path = Path.Combine(directory, name);
+            string temporary = path + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, instanceName);
+                File.Move(temporary, path);
+            }
+            finally
+            {
+                try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+            }
+        }
+
+        private static void WriteOAuthCallback(string callbackUrl)
+        {
+            string directory = Path.Combine(PlatformPaths.AppDataRoot, "oauth");
+            Directory.CreateDirectory(directory);
+            File.SetUnixFileMode(directory,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            string destination = Path.Combine(directory, "callback.txt");
+            string temporary = Path.Combine(directory, "callback." + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                var options = new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                };
+                using (var stream = new FileStream(temporary, options))
+                using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+                    writer.Write(callbackUrl);
+                File.Move(temporary, destination, true);
+            }
+            finally
+            {
+                try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+            }
         }
 
         private static void StartHeadlessServices()

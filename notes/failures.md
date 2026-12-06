@@ -401,3 +401,196 @@ test_nn_proposal.py new (~110 lines). Remaining rule mass unchanged:
 QuestPlanner candidate cascade (planner.py 4852 lines; generation rule-side,
 model now extends + re-ranks), autopilot.py loop rules (6087 lines),
 two-featurizer unification pending retrain on the features.py layout.
+
+Addendum 15 (same day): rules->model shrink slice 5 -- float32 feed bug +
+deliver farm.start retired at the NNPlanner layer. FOUND: NNPlanner fed
+float64 to a float32 artifact (tool_policy_31.onnx, input 'features');
+every live forward pass raised InvalidArgument, was swallowed, and the
+rule order returned -- slices 3-4 proposals never fired in production.
+Fixed (float32 + session's own input name); the head now genuinely ranks
+and proposes (verified end-to-end with the real artifact). DELIVER branch
+farm.start append: first retired in QuestPlanner directly -- WRONG LAYER:
+the sim teacher IS QuestPlanner (sim --policy planner), and the gate's
+teacher floor collapsed 119 quests -> 0 (stall at first deliver quest),
+plus the regression.py:623 farming-fallback check. Reverted there;
+retired at the NNPlanner layer instead: when a model is loaded, the
+plumbing-identical rule farm.start call (args == args_for_tool output,
+DELIVER_TYPES only) is filtered and re-offered only if the head rates it
+at/above the best remaining candidate. Measured on val.jsonl (566 deliver
+rows, tool_policy_31): farm.start label in top-3 100%, and top-3 with
+score >= quest.advance on 91.6% of farm-labelled rows. Real-model probe:
+deliver fixture now yields farm.start {"resource": 1001} via proposal
+(no 'why' -- plumbing origin). QuestPlanner keeps the branch as teacher
+(sim back to exactly 119 quests / 148 objectives, max_repeat 1) and
+rule-only fallback; buy-branch farming checks moved to NNPlanner+head.
+Verification: 103 unit tests OK (incl. re-decision tests: farm-high head
+proposes, farm-low head suppresses the rule call entirely); sim teacher
+test and buy-branch clean directly; full gate 2470 checks / 9 failed --
+none from this slice (build counts, encoding in concurrent files,
+labeller x3, addressee shape, empty catches in agentbridge.cs, combat
+timing under load). LOC: planner.py 4852 -> 4857 (teacher branch kept,
++5 comment), planner_nn.py 212 -> 247 (+float32 fix, filter, helpers).
+
+Addendum 16 (same day): rules->model shrink slice 6 -- TALK quest.advance
+retired at the NNPlanner layer. Same filter pattern as slice 5, generalized
+to (tool, type-set) pairs: (farm.start, DELIVER_TYPES) + (quest.advance,
+TALK_TYPES={1,9}). Equivalence: rule appends {"quest_id": int(id),
+"npc_id": int(parameter0)}; args_for_tool quest.advance takes parameter0
+for t in (1,9,3) -- identical on {1,9}. Anchor analysis: filtering happens
+after NNPlanner's non-empty check, so an emptied candidate list still
+reaches featurize/score/propose (best_offered = -inf when empty). Measured
+on val.jsonl (tool_policy_31, 793 talk advance-labelled rows): advance in
+top-3 at/above nav.goto on 98.4%. DELIVER quest.advance measured 93.7%
+(303 rows, rivals incl. farm.start) -- deliberately NOT retired this slice
+(one branch per slice; its farm.start interplay needs its own probe).
+Real-model synthetic-fixture probe suppressed advance (fixture obs lacks
+current_objective, which _obs_to_features keys on -- not a recorded talk
+state); mechanism pinned by fake-model unit tests (advance-high proposes
+plumbing-identical args; nav-high suppresses the rule call entirely) and
+teacher intact (QuestPlanner still appends). Verification: 104 unit tests
+OK; sim/buy/dialog/quest/npc-rotation sections clean directly; full gate
+2470 checks / 9 failed, none from this slice (same pre-existing/concurrent
+set as Addendum 15). LOC: planner_nn.py 247 -> 254, planner.py unchanged
+4857 (teacher branch kept by design). Next candidate: DELIVER
+quest.advance (93.7% measured) with a held-item probe, or the KILL_TYPES
+fight.join append (args {"monster": parameter0} is plumbing-identical when
+declared; visibility/spawn-wait state around it is not).
+
+Addendum 16 (2026-12-06): map_attention live head trained the frozen trunk
+too, and the trunk collapsed. `train_live` built its optimiser over
+`model.parameters()`, so 200 epochs on 1,915 live rows jointly reshaped a
+256-wide 4-layer attention stack. Measured on the exported ONNX: `h` had
+std 2.5e-06 across rows and effective rank 1.000, both heads read a constant,
+graph top-1 was 0.4659 = the base rate of slot 0 being positive, and
+`leave_map_out_auc` 0.6557 lost to its own 0.6931 baseline while
+`random_split_auc` read 0.2516 against a 0.9603 baseline. The tell was
+`live_loss_final` 0.6094 sitting on the constant-predictor loss (0.6089) for a
+29.8% base rate. The 5-fold arms still scored 0.834 because they train 8 live
+epochs, not 200 -- short enough not to collapse, which is why the defect hid.
+Fix: freeze everything outside `live_head` in `train_live` (the documented
+design is a frozen trunk with a linear readout, and `head_payload` ships only
+the head), and restore the flags in a `finally`. Verified locally: trunk drift
+exactly 0.0, AUC 0.9826, h std unchanged. Also fixed there: the per-batch
+counter was incremented after the batch loop and `history.append` had been
+left outside the epoch loop, so `live_loss_final` was not the last epoch's
+mean. Not a cause: the ONNX export is faithful (torch vs onnx max diff 6e-07
+on a fresh model). Second, independent defect found while installing: every
+Kaggle run trained on the *stale* dataset -- Kaggle held feature order
+a2e4001a while the runtime expects bd85b0fdac88c48b, and `_default_data_dir`
+gladly globbed the old copy under /kaggle/input, so no run had ever seen the
+corrected directed routes. `kaggle datasets version` had not been run since
+the dataset was rebuilt. The install gate caught it (feature-order refusal),
+not the training report.
+
+
+Addendum 17 (same day): rules->model shrink slice 7 -- DELIVER
+quest.advance retired at the NNPlanner layer, held-item gated. Filter
+extended: deliver advance is dropped only when the item is actually in the
+bag (same int/str-key inventory check the planner branch uses); in
+missing-item states it stays as the anchor the farm.start proposal is
+measured against (slice 5). Equivalence: rule npc = parameter0 iff t==3
+else parameter1; plumbing npc = parameter0 iff t in (1,9,3) else
+parameter1 -- identical on DELIVER_TYPES={2,3,12}. Measured on val.jsonl:
+advance-labelled deliver rows (held-item states) 303, head ranks advance
+top-3 and at/above nav.goto/hdv.buy/inv.sell/farm.start on 93.7%. Residual
+risk recorded: on the other ~6% the head outranks advance with a rival
+(often farm.start, whose plumbing ignores inventory) -- bounded by
+re-plan; autopilot stuck handling owns the tail. Real-model synthetic
+held-item probe suppressed advance again (fixture obs lacks live
+current_objective context; same caveat as slice 6) -- mechanism pinned by
+fake-model tests: advance-high head proposes plumbing-identical args,
+nav-high head suppresses the rule call against the travel anchor; QuestPlanner
+teacher unchanged. Verification: 105 unit tests OK; sim/buy/quest sections
+clean directly; full gate 2470 checks / 9 failed, none from this slice
+(same pre-existing/concurrent set; Kaggle entry stale again from the
+concurrent session's builder churn). LOC: planner_nn.py 254 -> 274,
+planner.py unchanged 4857. Retired at the learned layer so far: deliver
+farm.start, talk quest.advance, deliver quest.advance (held-item).
+Next candidate: KILL_TYPES fight.join append -- args plumbing-identical
+when a monster is declared, but visibility/spawn-wait/exhaustion state
+around it is planner-owned and needs its own measurement split.
+
+Addendum 18 (same day): rules->model shrink slice 8 -- KILL_TYPES
+fight.join retired at the NNPlanner layer. Only the visible-target append
+(planner.py "objective %d: fight") is plumbing-identical: args
+{"monster": parameter0} vs args_for_tool {"monster": int(parameter0)}
+when declared -- identical for int params, and the args-equality filter
+cannot touch str-param or empty-args variants. Planner-owned neighbours
+stay by construction: interior-room group_id join (visible-False path),
+spawn-wait snapshots, dead-for-fight snapshot, explore fallback --
+visibility/spawn/exhaustion state remains QuestPlanner-side (teacher runs
+it during super()); only the final call choice is re-decided. Measured on
+val.jsonl: fight.join-labelled kill rows (types 6/14, n=67) rank the tool
+first on 100% -- small-n caveat recorded. Real-model probe: hunt fixture
+yields fight.join {"monster": 4194} proposed first (no 'why'), travel
+second -- the head genuinely handles the declared hunt now. One gate
+check updated: quest suite's hunt assertion encoded singleton-list
+equality from the pre-proposal era; now asserts first-call hunt with the
+real id (zero-score buildable proposals may follow under the cap).
+Verification: 107 unit tests OK (fight re-decision both directions;
+interior-room group_id join pinned unfiltered); sim/buy/fork/quest
+sections clean directly; full gate 2470 checks / 10 failed, none from
+this slice (callback-atomicity + mutation-anchor = concurrent session's
+bridge/live_data edits; rest pre-existing/concurrent set). LOC:
+planner_nn.py 274 -> 278, planner.py unchanged 4857. Retired at the
+learned layer so far: deliver farm.start, talk quest.advance, deliver
+quest.advance (held-item), kill fight.join (declared). Remaining
+plumbing-identical appends to audit: freeform _npc_talk_calls quest.advance
+(npc choice is planner state, plumbing gives no npc_id -- not identical),
+equip child inv.equip (preset/slot state -- not plumbing), MAP_TYPES
+explore nav.goto (memory/avoid state -- not identical).
+
+Addendum 19 (same day): rules->model shrink slice 9 -- branch audit +
+MAP_TYPES explore retired at the NNPlanner layer. Audit of the remaining
+planner appends (all read, verdicts recorded): _free_form_calls
+tap.interactive -- args_for_tool has no such branch, never identical, NOT
+retireable. _npc_talk_calls quest.advance -- npc chosen by priority/asked
+state, plumbing gives {quest_id} only for t=0/KILL -- not identical. Equip
+child inv.equip -- preset/slot from planner state, plumbing only from
+params -- not identical. _travel_call/_travel_ask -- first-hop direction
+forms; plumbing nav.goto returns the full destination map_id; identical
+only in the adjacent map_id form, and travel is prepended across branches
+-- needs its own cross-type measurement, deferred. MAP_TYPES explore
+nav.goto -- plumbing exit-fallback {"direction": hint-or-first-unknown}
+coincides with the memory pick whenever memory agrees; args-equality
+filter therefore only ever drops calls the proposal re-adds byte-identical.
+Measured: 639 type-4 val rows, ALL nav.goto-labelled, head ranks nav.goto
+first on 100%. Retired as ("nav.goto", MAP_TYPES) pair; memory-picked
+directions differing from plumbing stay rule-provided by construction.
+Verification: 108 unit tests OK (MAP re-proposal pinned: identical args,
+no 'why' = proposal origin; teacher unchanged); sim teacher + quest
+sections clean directly; full gate result in the run log (failures all
+pre-existing/concurrent if unchanged). LOC: planner_nn.py 278 -> ~285,
+planner.py unchanged 4857. Next candidates: travel-call retirement
+(adjacent map_id form only, cross-type nav.goto measurement), then the
+autopilot.py settle/guard/retry audit.
+
+Addendum 20 (same day): travel-call retirement REJECTED on measurement;
+autopilot.py audit (6087 lines) classified. TRAVEL: _travel_ask returns
+first-hop direction forms (multi-hop, blocked-target hint, spent-border
+explore fallback); plumbing nav.goto returns the full destination map_id
+whenever the objective names one -- identical only in the adjacent
+unblocked map_id form. Cross-type val coverage for nav.goto-labelled rows
+(tool_policy_31): talk rank1 82.1% / top3 100% (279 rows), deliver rank1
+63.9% / top3 80.6% (36), kill 100%/100% (19, small-n), freeform rank1
+73.6% / top3 100% (265). Retiring travel would suppress or re-order the
+crossing in a fifth of deliver travel states (advance/farm executed from
+the wrong map, refused, re-planned) -- below the bar every accepted
+retirement met (>=91.6% with the label at/above the surviving anchor).
+NOT retired; revisit only with adjacency-split measurement (val rows carry
+no params/map distance) or a travel-specific head. AUTOPILOT audit:
+guard() = contract plumbing (FORBIDDEN_TOOLS policy list, price floor,
+validate_call shared with the encoder path) -- not learned decisions.
+_fight_guard -> combat/fight_estimate.assess_call: explicit-target rule +
+estimator allowed/blocked threshold (HP-loss limit, boss opt-in). This is
+the first measurable autopilot candidate -- calibration rows exist
+(fight_log estimate+outcome pairs) -- but replacement = train a threshold
+head on them first (trainer-domain) and it is safety-critical (unattended
+fights); NOT deletable behind existing coverage. _settle = completion
+predicates + quiet windows (temporal plumbing, no corpus). _memory_veto =
+bounds around an already data-driven failure store. _play_fallback =
+already the AI-proposal path when the policy is silent. No autopilot
+branch is deletable today; the fight-estimate threshold is the named
+first candidate, gated on a training slice. No code changed this turn
+(measurement + audit only); planner_nn.py stays 281 lines, planner.py
+4857, gate state unchanged from Addendum 19.

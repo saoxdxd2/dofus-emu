@@ -20,13 +20,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
+from agent.paths import app_data_root
 from combat import threat
 from combat.battle_solver import (NB_CELLS, BattleSolver, Board, Fighter,
                                   cell_point)
@@ -428,7 +428,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     path = args.boards
     if path is None:
-        path = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "DofusFarm" / "fight_boards.jsonl"
+        path = app_data_root() / "fight_boards.jsonl"
     if not path.is_file():
         logger.debug("boards file not found:", path)
         return 2

@@ -175,10 +175,18 @@ namespace DofusFarm
             get
             {
                 string explicitRoot = Environment.GetEnvironmentVariable("DOFUS_APP_DATA_ROOT");
-                if (!string.IsNullOrWhiteSpace(explicitRoot)) return explicitRoot;
-                return Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "DofusFarm");
+                string root = !string.IsNullOrWhiteSpace(explicitRoot)
+                    ? explicitRoot.Trim()
+                    : Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "DofusFarm");
+
+                // Publish the resolved root even when the caller did not set an
+                // override. Child Python and Go processes may interpret platform
+                // defaults or relative paths differently from the desktop host.
+                string resolved = Path.GetFullPath(root);
+                Environment.SetEnvironmentVariable("DOFUS_APP_DATA_ROOT", resolved);
+                return resolved;
             }
         }
 

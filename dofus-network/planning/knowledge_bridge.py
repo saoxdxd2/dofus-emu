@@ -78,7 +78,7 @@ class KnowledgeStoreBridge:
         The read-only KnowledgeBase to overlay. It is never modified.
     store_path:
         Path to the KnowledgeStore JSONL. Defaults to the store's own default
-        (``LOCALAPPDATA/DofusFarm/knowledge.jsonl``).
+        (``knowledge.jsonl`` under the shared app-data root).
     """
 
     def __init__(

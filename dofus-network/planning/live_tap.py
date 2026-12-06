@@ -34,6 +34,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from agent.paths import app_data_root
 from planning.economy import PlayerState
 from planning.goal_compiler import ActiveGoalFalsifier, GoalCompiler, GoalResolution
 from planning.graph_memory import DecisionGraph
@@ -427,7 +428,7 @@ def attach(experience: Any, root: Optional[Path] = None,
         return None
     try:
         if root is None:
-            root = Path(environ.get("LOCALAPPDATA", str(Path.home()))) / "DofusFarm"
+            root = app_data_root(environ)
         return ScheduleTap(experience, root)
     except Exception as exc:  # noqa: BLE001 - never block a run on the planner
         log.warning("schedule tap unavailable: %s: %s", type(exc).__name__, exc)

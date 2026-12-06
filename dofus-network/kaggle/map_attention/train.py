@@ -216,6 +216,19 @@ def train_graph(model: nn.Module, data: Dict[str, np.ndarray], device: torch.dev
 
 def train_live(model: nn.Module, data: Dict[str, np.ndarray], device: torch.device,
                epochs: int, batch: int, lr: float) -> List[float]:
+    """Fit the live readout on a frozen trunk.
+
+    The trunk is the part the offline budget buys once (`export()` calls it the
+    *frozen* trunk, and `head_payload()` ships only the live head). Optimising it
+    here as well is not a bigger fit, it is a collapse: 1,915 live rows cannot
+    shape a 256-wide 4-layer attention stack, so 200 epochs on them drove the
+    trunk to emit the *same* vector for every scene (measured 2026-12-06: h had
+    std 2.5e-06 across rows, effective rank 1.000, and both heads then read a
+    constant). The live head is linear, so freezing the trunk costs it nothing --
+    `border_fail_rate` is already in its input and reaches AUC 0.9603 alone --
+    and it is what the shipped numpy TTT head assumes: a fixed representation
+    with a linear readout on top.
+    """
     cand = torch.tensor(data["live_cand"], device=device)
     ctx = torch.tensor(data["live_ctx"], device=device)
     mask = torch.tensor(data["live_mask"], device=device)
@@ -226,27 +239,44 @@ def train_live(model: nn.Module, data: Dict[str, np.ndarray], device: torch.devi
     picked = cand[idx_all, chosen]
     picked_ctx = ctx[idx_all]
     picked_mask = mask[idx_all, chosen].unsqueeze(1)
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    head_params = list(model.live_head.parameters())
+    trunk = [p for name, p in model.named_parameters()
+             if not name.startswith("live_head.")]
+    frozen = [p.requires_grad for p in trunk]
+    for p in trunk:
+        p.requires_grad_(False)
+    opt = torch.optim.AdamW(head_params, lr=lr, weight_decay=1e-4)
     history: List[float] = []
 
-    for _epoch in range(epochs):
-        model.train()
-        perm = torch.randperm(cand.shape[0], device=device)
-        total, steps = 0.0, 0
-        for start in range(0, perm.numel(), batch):
-            idx = perm[start:start + batch]
-            if idx.numel() == 0:
-                continue
-            _, live, _ = model(picked[idx].unsqueeze(1), picked_ctx[idx], picked_mask[idx])
-            loss = Fn.binary_cross_entropy_with_logits(
-                live.squeeze(1), moved[idx])
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            total += float(loss.item())
-            steps += 1
-        history.append(total / max(1, steps))
+    try:
+        # One entry per epoch, averaged over that epoch's batches -- the same
+        # convention `train_graph` uses, so a reported "final loss" is the last
+        # epoch's mean and not a running total.
+        n_steps = max(1, (cand.shape[0] + batch - 1) // batch)
+        for _epoch in range(epochs):
+            model.train()
+            perm = torch.randperm(cand.shape[0], device=device)
+            total = 0.0
+            for start in range(0, perm.numel(), batch):
+                idx = perm[start:start + batch]
+                if idx.numel() == 0:
+                    continue
+                _, live, _ = model(picked[idx].unsqueeze(1), picked_ctx[idx],
+                                   picked_mask[idx])
+                loss = Fn.binary_cross_entropy_with_logits(
+                    live.squeeze(1), moved[idx])
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(head_params, 1.0)
+                opt.step()
+                total += float(loss.item())
+            history.append(total / n_steps)
+    finally:
+        # Leave the flags as the caller had them: `train_graph` may run again on
+        # this model (the fold loops do it in the other order, but a caller need
+        # not).
+        for p, was in zip(trunk, frozen):
+            p.requires_grad_(was)
     return history
 
 

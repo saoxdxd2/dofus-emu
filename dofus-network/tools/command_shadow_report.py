@@ -6,7 +6,7 @@ frequency, and runs the rule and the learned command parser on each via
 counterpart of ``--command-shadow auto`` for a machine that already has logs.
 
     python tools/command_shadow_report.py
-    python tools/command_shadow_report.py --logs "%LOCALAPPDATA%/DofusFarm/autopilot*.jsonl" \
+    python tools/command_shadow_report.py --logs "$DOFUS_APP_DATA_ROOT/autopilot*.jsonl" \
         --out /tmp/command_shadow.json
 
 The goal strings are real user prompts; they are not in the command dataset, so
@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import glob
 import json
-import os
 import sys
 from collections import Counter
 from pathlib import Path
@@ -29,13 +28,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from agent.command_shadow import DEFAULT_MODEL, load_command_model, shadow_row  # noqa: E402
+from agent.paths import app_data_root  # noqa: E402
 
 
 def default_command_logs() -> List[Path]:
     patterns = [str(ROOT / "trajectories" / "autopilot*.jsonl")]
-    local = os.environ.get("LOCALAPPDATA")
-    if local:
-        patterns.insert(0, str(Path(local) / "DofusFarm" / "autopilot*.jsonl"))
+    patterns.insert(0, str(app_data_root() / "autopilot*.jsonl"))
     paths = [Path(match) for pattern in patterns for match in glob.glob(pattern)]
     return sorted({path for path in paths if path.is_file()})
 

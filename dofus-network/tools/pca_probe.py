@@ -8,7 +8,7 @@ the recorded corpus at a handful of actionable boards, any accuracy claim about
 a learned head would be noise, and the label coverage is printed so a reader can
 see when that changes.
 
-    python -m tools.pca_probe --boards %LOCALAPPDATA%/DofusFarm/fight_boards.jsonl
+    python -m tools.pca_probe --boards "$DOFUS_APP_DATA_ROOT/fight_boards.jsonl"
     python -m tools.pca_probe --boards <file> --out models/board_pca_v1.json
 """
 

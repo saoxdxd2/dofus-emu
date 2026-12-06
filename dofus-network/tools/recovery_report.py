@@ -4,7 +4,7 @@ ended, what the recovery layer was repairing, and how the sessions died.
 Read-only. Usage: python tools/recovery_report.py [jsonl ...]
 """
 from __future__ import annotations
-import os, sys, time
+import sys, time
 from collections import Counter
 from pathlib import Path
 
@@ -14,7 +14,9 @@ REPO = Path(__file__).resolve().parent.parent
 # the loop's own constants, so a threshold here cannot drift.
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-APP = Path(os.environ.get("LOCALAPPDATA", "")) / "DofusFarm"
+from agent.paths import app_data_root
+
+APP = app_data_root()
 DEFAULTS = [REPO / "trajectories" / "default.jsonl", APP / "autopilot.jsonl"]
 
 

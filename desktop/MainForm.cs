@@ -288,7 +288,7 @@ namespace DofusFarm.UI
 
         private readonly object _logFileLock = new object();
 
-        private static readonly string LogFilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "DofusFarm.log");
+        private static readonly string LogFilePath = Path.Combine(PlatformPaths.AppDataRoot, "DofusFarm.log");
 
         private StreamWriter _logWriter;
 
@@ -402,47 +402,42 @@ namespace DofusFarm.UI
         private WF.Timer _launchRequestTimer;
 
         // A second `DofusFarm.exe --launch <name>` forwards the name through this
-        // file (see Program.WriteLaunchRequest) instead of having it dropped by the
-        // single-instance mutex. One small file, polled once a second, is cheaper
-        // than a second IPC channel and cannot race the mutex.
+        // files (see Program.WriteLaunchRequest) instead of having them dropped by
+        // the single-instance mutex. Each request has a unique name, so launches
+        // arriving in the same poll interval do not overwrite each other.
         //
         // The same poller carries the OAuth callback: when the system browser finishes
         // a sign-in it hits `dofustouch://authorized?code=...`, Windows starts this exe
-        // with that URL, and the second instance writes it to `oauth_deeplink.txt`
-        // (Program.WriteDeepLinkRequest). Two files, one poller, no second IPC channel.
+        // with that URL, and the second instance queues it through
+        // Program.WriteDeepLinkRequest. Legacy fixed-name files are still drained.
         private void StartLaunchRequestPoller()
         {
             try
             {
-                string dir = Path.Combine(Environment.GetFolderPath(
-                    Environment.SpecialFolder.LocalApplicationData), "DofusFarm");
-                string path = Path.Combine(dir, "launch_request.txt");
-                string deepLinkPath = Path.Combine(dir, "oauth_deeplink.txt");
+                string dir = PlatformPaths.AppDataRoot;
                 _launchRequestTimer = new WF.Timer();
                 _launchRequestTimer.Interval = 1000;
                 _launchRequestTimer.Tick += delegate
                 {
                     try
                     {
-                        if (File.Exists(deepLinkPath))
+                        foreach (string url in DrainRequestFiles(dir, "oauth_deeplink_*.txt", "oauth_deeplink.txt"))
                         {
-                            string url = File.ReadAllText(deepLinkPath).Trim();
-                            try { File.Delete(deepLinkPath); } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); }
                             if (!string.IsNullOrEmpty(url)) DeliverDeepLink(url);
                         }
-                        if (!File.Exists(path)) return;
-                        string name = File.ReadAllText(path).Trim();
-                        try { File.Delete(path); } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); }
-                        if (string.IsNullOrEmpty(name)) return;
-                        if (name.StartsWith("reset:", StringComparison.OrdinalIgnoreCase))
+                        foreach (string name in DrainRequestFiles(dir, "launch_request_*.txt", "launch_request.txt"))
                         {
-                            Log("[CLI] forwarded reset request: " + name.Substring(6));
-                            ResetInstanceFromCommandLine(name.Substring(6));
-                        }
-                        else
-                        {
-                            Log("[CLI] forwarded launch request: " + name);
-                            LaunchInstanceFromCommandLine(name);
+                            if (string.IsNullOrEmpty(name)) continue;
+                            if (name.StartsWith("reset:", StringComparison.OrdinalIgnoreCase))
+                            {
+                                Log("[CLI] forwarded reset request: " + name.Substring(6));
+                                ResetInstanceFromCommandLine(name.Substring(6));
+                            }
+                            else
+                            {
+                                Log("[CLI] forwarded launch request: " + name);
+                                LaunchInstanceFromCommandLine(name);
+                            }
                         }
                     }
                     catch (Exception ex) { Trace.WriteLine("[CLI] LaunchRequestTimer tick error: " + ex.Message); }
@@ -450,6 +445,29 @@ namespace DofusFarm.UI
                 _launchRequestTimer.Start();
             }
             catch (Exception ex) { Trace.WriteLine("[CLI] InitLaunchRequestTimer error: " + ex.Message); }
+        }
+
+        private static List<string> DrainRequestFiles(string directory, string pattern, string legacyName)
+        {
+            var requests = new List<string>();
+            if (!Directory.Exists(directory)) return requests;
+            var paths = new List<string>();
+            string legacy = Path.Combine(directory, legacyName);
+            if (File.Exists(legacy)) paths.Add(legacy);
+            paths.AddRange(Directory.GetFiles(directory, pattern)
+                .OrderBy(path => Path.GetFileName(path), StringComparer.Ordinal));
+
+            foreach (string path in paths)
+            {
+                try
+                {
+                    string request = File.ReadAllText(path).Trim();
+                    try { File.Delete(path); } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); }
+                    if (!string.IsNullOrEmpty(request)) requests.Add(request);
+                }
+                catch (Exception ex) { Debug.WriteLine("[WARN] mainform: request read failed: " + ex.Message); }
+            }
+            return requests;
         }
 
         /// <summary>Give the OAuth callback to the client that asked for it.
@@ -1267,7 +1285,7 @@ namespace DofusFarm.UI
                     (startupNet.FailClosed ? "fail closed" : "will fall back to direct"));
             }
             catch (Exception ex) { Log("[NET] Failed reading network settings: " + ex.Message); }
-            _pageLogs = new LogsPage(baseDir);
+            _pageLogs = new LogsPage(PlatformPaths.AppDataRoot);
 
             _pageHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(20, 22, 28) };
             _pageHost.Controls.Add(_pageInstances);
@@ -2376,6 +2394,8 @@ namespace DofusFarm.UI
         private void OpenLogLocked(bool resetBytes)
 
         {
+
+            Directory.CreateDirectory(Path.GetDirectoryName(LogFilePath));
 
             _logWriter = new StreamWriter(new FileStream(LogFilePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) { AutoFlush = false };
 
@@ -4121,7 +4141,7 @@ namespace DofusFarm.UI
             try
             {
                 _engine.UpdateInstanceConfig(inst.Name, inst.CustomName ?? inst.DisplayName, inst.RamMb, inst.Cores, inst.PhoneModelId, rnd);
-                Log(string.Format("🎲 Random proxy assigned to {0}: {1}", inst.Name, rnd));
+                Log(string.Format("🎲 Random proxy assigned to {0}: {1}", inst.Name, ProxyCandidate.RedactUrl(rnd)));
                 RefreshGrid(true);
             }
             catch (Exception ex)
@@ -4592,7 +4612,8 @@ namespace DofusFarm.UI
 
                     Log(string.Format("WebView2 {0}: relay proxy on 127.0.0.1:{1} (upstream: {2})",
 
-                        inst.Name, localProxyPort, string.IsNullOrEmpty(upstream) ? "DIRECT (proxies.txt empty)" : upstream));
+                        inst.Name, localProxyPort, string.IsNullOrEmpty(upstream)
+                            ? "DIRECT (proxies.txt empty)" : ProxyCandidate.RedactUrl(upstream)));
 
                 }
 
@@ -4764,6 +4785,8 @@ namespace DofusFarm.UI
 
             if (_watchdog != null) { _watchdog.OnLog -= Log; _watchdog.Stop(); }
 
+            try { ProxySupervisor.Instance.Stop(); } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); }
+
             if (_governor != null) { _governor.OnLog -= Log; _governor.Stop(); }
 
             if (_agentBridge != null) { try { _agentBridge.Dispose(); } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); } _agentBridge = null; }
@@ -4874,6 +4897,8 @@ namespace DofusFarm.UI
             {
 
                 _isClosing = true;
+
+                try { ProxySupervisor.Instance.Stop(); } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); }
 
                 if (_agentBridge != null) { try { _agentBridge.Dispose(); } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); } _agentBridge = null; }
 

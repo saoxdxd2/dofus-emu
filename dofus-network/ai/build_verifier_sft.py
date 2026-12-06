@@ -21,7 +21,7 @@ only interesting label is the rare one (``noop`` / ``failed`` / ``blocked``).
 
 Usage (from ``dofus-network``)::
 
-    python -m ai.build_verifier_sft --input %LOCALAPPDATA%/DofusFarm/autopilot.jsonl
+    python -m ai.build_verifier_sft --input "$DOFUS_APP_DATA_ROOT/autopilot.jsonl"
     python -m ai.build_verifier_sft --selfcheck --out /tmp/verifier_sft
     python -m ai.build_verifier_sft --stats --input trajectories/autopilot.jsonl
 """
@@ -271,7 +271,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input", nargs="*", default=None,
-                    help="step jsonl files (default: %%LOCALAPPDATA%%/DofusFarm/autopilot.jsonl)")
+                    help="step jsonl files (default: shared app-data root/autopilot.jsonl)")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--val-fraction", type=float, default=0.25)
     ap.add_argument("--seed", type=int, default=7)
@@ -290,16 +290,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         examples, dropped = collect_from_rows(rows, "selfcheck", args.min_confidence)
     else:
         paths: List[Path] = []
+        from agent.paths import app_data_root
+        default = app_data_root() / "autopilot.jsonl"
         if args.input:
             paths = [Path(p) for p in args.input]
         else:
-            import os
-            default = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "DofusFarm" / "autopilot.jsonl"
             paths = [default]
         paths = [p for p in paths if p.exists()]
         if not paths:
             print("no input found (looked for %s). Run the loop, or use --selfcheck."
-                  % ", ".join(str(p) for p in (args.input or ["%LOCALAPPDATA%\\DofusFarm\\autopilot.jsonl"])))
+                  % ", ".join(str(p) for p in (args.input or [str(default)])))
             return 2
         examples, dropped = collect(paths, args.min_confidence)
 

@@ -65,20 +65,25 @@ namespace DofusFarm.Engine
                 foreach (string s in envPorts.Split(','))
                 {
                     int p;
-                    if (int.TryParse(s.Trim(), out p) && p > 0) list.Add(p);
+                    if (int.TryParse(s.Trim(), out p) && p > 0 && p <= 65535 && !list.Contains(p))
+                        list.Add(p);
                 }
                 if (list.Count > 0) return list.ToArray();
             }
             int baseP = int.TryParse(Environment.GetEnvironmentVariable("DOFUS_BRIDGE_BASE_PORT") ?? "", out var _bp) && _bp > 0 ? _bp : (8800 + 93);
-            return new int[] { baseP, baseP + 1, baseP + 2, baseP + 3, baseP + 4, baseP + 5, baseP + 6 };
+            if (baseP > 65535) baseP = 8893;
+            var candidates = new List<int>();
+            for (int offset = 0; offset < 7 && baseP + offset <= 65535; offset++)
+                candidates.Add(baseP + offset);
+            return candidates.ToArray();
         }
 
         public static int DefaultPort
         {
             get
             {
-                int bp;
-                return int.TryParse(Environment.GetEnvironmentVariable("DOFUS_BRIDGE_BASE_PORT") ?? "", out bp) && bp > 0 ? bp : (8800 + 93);
+                int[] candidates = GetCandidatePorts();
+                return candidates.Length > 0 ? candidates[0] : 8893;
             }
         }
 

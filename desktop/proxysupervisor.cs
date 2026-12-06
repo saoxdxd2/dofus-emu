@@ -46,12 +46,27 @@ namespace DofusFarm.Engine
         // something a candidate that answered once has not, and the ranking uses that.
         public int HealthyStreak;
 
+        public static string RedactUrl(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return value;
+            string[] parts = value.Split(',');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                int scheme = parts[i].IndexOf("://", StringComparison.Ordinal);
+                int authorityStart = scheme >= 0 ? scheme + 3 : 0;
+                int at = parts[i].IndexOf('@', authorityStart);
+                if (at >= authorityStart)
+                    parts[i] = parts[i].Substring(0, authorityStart) + parts[i].Substring(at + 1);
+            }
+            return string.Join(",", parts);
+        }
+
         public string Label
         {
             get
             {
                 string where = string.IsNullOrEmpty(ExitIp) ? "" : " -> " + ExitIp;
-                return Source + ": " + Url + where +
+                return Source + ": " + RedactUrl(Url) + where +
                        (LatencyMs > 0 ? " (" + LatencyMs + " ms)" : "");
             }
         }
@@ -352,7 +367,7 @@ namespace DofusFarm.Engine
                         Log("egress pinned to " + pin.Label + " (same address as last session)");
                         return pin;
                     }
-                    Log("pinned egress " + _pinnedUrl + " no longer answers; probing the pool");
+                    Log("pinned egress " + ProxyCandidate.RedactUrl(_pinnedUrl) + " no longer answers; probing the pool");
                     _pinnedUrl = null;
                 }
             }
@@ -386,7 +401,7 @@ namespace DofusFarm.Engine
                         else
                         {
                             lock (_gate) { a.Healthy = false; }
-                            Log("upstream " + a.Url + " stopped answering (" + a.Note + ")");
+                            Log("upstream " + ProxyCandidate.RedactUrl(a.Url) + " stopped answering (" + a.Note + ")");
                         }
                     }
                     return;
@@ -601,7 +616,7 @@ namespace DofusFarm.Engine
                     {
                         ProxyCandidate c = results[i];
                         if (c == null) continue;
-                        Log("  dead: " + c.Url + "  ->  " + c.Note);
+                        Log("  dead: " + ProxyCandidate.RedactUrl(c.Url) + "  ->  " + c.Note);
                     }
                 }
                 else if (changed)

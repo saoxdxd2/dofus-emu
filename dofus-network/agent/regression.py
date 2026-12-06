@@ -1188,9 +1188,9 @@ def test_cli_launch_forwarding() -> None:
           and program.count("Array.IndexOf(args, \"--launch\")") == 1)
     check("the second instance hands the name over before focusing",
           "WriteLaunchRequest(forwarded)" in program
-          and "launch_request.txt" in program)
+          and 'WriteQueuedRequest(dir, "launch_request", name)' in program)
     check("the running manager picks the request up",
-          "StartLaunchRequestPoller" in form and "launch_request.txt" in form
+          "StartLaunchRequestPoller" in form and '"launch_request_*.txt"' in form
           and "LaunchInstanceFromCommandLine(name)" in form)
     check("an already-running instance is still a no-op",
           "is already running; nothing to do" in form)
@@ -4229,11 +4229,11 @@ def test_oauth_system_browser() -> None:
           and prog.find("WriteDeepLinkRequest(deepLink);") < prog.find("_singleInstanceMutex = new Mutex("),
           "the URL is dropped by the mutex before anything can read it")
     check("the callback file is written atomically, like the launch request",
-          'string path = Path.Combine(dir, "oauth_deeplink.txt");' in prog
+          'WriteQueuedRequest(dir, "oauth_deeplink", url)' in prog
           and "MoveFileEx(temp, path, 0x1);   // MOVEFILE_REPLACE_EXISTING" in prog,
           "a half-written URL is a callback that parses as garbage")
     check("the running app reads the callback and delivers it",
-          'string deepLinkPath = Path.Combine(dir, "oauth_deeplink.txt");' in main
+          '"oauth_deeplink_*.txt"' in main
           and "if (!string.IsNullOrEmpty(url)) DeliverDeepLink(url);" in main
           and "window.__onDeepLinkCallback && window.__onDeepLinkCallback(" in main,
           "the file is written and never read")

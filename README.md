@@ -130,6 +130,8 @@ On Linux, the launcher's Python sync step archives the build script, stylesheet 
 - client-version.ini (optional): pins version without rebuild (app=3.15.0, code=3015000, build=1.75.2)
 - Environment: DOFUS_APP_DATA_ROOT(shared per-user data root for host, bridge and Python), DOFUS_FARM_HOME(alternate install root), DOFUS_EVIDENCE(root of out-of-repo evidence, default ~/dofus-evidence), DOFUS_BOARDS(fight_board file, default %LOCALAPPDATA%\DofusFarm\fight_boards.jsonl), ANDROID_SDK_ROOT/ANDROID_HOME (legacy only); `LOCALAPPDATA` supplies the Windows default when `DOFUS_APP_DATA_ROOT` is unset; `DOFUS_LOCAL_SECRET_FILENAME` optionally selects the shared bearer-token filename
 
+`DOFUS_APP_DATA_ROOT` may be relative; the desktop resolves it from its working directory and passes the absolute path to child processes.
+
 ## 9. Troubleshooting
 - No healthy egress: Settings → Network → Test; read per-candidate reasons
 - Instance won't start: fail-closed with no candidate; switch to custom + proxies.txt
@@ -140,7 +142,7 @@ On Linux, the launcher's Python sync step archives the build script, stylesheet 
 - Guest login 403: guest quota for your IP exhausted; use real account or wait
 - SOCKET_LOST: malformed appVersion param; version param must be emitted last
 - Relay port already in use: stale dofus-net-proxy.exe killed on launch
-- Two hosts fighting: single-instance mutex Global\DofusFarmManager_SingleInstance_Mutex_2026
+- Two hosts fighting: Windows uses a global mutex keyed to the shared app-data root; Linux holds `host.lock` under that root
 - AI loop exits immediately: check `ai_goals.txt` and `AUTOPILOT_STOP[.<instance>]` under the shared app-data root, plus `REPO_ROOT\AUTOPILOT_STOP` (CLI default)
 - Every directive fails though UI looks normal: read `bridge_port.txt` under `DOFUS_APP_DATA_ROOT`, or the platform's per-user `DofusFarm` data directory (Windows default: `%LOCALAPPDATA%\DofusFarm`); default port is 8893, but the bridge may choose another port, so hardcoded 8893 anywhere is a bug
 - Pill says running but nothing moves: check for "AI running - waiting for the first step" and the observation-service message followed by per-instance child startup in AI console

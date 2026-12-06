@@ -74,7 +74,17 @@ def state_dir() -> Path:
         from agent.paths import app_data_root
         return app_data_root()
     except Exception:  # noqa: BLE001 - retain a last-resort path if package loading fails
-        return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "DofusFarm"
+        explicit = os.environ.get("DOFUS_APP_DATA_ROOT", "").strip()
+        if explicit:
+            return Path(os.path.abspath(explicit))
+        if os.name == "nt":
+            local = os.environ.get("LOCALAPPDATA", "").strip()
+            if local:
+                return Path(os.path.abspath(Path(local) / "DofusFarm"))
+            return Path.home() / "AppData" / "Local" / "DofusFarm"
+        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+        base = Path(xdg) if xdg else Path.home() / ".local" / "share"
+        return Path(os.path.abspath(base / "DofusFarm"))
 
 
 def stop_path() -> Path:

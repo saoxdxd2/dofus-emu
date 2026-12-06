@@ -33,6 +33,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from agent.bridge import local_headers  # noqa: E402 - needs the path insert above
+from agent.paths import app_data_root  # noqa: E402
 
 
 def _local_opener() -> urllib.request.OpenerDirector:
@@ -90,7 +91,7 @@ def _ensure_brain() -> bool:
     print("starting brain daemon")
     subprocess.Popen(
         [sys.executable, str(script), "--port", "8895", "--brain",
-         "--brain-log-dir", str(Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "DofusFarm"),
+         "--brain-log-dir", str(app_data_root()),
          "--recorder-dir", str(REPO_ROOT / "trajectories")],
         cwd=str(REPO_ROOT),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

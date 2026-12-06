@@ -1471,7 +1471,7 @@ namespace DofusFarm.UI
         /// failed with a connection error that looked like a client problem.</summary>
         private static string BridgeUrl()
         {
-            int port = int.TryParse(Environment.GetEnvironmentVariable("DOFUS_BRIDGE_BASE_PORT") ?? "", out var _bbp) && _bbp > 0 ? _bbp : (8800 + 93);
+            int port = AgentDirectiveBridge.DefaultPort;
             try
             {
                 string path = Path.Combine(PlatformPaths.AppDataRoot, "bridge_port.txt");

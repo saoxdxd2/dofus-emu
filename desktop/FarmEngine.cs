@@ -1300,12 +1300,14 @@ namespace DofusFarm.Engine
                 if (File.Exists(ProxyExePath)) {
                     NetworkSettings net = NetworkSettings.For(AppBaseDir);
                     var sb = new StringBuilder().AppendFormat("-port {0} -cache \"{1}\" -quiet", port, Path.Combine(AppBaseDir, "asset_cache"));
-                    // Admin routes (/__files, /__warm, /__delete, /__health) are
-                    // authenticated with the same per-run secret as every other
-                    // loopback control plane. The proxy data plane stays usable
-                    // without it because WebView2 cannot attach proxy auth.
-                    string adminToken = LocalSecret.Value;
-                    if (!string.IsNullOrEmpty(adminToken)) sb.AppendFormat(" -admin-token \"{0}\"", adminToken);
+                    string relayUpstream = null;
+                    string relayExitProxy = null;
+                    string relayCdnUpstream = null;
+                    // Initialize the shared secret before the child starts. The relay
+                    // reads DOFUS_RUN_TOKEN or the protected app-data file itself, so
+                    // the token never appears in its command line.
+                    if (!LocalSecret.EnsureAvailable)
+                        Log("[WARN] proxy admin token unavailable; relay control routes will fail closed");
                     if (!string.IsNullOrEmpty(normalizedUpstream)) {
                         // Custom means the operator pinned one upstream. Adding
                         // "resilience" hops from a dead pool here sent both game
@@ -1316,12 +1318,12 @@ namespace DofusFarm.Engine
                         string chain = pinnedCustom ? normalizedUpstream
                                                     : ProxySupervisor.Instance.UpstreamChain(normalizedUpstream, 4);
                         string exitProxy = (net.ExitProxy ?? "").Trim();
+                        relayUpstream = chain;
                         if (!string.IsNullOrEmpty(exitProxy)) {
-                            sb.AppendFormat(" -upstream \"{0}\" -exit-proxy \"{1}\"", chain, exitProxy);
-                            Log(string.Format("Starting Go Network Spoofing Proxy (Port {0} -> exit {1} via {2} hop(s))...", port, exitProxy, chain.Split(',').Length));
+                            relayExitProxy = exitProxy;
+                            Log(string.Format("Starting Go Network Spoofing Proxy (Port {0} -> configured exit via {1} upstream hop(s))...", port, chain.Split(',').Length));
                         } else {
-                            sb.AppendFormat(" -upstream \"{0}\"", chain);
-                            Log(string.Format("Starting Go Network Spoofing Proxy (Port {0} -> Upstream: {1})...", port, chain));
+                            Log(string.Format("Starting Go Network Spoofing Proxy (Port {0} -> upstream via {1} hop(s))...", port, chain.Split(',').Length));
                         }
                         // Assets must ONLY use verified-healthy egresses. The Go proxy round-robins
                         // -cdn-upstream rather than doing failover, so sending unprobed or dead
@@ -1330,7 +1332,7 @@ namespace DofusFarm.Engine
                             ? new string[] { normalizedUpstream }
                             : ProxySupervisor.Instance.HealthyEgresses(normalizedUpstream, 4);
                         if (assetEgresses.Length > 0) {
-                            sb.AppendFormat(" -cdn-upstream \"{0}\"", string.Join(",", assetEgresses));
+                            relayCdnUpstream = string.Join(",", assetEgresses);
                             Log(string.Format("Starting Go Network Spoofing Proxy (Port {0} -> assets over {1} egress(es))...", port, assetEgresses.Length));
                         }
                     } else Log(string.Format("Starting Go Network Spoofing Proxy (Port {0} -> Direct)...", port));
@@ -1350,10 +1352,17 @@ namespace DofusFarm.Engine
                         if (deviceProfile.MaxTextureSize > 0) addOpt("texture-size", deviceProfile.MaxTextureSize.ToString());
                     }
                     try {
-                        Process proc = Process.Start(new ProcessStartInfo {
+                        var startInfo = new ProcessStartInfo {
                             FileName = ProxyExePath, Arguments = sb.ToString(), WorkingDirectory = AppBaseDir,
                             CreateNoWindow = true, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden
-                        });
+                        };
+                        // Proxy URLs may contain credentials. Go accepts these through
+                        // the same DOFUS_* configuration environment it already reads;
+                        // keep them out of process listings and command-line diagnostics.
+                        if (!string.IsNullOrEmpty(relayUpstream)) startInfo.Environment["DOFUS_UPSTREAM"] = relayUpstream;
+                        if (!string.IsNullOrEmpty(relayExitProxy)) startInfo.Environment["DOFUS_EXIT_PROXY"] = relayExitProxy;
+                        if (!string.IsNullOrEmpty(relayCdnUpstream)) startInfo.Environment["DOFUS_CDN_UPSTREAM"] = relayCdnUpstream;
+                        Process proc = Process.Start(startInfo);
                         if (proc != null) {
                             for (int i = 0; i < 20 && !proc.HasExited; i++) {
                                 if (IsLocalPortOpen(port, 250)) {
@@ -2117,7 +2126,7 @@ namespace DofusFarm.Engine
             }
             string upstreamProxy = choice.Url;
             Log(string.Format("[NET] {0}: egress {1} ({2})", name,
-                choice.Direct ? "DIRECT" : upstreamProxy, choice.Reason));
+                choice.Direct ? "DIRECT" : ProxyCandidate.RedactUrl(upstreamProxy), choice.Reason));
             DeviceProfile instProfile = GetInstancePhoneModel(name);
             string serialNo, androidId;
             NewRandomIds(instProfile.SerialPrefix, out serialNo, out androidId);
