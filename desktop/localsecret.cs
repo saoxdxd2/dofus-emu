@@ -81,16 +81,26 @@ namespace DofusFarm.Engine
                     catch (Exception ex) { Debug.WriteLine("[WARN] LocalSecret.Value: " + ex.Message); }
 
                     string candidate = NewToken();
+                    string tempPath = null;
+                    bool tempCreated = false;
                     try
                     {
                         Directory.CreateDirectory(DirectoryPath);
-                        // CreateNew is O_CREAT|O_EXCL: two processes starting at
-                        // the same moment agree on the winner's value.
-                        using (var fs = CreateSecretFile())
-                        using (var writer = new StreamWriter(fs, new UTF8Encoding(false)))
+                        // Publish only after the complete token is written. A reader
+                        // must never observe an empty or partial final secret while
+                        // two services initialize at the same time.
+                        tempPath = FilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                        using (var fs = CreateSecretFile(tempPath))
                         {
-                            writer.Write(candidate);
+                            tempCreated = true;
+                            using (var writer = new StreamWriter(fs, new UTF8Encoding(false)))
+                            {
+                                writer.Write(candidate);
+                                writer.Flush();
+                                fs.Flush(true);
+                            }
                         }
+                        File.Move(tempPath, FilePath);
                         _cached = candidate;
                         return _cached;
                     }
@@ -109,10 +119,18 @@ namespace DofusFarm.Engine
                         catch (Exception ex) { Debug.WriteLine("[WARN] LocalSecret.Value: " + ex.Message); }
                     }
                     catch (Exception ex) { Debug.WriteLine("[WARN] LocalSecret.Value: " + ex.Message); }
+                    finally
+                    {
+                        try
+                        {
+                            if (tempCreated && !string.IsNullOrEmpty(tempPath) && File.Exists(tempPath))
+                                File.Delete(tempPath);
+                        }
+                        catch (Exception ex) { Debug.WriteLine("[WARN] LocalSecret.Value cleanup: " + ex.Message); }
+                    }
 
-                    // A private in-memory token cannot authenticate Python clients:
-                    // only the relay receives the token as an argument. Refuse all
-                    // shared-auth requests until every process can read the same file.
+                    // A private in-memory token cannot authenticate other processes.
+                    // Refuse shared-auth requests until the persisted token is readable.
                     if (!_failureWarningLogged)
                     {
                         _failureWarningLogged = true;
@@ -123,7 +141,7 @@ namespace DofusFarm.Engine
             }
         }
 
-        private static FileStream CreateSecretFile()
+        private static FileStream CreateSecretFile(string path)
         {
 #if LINUX
             var options = new FileStreamOptions
@@ -133,9 +151,9 @@ namespace DofusFarm.Engine
                 Share = FileShare.None,
                 UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
             };
-            return new FileStream(FilePath, options);
+            return new FileStream(path, options);
 #else
-            return new FileStream(FilePath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            return new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
 #endif
         }
 

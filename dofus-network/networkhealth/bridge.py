@@ -56,8 +56,8 @@ class NetworkHealthBridge:
     def fetch_proxy_telemetry(self, port: int, timeout: float = 1.0) -> dict[str, Any] | None:
         url = f"http://127.0.0.1:{port}/__telemetry"
         try:
-            # The relay's admin routes now require the run secret, which is the same
-            # value it was launched with (`-admin-token` from LocalSecret.Value). Without
+            # The relay's admin routes require the shared local secret, which it reads
+            # from DOFUS_RUN_TOKEN or the protected app-data file. Without
             # the header this poll returns 401, which reads as "relay down" and would
             # train the network-health model on a fault that is really an auth failure.
             headers = {"User-Agent": "NetworkHealthBridge/1.0"}

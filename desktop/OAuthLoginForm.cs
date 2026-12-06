@@ -234,7 +234,7 @@ namespace DofusFarm.Engine
                 _webView.CoreWebView2.NavigationStarting += async (sdr, ev) =>
                 {
                     string u = ev.Uri;
-                    LogLine("[OAUTH-POPUP] Navigating: " + u);
+                    LogLine("[OAUTH-POPUP] Navigating: " + PlatformPaths.UrlForLog(u));
 
                     if (u.Contains("accounts.google.com"))
                     {
@@ -255,7 +255,7 @@ namespace DofusFarm.Engine
                     {
                         ev.Cancel = true;
                         _deepLinkDispatched = true;
-                        LogLine("[OAUTH-POPUP] Intercepted OAuth completion code redirect: " + u);
+                        LogLine("[OAUTH-POPUP] Intercepted OAuth completion code redirect: " + PlatformPaths.UrlForLog(u));
                         await CopyAuthCookiesToParentAsync();
                         _parentForm.HandleDeepLinkUri(u);
                         this.Close();
@@ -301,7 +301,7 @@ namespace DofusFarm.Engine
                                     return;
                                 }
                                 _continueMimicStarted = true;
-                                LogLine("[OAUTH-POPUP] login-authorized loaded; mimicking user CONTINUE click: " + curUrl);
+                                LogLine("[OAUTH-POPUP] login-authorized loaded; mimicking user CONTINUE click: " + PlatformPaths.UrlForLog(curUrl));
 
                                 await Task.Delay(2500);
 
@@ -345,7 +345,7 @@ namespace DofusFarm.Engine
 
                                 if (!_deepLinkDispatched)
                                 {
-                                    LogLine("[OAUTH-POPUP] CONTINUE produced no deep link; dispatching directly: " + curUrl);
+                                    LogLine("[OAUTH-POPUP] CONTINUE produced no deep link; dispatching directly: " + PlatformPaths.UrlForLog(curUrl));
                                     await CopyAuthCookiesToParentAsync();
                                     _parentForm.HandleDeepLinkUri(curUrl);
                                     this.Close();
@@ -378,6 +378,7 @@ namespace DofusFarm.Engine
                             {
                                 string fullUrl = evR.Request.Uri;
                                 string u = fullUrl;
+                                u = PlatformPaths.UrlForLog(u);
                                 if (u.Length > 110) u = u.Substring(0, 110) + "...";
                                 LogLine("[OAUTH-POPUP] [AUTH-NET] " + evR.Request.Method + " " + u + " -> " + st);
                                 if (st == 403)

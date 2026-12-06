@@ -99,8 +99,17 @@ class World:
                  random_start_map: bool = False,
                  start_map: Optional[int] = None,
                  calibrated: bool = False,
-                 calibrator: Optional[SimToRealCalibrator] = None) -> None:
+                 calibrator: Optional[SimToRealCalibrator] = None,
+                 spawn_delay: int = 0) -> None:
         self.rng = random.Random(seed)
+        # Spawn-delay mode (default off = unchanged world): on the current
+        # objective's required map, the target group is reported only after
+        # this many decision observations -- meanwhile a decoy group is
+        # shown, which is exactly the live shape that routes the planner
+        # into its spawn-wait snapshot. Lets measurements reach that branch
+        # with real tracker history instead of synthetic obs shapes.
+        self.spawn_delay = int(spawn_delay or 0)
+        self._spawn_seen: Dict[Tuple[int, Any], int] = {}
         raw = _load("quests_full.json")
         if kb_limit:
             raw = raw[:kb_limit]
@@ -224,6 +233,8 @@ class World:
         twin.last_obs_kind = self.last_obs_kind
         twin.capacity = self.capacity
         twin.travel_cost = self.travel_cost
+        twin.spawn_delay = self.spawn_delay
+        twin._spawn_seen = dict(self._spawn_seen)
         return twin
 
     def travel_hops(self, here: Optional[int], there: Optional[int]) -> int:
@@ -253,8 +264,41 @@ class World:
 
     # -- observations ------------------------------------------------------
 
+    def _apply_spawn_delay(self, obs: Dict[str, Any]) -> Dict[str, Any]:
+        """Withhold the target group for the first `spawn_delay` sightings."""
+        if not self.spawn_delay or not isinstance(obs, dict):
+            return obs
+        cur = self.current_objective()
+        if cur is None:
+            return obs
+        _q, _si, _oi, obj = cur
+        try:
+            if objective_type(obj) not in KILL_TYPES:
+                return obs
+        except Exception:  # noqa: BLE001
+            return obs
+        if self._required_map(obj) != self.map_id:
+            return obs
+        monster = _params(obj).get("parameter0")
+        key = (self.map_id, monster)
+        seen = self._spawn_seen.get(key, 0) + 1
+        self._spawn_seen[key] = seen
+        obs = dict(obs)
+        block = dict(obs.get("map") or {})
+        obs["map"] = block
+        if seen <= self.spawn_delay:
+            block["groups"] = [{"monster_ids": [999999]}]
+            if not block.get("exits"):
+                # A published exit keeps the planner out of the interior-room
+                # branch, as on the live client.
+                block["exits"] = [{"direction": "left", "map_id": 145489923,
+                                   "blocked": False, "cells": [1]}]
+        elif monster is not None:
+            block["groups"] = [{"monster_ids": [monster]}]
+        return obs
+
     def observe(self) -> Dict[str, Any]:
-        obs = self._observe_now()
+        obs = self._apply_spawn_delay(self._observe_now())
         if not self.noise:
             self.last_obs_kind = "fresh"
             return obs

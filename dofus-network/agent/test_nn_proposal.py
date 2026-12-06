@@ -39,20 +39,19 @@ DELIVER_OBS = {"map_id": 147064834, "cell": 300, "inventory": {},
 class _TopModel:
     """A model scoring the given tools by logit, everything else 0."""
 
-    def __init__(self, scores):
+    def __init__(self, scores, names):
         self.scores = dict(scores)
+        self.names = list(names)
 
     def run(self, _inputs, feeds):  # noqa: ARG002 - one output, as ONNX gives
         import numpy as np
-        names = [c["id"] for c in json.loads(
-            (REPO_ROOT / "data" / "capabilities.json").read_text(encoding="utf-8"))["capabilities"]]
-        return [np.asarray([[self.scores.get(name, 0.0) for name in names]])]
+        return [np.asarray([[self.scores.get(name, 0.0) for name in self.names]])]
 
 
 def _head(scores):
     class _Head(NNPlanner):
         def _ensure_model(self):
-            self._model = _TopModel(scores)
+            self._model = _TopModel(scores, list(self._tools))
             self._note = "test model"
 
     head = _Head()
@@ -70,20 +69,21 @@ class TestNNProposal(unittest.TestCase):
         self.assertIn("quest.advance", tools)
 
     def test_proposes_top_buildable_tools_in_score_order(self):
-        # On a hunt carrying an object_uid, nav.goto (10, via the map exit) and
-        # inv.equip (5, via the uid) are buildable but not rule-offered;
-        # ui.tap (3) is not buildable here (no menu param).
+        # On a declared hunt, nav.goto (10, via the map exit) and farm.start
+        # (5, plumbing builds {"monster": 4194} for a declared target) are
+        # buildable but not rule-offered; ui.tap (3) is outside the head's
+        # 21-tool vocabulary and has no plumbing here either.
         hunt = {"id": 14071, "type_id": 6, "type": "QuestObjectiveFightMonster",
                 "params": {"parameter0": 4194, "object_uid": 777}, "text": "Defeat 1 Popet"}
-        planned = _head({"nav.goto": 10.0, "inv.equip": 5.0,
+        planned = _head({"nav.goto": 10.0, "farm.start": 5.0,
                          "ui.tap": 3.0}).plan_objective(QUEST, 0, hunt, OBS)
         tools = [c["tool"] for c in planned]
-        self.assertEqual(tools[:2], ["nav.goto", "inv.equip"])
+        self.assertEqual(tools[:2], ["nav.goto", "farm.start"])
         self.assertNotIn("ui.tap", tools)
-        self.assertEqual(planned[1]["args"], {"object_uid": 777})
+        self.assertEqual(planned[1]["args"], {"monster": 4194})
         # fight.join scores 0 here: its plumbing-identical rule call is
         # filtered (kill retirement) and the cap fills with the higher-scored
-        # buildable proposals (nav.goto, inv.equip, quest.advance) first.
+        # buildable proposals (nav.goto, farm.start, quest.advance) first.
         self.assertNotIn("fight.join", tools)
 
     def test_never_proposes_unbuildable_top_tools(self):
@@ -113,9 +113,9 @@ class TestNNProposal(unittest.TestCase):
 
         import agent.planner_utils as planner_utils
 
-        names = [c["id"] for c in json.loads(
-            (REPO_ROOT / "data" / "capabilities.json").read_text(encoding="utf-8"))["capabilities"]]
-        unoffered = [n for n in names if n != "quest.advance"][:5]
+        from agent.features import LEARNED_TOOLS
+
+        unoffered = [n for n in LEARNED_TOOLS if n != "quest.advance"][:5]
         scores = {name: 10.0 - i for i, name in enumerate(unoffered)}
         with mock.patch.object(planner_utils, "args_for_tool", return_value={"x": 1}):
             planned = _head(scores).plan_objective(QUEST, 0, FREEFORM, OBS)
@@ -179,8 +179,9 @@ class TestNNProposal(unittest.TestCase):
         planned = _head({"nav.goto": 10.0, "quest.advance": 1.0}).plan_objective(
             QUEST, 0, talk, OBS)
         tools = [c["tool"] for c in planned]
-        self.assertNotIn("quest.advance", tools)
-        self.assertIn("nav.goto", tools)
+        # Travel (adjacent form) is filtered with advance: no anchor survives,
+        # so the head's travel preference shows as ordering, not absence.
+        self.assertEqual(tools[:2], ["nav.goto", "quest.advance"])
 
     def test_deliver_advance_redecided_when_item_held(self):
         # Held-item deliver: the rule advance is filtered at this layer and
@@ -200,8 +201,9 @@ class TestNNProposal(unittest.TestCase):
         planned = _head({"nav.goto": 10.0, "quest.advance": 1.0}).plan_objective(
             QUEST, 0, deliver, held)
         tools = [c["tool"] for c in planned]
-        self.assertNotIn("quest.advance", tools)
-        self.assertEqual(tools[0], "nav.goto")
+        # Travel is filtered too (adjacent form), so no anchor survives and
+        # re-decision is ordering: the head's travel preference ranks first.
+        self.assertEqual(tools[:2], ["nav.goto", "quest.advance"])
 
     def test_kill_fight_join_is_redecided_by_the_model(self):
         # Declared hunt, target visible: the rule append is plumbing-identical
@@ -222,8 +224,9 @@ class TestNNProposal(unittest.TestCase):
         planned = _head({"nav.goto": 10.0, "fight.join": 1.0}).plan_objective(
             QUEST, 0, hunt, OBS)
         tools = [c["tool"] for c in planned]
-        self.assertNotIn("fight.join", tools)
-        self.assertEqual(tools[0], "nav.goto")
+        # Travel filtered alongside fight.join: no anchor survives, so the
+        # head's preference shows as ordering (travel first), not absence.
+        self.assertEqual(tools[:2], ["nav.goto", "fight.join"])
 
     def test_interior_room_join_is_never_filtered(self):
         # Visible-False on an interior floor: the planner joins the group that
@@ -261,6 +264,31 @@ class TestNNProposal(unittest.TestCase):
         self.assertEqual(planned[0]["tool"], "nav.goto")
         self.assertEqual(planned[0]["args"], {"direction": "left"})
         self.assertNotIn("why", planned[0])  # proposal origin, not the rule call
+
+    def test_travel_is_redecided_by_the_model(self):
+        # Adjacent-form travel ({"map_id": need}) is plumbing-identical, so
+        # the learned path drops the rule crossing and re-offers it by score:
+        # the head, not the cascade, decides travel-vs-act order. Teacher
+        # (QuestPlanner) still travels first.
+        from agent.planner import QuestPlanner
+
+        talk = {"id": 14080, "type_id": 1, "type": "QuestObjectiveGoToNpc",
+                "params": {"parameter0": 3892}, "map_id": 145489923,
+                "text": "Talk to the Great Jarl"}
+        rule_calls = QuestPlanner().plan_objective(QUEST, 0, talk, OBS)
+        self.assertEqual(rule_calls[0]["tool"], "nav.goto")
+        self.assertEqual(rule_calls[0]["args"], {"map_id": 145489923})
+
+        planned = _head({"nav.goto": 10.0, "quest.advance": 1.0}).plan_objective(
+            QUEST, 0, talk, OBS)
+        self.assertEqual(planned[0]["tool"], "nav.goto")
+        self.assertEqual(planned[0]["args"], {"map_id": 145489923})
+        self.assertNotIn("why", planned[0])  # proposal origin
+
+        planned = _head({"quest.advance": 10.0, "nav.goto": 1.0}).plan_objective(
+            QUEST, 0, talk, OBS)
+        self.assertEqual([c["tool"] for c in planned[:2]],
+                         ["quest.advance", "nav.goto"])
 
     def test_no_model_keeps_rule_order(self):
         class _Headless(NNPlanner):

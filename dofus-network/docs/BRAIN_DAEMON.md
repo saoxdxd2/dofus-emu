@@ -78,7 +78,8 @@ separate change, not a prerequisite for removing the duplicated processes.
 
 ## 4. Control API
 
-All routes are JSON on `127.0.0.1:8895`.
+All routes are JSON on `127.0.0.1:8895` by default. Set `DOFUS_NET_DAEMON_PORT` to
+override the port; `DOFUS_AGENT_PORT` remains supported as a legacy fallback.
 
 ### `POST /brain/start`
 

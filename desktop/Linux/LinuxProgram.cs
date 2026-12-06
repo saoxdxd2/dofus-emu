@@ -635,8 +635,7 @@ namespace DofusFarm
                         string code = query["code"];
                         if (!string.IsNullOrEmpty(code))
                         {
-                            Console.WriteLine("OAUTH_CODE:" + code);
-                            Console.Out.Flush();
+                            Console.WriteLine("[DofusFarm.Linux] OAuth callback received; authorization code redacted.");
                         }
                     }
                     catch { }

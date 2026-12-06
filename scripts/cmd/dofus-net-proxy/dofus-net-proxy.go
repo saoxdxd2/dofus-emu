@@ -76,6 +76,7 @@ var (
 	reMapJSONPath = regexp.MustCompile(`/maps/(\d+)\.json$`)
 	reMapHeader   = regexp.MustCompile(`^\{"id":(\d+),"topNeighbourId":(-?\d+),"bottomNeighbourId":(-?\d+),"leftNeighbourId":(-?\d+),"rightNeighbourId":(-?\d+)`)
 	reAtlasEntry  = regexp.MustCompile(`"(\d+)":\{([^{}]*)\}`)
+	reLogURL      = regexp.MustCompile(`(?i)(?:https?|dofustouch)://[^\s"'<>]+`)
 )
 
 var (
@@ -712,6 +713,57 @@ func parseUpstreamProxy(raw string) *url.URL {
 	}
 	u, _ := url.Parse(scheme + "://" + rest)
 	return u
+}
+
+// redactUpstreamChain keeps endpoint diagnostics useful without writing proxy
+// usernames or passwords to logs. Chains are comma-delimited by configuration.
+func redactUpstreamChain(raw string) string {
+	parts := strings.Split(raw, ",")
+	for i, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if parsed := parseUpstreamProxy(trimmed); parsed != nil {
+			parts[i] = parsed.Redacted()
+			continue
+		}
+		// Keep malformed values diagnosable while removing authority userinfo
+		// even when url.Parse rejected the rest of the candidate.
+		start := 0
+		if scheme, _, ok := strings.Cut(trimmed, "://"); ok {
+			start = len(scheme) + 3
+		}
+		if at := strings.IndexByte(trimmed[start:], '@'); at >= 0 {
+			parts[i] = trimmed[:start] + trimmed[start+at+1:]
+		} else {
+			parts[i] = trimmed
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+// redactURLsForLog removes URL query and fragment data and proxy userinfo from
+// diagnostic text. CDN URLs can carry signed query values just like callbacks.
+func redactURLsForLog(text string) string {
+	return reLogURL.ReplaceAllStringFunc(text, func(raw string) string {
+		if end := strings.IndexAny(raw, "?#"); end >= 0 {
+			raw = raw[:end]
+		}
+		schemeEnd := strings.Index(raw, "://")
+		if schemeEnd < 0 {
+			return raw
+		}
+		authorityStart := schemeEnd + 3
+		authorityEnd := strings.IndexByte(raw[authorityStart:], '/')
+		if authorityEnd < 0 {
+			authorityEnd = len(raw)
+		} else {
+			authorityEnd += authorityStart
+		}
+		if at := strings.LastIndexByte(raw[authorityStart:authorityEnd], '@'); at >= 0 {
+			at += authorityStart
+			return raw[:authorityStart] + "[redacted]@" + raw[at+1:]
+		}
+		return raw
+	})
 }
 
 func upstreamReachable(u *url.URL, timeout time.Duration) (bool, error) {
@@ -2396,6 +2448,11 @@ func readLocalSecret() string {
 	if dir == "" {
 		return ""
 	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return ""
+	}
+	dir = absDir
 	secretFile := strings.TrimSpace(os.Getenv("DOFUS_LOCAL_SECRET_FILENAME"))
 	if secretFile == "" || secretFile == "." || secretFile == ".." ||
 		strings.ContainsAny(secretFile, `/\`) {
@@ -2691,7 +2748,7 @@ func (p *ProxyServer) handleAssetStore(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !p.quiet {
-			log.Printf("[WARM] %s", target)
+			log.Printf("[WARM] %s", redactURLsForLog(target))
 		}
 		ok, already, status, errText := p.warmAssetCacheDetail(r.Context(), target)
 		h.Set("Content-Type", "application/json")
@@ -3139,7 +3196,7 @@ func removeWalk(node any, parts []string, idx int) (any, bool) {
 }
 
 func (p *ProxyServer) prefetchLog(format string, args ...any) {
-	line := fmt.Sprintf(format, args...)
+	line := redactURLsForLog(fmt.Sprintf(format, args...))
 	if !p.quiet {
 		log.Printf("%s", line)
 	}
@@ -3149,10 +3206,11 @@ func (p *ProxyServer) prefetchLog(format string, args ...any) {
 	p.prefetchLogMu.Lock()
 	defer p.prefetchLogMu.Unlock()
 	if p.prefetchLogFile == nil {
-		f, err := os.OpenFile(filepath.Join(p.cacheDir, "prefetch.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		f, err := os.OpenFile(filepath.Join(p.cacheDir, "prefetch.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 		if err != nil {
 			return
 		}
+		_ = f.Chmod(0600)
 		p.prefetchLogFile = f
 	}
 	if _, err := p.prefetchLogFile.WriteString(time.Now().Format("2006-01-02 15:04:05") + " " + line + "\n"); err != nil {
@@ -3182,13 +3240,15 @@ func (p *ProxyServer) requestLog(format string, args ...any) {
 				p.reqLogRotateAt = size + 4<<20
 			}
 		}
-		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 		if err != nil {
 			return
 		}
+		_ = f.Chmod(0600)
 		p.reqLogFile, p.reqLogSize = f, size
 	}
-	n, err := p.reqLogFile.WriteString(time.Now().Format("15:04:05.000") + " " + fmt.Sprintf(format, args...) + "\n")
+	line := redactURLsForLog(fmt.Sprintf(format, args...))
+	n, err := p.reqLogFile.WriteString(time.Now().Format("15:04:05.000") + " " + line + "\n")
 	if err != nil || p.reqLogSize+int64(n) > p.reqLogRotateAt {
 		_ = p.reqLogFile.Close()
 		p.reqLogFile = nil
@@ -3418,7 +3478,7 @@ func (p *ProxyServer) handleCDNRelay(w http.ResponseWriter, r *http.Request) {
 		cacheFilePath = p.assetCachePath(targetStr)
 		if p.tryServeCached(w, r, targetStr, assetPath, cacheFilePath) {
 			if !p.quiet {
-				log.Printf("[RELAY] HIT %s", targetStr)
+				log.Printf("[RELAY] HIT %s", redactURLsForLog(targetStr))
 			}
 			p.requestLog("HIT %s", targetStr)
 			return
@@ -3465,7 +3525,7 @@ func (p *ProxyServer) handleCDNRelay(w http.ResponseWriter, r *http.Request) {
 		p.neg.Store(targetStr, resp.StatusCode)
 	}
 	if !p.quiet {
-		log.Printf("[RELAY] %d %s", resp.StatusCode, targetStr)
+		log.Printf("[RELAY] %d %s", resp.StatusCode, redactURLsForLog(targetStr))
 	}
 	p.requestLog("%d %dms %s", resp.StatusCode, time.Since(reqStart).Milliseconds(), targetStr)
 	w.WriteHeader(resp.StatusCode)
@@ -3562,7 +3622,7 @@ func (p *ProxyServer) precacheMaps(ctx context.Context, assetsURL, spec string, 
 	}
 	workers = max(workers, 1)
 	base := strings.TrimRight(assetsURL, "/")
-	log.Printf("[PRECACHE] Warming maps from %s/maps/*.json (workers=%d)", base, workers)
+	log.Printf("[PRECACHE] Warming maps from %s/maps/*.json (workers=%d)", redactURLsForLog(base), workers)
 	var fetched, cached, failed, total int64
 	var eg errgroup.Group
 	eg.SetLimit(workers)
@@ -4083,7 +4143,8 @@ func main() {
 				log.Printf("[PROXY] mkdir %s: %v", dir, err)
 			}
 		}
-		if f, err := os.OpenFile(target, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+		if f, err := os.OpenFile(target, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+			_ = f.Chmod(0o600)
 			log.SetOutput(f)
 			log.Printf("[CONFIG] logging to %s", target)
 		} else {
@@ -4096,19 +4157,19 @@ func main() {
 		firstUpstream, _, _ := strings.Cut(*upstream, ",")
 		if u, err := url.Parse(strings.TrimSpace(firstUpstream)); err == nil {
 			if ok, dialErr := upstreamReachable(u, 1500*time.Millisecond); ok {
-				log.Printf("[UPSTREAM] %s reachable", *upstream)
+				log.Printf("[UPSTREAM] %s reachable", redactUpstreamChain(*upstream))
 			} else {
-				log.Printf("[UPSTREAM] %s is NOT reachable (%v).", *upstream, dialErr)
+				log.Printf("[UPSTREAM] %s is NOT reachable (%v).", redactUpstreamChain(*upstream), dialErr)
 				log.Printf("[UPSTREAM] Listening anyway and failing closed: every dial is refused until WARP is back, so no request can go direct and the real IP stays hidden.")
 				log.Printf("[UPSTREAM] WARP drops its tunnel on a network change (wifi/ethernet) and usually returns within a minute. Fix now: warp-cli mode proxy && warp-cli connect")
 				go func() {
 					for {
 						time.Sleep(5 * time.Second)
 						if ok, err := upstreamReachable(u, 1500*time.Millisecond); ok {
-							log.Printf("[UPSTREAM] %s is reachable again; dials resume", *upstream)
+							log.Printf("[UPSTREAM] %s is reachable again; dials resume", redactUpstreamChain(*upstream))
 							return
 						} else {
-							log.Printf("[UPSTREAM] %s went away (%v); failing closed until it returns", *upstream, err)
+							log.Printf("[UPSTREAM] %s went away (%v); failing closed until it returns", redactUpstreamChain(*upstream), err)
 						}
 					}
 				}()
@@ -4148,12 +4209,12 @@ func main() {
 				log.Printf("[UPSTREAM] asset downloads spread over %d egresses: %s ...", len(pool), pool[0].Redacted())
 			}
 		} else {
-			log.Printf("[UPSTREAM] -cdn-upstream %q is not a usable proxy URL; ignoring it", cdn)
+			log.Printf("[UPSTREAM] -cdn-upstream %q is not a usable proxy URL; ignoring it", redactUpstreamChain(cdn))
 		}
 	}
 	if trimmed := strings.TrimSpace(*exitProxy); trimmed != "" {
 		if proxy.exitURL = parseUpstreamProxy(trimmed); proxy.exitURL == nil {
-			log.Printf("[UPSTREAM] -exit-proxy %q is not a usable proxy URL; ignoring it", trimmed)
+			log.Printf("[UPSTREAM] -exit-proxy %q is not a usable proxy URL; ignoring it", redactUpstreamChain(trimmed))
 		} else {
 			proxy.validateExitAtStartup()
 		}

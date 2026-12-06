@@ -382,7 +382,7 @@ namespace DofusFarm.Engine
     if (!window.__onDeepLinkCallback) {
         window.__onDeepLinkCallback = function(urlStr) {
             try {
-                console.log('[Auth] Processing DeepLink callback URL:', urlStr);
+                console.log('[Auth] Processing DeepLink callback (URL redacted)');
                 var safeUrl = urlStr || '';
                 if (safeUrl.indexOf('login-authorized') !== -1 || (safeUrl.indexOf('code=') !== -1 && safeUrl.indexOf('dofustouch://') === -1)) {
                     var qIdx = safeUrl.indexOf('?');
@@ -1426,7 +1426,7 @@ namespace DofusFarm.Engine
                 (e.Uri.Contains("login-authorized") && (e.Uri.Contains("code=") || e.Uri.Contains("error="))))
             {
                 e.Cancel = true;
-                LogLine(string.Format("[{0}] Intercepted Ankama Connect DeepLink in client: {1}", _instanceId, e.Uri));
+                LogLine(string.Format("[{0}] Intercepted Ankama Connect DeepLink in client: {1}", _instanceId, PlatformPaths.UrlForLog(e.Uri)));
                 HandleDeepLinkUri(e.Uri);
                 return;
             }
@@ -1435,7 +1435,7 @@ namespace DofusFarm.Engine
                 !e.Uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
                 !e.Uri.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
             {
-                LogLine(string.Format("[{0}] Blocked disallowed navigation scheme: {1}", _instanceId, e.Uri));
+                LogLine(string.Format("[{0}] Blocked disallowed navigation scheme: {1}", _instanceId, PlatformPaths.UrlForLog(e.Uri)));
                 e.Cancel = true;
             }
         }
@@ -1528,7 +1528,8 @@ namespace DofusFarm.Engine
                     catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
                 }
 
-                string shortUri = uri.Length > 110 ? uri.Substring(0, 110) + "..." : uri;
+                string safeUri = PlatformPaths.UrlForLog(uri);
+                string shortUri = safeUri.Length > 110 ? safeUri.Substring(0, 110) + "..." : safeUri;
                 LogLine(string.Format("[{0}] [AUTH-NET] {1} {2} -> {3}{4}",
                     _instanceId, e.Request.Method, shortUri, status,
                     body.Length > 0 ? " body=" + body : ""));
@@ -2689,7 +2690,7 @@ namespace DofusFarm.Engine
                 return;
             }
 
-            LogLine(string.Format("[{0}] 🔑 Dispatching OAuth DeepLink to game engine: {1}", _instanceId, uri.Length > 80 ? uri.Substring(0, 80) + "..." : uri));
+            LogLine(string.Format("[{0}] 🔑 Dispatching OAuth DeepLink to game engine (callback details redacted)", _instanceId));
 
             CloseOAuthDialog();
 
@@ -2708,7 +2709,7 @@ namespace DofusFarm.Engine
                     "(function() {{" +
                     "  var target = '{0}';" +
                     "  function diag(t) {{ try {{ if (window.chrome && window.chrome.webview) window.chrome.webview.postMessage({{ type: 'CDN_RELAY_DIAG', text: '[DEEPLINK-DIAG] ' + t }}); }} catch (e) {{}} }}" +
-                    "  diag('enter url=' + String(target).slice(0, 140));" +
+                    "  diag('enter callback (details redacted)');" +
                     "  try {{" +
                     "    if (typeof window.__onDeepLinkCallback === 'function') {{" +
                     "      diag('branch=www-callback');" +
@@ -2738,7 +2739,7 @@ namespace DofusFarm.Engine
 
         private async Task DispatchDeepLinkDiagnosticsAsync(string normalizedUri, string dispatchJs)
         {
-            string shortUri = normalizedUri.Length > 70 ? normalizedUri.Substring(0, 70) + "..." : normalizedUri;
+            string shortUri = PlatformPaths.UrlForLog(normalizedUri);
             try
             {
                 string probeJs =

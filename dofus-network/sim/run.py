@@ -67,10 +67,11 @@ class RulePolicy:
 def run(policy: Any, level: int = 60, steps: int = 500, seed: int = 7,
         verbose: bool = False, noise: bool = False,
         travel_cost: bool = False, ordering: str = "step",
-        start_kamas: int = 5000, random_start_map: bool = False) -> Dict[str, Any]:
+        start_kamas: int = 5000, random_start_map: bool = False,
+        spawn_delay: int = 0) -> Dict[str, Any]:
     world = World(level=level, seed=seed, max_steps=steps, noise=noise,
                   travel_cost=travel_cost, start_kamas=start_kamas,
-                  random_start_map=random_start_map)
+                  random_start_map=random_start_map, spawn_delay=spawn_delay)
     goal = GOALS[0]
     while world.steps < steps:
         obs = world.observe()
@@ -118,6 +119,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="starting kamas; 0 covers the poor-start live states")
     ap.add_argument("--random-start-map", action="store_true",
                     help="start on a random quest-start map instead of the lowest id")
+    ap.add_argument("--spawn-delay", type=int, default=0,
+                    help="withhold each kill target group for this many observations "
+                         "(exercises the planner's spawn-wait branch in sim)")
     args = ap.parse_args(argv)
 
     if args.policy == "planner":
@@ -140,7 +144,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         policy._client_quests |= set(policy._curriculum(args.level))
 
     score = run(policy, args.level, args.steps, args.seed, args.verbose, args.noise,
-                args.travel_cost, args.ordering, args.kamas, args.random_start_map)
+                args.travel_cost, args.ordering, args.kamas, args.random_start_map,
+                spawn_delay=args.spawn_delay)
     print(json.dumps(score, indent=1))
     return 0
 

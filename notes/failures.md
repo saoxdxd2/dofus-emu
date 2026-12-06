@@ -456,7 +456,7 @@ quest.advance (93.7% measured) with a held-item probe, or the KILL_TYPES
 fight.join append (args {"monster": parameter0} is plumbing-identical when
 declared; visibility/spawn-wait state around it is not).
 
-Addendum 16 (2026-12-06): map_attention live head trained the frozen trunk
+Addendum 27 (2026-12-06): map_attention live head trained the frozen trunk
 too, and the trunk collapsed. `train_live` built its optimiser over
 `model.parameters()`, so 200 epochs on 1,915 live rows jointly reshaped a
 256-wide 4-layer attention stack. Measured on the exported ONNX: `h` had
@@ -594,3 +594,157 @@ branch is deletable today; the fight-estimate threshold is the named
 first candidate, gated on a training slice. No code changed this turn
 (measurement + audit only); planner_nn.py stays 281 lines, planner.py
 4857, gate state unchanged from Addendum 19.
+
+Addendum 21 (same day): rules->model shrink slice 10 -- featurizers UNIFIED.
+NNPlanner's host path now runs the 266-wide dedicated head
+(models/tool_policy.onnx, 21 learned tools) on the shared
+features.objective_features_history featurizer -- the same layout the
+corpus generator, local_policy preview and PolicyReplay stack use. The
+hand-built 42-wide _obs_to_features (pinned to tool_policy_31.onnx) is
+DELETED (~48 lines); history comes from the planner's own ObsTracker
+(records() feeds history_tokens exactly as in training). Also fixed en
+route: sim --policy nn was pre-broken (NNPlanner rejected the ordering
+kwarg sim passes) -- constructor now forwards it. A/B in the simulator
+(400 steps, seed 7): 42-head NN = 0 objectives, stalled, max_repeat 399;
+266-head NN = 148 objectives, 119 quests, max_repeat 1, not stalled --
+exact parity with the rule teacher's pinned floor. That A/B, not fixture
+probes, is the adoption evidence (synthetic-fixture probes with the 266
+head suppress talk/hunt advance/fight choices -- fixture obs lack live
+current_objective/tracker context; deliver-missing correctly ranks
+farm.start first). Proposal/filter machinery is vocab-generic over
+LEARNED_TOOLS (21); rule candidates outside it score -1e9 and sink, which
+matches the dedicated head's measured optimality edge. Fake-model tests
+re-aligned to head._tools() (inv.equip dropped from one ordering test --
+outside the 21-tool vocab; farm.start took its role). tool_policy_31.onnx
+is now unreferenced by the host loader (artifact left in place; evals may
+still cite it -- flagged, not deleted). Verification: 172 unit tests OK;
+sim/quest/dialog/fork/starts sections clean directly; full gate 2454
+checks / 14 failed, none from this slice (brain_readiness NameError,
+page-asset stamps, callback handling = concurrent session churn; rest
+pre-existing set). LOC: planner_nn.py 281 -> 252. Remaining mass: planner
+cascade as teacher (4857 lines, incl. travel/explore state logic rejected
+for retirement in Addendum 20), autopilot loop rules (fight-estimate
+threshold = trainer-domain candidate), dialog word-list scorer.
+
+Addendum 22 (same day): rules->model shrink slice 11 -- travel nav.goto
+retired at the NNPlanner layer (adjacent map_id form). The Addendum 20
+rejection was measured on the 42-wide head; re-measured under the unified
+266 head over a live teacher trajectory (sim seed 7, 400 steps, wrapper
+observes without disturbing the trajectory): 84 travel states, ALL in
+map_id form (direction-form travels carry different why text and never
+match plumbing args -- untouched by construction), nav.goto ranked first
+and at/above every rival teacher candidate on 100% (84/84; types 6/3/0/1).
+Retired as ("nav.goto", TALK|DELIVER|KILL|MAP) -- MAP explore pair merged
+into the same entry. Semantics note: when every candidate is filterable
+the best_offered anchor is -inf, so re-decision shows as ORDERING not
+suppression (three unit tests updated to pin ordering; suppression still
+pins where a non-filterable anchor survives, e.g. deliver farm-low).
+Post-retirement sim A/B: planner 119 quests, nn 119 quests (exact parity,
+max_repeat 1 both). Verification: 155 unit tests OK; sim/fork/starts/
+rotation/quest/dialog sections clean directly; full gate failures all
+pre-existing/concurrent-session (see run log). LOC: planner_nn.py 252 ->
+~265, planner.py unchanged 4857 (teacher keeps _travel_ask routing,
+budgets and wall memory; only the adjacent-form call choice is the
+head's). Retired at the learned layer: deliver farm.start, talk advance,
+deliver advance (held), kill fight.join, MAP explore, travel (adjacent).
+Remaining planner-owned state logic (not plumbing-identical, needs its
+own transfer design): route budgets/walls, spawn waits, exhaustion sets,
+equip/inventory scans, freeform interactive/NPC rotation.
+
+Addendum 23 (same day): no retirement this turn -- both named candidates
+are DATA-blocked, measured. (1) Spawn-wait state.snapshot: sim produces
+ZERO spawn-wait states in 400 and 2000 steps (groups always present when
+sought), transitions corpus is 42-wide (unusable for the 266 head, no raw
+obs). Synthetic grid (4 obs shapes that correctly trigger teacher wait):
+head ranks state.snapshot #3 but fight.join #1 in 4/4 -- retiring the
+wait would execute refused fight.joins against absent targets until the
+teacher window expires anyway. REJECTED on evidence, synthetic caveat
+(empty tracker history) noted. (2) Fight-estimate threshold head:
+trajectories/fight_outcomes.jsonl has 18 outcomes (13 won, 5 unknown) and
+ZERO with p_win (all pre-calibrator bootstrap rows); the live session log
+has 44 calibrated decision lines but unpaired with outcomes in usable
+form. Fitting a threshold head on 18 rows with no p_win feature is not
+credible; the rectangle (MIN_P_WIN=0.90, MAX_HP_LOSS=0.50) stays until
+the corpus exists. What unblocks each: (1) live/simulated spawn-wait
+states at volume (sim World needs a spawn-delay mode, or live sessions on
+spawn maps logged with tracker history), (2) live fight volume under the
+calibrator -- FightOutcomeLog already writes estimate+outcome per fight,
+so accumulated live sessions produce the corpus; then fit on
+(p_win, expected_hp_loss) vs (won, hp lost) with held-out utility vs the
+rectangle. No code changed this turn. Gate state unchanged.
+
+Addendum 24 (same day): spawn-wait snapshot retirement REJECTED on
+real-shape measurement (supersedes the synthetic grid in Addendum 23).
+Method: captured 118 real kill states from a teacher sim run (trajectory
+undisturbed, 119 quests), transformed each offline into wait shape (groups
+hidden, exit published, objective map injected, fresh teacher confirms it
+answers with the spawn-wait snapshot in 118/118), featurized with the real
+266 path (tracker empty -- caveat). Result: head ranks state.snapshot
+first on 0.000, covers (top-3 and >= best rival) on 62.7% -- far below the
+91.6% bar every accepted retirement met. Top-3s are consistently
+[fight.join, nav.goto, state.snapshot...]: the head wants to fight or move,
+not wait. Retiring the wait would execute refused fight.joins against
+absent targets (or wander off the spawn map) until the teacher window
+expires. What would change this: wait states in the 266 training corpus
+(transitions has 3703 state.snapshot rows but 42-wide featurization -- a
+retrain including spawn-wait snapshots with history could learn waiting;
+that is a training-slice decision, not a deletion). No code changed.
+Both named candidates from the slice-10 menu are now measured-blocked:
+spawn-wait (this addendum) and the fight-estimate threshold (Addendum 23:
+18 outcome rows, 0 with p_win). Remaining untransferred rule mass is
+planner-owned state logic (spawn waits, exhaustion sets, route budgets/
+walls, equip/inventory scans, freeform rotation) and autopilot's
+fight-threshold constants -- each needs its corpus or training decision
+before any retirement.
+
+Addendum 25 (same day): sim spawn-delay instrumentation + spawn-wait
+rejection CONFIRMED with real tracker history. World gains spawn_delay
+(default 0 = byte-identical behavior; sim --spawn-delay N CLI): on the
+current kill objective's required map the target group is withheld for
+the first N decision observations (a decoy wrong-monster group is shown,
+which is the live shape routing into spawn-wait). Measurement over a
+teacher trajectory (delay=5, 400 steps seed 7): 155 natural spawn-wait
+states entered, full 8-deep tracker history present, head ranks
+state.snapshot first on 0.000 and covers (top-3 and >= rival) on 61.9% --
+confirming Addendum 24's offline 62.7% with history present. The empty-
+history caveat is dead; the head simply prefers fight.join/nav.goto over
+waiting. Spawn-wait retirement REJECTED (bar was >=91.6%). Default-off
+parity verified: sim planner 148 objectives / 119 quests unchanged;
+delay mode progresses slower by design (83 quests, waits consume steps).
+The instrumentation stays as a sim capability (same pattern as --noise/
+--travel-cost): it can now GENERATE wait-state trajectories with history
+for a future 266 retrain that includes snapshot waits -- that retrain is
+the remaining path to transferring this branch, and it is a training
+decision, not a deletion. No planner/autopilot code changed.
+Correction to Addendum 25: the first gate after the spawn-delay change
+failed 3 checks from one root cause -- World.clone() forks via
+object.__new__ and did not copy spawn_delay/_spawn_seen, so cloned worlds
+(counterfactual harness) raised AttributeError in _apply_spawn_delay ->
+"counterfactual rows", "corpus at live feature width", "focused type".
+clone() now carries both fields (dict copy, per its own contract);
+test_counterfactual_factory_alive + test_sim_planner_runs clean directly,
+full gate back to the 13-failure pre-existing/concurrent set, none from
+this change.
+
+Addendum 26 (same day): spawn-wait fine-tune experiment -- waits are
+learnable, sim-only candidate is NOT deployable. Generated labeled
+266-wide trajectories with the spawn-delay sim (teacher labels, real
+tracker history; train seeds 7-10 delay 5/5/3/0 = 2562 rows incl. 731
+spawn-wait; held-out seeds 11-12 delay 5 = 1310 rows incl. 536 waits;
+dataset at /tmp/opencode/spawnwait_data.npz, generator pattern in
+/tmp/opencode/spawnwait_train.py). Torch MLP (266->128->21) trained on it:
+held-out wait cover (rank<=3 and >= best rival) 536/536 = 100%, snapshot
+top1 recall 100% -- waiting is trivially separable in these states.
+Production head on the same held-out wait rows: cover 71.3%, snapshot
+top1 recall 0.000, overall teacher agreement 59.1% vs candidate 40.9%
+(mild snapshot weights 3x/8x do not move agreement: 41.1%/40.9%). Root
+cause of the production gap is corpus composition, not capacity:
+state.snapshot is 0.5% of data/tool_sft_v3 (stats.json) -- the head never
+saw waits in training. Verdict: do NOT swap in the sim-only candidate
+(agreement collapse = sim-to-real gap), do NOT retire spawn-wait behind
+it. The deployable path is augmenting the REAL corpus with spawn-delay
+trajectories (snapshot class balance) and retraining through the
+production pipeline (ai/train_tool_policy.py flow, concurrent session's
+domain), then re-measuring wait cover on the retrained artifact: retire
+only if >=91.6% with overall agreement >= current head. No production
+artifact or planner code changed this turn.

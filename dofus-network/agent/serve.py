@@ -51,6 +51,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from agent.bridge import local_secret
+from agent.config import net_daemon_port
 from agent.console_guard import install as install_console_guard
 from agent.executor import ToolExecutor
 from agent.jsonio import dumps_bytes, loads
@@ -482,14 +483,27 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": f"unknown POST path {path}"})
 
 
+def _port_number(value: str) -> int:
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("port must be an integer from 1 to 65535") from exc
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be an integer from 1 to 65535")
+    return port
+
+
+def _default_port() -> int:
+    return net_daemon_port()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agent.serve", description="Dofus agent HTTP service.",
         epilog="Run run_brain.py --preview FILE for one CPU prediction, "
                "--preview-example for a sample, or --replay FILE for saved snapshot evaluation.")
     parser.add_argument("--host", default=os.environ.get("DOFUS_AGENT_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int,
-                        default=int(os.environ.get("DOFUS_AGENT_PORT", "8895")))
+    parser.add_argument("--port", type=_port_number, default=_default_port())
     parser.add_argument("--instance", default="default")
     parser.add_argument("--recorder-dir", type=Path,
                         default=RECORDER_ROOT)

@@ -109,24 +109,48 @@ def ensure_local_secret() -> str:
         logger.debug("[bridge] secret read failed: %s", exc)
         return ""
     candidate = secrets.token_hex(32)
+    temporary = path.with_name(path.name + "." + secrets.token_hex(8) + ".tmp")
+    temp_created = False
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(str(temporary), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        temp_created = True
         try:
-            os.write(fd, candidate.encode("ascii"))
+            payload = memoryview(candidate.encode("ascii"))
+            while payload:
+                written = os.write(fd, payload)
+                if written <= 0:
+                    raise OSError("short write while creating local secret")
+                payload = payload[written:]
+            os.fsync(fd)
         finally:
             os.close(fd)
-        return candidate
-    except FileExistsError:
+        # Publish a fully written same-directory temp file atomically. Windows
+        # rename refuses an existing destination; Unix hard-link creation does
+        # the same without replacing the winner.
         try:
-            if os.name != "nt":
-                if path.stat().st_mode & 0o077:
+            if os.name == "nt":
+                os.rename(str(temporary), str(path))
+            else:
+                os.link(str(temporary), str(path))
+            return candidate
+        except FileExistsError:
+            try:
+                if os.name != "nt" and path.stat().st_mode & 0o077:
                     path.chmod(0o600)
-            return path.read_text(encoding="utf-8").strip()
-        except OSError:
-            return ""
+                return path.read_text(encoding="utf-8").strip()
+            except OSError:
+                return ""
     except OSError:
         return ""
+    finally:
+        if temp_created:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.debug("[bridge] temp secret cleanup failed: %s", exc)
 
 
 def local_secret() -> str:

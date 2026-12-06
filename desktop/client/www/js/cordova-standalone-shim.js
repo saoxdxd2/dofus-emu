@@ -186,7 +186,7 @@
             if (typeof cb === 'function') this._callbacks.push(cb);
         },
         fire: function (data) {
-            console.log('[IonicDeeplink] Dispatching deep link:', data);
+            console.log('[IonicDeeplink] Dispatching deep link (details redacted)');
             for (var i = 0; i < this._callbacks.length; i++) {
                 try { this._callbacks[i](data); } catch (e) { console.error('[IonicDeeplink] Error:', e); }
             }
@@ -195,7 +195,7 @@
 
     window.__onDeepLinkCallback = function (urlStr) {
         try {
-            console.log('[Auth] Processing DeepLink callback URL:', urlStr);
+            console.log('[Auth] Processing DeepLink callback (URL redacted)');
             var safeUrl = urlStr.replace('dofustouch://', 'https://dofus.local/');
             var parsedUrl = new URL(safeUrl);
             var host = parsedUrl.host || 'authorized';
@@ -236,7 +236,7 @@
 
     function handleOAuthUrl(url) {
         window.__lastOAuthUrl = url;
-        console.log('[Auth] Opening OAuth authorization URL in mobile container:', url);
+        console.log('[Auth] Opening OAuth authorization flow in mobile container');
         if (window.chrome && window.chrome.webview) {
             window.chrome.webview.postMessage({ type: 'open_oauth', url: url });
         } else {

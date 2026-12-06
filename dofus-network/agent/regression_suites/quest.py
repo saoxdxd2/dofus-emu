@@ -203,17 +203,19 @@ def test_objective_parameter_table() -> None:
     class _ScoredModel:
         """A model that would put `fight.join` first if it were offered."""
 
+        def __init__(self, names):
+            self.names = list(names)
+
         def run(self, _inputs, feeds):  # noqa: ARG002 - one output, as ONNX gives
             import numpy as np
-            names = [c["id"] for c in json.loads(
-                (REPO_ROOT / "data" / "capabilities.json").read_text(encoding="utf-8"))["capabilities"]]
-            return [np.asarray([[10.0 if name == "fight.join" else 0.0 for name in names]])]
+            return [np.asarray([[10.0 if name == "fight.join" else 0.0
+                                  for name in self.names]])]
 
     class _Head(nn_module.NNPlanner):
         """The deployed head re-ranks, and proposes only buildable calls."""
 
         def _ensure_model(self):
-            self._model = _ScoredModel()
+            self._model = _ScoredModel(list(self._tools))
             self._note = "test model"
 
     # A group whose ids happen to include the wrapper's number: `_visible_target`
@@ -241,17 +243,19 @@ def test_objective_parameter_table() -> None:
     class _NavModel:
         """A model that would send the session along an edge nobody offered."""
 
+        def __init__(self, names):
+            self.names = list(names)
+
         def run(self, _inputs, feeds):  # noqa: ARG002 - one output, as ONNX gives
             import numpy as np
-            names = [c["id"] for c in json.loads(
-                (REPO_ROOT / "data" / "capabilities.json").read_text(encoding="utf-8"))["capabilities"]]
-            return [np.asarray([[10.0 if name == "nav.goto" else 0.0 for name in names]])]
+            return [np.asarray([[10.0 if name == "nav.goto" else 0.0
+                                  for name in self.names]])]
 
     class _HeadNav(nn_module.NNPlanner):
         """The deployed head proposes its top tool when the plumbing builds it."""
 
         def _ensure_model(self):
-            self._model = _NavModel()
+            self._model = _NavModel(list(self._tools))
             self._note = "test model"
 
     # The rules offer only quest.advance for this text-only objective; nav.goto

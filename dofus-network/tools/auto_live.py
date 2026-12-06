@@ -40,7 +40,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from agent.bridge import client_count, directive_url  # noqa: E402
+from agent.bridge import client_count, directive_url, opener_for  # noqa: E402
 import logging
 logger = logging.getLogger(__name__)
 
@@ -75,7 +75,7 @@ def call(slot: int, tool: str, args: Optional[Dict[str, Any]] = None,
     request = urllib.request.Request(directive_url(), data=body,
                                      headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener_for(request.full_url).open(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8", "replace"))
     except Exception as exc:  # noqa: BLE001 - an unanswered page is a state, not a crash
         return {"slot": slot, "error": str(exc)[:120]}

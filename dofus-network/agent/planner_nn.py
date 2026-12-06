@@ -31,9 +31,9 @@ PROPOSAL_LIMIT = 3
 class NNPlanner(QuestPlanner, PolicyReplay):
     """Learned-tool-choice planner subclassing QuestPlanner.
 
-    Uses the deployed tool-policy ONNX model (``tool_policy_31.onnx`` when present,
-    else ``tool_policy.onnx``) to rank tools; falls back to deterministic
-    QuestPlanner when no model is loadable.
+    Uses the deployed tool-policy ONNX model (``tool_policy.onnx``, the
+    266-wide dedicated head on the shared features.py featurizer) to rank
+    tools; falls back to deterministic QuestPlanner when no model is loadable.
     """
 
     def __init__(self, level_hint: int = 60, store: Any = None,
@@ -146,22 +146,27 @@ class NNPlanner(QuestPlanner, PolicyReplay):
         # deliver quest.advance top-3 and at/above every rival on 93.7% of
         # advance-labelled (held-item) deliver rows; kill fight.join rank-1
         # on 100% of fight-labelled kill rows (67 rows); MAP_TYPES nav.goto
-        # rank-1 on 100% of type-4 rows (639, all nav-labelled). QuestPlanner
-        # keeps all five branches -- it is the simulator's teacher and the
+        # rank-1 on 100% of type-4 rows (639, all nav-labelled); travel
+        # nav.goto (adjacent map_id form) rank-1 and at/above every rival on
+        # 100% of 84 teacher-trajectory sim states under this head (the
+        # 42-wide head measured 80.6% top-3 on deliver travel rows --
+        # rejection superseded by the unified featurizer). QuestPlanner
+        # keeps every branch -- it is the simulator's teacher and the
         # rule-only fallback. Args-equality is the real gate: planner-owned
         # variants (interior-room group_id joins, text-only freeform,
-        # memory-picked explore directions that differ from the plumbing
-        # pick) never match plumbing output and are never filtered.
+        # memory-picked explore directions, first-hop direction travel)
+        # never match plumbing output and are never filtered.
         try:
             from agent.features import DELIVER_TYPES, KILL_TYPES, MAP_TYPES, TALK_TYPES, _params
             from agent.planner_utils import args_for_tool as _args_for_tool
 
             if isinstance(obj, dict):
                 _type_id = obj.get("type_id")
+                _travel_types = TALK_TYPES | DELIVER_TYPES | KILL_TYPES | MAP_TYPES
                 for _tool_name, _types in (("farm.start", DELIVER_TYPES),
                                            ("quest.advance", TALK_TYPES),
                                            ("fight.join", KILL_TYPES),
-                                           ("nav.goto", MAP_TYPES)):
+                                           ("nav.goto", _travel_types)):
                     if _type_id not in _types:
                         continue
                     _plumbing = _args_for_tool(_tool_name, quest, obj, obs)

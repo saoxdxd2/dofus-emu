@@ -231,7 +231,7 @@ namespace DofusFarm.Engine
                     if (!string.IsNullOrEmpty(oauthUrl))
                     {
                         oauthUrl = oauthUrl.Replace("\\/", "/");
-                        Log("open_oauth: " + oauthUrl);
+                        Log("open_oauth: " + PlatformPaths.UrlForLog(oauthUrl));
                         OpenOAuthWindow(oauthUrl);
                     }
                     return;
@@ -641,7 +641,7 @@ namespace DofusFarm.Engine
                 int amp = code.IndexOf('&');
                 if (amp >= 0) code = code.Substring(0, amp);
             }
-            Log("oauth code received: " + (string.IsNullOrEmpty(code) ? "(none)" : (code.Length > 8 ? code.Substring(0, 8) + "..." : code)));
+            Log("oauth callback received: " + (string.IsNullOrEmpty(code) ? "no code" : "authorization code redacted"));
 
             string escaped = target.Replace("\\", "\\\\").Replace("'", "\\'");
             _ = ExecuteScriptAsync(

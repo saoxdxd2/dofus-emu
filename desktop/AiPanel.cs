@@ -1478,7 +1478,8 @@ namespace DofusFarm.UI
                 if (File.Exists(path))
                 {
                     int parsed;
-                    if (int.TryParse(File.ReadAllText(path).Trim(), out parsed) && parsed > 0)
+                    if (int.TryParse(File.ReadAllText(path).Trim(), out parsed)
+                        && parsed > 0 && parsed <= 65535)
                         port = parsed;
                 }
             }

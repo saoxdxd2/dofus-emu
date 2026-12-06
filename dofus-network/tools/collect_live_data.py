@@ -27,13 +27,16 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-BRAIN = os.environ.get("DOFUS_BRAIN_URL", "http://127.0.0.1:8895")
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from agent.bridge import local_headers  # noqa: E402 - needs the path insert above
+from agent.config import net_daemon_port  # noqa: E402
 from agent.paths import app_data_root  # noqa: E402
+
+BRAIN = os.environ.get(
+    "DOFUS_BRAIN_URL", "http://127.0.0.1:%d" % net_daemon_port())
 
 
 def _local_opener() -> urllib.request.OpenerDirector:
@@ -90,7 +93,7 @@ def _ensure_brain() -> bool:
         return False
     print("starting brain daemon")
     subprocess.Popen(
-        [sys.executable, str(script), "--port", "8895", "--brain",
+        [sys.executable, str(script), "--port", str(net_daemon_port()), "--brain",
          "--brain-log-dir", str(app_data_root()),
          "--recorder-dir", str(REPO_ROOT / "trajectories")],
         cwd=str(REPO_ROOT),

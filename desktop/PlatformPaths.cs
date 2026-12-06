@@ -62,6 +62,14 @@ namespace DofusFarm
             return acc;
         }
 
+        /// <summary>Remove query and fragment data before a URL is written to logs.</summary>
+        public static string UrlForLog(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return url;
+            int end = url.IndexOfAny(new[] { '?', '#' });
+            return end < 0 ? url : url.Substring(0, end);
+        }
+
         /// <summary>Split a PATH-style list on the platform separator.</summary>
         public static string[] SplitPathList(string value)
         {

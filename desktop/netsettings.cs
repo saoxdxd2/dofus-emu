@@ -81,7 +81,12 @@ namespace DofusFarm.Engine
             get
             {
                 int np;
-                return int.TryParse(Environment.GetEnvironmentVariable("DOFUS_NET_DAEMON_PORT") ?? "", out np) && np > 0 ? np : (8800 + 95);
+                string configured = Environment.GetEnvironmentVariable("DOFUS_NET_DAEMON_PORT");
+                if (int.TryParse(configured ?? "", out np) && np > 0 && np <= 65535)
+                    return np;
+                // Keep Python's legacy alias resolving to the same service port.
+                configured = Environment.GetEnvironmentVariable("DOFUS_AGENT_PORT");
+                return int.TryParse(configured ?? "", out np) && np > 0 && np <= 65535 ? np : (8800 + 95);
             }
         }
 

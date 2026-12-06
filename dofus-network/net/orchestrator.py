@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from agent.bridge import opener_for
+from agent.config import net_daemon_port
 
 logger = logging.getLogger(__name__)
 
@@ -151,12 +152,7 @@ def process_command_line(pid: int) -> str:
 
 def _http_json(url: str, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8", "replace"))
-    except (urllib.error.URLError, OSError, ValueError):
-        return None
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
+        with opener_for(url).open(url, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8", "replace"))
     except (urllib.error.URLError, OSError, ValueError):
         return None
@@ -202,7 +198,7 @@ def cors_contract(port: int = 8880, origin: str = "https://dofus.local",
     method = "OPTIONS"
     try:
         request.method = method
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener_for(request.full_url).open(request, timeout=timeout) as response:
             headers = {k.lower(): v for k, v in response.getheaders()}
             code = response.status
     except urllib.error.HTTPError as exc:          # a 4xx still carries the CORS headers
@@ -393,7 +389,7 @@ COMPONENTS: List[Dict[str, Any]] = [
     {"name": "brain", "port": 8891, "probe": probe_brain, "owned": True,
      "expect": "combat_ai_server.py", "depends": ["relay"],
      "note": "the fight decisions; owned here, so a foreign answer is reaped and restarted"},
-    {"name": "agent", "port": 8895, "probe": probe_tcp, "owned": False,
+    {"name": "agent", "port": net_daemon_port(), "probe": probe_tcp, "owned": False,
      "expect": "python.exe", "depends": [],
      "note": "this process answers it when run_brain.py is the one running"},
 ]

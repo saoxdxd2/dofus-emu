@@ -495,7 +495,7 @@ namespace DofusFarm.UI
                 }
                 if (string.IsNullOrEmpty(target))
                 {
-                    Log("[OAUTH] sign-in callback arrived but no client is waiting for it; dropped: " + url);
+                    Log("[OAUTH] sign-in callback arrived but no client is waiting for it; dropped (callback details redacted)");
                     return;
                 }
                 string js = "window.__onDeepLinkCallback && window.__onDeepLinkCallback(" + JsQuote(url) + ")";
