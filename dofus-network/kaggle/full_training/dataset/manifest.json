@@ -1,0 +1,90 @@
+{
+  "dataset": "tajdinenizar/dofusfarm-full-training-data",
+  "kernel": "tajdinenizar/dofusfarm-full-training-session",
+  "built_by": "tools/build_full_training.py",
+  "files": {
+    "tool_sft_v3/train.jsonl": {
+      "sha256": "305598927537e7e23cd696f176da96119d04d33d0bd1138a8cf341473b40ff48",
+      "bytes": 11207373,
+      "rows": 15967
+    },
+    "tool_sft_v3/val.jsonl": {
+      "sha256": "3db1ce3f4eac0884463dfcddc88de856c22530e04c4192e9d68be7d2bb5fa970",
+      "bytes": 2577792,
+      "rows": 3719
+    },
+    "tool_sft_v3/stats.json": {
+      "sha256": "f1a898ebe927851cf1a55dc0e88d7e75b40ce93f690e2cbb0ef226a599969e15",
+      "bytes": 658
+    },
+    "core_sft_v4/train.jsonl": {
+      "sha256": "9f75fcbebde6a98fce6fe1a89322593babfb074f49b8025ae384fbb745b6785c",
+      "bytes": 3207528,
+      "rows": 22034
+    },
+    "core_sft_v4/val.jsonl": {
+      "sha256": "734ef0db78a92fedc867c41c41c8b008753822c3b614882fb35cd48ad67301ba",
+      "bytes": 438307,
+      "rows": 3073
+    },
+    "core_sft_v4/gold.jsonl": {
+      "sha256": "b51eb13acf884f9ea02aec1bb2fe764d68c690910875bd4a28562348aeb0ca4d",
+      "bytes": 7053,
+      "rows": 71
+    },
+    "core_sft_v4/val_indist.jsonl": {
+      "sha256": "2ad588b793c2c36a7d8d59cafeac52ea92baac64d73cd3ebc121e9e3a44ab6cf",
+      "bytes": 117106,
+      "rows": 800
+    },
+    "core_sft_v4/tokenizer.json": {
+      "sha256": "a58a6013f861756a3a2ca31adf750ed12705cb919081314e5eee72e8ef99d3cf",
+      "bytes": 258848
+    },
+    "core_sft_v4/stats.json": {
+      "sha256": "91fd5ccf0f54eb3601a72fce61e2ede37fa95ee694bf7ace1ab0f9e834758d54",
+      "bytes": 2842
+    },
+    "dataset_v2/fight_turns.jsonl": {
+      "sha256": "4ccdf2ab663a6f892fb678a86c640beb5413345c329bd71ba1bbc6596a786835",
+      "bytes": 409403,
+      "rows": 1234
+    },
+    "dataset_v2/fight_value_scores.jsonl": {
+      "sha256": "f1478b57ec89291de07a7bfde99b166b130d8be2033bed6f0d706e1620061029",
+      "bytes": 209379,
+      "rows": 425
+    },
+    "dataset_v2/README.md": {
+      "sha256": "622da78ab616b1bfcd8a1551d17ef920385154640ff2210e347e59da516a2cef",
+      "bytes": 1444
+    },
+    "capabilities.json": {
+      "sha256": "b7af7bda078f82eed5f51570705f3caeff5e41335383b5a7b7bebe9194e034fe",
+      "bytes": 29993
+    }
+  },
+  "exclusions": {
+    "surrender_fight_ids": [
+      1607,
+      1628,
+      1631,
+      1633,
+      1634,
+      1637,
+      1638
+    ],
+    "dummy_monster": "Poutch Ingball (training-hall HP scaling is fake)",
+    "note": "fight_turns.jsonl still contains those fights; train_fight_value drops them by the rules above. tool_sft_v3/core_sft_v4 are unchanged shipped corpora."
+  },
+  "tracks": {
+    "a_tool_policy": "ai.train_tool_policy --sweep (tool_sft_v3; OneCycle horizon = 120 epochs x 8 steps/batch-2048 = 960 optimizer steps per config; trainer has no --max-steps CLI, epochs is its horizon unit)",
+    "b_encoder": "ai.encoder_policy train (core_sft_v4, STEP BUDGET 4200 steps at batch 32 ~= 6.1 passes, warmup+cosine over planned steps, eval every 150 steps, early-stop on call, anchor mode, max_seq_len 768: the generated encoder system prompt is 623 tokens, so the old 256-token window fits no row)",
+    "c_fight_value": "tools.train_fight_value (dataset_v2/fight_turns.jsonl)"
+  },
+  "gates_before_install": [
+    "tool policy: val agreement >= 0.9140 and sim parity nn == teacher",
+    "fight value: out-of-fold fight_acc reported in fight_value.json",
+    "encoder: val tool/call metrics in its report; live spot-check before retiring any rule"
+  ]
+}

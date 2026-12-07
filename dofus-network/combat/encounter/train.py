@@ -450,18 +450,37 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             traj = rollout(params, state0, tables, k_roll)
         batch = prepare_batch(traj, cfg)
         losses = []
-        for _ in range(args.epochs):
-            if n_dev > 1:
-                (loss, aux), grads = grad(params, batch)
-                loss_value = float(loss[0])
-                aux_values = {k: float(v[0]) for k, v in aux.items()}
-                grads = jax.tree_util.tree_map(lambda value: value[0], grads)
-            else:
-                (loss, aux), grads = grad(params, batch)
-                loss_value = float(loss)
-                aux_values = {k: float(v) for k, v in aux.items()}
-            params, opt = adam_update(params, grads, opt, lr=args.lr)
-            losses.append((loss_value, aux_values))
+        if getattr(args, "minibatch", 0) and args.minibatch > 0 and n_dev == 1:
+            # Minibatch PPO epochs (PureJaxRL/CleanRL pattern): the legacy
+            # loop took only `epochs` full-batch gradient steps per rollout
+            # collection, starving learning at any batch size and making the
+            # loss memory-bound (OOM at batch 4063). Shuffled minibatches
+            # give epochs * (B*T/minibatch) updates per collection at flat
+            # memory. Single-device path only; pmap keeps the legacy update.
+            n0 = int(batch["obs"].shape[0])
+            for _ep in range(args.epochs):
+                key, k_perm = jax.random.split(key)
+                perm = jax.random.permutation(k_perm, n0)
+                shuffled = jax.tree_util.tree_map(lambda x: x[perm], batch)
+                for _mb_start in range(0, n0, args.minibatch):
+                    _mb = jax.tree_util.tree_map(
+                        lambda x: x[_mb_start:_mb_start + args.minibatch], shuffled)
+                    (loss, aux), grads = grad(params, _mb)
+                    params, opt = adam_update(params, grads, opt, lr=args.lr)
+                    losses.append((float(loss), {k: float(v) for k, v in aux.items()}))
+        else:
+            for _ in range(args.epochs):
+                if n_dev > 1:
+                    (loss, aux), grads = grad(params, batch)
+                    loss_value = float(loss[0])
+                    aux_values = {k: float(v[0]) for k, v in aux.items()}
+                    grads = jax.tree_util.tree_map(lambda value: value[0], grads)
+                else:
+                    (loss, aux), grads = grad(params, batch)
+                    loss_value = float(loss)
+                    aux_values = {k: float(v) for k, v in aux.items()}
+                params, opt = adam_update(params, grads, opt, lr=args.lr)
+                losses.append((loss_value, aux_values))
         win = np.asarray(traj["winner"]).reshape(-1)
         final_hp = np.asarray(traj["final_hp"]).reshape(-1, cfg.n_actors)
         final_max = np.asarray(traj["final_max_hp"]).reshape(-1, cfg.n_actors)
@@ -536,6 +555,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="use at most this many encounters (CPU smoke uses 64)")
     p.add_argument("--iters", type=int, default=100)
     p.add_argument("--epochs", type=int, default=2)
+    p.add_argument("--minibatch", type=int, default=0,
+                   help="trajectory minibatch size for PPO update epochs "
+                        "(0 = legacy full-batch epochs; single-device path only)")
     p.add_argument("--max-rounds", type=int, default=24)
     p.add_argument("--spells", type=int, default=4,
                    help="real spell slots per actor, matching the corpus --slots; "

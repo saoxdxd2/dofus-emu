@@ -1,0 +1,140 @@
+{
+  "inputs": [
+    "data\\core_sft_v3\\train.jsonl",
+    "data\\core_sft_v3\\val.jsonl",
+    "trajectories\\synthetic_quests.jsonl"
+  ],
+  "out": "data\\core_sft_v4",
+  "vocab_size": 4096,
+  "dropped_invalid_rows": 165,
+  "dropped_duplicates": 93,
+  "gold_decontamination": {
+    "kept": 25107,
+    "dropped_same_frame": 4238,
+    "dropped_identical_goal": 33
+  },
+  "split": {
+    "stratified_by": "lang",
+    "frames_total": 5530,
+    "frames_train": 4835,
+    "frames_val": 695,
+    "val_fraction_requested": 0.12,
+    "val_fraction_actual": 0.1224,
+    "seed": "dofus-encoder-v4"
+  },
+  "written": {
+    "train.jsonl": 22034,
+    "val.jsonl": 3073,
+    "val_indist.jsonl": 800,
+    "gold.jsonl": 71
+  },
+  "train": {
+    "label": "train",
+    "rows": 22034,
+    "unique_goals": 22007,
+    "frames": 4835,
+    "frames_seen_once": 4415,
+    "tools": {
+      "chat.say": 536,
+      "farm.start": 3332,
+      "farm.stop": 135,
+      "fight.join": 775,
+      "fight.pass": 132,
+      "hdv.list": 2345,
+      "hdv.scan": 2816,
+      "inv.list": 201,
+      "inv.sell": 3062,
+      "knowledge.search": 384,
+      "nav.follow": 339,
+      "nav.goto": 2205,
+      "quest.advance": 3614,
+      "quest.list": 1811,
+      "safe.stop": 189,
+      "state.snapshot": 158
+    },
+    "goal_chars": {
+      "min": 4,
+      "p50": 36,
+      "p95": 60,
+      "max": 137
+    }
+  },
+  "val": {
+    "label": "val",
+    "rows": 3073,
+    "unique_goals": 3073,
+    "frames": 695,
+    "frames_seen_once": 629,
+    "tools": {
+      "chat.say": 75,
+      "farm.start": 529,
+      "farm.stop": 19,
+      "fight.join": 23,
+      "fight.pass": 14,
+      "hdv.list": 723,
+      "hdv.scan": 365,
+      "inv.list": 29,
+      "inv.sell": 20,
+      "knowledge.search": 68,
+      "nav.follow": 55,
+      "nav.goto": 303,
+      "quest.advance": 734,
+      "quest.list": 62,
+      "safe.stop": 32,
+      "state.snapshot": 22
+    },
+    "goal_chars": {
+      "min": 10,
+      "p50": 35,
+      "p95": 60,
+      "max": 130
+    }
+  },
+  "gold": {
+    "label": "gold",
+    "rows": 71,
+    "unique_goals": 68,
+    "frames": 68,
+    "frames_seen_once": 67,
+    "tools": {
+      "chat.say": 4,
+      "farm.start": 4,
+      "farm.stop": 2,
+      "fight.join": 4,
+      "fight.pass": 4,
+      "hdv.list": 1,
+      "hdv.scan": 4,
+      "inv.list": 4,
+      "inv.sell": 5,
+      "knowledge.search": 4,
+      "nav.follow": 4,
+      "nav.goto": 8,
+      "quest.advance": 4,
+      "quest.list": 11,
+      "safe.stop": 4,
+      "state.snapshot": 4
+    },
+    "goal_chars": {
+      "min": 7,
+      "p50": 18,
+      "p95": 38,
+      "max": 46
+    }
+  },
+  "languages": {
+    "train": {
+      "auto": 2173,
+      "de": 5446,
+      "en": 4712,
+      "es": 5020,
+      "fr": 4683
+    },
+    "val": {
+      "auto": 307,
+      "de": 495,
+      "en": 496,
+      "es": 756,
+      "fr": 1019
+    }
+  }
+}

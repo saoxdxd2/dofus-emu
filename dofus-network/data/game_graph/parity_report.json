@@ -1,0 +1,384 @@
+{
+  "aggregate": {
+    "fights": 44,
+    "transitions": 1190,
+    "exact_checked": 16882,
+    "exact_mismatches": 1513,
+    "missing_field_instances": 0,
+    "dice_checks": 77,
+    "dice_violations": 55,
+    "unknown_spells": [
+      67
+    ]
+  },
+  "mismatch_by_field": {
+    "round": 838,
+    "cell": 259,
+    "ap": 246,
+    "alive": 107,
+    "mp": 63
+  },
+  "missing_by_field": {},
+  "dice_check_note": "bounds are raw dice min/max tiers WITHOUT player stat scaling (element stat + power); violations measure unmodelled stat scaling, not recorder defects",
+  "unobservable_in_current_captures": [
+    "cast_target_cell_and_order (battle_log empty on deployed page)",
+    "enemy ap/mp (not in fight_turns rows)",
+    "player ap/mp on user_manual rows (None)",
+    "enemy cell on user_manual rows (name/hp only)",
+    "effects/state sets on fighters (not recorded in turns)"
+  ],
+  "per_fight": {
+    "('daemon_board', 101)": {
+      "transitions": 9,
+      "exact_checked": 171,
+      "exact_mismatches": 25,
+      "missing": 0,
+      "dice_checks": 1,
+      "dice_violations": 0
+    },
+    "('daemon_board', 120)": {
+      "transitions": 4,
+      "exact_checked": 76,
+      "exact_mismatches": 15,
+      "missing": 0,
+      "dice_checks": 1,
+      "dice_violations": 0
+    },
+    "('daemon_board', 147)": {
+      "transitions": 3,
+      "exact_checked": 45,
+      "exact_mismatches": 8,
+      "missing": 0,
+      "dice_checks": 1,
+      "dice_violations": 1
+    },
+    "('daemon_board', 149)": {
+      "transitions": 7,
+      "exact_checked": 133,
+      "exact_mismatches": 21,
+      "missing": 0,
+      "dice_checks": 1,
+      "dice_violations": 0
+    },
+    "('daemon_board', 1594)": {
+      "transitions": 176,
+      "exact_checked": 1936,
+      "exact_mismatches": 200,
+      "missing": 0,
+      "dice_checks": 1,
+      "dice_violations": 1
+    },
+    "('daemon_board', 1603)": {
+      "transitions": 193,
+      "exact_checked": 2123,
+      "exact_mismatches": 225,
+      "missing": 0,
+      "dice_checks": 3,
+      "dice_violations": 2
+    },
+    "('daemon_board', 1606)": {
+      "transitions": 49,
+      "exact_checked": 539,
+      "exact_mismatches": 59,
+      "missing": 0,
+      "dice_checks": 1,
+      "dice_violations": 0
+    },
+    "('daemon_board', 1607)": {
+      "transitions": 149,
+      "exact_checked": 1639,
+      "exact_mismatches": 176,
+      "missing": 0,
+      "dice_checks": 1,
+      "dice_violations": 1
+    },
+    "('daemon_board', 1622)": {
+      "transitions": 179,
+      "exact_checked": 1969,
+      "exact_mismatches": 194,
+      "missing": 0,
+      "dice_checks": 2,
+      "dice_violations": 1
+    },
+    "('daemon_board', 1628)": {
+      "transitions": 16,
+      "exact_checked": 176,
+      "exact_mismatches": 24,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 1631)": {
+      "transitions": 6,
+      "exact_checked": 66,
+      "exact_mismatches": 13,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 1632)": {
+      "transitions": 8,
+      "exact_checked": 88,
+      "exact_mismatches": 9,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 1633)": {
+      "transitions": 5,
+      "exact_checked": 55,
+      "exact_mismatches": 7,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 1634)": {
+      "transitions": 2,
+      "exact_checked": 22,
+      "exact_mismatches": 5,
+      "missing": 0,
+      "dice_checks": 1,
+      "dice_violations": 1
+    },
+    "('daemon_board', 1637)": {
+      "transitions": 10,
+      "exact_checked": 110,
+      "exact_mismatches": 17,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 1638)": {
+      "transitions": 2,
+      "exact_checked": 22,
+      "exact_mismatches": 3,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 184)": {
+      "transitions": 10,
+      "exact_checked": 190,
+      "exact_mismatches": 27,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 3112)": {
+      "transitions": 8,
+      "exact_checked": 88,
+      "exact_mismatches": 15,
+      "missing": 0,
+      "dice_checks": 2,
+      "dice_violations": 2
+    },
+    "('daemon_board', 3113)": {
+      "transitions": 9,
+      "exact_checked": 135,
+      "exact_mismatches": 20,
+      "missing": 0,
+      "dice_checks": 2,
+      "dice_violations": 1
+    },
+    "('daemon_board', 5072)": {
+      "transitions": 5,
+      "exact_checked": 95,
+      "exact_mismatches": 21,
+      "missing": 0,
+      "dice_checks": 1,
+      "dice_violations": 1
+    },
+    "('daemon_board', 5081)": {
+      "transitions": 3,
+      "exact_checked": 57,
+      "exact_mismatches": 13,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 5091)": {
+      "transitions": 12,
+      "exact_checked": 228,
+      "exact_mismatches": 48,
+      "missing": 0,
+      "dice_checks": 2,
+      "dice_violations": 0
+    },
+    "('daemon_board', 7215)": {
+      "transitions": 1,
+      "exact_checked": 11,
+      "exact_mismatches": 5,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 7216)": {
+      "transitions": 0,
+      "exact_checked": 0,
+      "exact_mismatches": 0,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 7217)": {
+      "transitions": 4,
+      "exact_checked": 60,
+      "exact_mismatches": 11,
+      "missing": 0,
+      "dice_checks": 1,
+      "dice_violations": 1
+    },
+    "('daemon_board', 7218)": {
+      "transitions": 3,
+      "exact_checked": 33,
+      "exact_mismatches": 9,
+      "missing": 0,
+      "dice_checks": 1,
+      "dice_violations": 1
+    },
+    "('daemon_board', 7219)": {
+      "transitions": 0,
+      "exact_checked": 0,
+      "exact_mismatches": 0,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 7220)": {
+      "transitions": 4,
+      "exact_checked": 60,
+      "exact_mismatches": 23,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 7230)": {
+      "transitions": 7,
+      "exact_checked": 133,
+      "exact_mismatches": 27,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 7238)": {
+      "transitions": 4,
+      "exact_checked": 60,
+      "exact_mismatches": 14,
+      "missing": 0,
+      "dice_checks": 1,
+      "dice_violations": 1
+    },
+    "('daemon_board', 7513)": {
+      "transitions": 3,
+      "exact_checked": 45,
+      "exact_mismatches": 11,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 7514)": {
+      "transitions": 12,
+      "exact_checked": 228,
+      "exact_mismatches": 42,
+      "missing": 0,
+      "dice_checks": 2,
+      "dice_violations": 2
+    },
+    "('daemon_board', 7516)": {
+      "transitions": 7,
+      "exact_checked": 105,
+      "exact_mismatches": 20,
+      "missing": 0,
+      "dice_checks": 1,
+      "dice_violations": 1
+    },
+    "('daemon_board', 7535)": {
+      "transitions": 1,
+      "exact_checked": 19,
+      "exact_mismatches": 3,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 8643)": {
+      "transitions": 3,
+      "exact_checked": 45,
+      "exact_mismatches": 8,
+      "missing": 0,
+      "dice_checks": 0,
+      "dice_violations": 0
+    },
+    "('daemon_board', 8769)": {
+      "transitions": 9,
+      "exact_checked": 171,
+      "exact_mismatches": 23,
+      "missing": 0,
+      "dice_checks": 1,
+      "dice_violations": 1
+    },
+    "('user_manual', -2)": {
+      "transitions": 13,
+      "exact_checked": 247,
+      "exact_mismatches": 4,
+      "missing": 0,
+      "dice_checks": 6,
+      "dice_violations": 6
+    },
+    "('user_manual', -3)": {
+      "transitions": 37,
+      "exact_checked": 851,
+      "exact_mismatches": 22,
+      "missing": 0,
+      "dice_checks": 7,
+      "dice_violations": 5
+    },
+    "('user_manual', -4)": {
+      "transitions": 34,
+      "exact_checked": 782,
+      "exact_mismatches": 27,
+      "missing": 0,
+      "dice_checks": 7,
+      "dice_violations": 6
+    },
+    "('user_manual', -5)": {
+      "transitions": 35,
+      "exact_checked": 665,
+      "exact_mismatches": 20,
+      "missing": 0,
+      "dice_checks": 6,
+      "dice_violations": 4
+    },
+    "('user_manual', -6)": {
+      "transitions": 28,
+      "exact_checked": 644,
+      "exact_mismatches": 18,
+      "missing": 0,
+      "dice_checks": 4,
+      "dice_violations": 2
+    },
+    "('user_manual', -7)": {
+      "transitions": 45,
+      "exact_checked": 1035,
+      "exact_mismatches": 28,
+      "missing": 0,
+      "dice_checks": 10,
+      "dice_violations": 8
+    },
+    "('user_manual', -8)": {
+      "transitions": 47,
+      "exact_checked": 1081,
+      "exact_mismatches": 31,
+      "missing": 0,
+      "dice_checks": 6,
+      "dice_violations": 4
+    },
+    "('user_manual', -9)": {
+      "transitions": 28,
+      "exact_checked": 644,
+      "exact_mismatches": 22,
+      "missing": 0,
+      "dice_checks": 4,
+      "dice_violations": 2
+    }
+  }
+}

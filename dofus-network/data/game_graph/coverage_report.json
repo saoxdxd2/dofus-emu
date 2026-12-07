@@ -1,0 +1,29 @@
+{
+  "sources": {},
+  "unresolved": {
+    "spell_level_refs_missing": [],
+    "spell_level_refs_missing_count": 0,
+    "monster_spell_refs_missing": [
+      4294967297
+    ],
+    "pool_monster_refs_missing": [],
+    "map_positions_subarea_missing": [],
+    "objective_type_ids_missing_names": []
+  },
+  "counts": {
+    "spells": 7588,
+    "monsters": 2540,
+    "subareas_with_pools": 316,
+    "spawn_pool_entries": 1995,
+    "maps_positioned": 9810,
+    "quests": 3552,
+    "objectives": 11068,
+    "monster_objectives": 2773,
+    "monster_objectives_resolved": 2773,
+    "breeds": 15,
+    "maps_in_dataset_v2": 2708,
+    "edges_dataset_v2": 20286,
+    "edges_live_verified": 27,
+    "map_positions_also_in_dataset_v2": 2708
+  }
+}

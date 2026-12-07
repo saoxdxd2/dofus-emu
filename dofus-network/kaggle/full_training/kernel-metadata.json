@@ -1,0 +1,18 @@
+{
+  "id": "tajdinenizar/dofusfarm-full-training-session",
+  "title": "DofusFarm full training session",
+  "code_file": "kaggle_entry.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [
+    "tajdinenizar/dofusfarm-full-training-data"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

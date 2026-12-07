@@ -1,0 +1,102 @@
+{
+  "fights": 6,
+  "clean_hp_abs_err_mean": 5.0,
+  "clean_hp_abs_err_max": 50.0,
+  "clean_comparisons": 10,
+  "all_hp_abs_err_mean": 23.04,
+  "alive_agreement": 0.961,
+  "alive_total": 76,
+  "per_fight": [
+    {
+      "file": "fight_3173.json",
+      "fight_id": 3173,
+      "map_id": 150736385,
+      "casts_recorded": 2,
+      "steps_replayed": 2,
+      "unmapped": {},
+      "hp_err_mean": 0.0,
+      "hp_err_max": 0.0,
+      "clean_comparisons": 4,
+      "contaminated_comparisons": 0
+    },
+    {
+      "file": "fight_3174.json",
+      "fight_id": 3174,
+      "map_id": 150341634,
+      "casts_recorded": 9,
+      "steps_replayed": 3,
+      "unmapped": {
+        "ap_overflow_casts": 6
+      },
+      "hp_err_mean": 42.75,
+      "hp_err_max": 130.0,
+      "clean_comparisons": 4,
+      "contaminated_comparisons": 8
+    },
+    {
+      "file": "fight_3175.json",
+      "fight_id": 3175,
+      "map_id": 150341634,
+      "casts_recorded": 13,
+      "steps_replayed": 7,
+      "unmapped": {
+        "inserted_pass_step": 1,
+        "ap_overflow_casts": 4
+      },
+      "hp_err_mean": 7.464285714285714,
+      "hp_err_max": 90.0,
+      "clean_comparisons": 0,
+      "contaminated_comparisons": 28
+    },
+    {
+      "file": "fight_3440.json",
+      "fight_id": 3440,
+      "map_id": 150736385,
+      "casts_recorded": 3,
+      "steps_replayed": 2,
+      "unmapped": {
+        "ap_overflow_casts": 1
+      },
+      "hp_err_mean": 30.0,
+      "hp_err_max": 93.0,
+      "clean_comparisons": 2,
+      "contaminated_comparisons": 2
+    },
+    {
+      "file": "fight_3539.json",
+      "fight_id": 3539,
+      "map_id": 150341634,
+      "casts_recorded": 13,
+      "steps_replayed": 6,
+      "unmapped": {
+        "inserted_pass_step": 1,
+        "spell_not_bound:7655": 1,
+        "ap_overflow_casts": 6
+      },
+      "hp_err_mean": 44.333333333333336,
+      "hp_err_max": 170.0,
+      "clean_comparisons": 0,
+      "contaminated_comparisons": 18
+    },
+    {
+      "file": "fight_3541.json",
+      "fight_id": 3541,
+      "map_id": 150735873,
+      "casts_recorded": 7,
+      "steps_replayed": 5,
+      "unmapped": {
+        "inserted_pass_step": 1,
+        "spell_not_bound:7657": 1
+      },
+      "hp_err_mean": 11.1,
+      "hp_err_max": 101.0,
+      "clean_comparisons": 0,
+      "contaminated_comparisons": 10
+    }
+  ],
+  "caveats": [
+    "env damage is deterministic expected value (no dice): HP error includes live dice/crit variance",
+    "steps after any unmapped cast are contaminated (recorded snapshots include damage env never applied)",
+    "player resists/power are documented defaults, not recorded values"
+  ]
+}

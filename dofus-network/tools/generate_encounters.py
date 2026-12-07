@@ -1,0 +1,185 @@
+"""Generate encounter corpora from game-graph spawn pools.
+
+Samples subareas/monsters from the extracted game graph (spawn pools +
+exact grades + learned enemy kits), places them on real map cells, and
+emits an encounters.npz in the exact schema combat/encounter/train.py
+consumes (same keys/dtypes as kaggle/tpu_selfplay/dataset/encounters.npz).
+
+Player = the harvested live character (spells/hp from a live_fights
+capture). Enemy group sizes follow the empirical distribution of the
+harvested fights. This is Phase 4 generation: labels come from env
+outcomes during training, not from a teacher.
+
+Run: python3 tools/generate_encounters.py [--samples 4096] [--seed 11]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import sys
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from combat.encounter.env import Config  # noqa: E402
+from combat.encounter.live_adapter import FightAdapter, manhattan  # noqa: E402
+
+GG = ROOT / "data/game_graph"
+OUT = GG / "encounters_gen.npz"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--samples", type=int, default=4096)
+    ap.add_argument("--out", default=str(OUT))
+    ap.add_argument("--seed", type=int, default=11)
+    ap.add_argument("--player-level", type=int, default=20)
+    ap.add_argument("--groups", default="",
+                    help="comma list of enemy-group sizes to sample (curriculum filter)")
+    ap.add_argument("--include-bosses", action="store_true",
+                    help="allow boss/miniboss monsters into the pool (final curriculum tier)")
+    ap.add_argument("--real-stats", action="store_true",
+                    help="fix player power/resist/hp at harvested-real values (held-out sets)")
+    args = ap.parse_args()
+    rng = random.Random(args.seed)
+    adapter = FightAdapter(Config())
+    cfg = adapter.cfg
+
+    pools = [json.loads(l) for l in (GG / "spawn_pools.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    pools = [p for p in pools if p["monster_ids"]]
+    monsters = adapter.monsters
+
+    # empirical group-size distribution from harvested fights
+    sizes = Counter()
+    for path in sorted((GG / "live_fights").glob("fight_*.json")):
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        n_en = 0
+        for poll in rec.get("polls") or []:
+            foes = [f for f in (poll.get("fighters") or []) if not f.get("is_me")]
+            n_en = max(n_en, len({f.get("id") for f in foes}))
+        if n_en:
+            sizes[min(n_en, cfg.enemies)] += 1
+    size_choices = sorted(sizes) or [1, 2, 3]
+    size_weights = [sizes[s] for s in size_choices] or [1, 1, 1]
+    if args.groups:
+        keep = {int(x) for x in args.groups.split(",") if x.strip()}
+        pairs = [(s, w) for s, w in zip(size_choices, size_weights) if s in keep]
+        size_choices = [s for s, _w in pairs]
+        size_weights = [w for _s, w in pairs]
+    print("group size empirical:", dict(sizes))
+
+    # player loadout from first harvested fight
+    first = json.loads(sorted((GG / "live_fights").glob("fight_*.json"))[0].read_text(encoding="utf-8"))
+    player_spells = first.get("spells") or []
+    p0 = next((p for p in (first.get("polls") or []) if p.get("fighters")), {})
+    me = next((f for f in p0.get("fighters") or [] if f.get("is_me")), {})
+    player_hp, player_ap, player_mp = me.get("hp") or 200, me.get("ap") or 6, me.get("mp") or 3
+
+    def grade_in_band(mon, lo, hi):
+        # Strict band: no fallback to out-of-band grades (that fallback put
+        # level-404 bosses into a level-20 training set).
+        grades = [g for g in (mon.get("grades") or [])
+                  if lo <= (g.get("level") or 0) <= hi
+                  and (g.get("life_points") or 0) <= 1500]
+        return rng.choice(grades) if grades else None
+
+    rows = {k: [] for k in ("spell_ap", "spell_damage", "spell_heal", "spell_rmin", "spell_rmax",
+                            "spell_element", "spell_ally", "hp", "max_hp", "ap_max", "mp_max",
+                            "power", "res", "dist", "initiative", "alive")}
+    meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [], "first_team": []}
+    band_lo, band_hi = args.player_level - 5, args.player_level + 15
+
+    _attempts = 0
+    while len(meta["group"]) < args.samples and _attempts < args.samples * 4:
+        _attempts += 1
+        pool = rng.choice(pools)
+        n_en = min(rng.choices(size_choices, weights=size_weights)[0], len(pool["monster_ids"]), cfg.enemies)
+        eligible = pool["monster_ids"] if args.include_bosses else [
+            m for m in pool["monster_ids"]
+            if not (monsters.get(m) or {}).get("is_boss")
+            and not (monsters.get(m) or {}).get("is_mini_boss")]
+        if not eligible:
+            continue
+        chosen = rng.sample(eligible, min(n_en, len(eligible)))
+        pcell = rng.randrange(560)
+        fighters = [{"id": 4404438, "name": "Myai", "cell": pcell, "hp": player_hp,
+                     "ap": player_ap, "mp": player_mp, "is_me": True}]
+        levels = [args.player_level]
+        mids = [0]
+        bosses = [False]
+        for mid in chosen:
+            mon = monsters.get(mid)
+            if mon is None:
+                continue
+            grade = grade_in_band(mon, band_lo, band_hi)
+            if grade is None:
+                continue
+            # random cell at Manhattan distance 2..10 from the player
+            ecell = pcell
+            for _try in range(50):
+                cand = rng.randrange(560)
+                d = manhattan(pcell, cand)
+                if 2 <= d <= 10:
+                    ecell = cand
+                    break
+            fighters.append({"id": -len(fighters), "name": mon.get("name_id"),
+                             "cell": ecell, "hp": grade.get("life_points") or 100,
+                             "ap": grade.get("action_points") or 6,
+                             "mp": grade.get("movement_points") or 3, "is_me": False})
+            levels.append(grade.get("level") or 0)
+            mids.append(mid)
+            bosses.append(bool(mon.get("is_boss") or mon.get("is_mini_boss")))
+        if len(fighters) < 2:
+            continue
+        # adapter resolves enemy by NAME (dataset_v2 names); game_graph names are
+        # text ids in some builds -- resolve via dataset_v2 id->name when needed
+        spec, tables, _slots, _grades = adapter.build(fighters, player_spells, pins={})
+        # Stat curriculum: sample the player's power/resists/hp multiplier per
+        # encounter (max-stats regimes down to harvested-real values), so the
+        # policy learns mechanics across regimes instead of only at the
+        # nerfed defaults (power=0/resist=0) the adapter defaults to.
+        if args.real_stats:
+            spec["power"][0, 0] = 20
+            spec["res"][0, 0, :] = 10.0
+            _hp_mult = 1.0
+        else:
+            spec["power"][0, 0] = rng.choices([0, 20, 60, 150], weights=[3, 3, 2, 1])[0]
+            spec["res"][0, 0, :] = rng.uniform(0, 30)
+            _hp_mult = rng.choices([1.0, 1.2, 1.5], weights=[4, 3, 2])[0]
+        spec["hp"][0, 0] *= _hp_mult
+        spec["max_hp"][0, 0] *= _hp_mult
+        for k in rows:
+            src = tables[k] if k in tables else spec[k]
+            rows[k].append(np.asarray(src)[0])
+        levels += [0] * (cfg.n_actors - len(levels))
+        mids += [0] * (cfg.n_actors - len(mids))
+        bosses += [False] * (cfg.n_actors - len(bosses))
+        meta["level"].append(levels[: cfg.n_actors])
+        meta["monster_id"].append(mids[: cfg.n_actors])
+        meta["boss"].append(bosses[: cfg.n_actors])
+        meta["group"].append(len(fighters) - 1)
+        meta["_classes"].append("Sram")
+        meta["first_team"].append(0)
+
+    out = {k: np.stack(v) for k, v in rows.items()}
+    out["spell_element"] = out["spell_element"].astype(np.int32)
+    out["spell_ally"] = out["spell_ally"].astype(bool)
+    out["alive"] = out["alive"].astype(bool)
+    out["level"] = np.asarray(meta["level"], dtype=np.float32)
+    out["monster_id"] = np.asarray(meta["monster_id"], dtype=np.int32)
+    out["boss"] = np.asarray(meta["boss"], dtype=bool)
+    out["group"] = np.asarray(meta["group"], dtype=np.int32)
+    out["_classes"] = np.asarray(meta["_classes"])
+    out["first_team"] = np.asarray(meta["first_team"], dtype=np.int32)
+    np.savez(args.out, **out)
+    print(f"wrote {args.out}: {len(meta['group'])} encounters, group sizes {Counter(meta['group'])}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

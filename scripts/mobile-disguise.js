@@ -2282,6 +2282,7 @@
                     // fight's casts (measured: fight 137's 194-row log contained fight
                     // 133's 7041/7051 casts and produced duplicate calibration pairs).
                     try {
+                        if (window.__agentBattleRing && window.__agentBattleRing.length) window.__agentLastFightLog = window.__agentBattleRing.slice();
                         window.__agentBattleRing = [];
                         window.__agentBattleSigs = {};
                     } catch (eRing) {}
@@ -2440,13 +2441,23 @@
                                 // have to be copied as each fight message arrives.
                                 const fightRing = window.__agentBattleRing
                                     || (window.__agentBattleRing = []);
+                                const ringPush = function(row) {
+                                    if (!row || row.at_action == null) return;
+                                    const sigs = window.__agentBattleSigs || (window.__agentBattleSigs = {});
+                                    const sig = [row.type, row.at_action, row.source, row.target,
+                                                 row.spell, row.loss, row.value, row.delta].join('|');
+                                    if (sigs[sig]) return;
+                                    sigs[sig] = 1;
+                                    fightRing.push(row);
+                                    if (fightRing.length > 900) fightRing.splice(0, fightRing.length - 800);
+                                };
                                 const rowName = String(name);
-                                if (/^Game(Action)?Fight/.test(rowName)) {
-                                    const fightRow = _agentBattleRow(a, rowName);
-                                    if (fightRow) {
-                                        fightRing.push(fightRow);
-                                        if (fightRing.length > 900) fightRing.splice(0, fightRing.length - 800);
-                                    }
+                                const payloadType = (a && typeof a === 'object'
+                                    && typeof a._messageType === 'string') ? a._messageType : null;
+                                if (/^Game(Action)?Fight/.test(rowName)
+                                        || (payloadType && /^Game(Action)?Fight/.test(payloadType))) {
+                                    const fightRow = _agentBattleRow(a, payloadType || rowName);
+                                    if (fightRow) ringPush(fightRow);
                                 } else if (/sequence/i.test(rowName)
                                         && a && typeof a === 'object') {
                                     // Sequence batches carry the actions; expand them
@@ -2454,15 +2465,15 @@
                                     const seq = a.sequence || a.messages || null;
                                     if (seq && typeof seq.length === 'number') {
                                         for (let si = 0; si < seq.length; si++) {
-                                            const sm = seq[si];
+                                            const smRaw = seq[si];
+                                            const sm = (smRaw && smRaw.msg && typeof smRaw.msg === 'object')
+                                                ? smRaw.msg : smRaw;
                                             if (!sm || typeof sm !== 'object') continue;
                                             const st = typeof sm._messageType === 'string'
                                                 ? sm._messageType : null;
                                             if (!st || !/^Game(Action)?Fight/.test(st)) continue;
                                             const srow = _agentBattleRow(sm, st);
-                                            if (!srow) continue;
-                                            fightRing.push(srow);
-                                            if (fightRing.length > 900) fightRing.splice(0, fightRing.length - 800);
+                                            if (srow) ringPush(srow);
                                         }
                                     }
                                 }
@@ -2470,6 +2481,37 @@
                             return origEmit.apply(cm, arguments);
                         };
                         cm.__agentInWrapped = true;
+                    }
+                } catch (e) {}
+                // Per-type dispatch goes through gui.emit (the fight manager
+                // re-emits every fight message by _messageType there, in
+                // order), so tap that bus too: casts and damage rows cross it
+                // exactly once even when the connection-manager emit name is
+                // just "data" or a sequence batch the tap cannot expand.
+                try {
+                    const guiObj = window.gui;
+                    if (guiObj && typeof guiObj.emit === 'function' && !guiObj.__agentFightWrapped) {
+                        const origGuiEmit = guiObj.emit;
+                        guiObj.emit = function(guiName) {
+                            try {
+                                if (/^Game(Action)?Fight/.test(String(guiName))) {
+                                    const grow = _agentBattleRow(arguments[1], String(guiName));
+                                    if (grow && grow.at_action != null) {
+                                        const ring = window.__agentBattleRing || (window.__agentBattleRing = []);
+                                        const sigs = window.__agentBattleSigs || (window.__agentBattleSigs = {});
+                                        const sig = [grow.type, grow.at_action, grow.source, grow.target,
+                                                   grow.spell, grow.loss, grow.value, grow.delta].join('|');
+                                        if (!sigs[sig]) {
+                                            sigs[sig] = 1;
+                                            ring.push(grow);
+                                            if (ring.length > 900) ring.splice(0, ring.length - 800);
+                                        }
+                                    }
+                                }
+                            } catch (eGui) {}
+                            return origGuiEmit.apply(guiObj, arguments);
+                        };
+                        guiObj.__agentFightWrapped = true;
                     }
                 } catch (e) {}
                 // A fight message stack is bounded and the end message clears it;
@@ -4453,6 +4495,12 @@
         // to whom, for how much, AP/MP changes, deaths.
         const _agentBattleRow = function(msg, type) {
             if (!msg || typeof msg !== 'object') return null;
+            // fightMessagesStack entries are {msg, callback} wrappers on this
+            // build (bundle: fightMessagesStack.push({msg: e, callback: t}));
+            // reading _messageType off the wrapper yields nothing, which left
+            // the harvest and the stack fallback permanently empty.
+            if (msg.msg && typeof msg.msg === 'object'
+                    && typeof msg.msg._messageType === 'string') msg = msg.msg;
             const mt = type || (typeof msg._messageType === 'string' ? msg._messageType : null);
             if (!mt) return null;
             return {
@@ -4493,9 +4541,10 @@
                 for (let i = start; i < stack.length; i++) {
                     const m = stack[i];
                     if (!m || typeof m !== 'object') continue;
-                    const t = typeof m._messageType === 'string' ? m._messageType : null;
+                    const mm = (m.msg && typeof m.msg === 'object') ? m.msg : m;
+                    const t = typeof mm._messageType === 'string' ? mm._messageType : null;
                     if (!t || t.indexOf('GameActionFight') !== 0) continue;
-                    const row = _agentBattleRow(m, t);
+                    const row = _agentBattleRow(mm, t);
                     if (!row || row.at_action == null) continue;
                     const sig = [row.type, row.at_action, row.source, row.target,
                                row.spell, row.loss, row.value, row.delta].join('|');
@@ -9075,6 +9124,34 @@
                 if (!fm || !pd || !am) {
                     return _agentResult(false, null, 'combat managers unavailable');
                 }
+                // Capture every fight message at the processing choke point:
+                // processFightSequenceMessage is where each stacked or single
+                // message is applied (bundle-verified), so wrapping it once
+                // per fightManager captures casts and damage in order even
+                // when emit names or stack transience defeat the taps above.
+                try {
+                    if (!fm.__agentTapWrapped && typeof fm.processFightSequenceMessage === 'function') {
+                        const origPFSM = fm.processFightSequenceMessage;
+                        fm.processFightSequenceMessage = function() {
+                            try {
+                                const row = _agentBattleRow(arguments[0]);
+                                if (row && row.at_action != null && /^GameActionFight/.test(row.type)) {
+                                    const ring = window.__agentBattleRing || (window.__agentBattleRing = []);
+                                    const sigs = window.__agentBattleSigs || (window.__agentBattleSigs = {});
+                                    const sig = [row.type, row.at_action, row.source, row.target,
+                                                 row.spell, row.loss, row.value, row.delta].join('|');
+                                    if (!sigs[sig]) {
+                                        sigs[sig] = 1;
+                                        ring.push(row);
+                                        if (ring.length > 900) ring.splice(0, ring.length - 800);
+                                    }
+                                }
+                            } catch (eTap) {}
+                            return origPFSM.apply(fm, arguments);
+                        };
+                        fm.__agentTapWrapped = true;
+                    }
+                } catch (eWrap) {}
                 const num = function(value) {
                     if (value === null || value === undefined || value === '') return null;
                     const parsed = Number(value);
@@ -9606,7 +9683,8 @@
                     const stack = fm.fightMessagesStack || fm._fightMessagesStack || [];
                     const start = Math.max(0, stack.length - 48);
                     for (let ai = start; ai < stack.length; ai++) {
-                        const msg = stack[ai] || {};
+                        let msg = stack[ai] || {};
+                        if (msg.msg && typeof msg.msg === 'object') msg = msg.msg;
                         const mt = text(msg._messageType);
                         if (!mt) continue;
                         lastActions.push({
@@ -11396,6 +11474,32 @@
                     build: window.__agentBuild || AGENT_BUILD,
                     note: 'a reload keeps the already-injected script; a full app '
                         + 'restart is required to pick up a rebuilt one' });
+            },
+            'debug.battlelog_probe': function() {
+                // Temporary diagnostic (Addendum 80 follow-up): why is the ring
+                // empty live when unit tests pass? Reports tap/harvest state and
+                // the actual shape of fightMessagesStack entries.
+                const fm = (window.gui && window.gui.fightManager) || window.fightManager || null;
+                const stack = (fm && (fm.fightMessagesStack || fm._fightMessagesStack)) || [];
+                const cm = (window.dofus && window.dofus.connectionManager) || null;
+                const first = stack.length ? stack[0] : null;
+                return _agentResult(true, {
+                    ring_len: (window.__agentBattleRing || []).length,
+                    sigs_len: Object.keys(window.__agentBattleSigs || {}).length,
+                    timer_installed: !!window.__agentBattleHarvestTimer,
+                    cm_wrapped: !!(cm && cm.__agentInWrapped),
+                    cm_present: !!cm,
+                    fm_present: !!fm,
+                    stack_len: stack.length,
+                    stack_first_keys: first && typeof first === 'object' ? Object.keys(first).slice(0, 8) : null,
+                    stack_first_msg_keys: (first && first.msg && typeof first.msg === 'object')
+                        ? Object.keys(first.msg).slice(0, 10) : null,
+                    stack_first_type: first ? (first._messageType || (first.msg && first.msg._messageType) || null) : null,
+                    last_fight_log_len: (window.__agentLastFightLog || []).length,
+                    fm_tap_wrapped: !!(fm && fm.__agentTapWrapped),
+                    gui_wrapped: !!((window.gui && window.gui.__agentFightWrapped)),
+                    canonWrapped: !!(cm && cm.__agentInWrapped)
+                });
             },
             'debug.fight_state': function() {
                 // Where the fight chain stands: was it requested, did placement

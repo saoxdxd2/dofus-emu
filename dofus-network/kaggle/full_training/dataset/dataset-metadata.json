@@ -1,0 +1,69 @@
+{
+  "title": "DofusFarm full training data",
+  "id": "tajdinenizar/dofusfarm-full-training-data",
+  "licenses": [
+    {
+      "name": "CC0-1.0"
+    }
+  ],
+  "subtitle": "Tool-policy SFT + core SFT (quests) + fight turns for the full training session",
+  "description": "tool_sft_v3 (tool-call policy), core_sft_v4 (encoder tool+argument heads incl. quest/dialog rows, with tokenizer.json), dataset_v2 fight turns (daemon boards + user manual capture, outcomes derived), capabilities.json registry, manifest.json (sha256 + row counts + surrender/dummy exclusions). See manifest.json for the contract.",
+  "resources": [
+    {
+      "path": "tool_sft_v3/train.jsonl",
+      "description": "tool_sft_v3/train.jsonl"
+    },
+    {
+      "path": "tool_sft_v3/val.jsonl",
+      "description": "tool_sft_v3/val.jsonl"
+    },
+    {
+      "path": "tool_sft_v3/stats.json",
+      "description": "tool_sft_v3/stats.json"
+    },
+    {
+      "path": "core_sft_v4/train.jsonl",
+      "description": "core_sft_v4/train.jsonl"
+    },
+    {
+      "path": "core_sft_v4/val.jsonl",
+      "description": "core_sft_v4/val.jsonl"
+    },
+    {
+      "path": "core_sft_v4/gold.jsonl",
+      "description": "core_sft_v4/gold.jsonl"
+    },
+    {
+      "path": "core_sft_v4/val_indist.jsonl",
+      "description": "core_sft_v4/val_indist.jsonl"
+    },
+    {
+      "path": "core_sft_v4/tokenizer.json",
+      "description": "core_sft_v4/tokenizer.json"
+    },
+    {
+      "path": "core_sft_v4/stats.json",
+      "description": "core_sft_v4/stats.json"
+    },
+    {
+      "path": "dataset_v2/fight_turns.jsonl",
+      "description": "dataset_v2/fight_turns.jsonl"
+    },
+    {
+      "path": "dataset_v2/fight_value_scores.jsonl",
+      "description": "dataset_v2/fight_value_scores.jsonl"
+    },
+    {
+      "path": "dataset_v2/README.md",
+      "description": "dataset_v2/README.md"
+    },
+    {
+      "path": "capabilities.json",
+      "description": "capabilities.json"
+    },
+    {
+      "path": "manifest.json",
+      "description": "hashes, counts, exclusions, gates"
+    }
+  ]
+}

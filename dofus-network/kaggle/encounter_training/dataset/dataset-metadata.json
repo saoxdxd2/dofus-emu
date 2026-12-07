@@ -1,0 +1,17 @@
+{
+  "title": "DofusFarm generated encounters",
+  "id": "tajdinenizar/dofusfarm-encounters-gen",
+  "licenses": [
+    {
+      "name": "CC0-1.0"
+    }
+  ],
+  "subtitle": "Generated encounter tensors from game-graph spawn pools for PPO training",
+  "description": "Encounter tensors sampled from recon spawn pools with exact monster grades/spells and learned enemy kits (tools/generate_encounters.py). Schema matches combat/encounter/build_dataset.py output for train.py.",
+  "resources": [
+    {
+      "path": "encounters_gen.npz",
+      "description": "generated encounters (spawn-pool sampled)"
+    }
+  ]
+}

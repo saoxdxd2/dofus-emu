@@ -1,0 +1,26 @@
+{
+  "checkpoint": "/tmp/opencode/enc_train_v4/encounter_policy_gen.pkl",
+  "data": "data/game_graph/encounters_heldout_big.npz",
+  "n_encounters": 1015,
+  "arms": {
+    "policy": {
+      "win_rate": 0.2946,
+      "draw_rate": 0.0571,
+      "by_group": {
+        "1": 0.4902,
+        "2": 0.106,
+        "3": 0.0233
+      }
+    },
+    "heuristic": {
+      "win_rate": 0.3074,
+      "draw_rate": 0.0581,
+      "by_group": {
+        "1": 0.4956,
+        "2": 0.1391,
+        "3": 0.0399
+      }
+    }
+  },
+  "policy_minus_heuristic_win": -0.0128
+}

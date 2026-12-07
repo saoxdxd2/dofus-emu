@@ -1,0 +1,19 @@
+{
+  "id": "tajdinenizar/dofusfarm-dataset-fixer-lfm3-gguf",
+  "title": "DofusFarm dataset fixer (LFM3 GGUF)",
+  "code_file": "kernel_entry.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [
+    "tajdinenizar/dofusfarm-full-training-data",
+    "tajdinenizar/dofusfarm-lfm3-q4"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

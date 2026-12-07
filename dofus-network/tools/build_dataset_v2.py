@@ -248,11 +248,11 @@ def build_entities() -> dict[str, list[dict]]:
     if items_db.is_file():
         con = sqlite3.connect(f"file:{items_db}?mode=ro", uri=True)
         cols = [r[1] for r in con.execute("PRAGMA table_info(items)")]
-        want = [c for c in ("id", "name", "level", "type_id") if c in cols]
+        want = [c for c in ("id", "nameId", "level", "typeId") if c in cols]
         if want:
             for r in con.execute("SELECT %s FROM items" % ", ".join(want)):
                 d = dict(zip(want, r))
-                irows.append(dict(id=d.get("id"), name=d.get("name"), level=d.get("level"), type_id=d.get("type_id")))
+                irows.append(dict(id=d.get("id"), name=d.get("nameId"), level=d.get("level"), type_id=d.get("typeId")))
     out["items"] = irows
     return out
 
@@ -371,6 +371,21 @@ def build_fight_turns() -> list[dict]:
                 seg.append(r)
             elif r.get("event") == "fight_end" and seg:
                 seg.append(r)
+                # Outcome comes from the whole segment, not just my_turn ticks:
+                # the final state (enemies dead, or my_hp 0) often lands on a
+                # tick where is_my_turn is already false, and filtering first
+                # dropped fights whose result was only visible there.
+                final_state = None
+                for t in seg:
+                    if t.get("event") == "fight_tick":
+                        final_state = t
+                won = None
+                if final_state is not None:
+                    if final_state.get("my_hp") == 0:
+                        won = False
+                    elif final_state.get("enemy_hp") and all(
+                            (h or 0) <= 0 for h in final_state.get("enemy_hp")):
+                        won = True
                 for t in seg:
                     if t.get("event") == "fight_tick" and t.get("my_turn"):
                         turns.append(dict(
@@ -379,7 +394,7 @@ def build_fight_turns() -> list[dict]:
                             min_enemy_dist=t.get("min_enemy_dist"),
                             enemies=[dict(name=n, hp=h) for n, h in zip(t.get("enemy_names") or [], t.get("enemy_hp") or [])],
                             casts_delta=t.get("casts") or {}, moved_to=None,
-                            dmg_dealt_prev=None, dmg_taken_prev=None, won=None))
+                            dmg_dealt_prev=None, dmg_taken_prev=None, won=won))
                 seg = []
     return turns
 

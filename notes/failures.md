@@ -2079,3 +2079,271 @@ Install criteria for next attempt: >=50 honest labels with
 acceptance spot-check (autopilot run must not refuse winnable
 island groups) -- ECE alone is not sufficient evidence.
 Character in-world lvl19-20 on 145752576 area.
+
+Addendum 77 (same day): learned fight-data treatment + Kaggle full-training
+bundle pushed. (1) tools/train_fight_value.py replaces the hand-written
+safety/defect scorer: V(state) -> survival return (0.8*win + 0.2*hp_left),
+group-by-fight 5-fold OOF, AWR weights. Poison excluded by rule, not score:
+7 surrender fights + 5 Poutch Ingball dummy fights dropped; won derived
+from final tick where the outcome join is missing. Fold fight_acc
+0.83-1.00; the model independently ranks the 4 real losses worst-advantage.
+User capture labels corrected by the user: seg0 was AI driving until it
+stalled 1 hit from dying (his failed push = the 1 loss), segs 1-2+ his
+1v4 wins. Builder bug fixed: outcome must be read from the whole segment,
+not only my_turn ticks (final state often lands off-turn) -- that had
+dropped his loss and one win as "unknown". After fix: 31 usable fights,
+365->425 scored turns. Recorder v2 captures my_turn_start/end +
+battle_log rows; battle_log came back empty mid-fight on the deployed
+page (ring harvest present in file, deployed after edit -- cast deltas in
+ticks still carry spell ids 61/65/67/80). (2) tools/build_full_training.py
+builds kaggle/full_training/: dataset (tool_sft_v3 + core_sft_v4+tokenizer
++ dataset_v2 fight turns + capabilities.json + manifest with hashes/
+exclusions, 18.5 MB) and a single-file kernel entry bundling the trainer
+modules (Track A tool-policy sweep120ep, Track B encoder core_sft_v4,
+Track C fight value). Local smoke: A rc0, C rc0, B initially failed --
+tokenizers missing locally (entry now pip-installs if absent; kernel
+internet enabled) and SystemExit escaping the per-track handler (fixed).
+(3) TRACK B BLOCKER FOUND: ENCODER_SYSTEM_PROMPT is generated from live
+tool signatures and is now 623 tokens, so at the old --max-seq-len 256
+EVERY core_sft_v4 row is skipped ("every training sequence was too long";
+encoder30_v15 trained when signatures were ~200 tokens). Track B now
+trains at 768 (512/512 rows fit, p50 len 635), early-stop on call, anchor
+mode per colab/kaggle_train_encoder30.py recipe. Serving seq_len becomes
+768 -- runtime cost must be checked at install gate. Dataset pushed
+(tajdinenizar/dofusfarm-full-training-data); kernel v1 pushed and QUEUED
+(slug resolves to dofusfarm-full-training-session). No model installs yet:
+gates unchanged (agreement >=0.9140 + sim parity; calibrator criteria per
+Addendum 76). Kaggle API token was pasted in plaintext earlier in the
+session -- rotate it.
+
+Addendum 78 (same day): Kaggle queue/error chain, three root causes.
+(1) QUEUED forever: legacy metadata (enable_internet=true, "accelerator":
+"gpu", no machine_shape). Kaggle CLI docs (kernels_metadata.md) support
+machine_shape (e.g. NvidiaTeslaT4); the known-good dofus-map-attn kernel
+uses machine_shape + internet=false + pinned docker_image. User's prior
+tests: with correct metadata kernels start in seconds; QUEUED persisting
+= wrong metadata, not normal load. (2) "Maximum batch GPU session count
+of 2 reached": the two QUEUED versions (v1 bad + v2) filled both batch
+GPU session slots; per-version status showed both QUEUED. Fix: delete
+kernel (interactive yes/no prompt -- pipe printf yes) and re-push fresh.
+(3) ERROR after scheduling fixed: dataset contained only top-level files
+-- `kaggle datasets create` defaults to --dir-mode skip, silently dropping
+subdirectories (tool_sft_v3/, core_sft_v4/, dataset_v2/). Re-uploaded as
+dataset v2 with `-r tar`; verified via dataset_list_files (14 files).
+Entry _find_data hardened: os.walk(followlinks=True) (rglob does not
+descend symlinked mounts reliably) + zip/tar archive extraction fallback.
+Kernel v3 then RUNNING within ~1 min of push. Lesson: verify dataset file
+list via API after every create; compare kernel-metadata against a
+known-good kernel from the same account before first push.
+
+Addendum 79 (same day): application started -- game graph + env contract +
+parity v0. Direction reset (user-confirmed): stop optimizing teacher
+agreement; build canonical environment from the game's own tables, measure
+TRANSITION/consequence error, train on outcomes. Landed: (1)
+tools/extract_game_graph.py -> data/game_graph/: spawn_pools (316 subareas,
+1995 pool entries), monsters (2540, exact grades+spells), spells (7588 with
+per-level ap/range/los/cooldowns/effect dice), quest_graph (3552 quests,
+11068 objectives, types decoded; all 2773 monster objectives resolve to
+monster ids), map_subarea (9810 maps), breeds, map_graph (2708 maps, 20286
+edges, 27 live-verified). Coverage near-perfect: only unresolved =
+spell ref 4294967297 (2^32+1 sentinel in one monster's spell list).
+(2) sim/env_contract.py: canonical state/action JSON schema shared by
+live/sim/replay + compare_states (exact fields must match; hp = random
+field with abs error; absent fields = UNKNOWN verdict, never match).
+Smoke-verified. (3) tools/replay_parity.py v0 on dataset_v2 turns: 44
+fights, 1190 snapshot transitions, 16882 exact checks, 1513 diffs (all
+explainable: snapshots are my-turn ticks, enemies act between them);
+dice-range checks 77/77 pass (enemy HP drops reachable by recorded casts
+under game-graph dice bounds; spell 67 has no dice effects). Current
+captures cannot verify: cast target/order (battle_log empty on deployed
+page), enemy ap/mp, user-fight enemy cells, effect sets. True sim-step
+parity needs the encounter-env adapter (next slice) + instrumentation fix
+in mobile-disguise.js. (4) LFM3 vendor dataset: first create died at my
+2400s shell timeout mid-upload (3.2GB); relaunched detached, in progress.
+Fixer kernel re-push (internet=false + vendored dataset) pending upload.
+
+Addendum 80 (same day): battle_log instrumentation fixed in
+scripts/mobile-disguise.js. Root cause (bundle-verified in
+client/beautified/script.js): fightMessagesStack entries are {msg, callback}
+wrappers (fightMessagesStack.push({msg: e, callback: t})), so harvest read
+_messageType off the wrapper -> undefined -> 0 rows forever; same bug in the
+_battleLog stack fallback and last_actions stack branch. Singles emit as
+"data" (payload carries _messageType; processFightSequenceMessage re-emits
+via gui.emit), so the tap's emit-name test missed them too. Fixes: unwrap
+{msg} in _agentBattleRow, _agentHarvestStack loop, sequence tap entries and
+the last_actions stack fallback; tap also accepts payload _messageType
+matching /^Game(Action)?Fight/ regardless of emit name; GameFightStarting-
+Message handler snapshots the finished ring to __agentLastFightLog before
+clearing (single line, to stay inside test_battle_log's 700-char scoping
+pin). Verified by executing the patched functions in Node with wrapper-
+shaped stacks (harvest 2 rows, dedupe, null-actionId skip, _battleLog
+fallback) + repo suites green (test_battle_log all-pass,
+test_fight_state_fields 68/68). NOT yet live-verified: needs client reload
++ one recorded fight showing non-empty battle_log/last_actions.
+Queue experiment (same day): minimal probes differing only in
+enable_internet -- internet=false queued >185s, internet=true RUNNING in
+18s. Queue duration is pool-dependent (separate scheduling pools), not a
+misconfiguration signal; the earlier "Maximum batch GPU session count of 2"
+error and missing machine_shape remain the real metadata lessons.
+
+Addendum 81 (same day): battle_log LIVE-VERIFIED after choke-point tap.
+First live attempts still enumerated 0-2 rows: cm.emit/gui.emit wraps alone
+were insufficient (object-identity/timing fragility). Fix that worked:
+wrap fm.processFightSequenceMessage lazily inside fight.state (once per
+fightManager, __agentTapWrapped) — every stacked/single fight message is
+applied there (bundle-verified), deduped by the shared sig set into
+__agentBattleRing. Live fight 2026-12-07 (map 150735873, lvl28 single):
+battle_log/last_actions filled with GameActionFightSpellCastMessage
+(at_action 300, spell 61, destination_cell 132, critical) and
+GameActionFightLifePointsLostMessage (loss 47, permanent 4); ring=12
+persisted post-fight. Suites green (test_battle_log, test_fight_state_
+fields 68/68, Node wrapper harness). Host relaunch lesson: pkill -x
+DofusFarm leaves orphans (node web server :8765 tools/linux-web-server.js,
+run_brain :8895) — stale server + new host => guest OAuth 403 loop
+(AnkamaAuthorizationNotFound) and "host script was not acknowledged".
+Clean restart = kill PIDs bound to 8765/8893/8895/8880 (from ss), verify
+ports free, launch once. Never pkill -f with patterns contained in the
+invoking shell's own command line (self-SIGTERM, measured exit 143).
+debug.battlelog_probe handler added (ring/sigs/timer/wrapped/stack shape)
+and retained. Next: encounter-env adapter for sim-step parity using the
+now-complete live action stream.
+
+Addendum 82 (same day): encounter adapter + first sim-step parity replay.
+combat/encounter/live_adapter.py maps canonical recorded fights to env
+spec/tables (numpy backend, no jax locally) and replays recorded casts
+through env.step. Two semantics corrections found by execution: (1)
+SpellLevels diceNum/diceSide are roll MIN/MAX (battle_solver convention),
+not dice count*sides -- adapter expected_damage now uses per-element
+strongest-tier (duplicate effect rows are tiers); the v0 parity tool's
+dice bounds had the same bug (now fixed; corrected bounds show 55/77
+"violations" = unmodelled player stat scaling, not recorder defects).
+(2) Env dist is per-actor and only the caster's entry updates on walk, so
+the adapter re-syncs dist from recorded cells before each step (training
+distribution replicates it). Recorded casts are PINNED into actor slots
+(live_policy-style) so replay spells are always bound. Fight 3440 replay:
+step 1 (player Deviousness x2 via env AP loop) env enemy HP 160 vs
+recorded 161 (err 1.0); step 2 (enemy cast) env player HP 182 vs recorded
+172 (err 10, dice/level variance); enemy-HP comparison at step 2 is
+contaminated by casts the recorder's poll missed (segment new_log has 3
+casts; later damage to 55 HP is outside the stream) -- flagged in report
+caveats + per-step unmapped_so_far. Report:
+data/game_graph/sim_parity_fight_3440.json. Host relaunch lesson (also):
+pkill -x DofusFarm leaves :8765 node server + brain orphans; stale attach
+=> guest OAuth 403 loop. Kill by port-bound PID (8765/8893/8895/8880),
+verify ports free, launch once. Never pkill -f patterns present in the
+invoking shell's own cmdline (self-SIGTERM measured).
+
+Addendum 83 (same day): multi-fight sim-step parity batch (bridge ring as
+action source). Harvester (drive weakest groups + poll fight.state 1s,
+union battle_log by sig) captured 6 fights (3173/3174/3175/3440/3539/3541)
+into data/game_graph/live_fights/ with full rings (22-52 rows/fight vs
+recorder poll stream's 3 casts). tools/sim_parity_batch.py converts to
+synthetic segments and replays via live_adapter: aggregate clean HP abs
+err mean 5.0 (10 comparisons, max 50), all-steps mean 23.0, alive
+agreement 0.961 (73/76). Per-fight hp_err_mean ranges 0.0 (3173, perfect)
+to 44.3 (3539). Runtime enemy spells repeatedly cast live are NOT in the
+static monster kit (7653/7655/7657/7659/7667/7675 spell_not_bound): enemy
+spellbooks from class_Monsters are incomplete vs observed casts -- kits
+must be augmented from live battle_log observations (combat/
+monster_spellbook.py historically learned exactly this from last_actions).
+Inserted pass steps occur when the enemy team acts first (env acting_team
+strict alternation vs live initiative order). Next: augment enemy kits
+from harvest stream, then Phase 4 -- outcome-trained encounter policy on
+game_graph-generated encounters, shadow-evaluated vs frozen baseline.
+
+Addendum 84 (same day): Phase 4 pipeline end-to-end; first policy below
+baseline (honest negative). (1) tools/augment_enemy_kits.py: observed
+casts from 6 harvested fights + recorder capture merged into static kits:
+6 Piwi species, 12 of 24 observed (monster,spell) pairs absent from static
+lists (static lists carry only 2 spells/species; live pool is shared
+7653-7675). Adapter binds learned union kits observed-first; parity batch
+spell_not_bound fell to 2 residual casts. (2) tools/generate_encounters.py
+samples spawn pools -> encounters_gen.npz (4063 rows, schema/bits match
+build_dataset contract; boss/miniboss excluded, grade hp cap 1500, group
+sizes empirical {1:.55, 2:.16, 3:.29}). Env smoke (initial_state/observe/
+masks/step) passes on numpy backend. (3) Kaggle train v1 OOMed in
+jit_loss_fn at batch 4063 (11.35GiB alloc); v2 (1024 samples, 60 iters)
+completed in ~145s. Baseline heuristic on generated set: player win 32%
+(group1 50%, group2 17%, group3 5%). (4) Shadow eval (tools/
+eval_encounter_policy.py, held-out seed 23, 254 encounters, numpy
+backend): policy win 29.9% vs heuristic 32.3% (group1 48.0 vs 50.7,
+group2 9.5 vs 11.9, group3 1.6 vs 3.1) -- trained policy does NOT beat
+baseline yet; short training is the binding constraint, not the pipeline.
+(5) v3 launched: 1024 samples x 300 iters (~12 min at measured rate).
+Next: harvest v3 checkpoint, rerun shadow eval (same heldout for pairing),
+then matched live fights only if shadow >= heuristic.
+
+Addendum 85 (same day): shadow eval v3 = 31.9% vs heuristic 32.3% (n=254,
+within noise); curriculum escalation launched. v2 (60 iters): policy
+29.9%. v3 (300 iters, 1024 mixed samples): 31.89% vs 32.28% heuristic,
+group1 tied 50.7/50.7, group2 9.5/11.9, group3 tied 3.1. Still below the
+>= heuristic bar for live A/B -- protocol holds: no live fights yet.
+Learning curve is real but diminishing (+2pp per 5x iters); n=254 heldout
+has ~2.9pp SEM, so resolution upgraded: encounters_heldout_big.npz
+(seed 23, 1015 encounters, first-254 prefix preserved). v4: singles-only
+curriculum set (seed 41, 2039 group-1 encounters, dataset v2) x 800 iters
+-- densest reward signal first, then transfer measured on the full mixed
+heldout. Checkpoint harvest + identical shadow eval next; live A/B only
+if policy >= heuristic on the big heldout.
+
+Addendum 86 (same day): generation difficulty bugs found; stat-curriculum
+redesign; v4 shadow negative, v5 launched. Diagnosis (user-prompted,
+verified in npz): generated player had power=0/resists=0 (adapter
+defaults, not harvested stats) while grade fallback put level-404
+enemies into a level-20 set (enemy slot0 damage mean 143 vs player 37).
+v4 shadow (singles curriculum, 800 iters) on big heldout: policy 29.5% vs
+heuristic 30.7% -- still below; singles-only training did not transfer to
+groups. Fixes in generate_encounters.py: strict grade band [lvl-5,lvl+15]
+with hp cap (no out-of-band fallback; yield drops -- loop must fill to
+target next time: 4096 requested -> 1114 kept), boss/miniboss exclusion
+with --include-bosses for the final tier, and per-encounter stat sampling
+(power {0,20,60,150}, resist U[0,30], hp x{1,1.2,1.5}; --real-stats pins
+harvested values for heldouts). Compute: train.py batch = whole load
+(--samples), OOM at 4063 (11.35GiB); minibatch regime 512 samples x 1200
+iters gives ~2.4x gradient steps vs 1024x800 at similar wall time.
+v5 = stat-mixed curriculum set (seed 53, 1114 rows) x 512 x 1200 iters,
+RUNNING. Note trainer still reuses a static dataset (memorization bound);
+fresh-stream generation needs a trainer change (deferred). Heldout for
+v5 comparison: encounters_heldout_real.npz (seed 23, --real-stats,
+265 rows -- small; widen with fill-to-target next round).
+
+Addendum 87 (same day): compute research + minibatch PPO landed; v6
+running. Diagnosis of waste (train.py update loop): per iteration ONE
+rollout over the full batch, then `epochs` FULL-BATCH gradient steps
+(default 2) -- learning-starved by construction and memory-bound by the
+whole trajectory batch (OOM at 4063). Libraries scouted (GitHub API +
+READMEs): PufferLib (PufferAI/PufferLib, 7k stars -- C++ envs, extreme
+steps/sec, but our env is already JAX-vectorized so the port cost buys
+little; env stepping is not the bottleneck, gradient updates are);
+PureJaxRL (luchris429/purejaxrl -- end-to-end JAX PPO with minibatch
+epochs over parallel envs: the exact pattern adopted); gymnax +
+gymnax-blines (JAX envs/baselines -- reference only, custom env here);
+evosax (RobertTLange/evosax -- ES in JAX; combat/encounter/es.py already
+implements a population trainer in-repo, viable alternate arm).
+Implemented: --minibatch in combat/encounter/train.py (single-device
+path): shuffled minibatch epochs over the flattened [T*B] trajectory
+batch, grad via existing jit value_and_grad; pmap path unchanged.
+Local CPU smoke (jax via /tmp target): loss 0.33->0.15, player_win
+10%->21% in 3 iters, checkpoint saved. v5 (512x1200 legacy) cancelled by
+user. v6 launched: curr stat-curriculum set, 1024 samples x 300 iters x
+4 epochs x 8192 minibatch (~7200 gradient updates vs v5's 2400, flat
+memory). Next: harvest v6, shadow-eval on encounters_heldout_real,
+then live A/B only if >= heuristic.
+
+Addendum 88 (same day): warm-start correction -- from-scratch was waste.
+User flagged: every Kaggle run re-initialized random weights despite
+train.py --init and a production checkpoint on disk. Verified: all
+checkpoints share geometry (obs 49 x hidden 96; production
+encounter_selfplay.pkl, pbt, and our gen checkpoints alike). Local smoke
+--init models/encounter_selfplay.pkl on encounters_curr (64 samples,
+1 iter): eval_heuristic_player_win 0.453 immediately -- vs 29.9-31.9%
+for our from-scratch policies after 60-800 iters. Production init carries
+most of the competence; our runs were re-learning it. Builder now stages
+init_params.pkl (production selfplay) into the dataset and the entry
+passes --init when present. Generator fill-to-target loop added (strict
+band yield: 1114/4096 kept on seed 53; seed 59 set fills to 4096).
+v7 launched (QUEUED behind v6): warm-start production + fresh
+stat-curriculum 4096 (seed 59), 1024 samples x 300 iters x 4 epochs x
+8192 minibatch. v6 (from-scratch minibatch) still running; harvest both,
+shadow-eval on encounters_heldout_real, live A/B only for a checkpoint
+>= heuristic there.

@@ -1,0 +1,123 @@
+{
+  "fight_id": 3440,
+  "map_id": 150735873,
+  "actors": [
+    {
+      "slot": 0,
+      "name": "Blue Piwi",
+      "id": -1,
+      "is_me": false
+    },
+    {
+      "slot": 1,
+      "name": "Myai",
+      "id": 4404438,
+      "is_me": true
+    }
+  ],
+  "slot_spells": {
+    "0": [
+      61,
+      76,
+      8745,
+      8751
+    ],
+    "1": [
+      7653,
+      7655
+    ]
+  },
+  "grades_used": {
+    "Blue Piwi": {
+      "monster_id": 491,
+      "grade": 5,
+      "level": 28
+    }
+  },
+  "assumptions": [
+    "player resists/power = 0 (not in capture)",
+    "initiative slots: player first, enemies in capture order",
+    "enemy grade chosen by closest life_points to recorded start hp"
+  ],
+  "casts_recorded": 3,
+  "team_turns": 2,
+  "steps_replayed": 2,
+  "unmapped": {
+    "ap_overflow_casts": 1
+  },
+  "hp_abs_err_mean": 29.0,
+  "hp_abs_err_max": 105.0,
+  "steps": [
+    {
+      "team": 0,
+      "spell_id": 61,
+      "actor_slot": 0,
+      "spell_slot": 0,
+      "target_slot": 1,
+      "env_hp": [
+        200.0,
+        160.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "recorded_tick_round": 0,
+      "hp_compare": {
+        "4404438": {
+          "env_hp": 200.0,
+          "recorded_hp": 200,
+          "abs_err": 0.0
+        },
+        "-1": {
+          "env_hp": 160.0,
+          "recorded_hp": 161,
+          "abs_err": 1.0
+        }
+      },
+      "env_done": false,
+      "unmapped_so_far": {}
+    },
+    {
+      "team": 1,
+      "spell_id": 7653,
+      "actor_slot": 1,
+      "spell_slot": 0,
+      "target_slot": 0,
+      "env_hp": [
+        182.0,
+        160.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "recorded_tick_round": 1,
+      "hp_compare": {
+        "4404438": {
+          "env_hp": 182.0,
+          "recorded_hp": 172,
+          "abs_err": 10.0
+        },
+        "-1": {
+          "env_hp": 160.0,
+          "recorded_hp": 55,
+          "abs_err": 105.0
+        }
+      },
+      "env_done": false,
+      "unmapped_so_far": {
+        "ap_overflow_casts": 1
+      }
+    }
+  ],
+  "caveats": [
+    "recorder new_log is poll-based: casts between polls can be missing from the segment, so late comparisons may include damage from unrecorded casts (see unmapped_so_far per step)",
+    "env damage is deterministic expected value: per-step HP error includes live dice/crit variance by construction",
+    "player resists/power and initiatives are documented defaults, not recorded values"
+  ],
+  "unsupported_fields": [
+    "cells/LoS/placement (env is 1-D distance)",
+    "dice variance + crits (env damage is expected value)",
+    "effects/shields/durations beyond mech-table columns",
+    "multiple casts per turn beyond the first"
+  ]
+}

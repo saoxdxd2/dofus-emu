@@ -1,0 +1,524 @@
+"""Canonical live fight -> combat.encounter adapter + action-stream replay.
+
+Builds encounter spec/tables (the exact tensors `combat.encounter.env`
+consumes) from a recorded live fight (fight_capture segment) joined with
+the extracted game graph, then replays the recorded casts through
+`env.step` and compares predicted vs recorded transitions.
+
+Fidelity honesty (by construction):
+  * Env damage is deterministic expected value (no dice in step), so HP
+    error per step measures dice/crit variance + model mismatch combined.
+  * Env geometry is 1-D inter-team distance: cells, LoS and placement are
+    unsupported and reported, not approximated silently.
+  * Env applies ONE cast per actor per team step; additional recorded
+    casts in the same turn are counted as unmapped-turn-overflow.
+  * Unknowns (player resists/power, initiatives, enemy level) are filled
+    with documented defaults and listed in the report.
+
+Run: python3 -m combat.encounter.live_adapter [--fight-id 3440]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from combat.encounter import env as enc_env  # noqa: E402
+from combat.encounter.env import Config  # noqa: E402
+
+ELEMENTS = ("neutral", "earth", "fire", "water", "air")
+# effect_id -> element index, per combat/duel.py EFFECT_BY_ELEMENT order
+# (100 neutral, 97 earth, 99 fire, 96 water, 98 air); monster_mech agrees.
+EFFECT_ELEMENT = {100: 0, 97: 1, 99: 2, 96: 3, 98: 4,
+                  91: 1, 92: 1, 93: 2, 94: 3, 95: 4}
+try:  # prefer the repo's own mapping when importable
+    from combat.monster_mech import DAMAGE_EFFECTS as _MECH_DMG
+    for _eid, _ename in _MECH_DMG.items():
+        if str(_ename).lower() in ELEMENTS:
+            EFFECT_ELEMENT[int(_eid)] = ELEMENTS.index(str(_ename).lower())
+except Exception:
+    pass
+HEAL_EFFECTS = {108}
+
+GG = ROOT / "data" / "game_graph"
+DSV2 = ROOT / "data" / "dataset_v2"
+
+
+def cellpoint(cell: int) -> Tuple[int, int]:
+    t = cell % 14 - cell // 28
+    return (t + 19, t + cell // 14)
+
+
+def manhattan(a: int, b: int) -> int:
+    pa, pb = cellpoint(a), cellpoint(b)
+    return abs(pa[0] - pb[0]) + abs(pa[1] - pb[1])
+
+
+def load_graph():
+    levels: Dict[int, dict] = {}
+    spell_of_level: Dict[int, int] = {}
+    for line in (GG / "spells.jsonl").read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        sp = json.loads(line)
+        for lv in sp.get("levels") or []:
+            levels[lv["level_id"]] = {**lv, "spell_id": sp["spell_id"]}
+            spell_of_level[lv["level_id"]] = sp["spell_id"]
+    monsters = {json.loads(l)["monster_id"]: json.loads(l)
+                for l in (GG / "monsters.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()}
+    name_to_id = {}
+    for l in (DSV2 / "entities_monsters.jsonl").read_text(encoding="utf-8").splitlines():
+        if l.strip():
+            r = json.loads(l)
+            name_to_id[r["name"]] = r["id"]
+    return levels, monsters, name_to_id
+
+
+def expected_damage(level_row: dict) -> Tuple[float, int, float]:
+    """(damage, element_idx, heal) — dominant-element expected value,
+    mirroring combat/encounter/build_dataset._spell_row semantics."""
+    by_elem: Dict[int, float] = {}
+    heal = 0.0
+    for eff in (level_row.get("effects") or []):
+        # dice_num/dice_side are the roll MIN/MAX (battle_solver convention),
+        # and duplicate same-id rows are tiers: the strongest applies.
+        lo = eff.get("dice_num") or 0
+        hi = eff.get("dice_side") or lo
+        val = eff.get("value") or 0
+        avg = (lo + hi) / 2.0 if (lo or hi) else float(val)
+        eid = eff.get("effect_id")
+        if eid in HEAL_EFFECTS:
+            heal = max(heal, avg)
+        elif eid in EFFECT_ELEMENT and (lo or hi):
+            elem = EFFECT_ELEMENT[eid]
+            by_elem[elem] = max(by_elem.get(elem, 0.0), avg)
+    # critical effects are a separate roll in game; env has no crit channel
+    if by_elem:
+        elem = max(by_elem, key=by_elem.get)
+        return by_elem[elem], elem, heal
+    return 0.0, 0, heal
+
+
+def spell_row_from_level(level_row: dict) -> dict:
+    dmg, elem, heal = expected_damage(level_row)
+    return {
+        "spell_id": level_row["spell_id"],
+        "ap": float(level_row.get("ap_cost") or 0),
+        "rmin": float(level_row.get("min_range") or 0),
+        "rmax": float(level_row.get("range") or 0),
+        "damage": dmg,
+        "heal": heal if dmg == 0 else 0.0,
+        "element": elem,
+        "ally": dmg == 0 and heal > 0,
+    }
+
+
+def grade_for_hp(grades: List[dict], hp: int) -> dict:
+    if not grades:
+        return {}
+    exact = [g for g in grades if g.get("life_points") == hp]
+    if exact:
+        return exact[0]
+    return min(grades, key=lambda g: abs((g.get("life_points") or 0) - hp))
+
+
+class FightAdapter:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.levels, self.monsters, self.name_to_id = load_graph()
+        self.assumptions: List[str] = []
+        # Learned enemy kits (observed live casts union static lists): static
+        # class_Monsters spell lists are incomplete vs behavior (measured:
+        # 12 of 24 observed (monster,spell) pairs absent from static kits).
+        self.learned_kits: Dict[str, List[int]] = {}
+        learned_path = GG / "enemy_kits_learned.jsonl"
+        if learned_path.is_file():
+            for line in learned_path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    r = json.loads(line)
+                    self.learned_kits[r["name"]] = r.get("union_spell_ids") or []
+
+    def _rows_for_spell_ids(self, spell_ids: List[int], ref_level: int) -> List[dict]:
+        rows = []
+        for sid in spell_ids:
+            cands = [lv for lv in self.levels.values() if lv["spell_id"] == sid]
+            if not cands:
+                continue
+            elig = [lv for lv in cands if (lv.get("min_player_level") or 0) <= ref_level]
+            lv = max(elig, key=lambda x: x.get("min_player_level") or 0) if elig else cands[0]
+            rows.append(spell_row_from_level(lv))
+        rows.sort(key=lambda r: -r["damage"])
+        return rows
+
+    def build(self, fighters: List[dict], player_spells: List[dict],
+              pins: Optional[Dict[int, List[int]]] = None):
+        """fighters: capture fight_start fighters. Returns (spec, tables, slots)."""
+        cfg = self.cfg
+        n = cfg.n_actors
+        player = next(f for f in fighters if f.get("is_me"))
+        enemies = [f for f in fighters if not f.get("is_me")][: cfg.enemies]
+        actors = [player] + enemies
+        self.assumptions += [
+            "player resists/power = 0 (not in capture)",
+            "initiative slots: player first, enemies in capture order",
+            "enemy grade chosen by closest life_points to recorded start hp",
+        ]
+
+        def apply_pins(rows: List[dict], pin_ids: List[int]) -> List[dict]:
+            pinned, seen = [], set()
+            by_id = {}
+            for r in rows:
+                by_id.setdefault(r["spell_id"], r)
+            for sid in pin_ids:
+                if sid in by_id and sid not in seen:
+                    pinned.append(by_id[sid]); seen.add(sid)
+            rest = sorted((r for r in rows if r["spell_id"] not in seen),
+                          key=lambda r: -r["damage"])
+            return (pinned + rest)[: cfg.spells]
+
+        def row_for(actor, slot_idx):
+            is_player = slot_idx == 0
+            pin_ids = (pins or {}).get(slot_idx, [])
+            if is_player:
+                rows = []
+                for sp in player_spells:
+                    lv = self.levels.get(sp.get("spell_level_id"))
+                    if lv:
+                        rows.append(spell_row_from_level(lv))
+                    else:
+                        rows.append({"spell_id": sp.get("id"), "ap": float(sp.get("ap_cost") or 0),
+                                     "rmin": float(sp.get("min_range") or 0),
+                                     "rmax": float(sp.get("range") or 0), "damage": 0.0,
+                                     "heal": 0.0, "element": 0, "ally": False})
+                return apply_pins(rows, pin_ids)
+            mid = self.name_to_id.get(actor.get("name"))
+            mon = self.monsters.get(mid) if mid is not None else None
+            if mon is None:
+                self.assumptions.append(f"enemy {actor.get('name')} not resolved in graph")
+                return []
+            grade = grade_for_hp(mon.get("grades") or [], actor.get("hp") or 0)
+            kit = self.learned_kits.get(actor.get("name")) or (mon.get("spell_ids") or [])
+            return apply_pins(self._rows_for_spell_ids(kit,
+                                                       grade.get("level") or 1), pin_ids)
+
+        slots: Dict[int, List[dict]] = {}
+        for idx, actor in enumerate(actors):
+            slots[idx] = row_for(actor, idx)
+
+        def table(key, cast):
+            arr = np.zeros((1, n, cfg.spells), dtype=np.float32)
+            for ai, rows in slots.items():
+                for si, r in enumerate(rows):
+                    arr[0, ai, si] = cast(r)
+            return arr
+
+        tables = {
+            "spell_ap": table("ap", lambda r: r["ap"]),
+            "spell_damage": table("damage", lambda r: r["damage"]),
+            "spell_heal": table("heal", lambda r: r["heal"]),
+            "spell_rmin": table("rmin", lambda r: r["rmin"]),
+            "spell_rmax": table("rmax", lambda r: r["rmax"]),
+            "spell_element": table("element", lambda r: float(r["element"])),
+            "spell_ally": table("ally", lambda r: 1.0 if r["ally"] else 0.0),
+        }
+        tables["spell_ally"] = tables["spell_ally"].astype(bool)
+        tables["spell_element"] = tables["spell_element"].astype(np.int32)
+
+        hp = np.zeros((1, n), dtype=np.float32)
+        max_hp = np.ones((1, n), dtype=np.float32)
+        ap_max = np.zeros((1, n), dtype=np.float32)
+        mp_max = np.zeros((1, n), dtype=np.float32)
+        res = np.zeros((1, n, 5), dtype=np.float32)
+        dist = np.zeros((1, n), dtype=np.float32)
+        initiative = np.zeros((1, n), dtype=np.float32)
+        alive = np.zeros((1, n), dtype=bool)
+        base_dist = 0
+        grades_used = {}
+        for idx, actor in enumerate(actors):
+            hp[0, idx] = actor.get("hp") or 0
+            alive[0, idx] = (actor.get("hp") or 0) > 0
+            ap_max[0, idx] = actor.get("ap") or 6
+            mp_max[0, idx] = actor.get("mp") or 3
+            initiative[0, idx] = 100 - idx
+            if idx == 0:
+                max_hp[0, idx] = actor.get("hp") or 1
+            else:
+                mid = self.name_to_id.get(actor.get("name"))
+                mon = self.monsters.get(mid) if mid is not None else None
+                grade = grade_for_hp((mon or {}).get("grades") or [], actor.get("hp") or 0)
+                grades_used[actor.get("name")] = {"monster_id": mid, "grade": grade.get("grade"),
+                                                  "level": grade.get("level")}
+                max_hp[0, idx] = grade.get("life_points") or actor.get("hp") or 1
+                res[0, idx] = [grade.get("neutral_res") or 0, grade.get("earth_res") or 0,
+                               grade.get("fire_res") or 0, grade.get("water_res") or 0,
+                               grade.get("air_res") or 0]
+        if len(actors) > 1 and actors[0].get("cell") is not None and actors[1].get("cell") is not None:
+            base_dist = manhattan(actors[0]["cell"], actors[1]["cell"])
+        for idx in range(n):
+            dist[0, idx] = base_dist if idx > 0 else base_dist
+        spec = {
+            "hp": hp, "max_hp": max_hp, "ap_max": ap_max, "mp_max": mp_max,
+            "power": np.zeros((1, n), dtype=np.float32), "res": res, "dist": dist,
+            "initiative": initiative, "alive": alive,
+            "first_team": np.zeros((1,), dtype=np.int32),
+        }
+        slot_spells = {ai: [r["spell_id"] for r in rows] for ai, rows in slots.items()}
+        return spec, tables, slot_spells, grades_used
+
+
+def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
+    cfg = adapter.cfg
+    start = next(r for r in segment if r.get("event") == "fight_start")
+    fighters0 = start.get("fighters") or []
+    player_spells = start.get("spells") or []
+    _pins: Dict[int, List[int]] = defaultdict(list)
+    _pid = next(f["id"] for f in fighters0 if f.get("is_me"))
+    _eids = [f["id"] for f in fighters0 if not f.get("is_me")]
+    for _r in segment:
+        for _x in (_r.get("new_log") or []):
+            if _x.get("type") == "GameActionFightSpellCastMessage":
+                _slot = 0 if _x.get("source") == _pid else (
+                    1 + _eids.index(_x.get("source")) if _x.get("source") in _eids else 1)
+                if _x.get("spell") not in _pins[_slot]:
+                    _pins[_slot].append(_x.get("spell"))
+    spec, tables, slot_spells, grades_used = adapter.build(fighters0, player_spells, pins=dict(_pins))
+    state = enc_env.initial_state(spec, tables, cfg)
+
+    player_id = next(f["id"] for f in fighters0 if f.get("is_me"))
+    enemy_ids = [f["id"] for f in fighters0 if not f.get("is_me")]
+    def slot_of(fid):
+        if fid == player_id:
+            return 0
+        return 1 + enemy_ids.index(fid) if fid in enemy_ids else 1
+
+    # recorded ticks for comparison snapshots
+    ticks = [r for r in segment if r.get("event") == "fight_tick"]
+    def snapshot_after(idx):
+        # nearest tick at/after action index idx in segment order: use last tick seen so far in order
+        return ticks[idx] if idx < len(ticks) else (ticks[-1] if ticks else None)
+
+    actions: List[dict] = []
+    snaps: List[Tuple[int, dict]] = []  # (segment idx, row with fighters)
+    for seg_idx, r in enumerate(segment):
+        if r.get("fighters"):
+            snaps.append((seg_idx, r))
+        for x in (r.get("new_log") or []):
+            actions.append({**x, "_snap": r, "_seg_idx": seg_idx})
+    casts = [a for a in actions if a.get("type") == "GameActionFightSpellCastMessage"]
+
+    def snap_before_idx(seg_idx: int):
+        prev = snaps[0][1] if snaps else start
+        for idx, row in snaps:
+            if idx >= seg_idx:
+                return prev
+            prev = row
+        return prev
+
+    def snap_at_or_after(seg_idx: int):
+        for idx, row in snaps:
+            if idx >= seg_idx:
+                return row
+        return snaps[-1][1] if snaps else start
+
+    def snap_dist(snap_row):
+        fs = {f.get("id"): f for f in (snap_row.get("fighters") or [])}
+        pcell = (fs.get(player_id) or {}).get("cell")
+        if pcell is None:
+            pcell = snap_row.get("my_cell")
+        ocell = None
+        for f in (snap_row.get("fighters") or []):
+            if not f.get("is_me"):
+                ocell = f.get("cell")
+                break
+        if ocell is None and snap_row.get("enemy_cells"):
+            ocell = snap_row["enemy_cells"][0]
+        if pcell is None or ocell is None:
+            return None
+        return manhattan(pcell, ocell)
+
+    def snap_actor_dists(snap_row):
+        """Per-actor distance to nearest opponent from a snapshot's cells."""
+        fs = snap_row.get("fighters") or []
+        out = {}
+        for f in fs:
+            c = f.get("cell")
+            if c is None:
+                continue
+            opps = [o for o in fs if bool(o.get("is_me")) != bool(f.get("is_me"))
+                    and o.get("cell") is not None]
+            if opps:
+                out[f.get("id")] = min(manhattan(c, o["cell"]) for o in opps)
+        return out
+
+    steps_report = []
+    unmapped = Counter()
+    # group casts into contiguous same-team runs = env team turns
+    runs: List[List[dict]] = []
+    for c in casts:
+        team = 0 if c.get("source") == player_id else 1
+        if runs and runs[-1][0] == team:
+            runs[-1][1].append(c)
+        else:
+            runs.append([team, [c]])
+
+    tick_cursor = 0
+    for team, run_casts in runs:
+        if bool(state["done"][0]):
+            unmapped["fight_already_done"] += len(run_casts)
+            break
+        # env expects the acting team to match state; step flips each call.
+        acting_now = int(state["acting_team"][0])
+        if acting_now != team:
+            # insert a pass step for the other team (recorded turn order mismatch)
+            pass_actions = {"move": np.ones((1, cfg.n_actors), dtype=np.int32),
+                            "spell": np.full((1, cfg.n_actors), cfg.spells, dtype=np.int32),
+                            "target": np.zeros((1, cfg.n_actors), dtype=np.int32)}
+            state = enc_env.step(state, pass_actions, tables, cfg)
+            unmapped["inserted_pass_step"] += 1
+        acts = {"move": np.ones((1, cfg.n_actors), dtype=np.int32),
+                "spell": np.full((1, cfg.n_actors), cfg.spells, dtype=np.int32),
+                "target": np.zeros((1, cfg.n_actors), dtype=np.int32)}
+        # Env applies ALL acting-team actors in one step (factored actions),
+        # so map the first recorded cast per actor in this run; further
+        # casts by the same actor are absorbed by the env AP loop (which
+        # repeats that actor's assigned spell) when the AP budget covers
+        # them, else counted as overflow.
+        assigned: Dict[int, dict] = {}
+        ap_spent: Dict[int, float] = defaultdict(float)
+        for c in run_casts:
+            a_slot = slot_of(c.get("source"))
+            s_id = c.get("spell")
+            if s_id not in slot_spells.get(a_slot, []):
+                unmapped[f"spell_not_bound:{s_id}"] += 1
+                continue
+            s_slot = slot_spells[a_slot].index(s_id)
+            ap_spent[a_slot] += float(tables["spell_ap"][0, a_slot, s_slot])
+            if a_slot in assigned:
+                continue
+            assigned[a_slot] = c
+            acts["spell"][0, a_slot] = s_slot
+            acts["target"][0, a_slot] = (slot_of(c.get("target"))
+                                         if c.get("target") is not None else 0)
+            _adb = snap_actor_dists(snap_before_idx(c.get("_seg_idx", 0)))
+            _ada = snap_actor_dists(c.get("_snap") or start)
+            _db, _da = _adb.get(c.get("source")), _ada.get(c.get("source"))
+            acts["move"][0, a_slot] = 0 if (_db is not None and _da is not None and _da < _db) else (
+                2 if (_db is not None and _da is not None and _da > _db) else 1)
+        for a_slot, spent in ap_spent.items():
+            if spent > float(spec["ap_max"][0, a_slot]) + 1e-6:
+                unmapped["ap_overflow_casts"] += 1
+        first = run_casts[0]
+        actor_slot = slot_of(first.get("source"))
+        sid = first.get("spell")
+        spell_slot = int(acts["spell"][0, actor_slot])
+        target_slot = int(acts["target"][0, actor_slot])
+        # Sync dist from recorded cells (env dist is per-actor; only the
+        # caster's entry updates on walk, so per-actor nearest-opponent
+        # distances from the pre-cast snapshot are re-imposed for all slots
+        # before the step, matching the training distribution).
+        _pd = snap_actor_dists(snap_before_idx(first.get("_seg_idx", 0)))
+        if _pd:
+            from combat.encounter.backend import XP
+            _slot_actors = [next(f for f in fighters0 if f.get("is_me"))] + \
+                           [f for f in fighters0 if not f.get("is_me")]
+            _dists = [float(_pd.get(f.get("id"), int(state["dist"][0, i])))
+                      for i, f in enumerate(_slot_actors)]
+            _dists += [float(state["dist"][0, i]) for i in range(len(_slot_actors), cfg.n_actors)]
+            state = {**state, "dist": XP.asarray([_dists], dtype=XP.float32)}
+        state = enc_env.step(state, acts, tables, cfg)
+        # compare vs the recorded snapshot at/after the run's LAST cast
+        snap = snap_at_or_after(run_casts[-1].get("_seg_idx", 0))
+        tick_cursor += 1
+        env_hp = [float(state["hp"][0, i]) for i in range(cfg.n_actors)]
+        rec_hp = {}
+        if snap:
+            for f in snap.get("fighters") or []:
+                rec_hp[f.get("id")] = f.get("hp")
+        # slots: 0 = player, 1.. = enemies in fighters0 order (build() order)
+        slot_actors = [next(f for f in fighters0 if f.get("is_me"))] + \
+                      [f for f in fighters0 if not f.get("is_me")]
+        comp = {}
+        for slot_idx, f in enumerate(slot_actors):
+            rhp = rec_hp.get(f.get("id"))
+            comp[str(f.get("id"))] = {"env_hp": env_hp[slot_idx], "recorded_hp": rhp,
+                                      "abs_err": (abs(env_hp[slot_idx] - rhp) if rhp is not None else None)}
+        steps_report.append({"team": team, "spell_id": sid, "actor_slot": actor_slot,
+                             "spell_slot": int(spell_slot), "target_slot": int(target_slot),
+                             "env_hp": env_hp, "recorded_tick_round": snap.get("round") if snap else None,
+                             "hp_compare": comp, "env_done": bool(state["done"][0]),
+                             "unmapped_so_far": dict(unmapped)})
+
+    hp_errs = [c["abs_err"] for s in steps_report for c in s["hp_compare"].values() if c["abs_err"] is not None]
+    return {
+        "fight_id": start.get("fight_id"),
+        "map_id": start.get("map_id"),
+        "actors": [{"slot": i, "name": f.get("name"), "id": f.get("id"), "is_me": bool(f.get("is_me"))}
+                   for i, f in enumerate(fighters0)],
+        "slot_spells": {str(k): v for k, v in slot_spells.items()},
+        "grades_used": grades_used,
+        "assumptions": adapter.assumptions,
+        "casts_recorded": len(casts), "team_turns": len(runs),
+        "steps_replayed": len(steps_report),
+        "unmapped": dict(unmapped),
+        "hp_abs_err_mean": (sum(hp_errs) / len(hp_errs)) if hp_errs else None,
+        "hp_abs_err_max": max(hp_errs) if hp_errs else None,
+        "steps": steps_report,
+        "caveats": [
+            "recorder new_log is poll-based: casts between polls can be missing "
+            "from the segment, so late comparisons may include damage from "
+            "unrecorded casts (see unmapped_so_far per step)",
+            "env damage is deterministic expected value: per-step HP error "
+            "includes live dice/crit variance by construction",
+            "player resists/power and initiatives are documented defaults, "
+            "not recorded values",
+        ],
+        "unsupported_fields": ["cells/LoS/placement (env is 1-D distance)",
+                               "dice variance + crits (env damage is expected value)",
+                               "effects/shields/durations beyond mech-table columns",
+                               "multiple casts per turn beyond the first"]
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--fight-id", type=int, default=3440)
+    ap.add_argument("--capture", default="/tmp/opencode/fight_capture.jsonl")
+    args = ap.parse_args()
+    rows = [json.loads(l) for l in Path(args.capture).read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
+    segs: List[dict] = []
+    cur: Optional[List[dict]] = None
+    for r in rows:
+        if r.get("event") == "fight_start":
+            cur = [r]; segs.append(cur)
+        elif cur is not None:
+            cur.append(r)
+        if r.get("event") == "fight_end":
+            cur = None
+    seg = next((s for s in segs if s[0].get("fight_id") == args.fight_id), None)
+    if seg is None:
+        print(f"fight {args.fight_id} not in capture; segments: {[s[0].get('fight_id') for s in segs]}")
+        return 1
+    adapter = FightAdapter(Config())
+    report = replay_segment(seg, adapter)
+    out = ROOT / "data" / "game_graph" / f"sim_parity_fight_{args.fight_id}.json"
+    out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps({k: report[k] for k in
+                      ("fight_id", "map_id", "slot_spells", "grades_used", "casts_recorded",
+                       "team_turns", "steps_replayed", "unmapped", "hp_abs_err_mean", "hp_abs_err_max")},
+                     indent=2))
+    for s in report["steps"]:
+        print(s)
+    print(f"wrote {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

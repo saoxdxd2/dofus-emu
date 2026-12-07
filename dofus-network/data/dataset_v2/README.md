@@ -12,7 +12,7 @@ Built by tools/build_dataset_v2.py from client static data + live overlay.
   "maps": 2708,
   "edges": 20286,
   "quests": 3552,
-  "fight_turns": 1046
+  "fight_turns": 1234
 }
 
 ## Map graph
