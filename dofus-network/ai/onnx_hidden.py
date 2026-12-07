@@ -32,7 +32,8 @@ def hidden_tensor_name(model: Any, head_tensor: str = "tool_fc.weight") -> str:
     """Name of the pre-logit activation the head consumes."""
     graph = model.graph
     for node in graph.node:
-        if node.op_type == "Gemm" and head_tensor in node.input:
+        if node.op_type == "Gemm" and (head_tensor in node.input
+                                       or "tool.weight" in node.input):
             return node.input[0]
     # Fallback: the Gemm whose output is the graph's logits output.  This is the
     # legacy dense head, where the last Gemm is the classifier itself.
@@ -47,7 +48,7 @@ def hidden_width(model: Any, hidden_name: str,
                  head_tensor: str = "tool_fc.weight") -> int:
     """Infer the hidden width from the classifier weight, then from value info."""
     for init in model.graph.initializer:
-        if init.name == head_tensor and len(init.dims) >= 2:
+        if init.name in (head_tensor, "tool.weight") and len(init.dims) >= 2:
             return int(init.dims[1])
     for value in list(model.graph.value_info) + list(model.graph.output):
         if value.name == hidden_name:
@@ -115,9 +116,9 @@ def load_classifier(model_path: Path, *,
     weight = bias = None
     scale = 1.0
     for init in model.graph.initializer:
-        if init.name == head_tensor:
+        if init.name in (head_tensor, "tool.weight"):
             weight = numpy_helper.to_array(init).astype(np.float32)
-        elif init.name == head_tensor.replace(".weight", ".bias"):
+        elif init.name in (head_tensor.replace(".weight", ".bias"), "tool.bias"):
             bias = numpy_helper.to_array(init).astype(np.float32)
         elif init.name == "logit_scale":
             scale = float(numpy_helper.to_array(init).reshape(-1)[0])

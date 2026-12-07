@@ -1124,6 +1124,7 @@ class Autopilot:
         self._outcome_action_id: Optional[str] = None
         self.replan_requested = 0
         self.deadline = time.time() + minutes * 60.0 if minutes > 0 else 0.0
+        self._budget_minutes = float(minutes or 0.0)
         self.interval = interval
         # Waiting is where the loop spends the time the next decision needs.
         # The scheduler runs due compute branches first, then sleeps exactly the
@@ -1812,6 +1813,13 @@ class Autopilot:
             self.runtime.register_action(action_id, call.tool, call.args, context)
             self._outcome_action_id = action_id
         self._record_action_state(pending, call.goal)
+        # Evidence sequence at dispatch: a later poll whose sequence advanced
+        # past this is fresh enough to judge the promise by, even when the
+        # poll is labelled stale (during fights the bridge snapshot is
+        # marked stale between turns, which used to burn the whole budget
+        # unconfirmed -- live farm runs, 2026-12-07).
+        _seq0 = ((after or {}).get("source_snapshot") or {}).get("sequence") \
+            if isinstance(after, dict) else None
         polled = False
         polls = 0
         try:
@@ -1837,6 +1845,15 @@ class Autopilot:
                     if (not belief or belief["status"] != "conflicted") and _action_complete(call, before, after):
                         pending.status = "observed"
                         break
+                if self._obs_source == "stale":
+                    _seq_now = ((after or {}).get("source_snapshot") or {}).get("sequence") \
+                        if isinstance(after, dict) else None
+                    if (isinstance(_seq_now, (int, float))
+                            and isinstance(_seq0, (int, float))
+                            and _seq_now > _seq0
+                            and _action_complete(call, before, after)):
+                        pending.status = "observed"
+                        break
                 if self._obs_source == "stale" and memory is not None and memory.belief(action_id) is not None:
                     status, error = self._action_signal(pending, after)
                     if status is not None:
@@ -1852,8 +1869,13 @@ class Autopilot:
                 # so a 12 s ceiling here labelled a still-pending action as
                 # unconfirmed and dropped its verdict. Keep a ceiling, but one past
                 # the evidence window the regression suite pins.
-                if (time.monotonic() - pending.started) >= max(
-                        self.settle_s, PROMISED_SETTLE_WINDOW_S, 30.0):
+                _ceiling = max(self.settle_s, PROMISED_SETTLE_WINDOW_S, 30.0)
+                if call.tool in ("farm.start", "fight.join"):
+                    # Fight placement (walk + ready) measured slower than the
+                    # generic ceiling live; declaring unconfirmed at 30 s made
+                    # the step read incomplete while the fight was starting.
+                    _ceiling = max(_ceiling, 90.0)
+                if (time.monotonic() - pending.started) >= _ceiling:
                     pending.status = "unconfirmed"
                     break
                 if pending.status != "unconfirmed" or polls % 30 == 0:
@@ -2414,6 +2436,12 @@ class Autopilot:
         A loop that dies without clearing its lock would block the idle trainer
         forever, so the release is in a `finally`, not on the happy path.
         """
+        # The budget starts when the run starts, not when the constructor
+        # began: model/store/brain startup measured minutes live, which used
+        # to burn the whole wall-clock budget before the first step.
+        if getattr(self, "_budget_minutes", 0.0) > 0:
+            self.deadline = time.time() + self._budget_minutes * 60.0
+        self._session_started_at = time.monotonic()
         if not self._acquire_run_lock():
             # Fail closed and loud: two loops on one client double every directive
             # and every recorded row (measured 2026-10-28).
@@ -2578,6 +2606,12 @@ class Autopilot:
                     # step here was the live failure: `quest.advance` ran for
                     # minutes against a board, and the ready click never came
                     # because auto-fight had never been armed.
+                    # Track BEFORE waiting: a fight that started after the
+                    # dispatch step's settle window (farm.start placement
+                    # latency exceeds it) is first visible here, and without
+                    # this call its start row -- hence its outcome row -- is
+                    # never written (measured live: fight started, zero rows).
+                    self._track_fight(None, before)
                     self._wait_out_fight(before, goal)
                     taken -= 1  # waiting is not one of the goal's directives
                     continue
@@ -5325,8 +5359,11 @@ class Autopilot:
                             and self._commit_ledger() is not None else {}),
             "open_listings": self._listing_total,
             "log": str(self.log_path),
-            "elapsed_s": (round(self._last_step_at - self._first_step_at, 1)
-                          if self._step_total > 1 else 0.0),
+            "elapsed_s": (round(time.monotonic()
+                                - getattr(self, "_session_started_at", time.monotonic()), 1)
+                          if getattr(self, "_session_started_at", None) is not None
+                          else (round(self._last_step_at - self._first_step_at, 1)
+                                if self._step_total > 1 else 0.0)),
         }
         logger.debug(f"[autopilot] done: {reason} | {self._verdict_counts} | "
               f"{self._world_changes} world change(s), {self._read_answers} read answer(s) | "

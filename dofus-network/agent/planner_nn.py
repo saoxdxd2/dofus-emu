@@ -156,6 +156,7 @@ class NNPlanner(QuestPlanner, PolicyReplay):
         # variants (interior-room group_id joins, text-only freeform,
         # memory-picked explore directions, first-hop direction travel)
         # never match plumbing output and are never filtered.
+        _spawn_wait_filtered = False
         try:
             from agent.features import DELIVER_TYPES, KILL_TYPES, MAP_TYPES, TALK_TYPES, _params
             from agent.planner_utils import args_for_tool as _args_for_tool
@@ -195,18 +196,23 @@ class NNPlanner(QuestPlanner, PolicyReplay):
                             ]
                 # Spawn-wait snapshot retired behind the deployed head
                 # (trained on spawn-delay trajectories; held-out wait cover
-                # 100%, sim parity exact -- notes/failures.md Addendum 43):
-                # wait-vs-fight is the head's call, re-proposed below via the
-                # snapshot allowlist (its correct args are {}). Revive
-                # snapshots (0 HP) are never filtered: different why-text,
-                # and gated by _dead_for_fight regardless.
+                # 100% -- see notes/failures.md Addendum 45): wait-vs-fight is
+                # the head's call. Contained: state.snapshot may be
+                # re-proposed ONLY in states where a spawn-wait was actually
+                # filtered here -- an unrestricted allowlist let the
+                # spawn-trained head inject wait-reads everywhere and cost
+                # sim parity (119 -> 83 quests). Revive snapshots (0 HP) are
+                # never filtered: different why-text, and gated by
+                # _dead_for_fight regardless.
                 if _type_id in KILL_TYPES and not _dead_for_fight(obs):
+                    _before = len(candidates)
                     candidates = [
                         c for c in candidates
                         if not (_tool_of(c) == "state.snapshot"
                                 and "waiting for a group" in str(
                                     c.get("why", "") if isinstance(c, dict) else ""))
                     ]
+                    _spawn_wait_filtered = len(candidates) != _before
         except Exception:  # noqa: BLE001 -- filter is best-effort; rule candidates stand
             pass
 
@@ -230,10 +236,12 @@ class NNPlanner(QuestPlanner, PolicyReplay):
                     continue
                 proposed = args_for_tool(tool_name, quest, obj, obs)
                 # state.snapshot's correct args ARE {} (the wait/read action):
-                # the plumbing guard would wrongly skip it, so it alone is
-                # allowlisted. Inapplicable tools whose plumbing returns {}
-                # (e.g. fight.join on a text-only objective) stay blocked.
-                if proposed or tool_name == "state.snapshot":
+                # allowlisted ONLY where a spawn-wait was filtered above, so
+                # the head can re-offer the wait it just declined -- never as
+                # a free-floating proposal in states the teacher would act in.
+                # Inapplicable tools whose plumbing returns {} (e.g.
+                # fight.join on a text-only objective) stay blocked.
+                if proposed or (tool_name == "state.snapshot" and _spawn_wait_filtered):
                     candidates = [*candidates,
                                   {"tool": tool_name, "args": proposed or {}}]
                     added += 1

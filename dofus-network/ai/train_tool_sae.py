@@ -372,6 +372,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "tools": list(tools),
         "features": int(val["X"].shape[1]),
         "hidden_model": hidden_model.name,
+        "hidden_model_sha256": hidden_meta["hidden_model_sha256"],
         "hidden_output": hidden_meta["hidden_output"],
         "hidden_dim": int(hidden_meta["hidden_dim"]),
         "dictionary": int(args.dictionary),

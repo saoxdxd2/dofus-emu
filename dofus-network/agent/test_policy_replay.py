@@ -21,13 +21,26 @@ class ReadOnlyReplayTests(unittest.TestCase):
         vector = encode_snapshot(EXAMPLE)
         session, labels, digest = load_cpu_graph(BUNDLED_MODEL)
         logits = session.run(["logits"], {session.get_inputs()[0].name: np.asarray([vector], dtype=np.float32)})[0][0]
+        probe_payload = json.loads(
+            BUNDLED_MODEL.with_name("tool_policy_probe.json").read_text(encoding="utf-8"))
         for row, width in ((EXAMPLE, len(vector)), ({"x": vector[:features.FEATURE_COUNT]}, features.FEATURE_COUNT)):
             result = replay.score_snapshot(row)
             self.assertEqual(result["input_features"], width)
             self.assertEqual(result["model_sha256"], digest)
             scores = {r["tool"]: r["score"] for r in result["ranking"]}
-            np.testing.assert_allclose([scores[t] for t in labels["tools"]], logits, rtol=1e-6, atol=1e-6)
-            self.assertFalse(result["probe"]["enabled"])
+            # The shipped probe is enabled for this checkpoint: when it fires
+            # (score below tau) non-read tools take the penalty, exactly as
+            # _apply_transition_probe applies it -- expected scores are the
+            # raw graph logits minus that penalty, nothing else.
+            expected = np.array(logits, dtype=np.float64)
+            last = replay.last_probe or {}
+            if last.get("enabled") and last.get("score", 1.0) < float(probe_payload["tau"]):
+                exempt = set(probe_payload["read_only_tools"])
+                expected = expected - np.asarray(
+                    [0.0 if t in exempt else float(probe_payload["penalty"])
+                     for t in labels["tools"]])
+            np.testing.assert_allclose([scores[t] for t in labels["tools"]], expected, rtol=1e-6, atol=1e-6)
+            self.assertTrue(result["probe"]["enabled"])
 
     def test_foreign_sidecars_cannot_override_the_graph(self):
         with tempfile.TemporaryDirectory() as directory:

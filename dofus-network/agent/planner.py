@@ -4364,9 +4364,13 @@ class QuestPlanner:
         # (the "AI does not understand what is on screen" failure mode).
         if obs.get("ui_open") and not obs.get("in_dialog"):
             top = obs.get("top_window")
+            # No bare "end": it matches the camelCase fightEnd window, which
+            # has only help/reduce buttons and a close button -- accept_window
+            # fails on it live (measured), close_window is its verb. The
+            # snake_case battle_end/fight_end spellings stay accept-shaped.
             resultish = isinstance(top, str) and any(
                 k in top.lower()
-                for k in ("result", "reward", "end", "victory", "defeat", "loot",
+                for k in ("result", "reward", "victory", "defeat", "loot",
                           "confirm", "accept", "done", "finished", "completed",
                           "battle_end", "fight_end", "quest_achieved", "shop",
                           "market", "trade", "bag", "inventory"))
@@ -4440,6 +4444,16 @@ class QuestPlanner:
                     return ToolCall(explore["tool"],
                                     dict(explore.get("args") or {}), goal)
                 return ToolCall("state.snapshot", {}, goal)
+            if not target:
+                # A bare farm.start {} is inert live (measured: accepted,
+                # nothing engages, loop guard exits). With no named target,
+                # farm the first visible monster by id -- numeric ids always
+                # resolve in the fight guard, unlike names at cold start.
+                for group in self._groups_here(obs):
+                    ids = group.get("monster_ids") or []
+                    if ids:
+                        target = ids[0]
+                        break
             return ToolCall("farm.start", {"monster": target} if target else {}, goal)
         self._ensure_quests()
         level = int(obs.get("level") or self.level_hint)

@@ -195,8 +195,10 @@ class ShippedArtifactTests(unittest.TestCase):
         self.assertEqual(payload.get("model_sha256"), sha,
                          "steering artifact was measured on a different graph")
         block = payload.get("steering") or {}
-        self.assertEqual(int(block.get("latent")), 901)
-        self.assertAlmostEqual(float(block.get("alpha")), 1.75, places=6)
+        # Measured values for the shipped checkpoint; regenerate via
+        # ai/train_tool_sae.py when the checkpoint changes and update these.
+        self.assertEqual(int(block.get("latent")), 903)
+        self.assertAlmostEqual(float(block.get("alpha")), 3.0, places=6)
         self.assertEqual(int((block.get("mask") or {}).get("feature")), OBS_STALE)
         self.assertEqual(len(block.get("d_off_map") or []), 192)
         self.assertEqual(len(block.get("w_out") or []), 21)
@@ -208,17 +210,21 @@ class ShippedArtifactTests(unittest.TestCase):
         payload = json.loads(path.read_text(encoding="utf-8"))
         sha = hashlib.sha256(MODEL.read_bytes()).hexdigest()
         self.assertEqual(payload.get("model_sha256"), sha)
-        self.assertFalse(bool(payload.get("enabled")),
-                         "the probe did not clear the 0.65 enable rule")
-        self.assertLess(float((payload.get("metrics") or {})
-                              .get("val", {}).get("auc", 0.0)), 0.65)
+        # Regenerated for the shipped checkpoint: it clears the 0.65 enable
+        # rule on val (ai/train_transition_probe.py measures it again).
+        self.assertTrue(bool(payload.get("enabled")),
+                        "the probe did not clear the 0.65 enable rule")
+        self.assertGreaterEqual(float((payload.get("metrics") or {})
+                                      .get("val", {}).get("auc", 0.0)), 0.65)
 
     def test_the_planner_loads_the_hidden_graph_and_logs_the_probe(self):
         if not MODEL.is_file():
             self.skipTest("no shipped checkpoint")
         planner = NNPlanner(model_path=MODEL, stack_mode="off")
         planner._ensure_model()
-        self.assertEqual(planner.hidden_output, "/Mul_5_output_0")
+        probe_payload = json.loads(
+            (REPO_ROOT / "models" / "tool_policy_probe.json").read_text(encoding="utf-8"))
+        self.assertEqual(planner.hidden_output, probe_payload.get("hidden_output"))
         self.assertEqual(planner.hidden_index, 2)
         self.assertIsNotNone(planner.steering)
         self.assertIsNotNone(planner.probe)

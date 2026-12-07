@@ -326,6 +326,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "model_sha256": hidden_meta["source_sha256"],
         "data": str(args.data),
         "hidden_model": hidden_model.name,
+        "hidden_model_sha256": hidden_meta["hidden_model_sha256"],
         "hidden_output": hidden_meta["hidden_output"],
         "hidden_dim": int(hidden_meta["hidden_dim"]),
         "w": [round(float(v), 8) for v in model["w"].tolist()],
