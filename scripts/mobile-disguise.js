@@ -3023,6 +3023,26 @@
             // and heals share the same list, and the effect instances the client uses
             // for its tooltips know the difference. Weapon attacks have no spellLevel,
             // but they are damage by definition.
+            // Expected damage of one cast, from the spell level's own effect
+            // dice -- the same (min+max)/2 read the advisor diagnostics use.
+            // Weapon spells carry their damage outside spellLevel.effects in
+            // this build, so they estimate 0 and rank below readable damage
+            // spells (see the candidate sort in _planFightAction).
+            _spellDamageEstimate: function(spell) {
+                try {
+                    const lvl = spell && spell.spellLevel;
+                    if (!lvl || !lvl.effects) return 0;
+                    const rawDamage = [82, 85, 86, 87, 88, 89, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100];
+                    let total = 0;
+                    for (let i = 0; i < lvl.effects.length; i++) {
+                        const e = lvl.effects[i] || {};
+                        if (rawDamage.indexOf(Number(e.effectId)) === -1) continue;
+                        total += ((Number(e.diceNum) || 0) + (Number(e.diceSide) || 0)) / 2;
+                    }
+                    return total;
+                } catch (err) { return 0; }
+            },
+
             _damageSpell: function(spell) {
                 if (!spell) return false;
                 try {
@@ -3170,9 +3190,20 @@
                     // when AP is an assumption rather than a reading -- an invented budget
                     // must not be able to veto a real spell.
                     if (ctx.ap_source !== 'assumed' && cost > ctx.ap) continue;
-                    candidates.push({ id: sid, spell: spell, cost: cost });
+                    const dmg = (typeof this._spellDamageEstimate === 'function'
+                        ? this._spellDamageEstimate(spell) : 0);
+                    candidates.push({ id: sid, spell: spell, cost: cost, dmg: dmg });
                 }
-                candidates.sort(function(a, b) { return b.cost - a.cost; });
+                // Rank by damage per AP, not raw cost: measured live, the old
+                // cost-descending order picked the 4AP/~13-damage weapon spell
+                // over 3AP/~45-damage Deviousness every turn -- roughly 4x less
+                // damage for more AP. Unknown-damage spells (weapon profiles
+                // estimate 0 here) fall below every readable damage spell.
+                candidates.sort(function(a, b) {
+                    const da = a.dmg / Math.max(1, a.cost);
+                    const db = b.dmg / Math.max(1, b.cost);
+                    return (db - da) || (b.dmg - a.dmg) || (b.cost - a.cost);
+                });
                 const enemies = ctx.enemies.slice().sort(function(a, b) { return a.hp - b.hp; });
                 // Unlock first. The enabler costs a point or two and turns a
                 // hammer-only turn into a 20-damage spell next tick; casting the
@@ -3250,6 +3281,58 @@
                     if (d < bestDist) { bestDist = d; nearest = enemies[i]; }
                 }
                 const limit = Math.max(1, Math.min(ctx.mp, 6));
+                // Standoff: with a castable ranged damage spell, prefer the
+                // farthest reachable cell that stays in its range and at
+                // least 2 cells from every enemy -- casting from there beats
+                // walking face-to-face into melee every turn (measured live:
+                // the approach walk ended adjacent, took free hits, and the
+                // hammer outranked the ranged spell from there).
+                let ranged = 0;
+                try {
+                    for (const k in ctx.spells) {
+                        if (!Object.prototype.hasOwnProperty.call(ctx.spells, k)) continue;
+                        const sp = ctx.spells[k];
+                        if (!this._damageSpell(sp)) continue;
+                        let usable2 = false;
+                        try { usable2 = !!(ctx.fm && typeof ctx.fm.canCastThisSpell === 'function' && ctx.fm.canCastThisSpell(ctx.myId, parseInt(k, 10))); } catch (e2) {}
+                        if (!usable2) continue;
+                        const d2 = this._spellDescriptor(sp);
+                        const rg = d2.range == null ? 0 : Number(d2.range);
+                        const c2 = d2.apCost != null ? Number(d2.apCost) : 1;
+                        if (rg > ranged && (ctx.ap_source === 'assumed' || c2 <= ctx.ap)) ranged = rg;
+                    }
+                } catch (e) {}
+                if (ranged >= 3) {
+                    let standBest = null;
+                    let standDist = -1;
+                    for (let cell = 0; cell < 560; cell++) {
+                        if (cell === ctx.myCell) continue;
+                        if (this._cellDistance(cell, ctx.myCell) > limit) continue;
+                        let minD = 999;
+                        for (let ei = 0; ei < enemies.length; ei++) {
+                            const dd = this._cellDistance(cell, enemies[ei].cell);
+                            if (dd < minD) minD = dd;
+                        }
+                        if (minD < 2 || minD > ranged) continue;
+                        try {
+                            if (typeof ctx.am.getActorsOnCell === 'function'
+                                && ctx.am.getActorsOnCell(cell).length > 0) continue;
+                        } catch (e) {}
+                        let path = null;
+                        try { path = iso._displayPathInFight(cell); } catch (e) {}
+                        if (!path || !path.reachable || path.reachable.indexOf(cell) === -1) continue;
+                        if (path.costMP != null && path.costMP > ctx.mp) continue;
+                        if (minD > standDist) { standDist = minD; standBest = { cell: cell, path: path.reachable }; }
+                    }
+                    if (standBest) {
+                        if (typeof window !== 'undefined') window.__agentLastFightMove = {
+                            at: Date.now(), my_cell: ctx.myCell,
+                            mp: ctx.mp, mp_source: ctx.mp_source, nearest: nearest.cell,
+                            best_dist: standDist, tried: 0, reachable: 0,
+                            chosen: standBest.cell, standoff: ranged };
+                        return { type: 'move', cell: standBest.cell, path: standBest.path };
+                    }
+                }
                 let best = null;
                 let tried = 0, reachable = 0;
                 for (let cell = 0; cell < 560; cell++) {

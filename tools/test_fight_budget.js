@@ -39,7 +39,7 @@ function between(startAnchor, endAnchor, includeEnd) {
 const A_START = 'let fighterBag = null;';
 const A_END = "if (mp == null || isNaN(mp)) { mp = 3; mpFrom = 'assumed'; }";
 const B_START = 'const cost = desc.apCost != null ? desc.apCost : 1;';
-const B_END = 'candidates.push({ id: sid, spell: spell, cost: cost });';
+const B_END = 'candidates.push({ id: sid, spell: spell, cost: cost, dmg: dmg });';
 
 const budgetBlock = between(A_START, A_END, true);
 const filterBlock = between(B_START, B_END, true);
