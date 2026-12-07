@@ -835,8 +835,7 @@ MUTATIONS = [
      '            "outcome": (outcomes.get((run, fight_id)) or {}).get("outcome"),',
      '            "outcome": (outcomes.get((run, 0)) or {}).get("outcome"),'),
     ("live corpus: the default goes back to the repo's 8-board snapshot", LDATA,
-     'DEFAULT_BOARDS = (Path(os.environ.get("LOCALAPPDATA", str(Path.home())))\n'
-     '                  / "DofusFarm" / "fight_boards.jsonl")',
+     'DEFAULT_BOARDS = app_data_root() / "fight_boards.jsonl"',
      'DEFAULT_BOARDS = REPO_ROOT / "trajectories" / "fight_boards.jsonl"'),
     # ---- an unanswerable castability check is not a refusal. `castable: false`
     # removes the spell from every candidate set the solver builds, so a swallowed
@@ -1590,7 +1589,7 @@ MUTATIONS = [
     ("refusal: the reader stops counting the loop's group refusals", SCAN,
      "    refusals = _refusals(paths)", "    refusals = []"),
     ("refusal: the agent log is left out of the default reading", SCAN,
-     "    if not args.paths and AGENT_LOG is not None and AGENT_LOG.exists():\n"
+     "    if not args.paths and AGENT_LOG.exists():\n"
      "        paths.append(AGENT_LOG)\n", ""),
     ("refusal: any failed call is counted as a group refusal", SCAN,
      '            if (row.get("kind") == "decision" and row.get("tool") in GROUP_REFUSAL_TOOLS\n'
