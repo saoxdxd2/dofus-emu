@@ -9894,6 +9894,28 @@ def test_cross_file_counts_agree() -> None:
     check("no staging file is left in the corpus directory",
           not list(base.glob("*.tmp")), [p.name for p in base.glob("*.tmp")])
 
+    # The gate holds transitions publishes for its own duration (see main()):
+    # a daemon ingest landing mid-run moved the manifest between render and
+    # the tagged-number check (470 -> 474 rows, 2026-12-07 both-live runs).
+    # The hold expires by pid/age so a killed gate cannot wedge publishes.
+    from tools import build_live_transitions as _blt
+    _hold_orig = _blt.HOLD_PATH
+    try:
+        with tempfile.TemporaryDirectory() as _tmp:
+            _hold = Path(_tmp) / ".transitions_publish_hold"
+            _blt.HOLD_PATH = _hold
+            check("no hold file means publishes proceed",
+                  _blt.publish_held() is False, _blt.publish_held())
+            _hold.write_text("%d\n%d\n" % (os.getpid(), int(time.time())),
+                             encoding="utf-8")
+            check("a live gate hold defers the publish",
+                  _blt.publish_held() is True, _blt.publish_held())
+            _hold.write_text("99999999\n%d\n" % int(time.time()), encoding="utf-8")
+            check("a dead holder's hold is stale and ignored",
+                  _blt.publish_held() is False, _blt.publish_held())
+    finally:
+        _blt.HOLD_PATH = _hold_orig
+
     # G92 was a corpus on disk two label versions behind the code that reads it. The row
     # count is pinned above; this pins the *identity* of the labeller across every corpus in
     # the chain -- built, temporal, and the cleaned directory the move head trains on, which
@@ -18497,7 +18519,29 @@ def test_live_schedule_tap() -> None:
               sorted(set(kb_before) ^ set(kb_after)))
 
 def main(argv: Optional[List[str]] = None) -> int:
-    checks, failures = run()
+    # Hold transitions publishes for the gate's duration: the brain daemon's
+    # ingest rebuilds the corpus whenever a run finishes, which moved the
+    # manifest mid-run and failed the tagged-number check against numbers
+    # rendered moments earlier (measured 2026-12-07, both-live runs). The
+    # builder defers (tools/build_live_transitions.publish_held); a killed
+    # gate's stale hold expires by pid/age there, so this cannot wedge it.
+    from tools.build_live_transitions import HOLD_PATH
+    hold_created = False
+    try:
+        HOLD_PATH.parent.mkdir(parents=True, exist_ok=True)
+        HOLD_PATH.write_text("%d\n%d\n" % (os.getpid(), int(time.time())),
+                             encoding="utf-8")
+        hold_created = True
+    except OSError as exc:
+        logger.debug("[regression] transitions hold write failed: %s", exc)
+    try:
+        checks, failures = run()
+    finally:
+        if hold_created:
+            try:
+                HOLD_PATH.unlink(missing_ok=True)
+            except OSError:
+                pass
     # The gate's own count is a countable claim in the prose. Recording it here means
     # tools/doc_facts.py can check the docs against the last real run instead of against
     # a number someone typed.

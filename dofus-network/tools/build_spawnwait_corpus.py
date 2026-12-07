@@ -205,6 +205,43 @@ def main():
             fout.write(json.dumps(nr) + "\n")
             kept4 += 1
     print(f"v4 train: v3 + traj_mapped kept {kept4} of {len(mapped)}")
+    # v6: v4 train plus the traj val folds (learned-tools rows only; the
+    # tool_sft val file stays held out for the agreement bar).
+    out6 = ROOT / "data" / "tool_sft_spawnwait_v6"
+    out6.mkdir(parents=True, exist_ok=True)
+    (out6 / "val.jsonl").write_bytes((OUT / "val.jsonl").read_bytes())
+    (out6 / "heldout.jsonl").write_bytes((OUT / "heldout.jsonl").read_bytes())
+
+    def _append_traj(src_name, offset, fout):
+        rows = [json.loads(l) for l in
+                (ROOT / "data" / "tool_sft_v3" / src_name)
+                .read_text(encoding="utf-8").splitlines() if l.strip()]
+        epmap_local = {}
+        kept_local = 0
+        for r in rows:
+            if r.get("tool") not in LEARNED_TOOLS:
+                continue
+            if r.get("ep") not in epmap_local:
+                epmap_local[r.get("ep")] = offset + len(epmap_local)
+            nr = dict(r)
+            nr["ep"] = epmap_local[r.get("ep")]
+            nr["ok"] = True
+            nr["gains"] = {}
+            nr["margin"] = 1.0
+            nr["trivial"] = False
+            nr["teacher"] = r.get("tool")
+            nr["y"] = LEARNED_TOOLS.index(r["tool"])
+            fout.write(json.dumps(nr) + "\n")
+            kept_local += 1
+        return kept_local
+
+    with (out4 / "train.jsonl").open(encoding="utf-8") as fin, \
+            (out6 / "train.jsonl").open("w", encoding="utf-8") as fout:
+        for line in fin:
+            fout.write(line)
+        k1 = _append_traj("traj_val.jsonl", 700000, fout)
+        k2 = _append_traj("traj_mapped_val.jsonl", 800000, fout)
+    print(f"v6 train: v4 + traj_val kept {k1}, traj_mapped_val kept {k2}")
     # v5: final-fit variant -- v4 train plus the val rows (tests whether the
     # shipped artifact's val agreement comes from training on the folds it
     # is measured on; heldout spawn seeds stay out either way).

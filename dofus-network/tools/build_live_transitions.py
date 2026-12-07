@@ -30,6 +30,7 @@ import argparse
 import hashlib
 import inspect
 import json
+import os
 import sys
 import time
 from collections import Counter
@@ -39,6 +40,43 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+# Gate hold: while the regression gate measures this corpus, a daemon ingest
+# rebuilding it mid-run moves the manifest between doc_facts' render and the
+# gate's tagged-number check (measured 2026-12-07: both-live runs failed
+# 470->474 rows mid-gate, every other check green). The gate writes this file
+# (pid + epoch) for its duration; builds targeting the real corpus defer the
+# publish (the next ingest after release republishes from the same logs).
+# A hold whose pid is dead or that is older than the cap is stale and ignored,
+# so a killed gate cannot wedge publishes forever.
+HOLD_PATH = REPO_ROOT / "data" / ".transitions_publish_hold"
+HOLD_MAX_AGE_S = 1800.0
+_HELD_OUTS = (REPO_ROOT / "data" / "transitions_temporal",
+             REPO_ROOT / "data" / "transitions")
+
+
+def publish_held() -> bool:
+    """True while a live gate hold is present (fresh mtime, holder pid alive)."""
+    try:
+        st = HOLD_PATH.stat()
+    except OSError:
+        return False
+    if time.time() - st.st_mtime > HOLD_MAX_AGE_S:
+        return False
+    try:
+        lines = HOLD_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+        pid = int(lines[0].strip())
+    except (OSError, ValueError, IndexError):
+        return True  # fresh but unreadable: defer (conservative)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False  # holder is gone (gate killed): stale hold, publish on
+    except PermissionError:
+        return True  # exists, owned by another user
+    except OSError:
+        return True
+    return True
 
 from agent.features import (FEATURE_COUNT, objective_features,  # noqa: E402
                             objective_type)
@@ -994,6 +1032,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     # from the reader's side. Each fold lands beside its target and is swapped in with an atomic
     # rename, so no reader (the gate, the daemon's ingest loop, any `--json` caller) can observe a
     # half corpus: it sees the previous complete one until every file is written.
+    if publish_held() and args.out.resolve() in _HELD_OUTS:
+        print("transitions publish deferred (gate hold %s); corpus unchanged"
+              % HOLD_PATH, file=sys.stderr)
+        if args.json:
+            print(json.dumps(stats, indent=1, sort_keys=True))
+        return 0
     staged = []
     manifest = args.out / "manifest.json"
     manifest_tmp = manifest.with_name(manifest.name + ".tmp")

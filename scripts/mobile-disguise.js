@@ -7448,12 +7448,18 @@
                 if (nid == null) continue;
                 let listed = (byDir[d] && byDir[d].length) ? byDir[d] : null;
                 let inferred = false;
-                if (!listed && !flagsAvailable) {
-                    // The client could not report flags at all: fall back to the
-                    // border geometry. When flags WERE available, zero flagged
-                    // cells means the server has no exit on this edge even though
-                    // the map data carries a neighbour id there -- measured live:
-                    // every inferred bottom-row cell on 145490435 was refused.
+                if (!listed) {
+                    // No flagged cells on this edge: fall back to the border
+                    // geometry. This build publishes `getChangeMapFlags` but
+                    // no `c` bit on any cell (measured 2026-12-07: training
+                    // hall 146801664 and both side rooms, 0 of 560 cells
+                    // flagged), so gating the fallback on the function's
+                    // ABSENCE left exits empty everywhere and every crossing
+                    // fell through to interior-cell change requests the server
+                    // refuses. Where flags exist but an edge has none flagged,
+                    // the server may genuinely have no exit there (measured:
+                    // every inferred bottom-row cell on 145490435 was refused)
+                    // -- the edge-try rotation bounds that waste per cell.
                     if (!borderCache[d]) {
                         borderCache[d] = _agentBorderCells(d, map.cells, walkTest);
                     }

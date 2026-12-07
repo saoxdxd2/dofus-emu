@@ -1,313 +1,174 @@
 {
- "action_move_rate": 34.11,
- "actions": 6588,
- "actions_advance": 89,
+ "action_move_rate": 0.21,
+ "actions": 469,
+ "actions_advance": 0,
  "actions_advance_by_lag": 0,
- "actions_moved": 2247,
+ "actions_moved": 1,
  "actions_moved_by_lag": 0,
- "actions_progress": 156,
+ "actions_progress": 0,
  "actions_progress_by_lag": 0,
- "advance_per_hour": 9.29,
+ "advance_per_hour": 0.0,
  "characters": {
-  "4404438": 1034,
-  "4409663": 1480,
-  "4409666": 2,
-  "4409667": 328,
-  "4422236": 196,
-  "4425019": 5223,
-  "4434089": 884,
-  "4434090": 561,
-  "4434148": 1199,
-  "4759485": 105,
-  "4816770": 47
+  "4404438": 461
  },
  "claim_rule": "the action's own promise, read from its args and the snapshot it returned: nav.goto at:<map> or a step, fight.join in_fight, quest.advance a talk opens a dialog / a reply moves the dialog to another node or changes quest state / accept activates the quest, tap.interactive an effect, inv.equip an inventory change; reads have no claim",
- "claims_derivable": 6068,
- "claims_met": 1680,
- "context_rows": 11123,
- "credit_confirmed": 41,
- "credit_unconfirmed": 222,
+ "claims_derivable": 4,
+ "claims_met": 0,
+ "context_rows": 469,
+ "credit_confirmed": 4,
+ "credit_unconfirmed": 465,
  "days": {
-  "2026-10-22": 48,
-  "2026-10-23": 280,
-  "2026-10-24": 684,
-  "2026-10-25": 340,
-  "2026-10-26": 4158,
-  "2026-10-27": 2636,
-  "2026-10-28": 403,
-  "2026-10-29": 1138,
-  "2026-11-04": 154,
-  "2026-11-05": 9,
-  "2026-11-06": 127,
-  "2026-11-07": 66,
-  "2026-11-08": 465,
-  "2026-11-09": 10,
-  "2026-11-10": 4,
-  "2026-11-11": 388,
-  "2026-11-12": 58,
-  "2026-11-18": 1,
-  "2026-11-19": 3,
-  "2026-11-20": 1,
-  "2026-11-21": 23,
-  "2026-11-22": 150,
-  "2026-12-02": 1,
-  "2026-12-04": 58,
-  "2026-12-05": 40
+  "2026-12-07": 474
  },
  "explored_actions": 0,
- "hours": 9.367,
- "instance_days": 51,
+ "hours": 0.726,
+ "instance_days": 1,
  "label_rule": "source-identified actions use their latest evidence revision; unconfirmed outcomes stay unknown; read deltas have no inferred owner",
  "label_version": 4,
  "labeler_sha": "1508d34ae9a4",
  "levels": {
-  "1": 2033,
-  "10": 13,
-  "11": 320,
-  "12": 416,
-  "13": 74,
-  "15": 382,
-  "18": 71,
-  "2": 1048,
-  "22": 3,
-  "3": 4071,
-  "4": 2006,
-  "5": 230,
-  "7": 69,
-  "8": 153,
-  "9": 37
+  "16": 460
  },
- "mean_step_s": 5.54,
- "median_step_s": 6.38,
- "moved_per_hour": 232.3,
+ "mean_step_s": 5.86,
+ "median_step_s": 5.17,
+ "moved_per_hour": 0.0,
  "nav_form": {
-  "cell": {
-   "failed_pct": 1.0,
-   "moved": 69,
-   "moved_pct": 66.3,
-   "n": 104
-  },
   "direction": {
-   "failed_pct": 0.2,
-   "moved": 577,
-   "moved_pct": 27.9,
-   "n": 2068
-  },
-  "map": {
    "failed_pct": 0.0,
-   "moved": 418,
-   "moved_pct": 80.4,
-   "n": 520
+   "moved": 0,
+   "moved_pct": 0.0,
+   "n": 4
   }
  },
  "nav_form_by_split": {
   "test": {
-   "cell": {
-    "failed_pct": 1.0,
-    "moved": 66,
-    "moved_pct": 65.3,
-    "n": 101
-   },
    "direction": {
-    "failed_pct": 0.6,
-    "moved": 73,
-    "moved_pct": 40.8,
-    "n": 179
-   },
-   "map": {
     "failed_pct": 0.0,
-    "moved": 70,
-    "moved_pct": 90.9,
-    "n": 77
+    "moved": 0,
+    "moved_pct": 0.0,
+    "n": 1
    }
   },
   "train": {
-   "cell": {
-    "failed_pct": 0.0,
-    "moved": 3,
-    "moved_pct": 100.0,
-    "n": 3
-   },
    "direction": {
-    "failed_pct": 0.2,
-    "moved": 453,
-    "moved_pct": 25.1,
-    "n": 1808
-   },
-   "map": {
     "failed_pct": 0.0,
-    "moved": 285,
-    "moved_pct": 79.2,
-    "n": 360
+    "moved": 0,
+    "moved_pct": 0.0,
+    "n": 3
    }
   },
-  "val": {
-   "direction": {
-    "failed_pct": 0.0,
-    "moved": 51,
-    "moved_pct": 63.0,
-    "n": 81
-   },
-   "map": {
-    "failed_pct": 0.0,
-    "moved": 63,
-    "moved_pct": 75.9,
-    "n": 83
-   }
-  }
+  "val": {}
  },
  "objective_types": {
-  "-1": 61,
-  "0": 8289,
-  "1": 364,
-  "4": 203,
-  "45": 342,
-  "5": 218,
-  "6": 1423,
-  "None": 223
+  "5": 461,
+  "None": 8
  },
  "per_tool": {
   "farm.start": {
    "advance_pct": 0.0,
    "advance_per_hour": 0.0,
-   "claim_n": 86,
-   "claim_pct": 0.0,
+   "claim_n": 0,
+   "claim_pct": null,
    "failed_pct": 0.0,
-   "moved_pct": 5.4,
-   "n": 92,
-   "progress_pct": 1.1,
-   "progress_per_hour": 9.57,
-   "time_pct": 1.1
+   "moved_pct": 14.3,
+   "n": 7,
+   "progress_pct": 0.0,
+   "progress_per_hour": 0.0,
+   "time_pct": 1.6
   },
   "fight.join": {
-   "advance_pct": 27.0,
-   "advance_per_hour": 71.39,
-   "claim_n": 33,
-   "claim_pct": 0.0,
-   "failed_pct": 5.4,
-   "moved_pct": 64.9,
-   "n": 37,
-   "progress_pct": 32.4,
-   "progress_per_hour": 85.67,
-   "time_pct": 1.5
-  },
-  "inv.equip": {
    "advance_pct": 0.0,
    "advance_per_hour": 0.0,
-   "claim_n": 51,
-   "claim_pct": 0.0,
+   "claim_n": 0,
+   "claim_pct": null,
+   "failed_pct": 100.0,
+   "moved_pct": 0.0,
+   "n": 424,
+   "progress_pct": 0.0,
+   "progress_per_hour": 0.0,
+   "time_pct": 83.8
+  },
+  "nav.goto": {
+   "advance_pct": 0.0,
+   "advance_per_hour": 0.0,
+   "claim_n": 0,
+   "claim_pct": null,
    "failed_pct": 0.0,
-   "moved_pct": 1.9,
-   "n": 52,
+   "moved_pct": 0.0,
+   "n": 4,
+   "progress_pct": 0.0,
+   "progress_per_hour": 0.0,
+   "time_pct": 2.4
+  },
+  "quest.advance": {
+   "advance_pct": 0.0,
+   "advance_per_hour": 0.0,
+   "claim_n": 0,
+   "claim_pct": null,
+   "failed_pct": 100.0,
+   "moved_pct": 0.0,
+   "n": 8,
    "progress_pct": 0.0,
    "progress_per_hour": 0.0,
    "time_pct": 0.1
   },
-  "nav.goto": {
-   "advance_pct": 0.9,
-   "advance_per_hour": 3.97,
-   "claim_n": 2593,
-   "claim_pct": 32.9,
-   "failed_pct": 0.2,
-   "moved_pct": 39.5,
-   "n": 2692,
-   "progress_pct": 1.3,
-   "progress_per_hour": 5.88,
-   "time_pct": 61.8
-  },
-  "quest.advance": {
-   "advance_pct": 1.6,
-   "advance_per_hour": 17.57,
-   "claim_n": 3034,
-   "claim_pct": 27.3,
-   "failed_pct": 1.4,
-   "moved_pct": 32.8,
-   "n": 3317,
-   "progress_pct": 3.0,
-   "progress_per_hour": 32.21,
-   "time_pct": 32.8
-  },
   "safe.stop": {
-   "advance_pct": 0.4,
-   "advance_per_hour": 6.26,
-   "claim_n": 195,
+   "advance_pct": 0.0,
+   "advance_per_hour": 0.0,
+   "claim_n": 0,
+   "claim_pct": null,
+   "failed_pct": 15.0,
+   "moved_pct": 0.0,
+   "n": 20,
+   "progress_pct": 0.0,
+   "progress_per_hour": 0.0,
+   "time_pct": 12.1
+  },
+  "ui.accept_window": {
+   "advance_pct": 0.0,
+   "advance_per_hour": 0.0,
+   "claim_n": 2,
    "claim_pct": 0.0,
-   "failed_pct": 0.4,
-   "moved_pct": 1.3,
-   "n": 227,
-   "progress_pct": 0.9,
-   "progress_per_hour": 12.52,
-   "time_pct": 1.7
-  },
-  "shop.buy": {
-   "advance_pct": 0.0,
-   "advance_per_hour": 0.0,
-   "claim_n": 0,
-   "claim_pct": null,
    "failed_pct": 0.0,
-   "moved_pct": 100.0,
-   "n": 1,
-   "progress_pct": 100.0,
-   "progress_per_hour": 6239.17,
-   "time_pct": 0.0
-  },
-  "tap.interactive": {
-   "advance_pct": 0.0,
-   "advance_per_hour": 0.0,
-   "claim_n": 67,
-   "claim_pct": 1.5,
-   "failed_pct": 0.0,
-   "moved_pct": 74.6,
-   "n": 67,
-   "progress_pct": 1.5,
-   "progress_per_hour": 22.47,
-   "time_pct": 0.5
-  },
-  "ui.press_escape": {
-   "advance_pct": 0.0,
-   "advance_per_hour": 0.0,
-   "claim_n": 0,
-   "claim_pct": null,
-   "failed_pct": 0.0,
-   "moved_pct": 30.0,
-   "n": 10,
+   "moved_pct": 0.0,
+   "n": 2,
    "progress_pct": 0.0,
    "progress_per_hour": 0.0,
    "time_pct": 0.0
   },
-  "ui.tap": {
-   "advance_pct": 1.1,
-   "advance_per_hour": 20.29,
-   "claim_n": 9,
+  "ui.close_window": {
+   "advance_pct": 0.0,
+   "advance_per_hour": 0.0,
+   "claim_n": 2,
    "claim_pct": 0.0,
-   "failed_pct": 5.4,
-   "moved_pct": 7.5,
-   "n": 93,
-   "progress_pct": 6.5,
-   "progress_per_hour": 121.73,
-   "time_pct": 0.5
+   "failed_pct": 0.0,
+   "moved_pct": 0.0,
+   "n": 4,
+   "progress_pct": 0.0,
+   "progress_per_hour": 0.0,
+   "time_pct": 0.1
   }
  },
- "progress_per_hour": 15.37,
+ "progress_per_hour": 0.0,
  "randomized_actions": 0,
- "reads": 4535,
- "reads_that_saw_a_change": 198,
- "ready_multi_rows": 6338,
- "rows": 11245,
- "rows_built": 11245,
- "segments": 690,
- "span_days": 44,
+ "reads": 0,
+ "reads_that_saw_a_change": 0,
+ "ready_multi_rows": 461,
+ "rows": 474,
+ "rows_built": 474,
+ "segments": 26,
+ "span_days": 1,
  "split_actions": {
-  "test": 728,
-  "train": 5367,
-  "val": 493
+  "test": 3,
+  "train": 463,
+  "val": 3
  },
  "split_policy": "temporal",
  "split_rows": {
-  "test": 745,
-  "train": 9771,
-  "val": 729
+  "test": 4,
+  "train": 465,
+  "val": 5
  },
- "with_observation_pair": 11123,
- "x_coverage_pct": 98.0
+ "with_observation_pair": 469,
+ "x_coverage_pct": 98.3
 }

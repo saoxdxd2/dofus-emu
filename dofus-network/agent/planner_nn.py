@@ -176,17 +176,23 @@ class NNPlanner(QuestPlanner, PolicyReplay):
                             c for c in candidates
                             if not (_tool_of(c) == _tool_name and _args_of(c) == _plumbing)
                         ]
-                # Deliver quest.advance is retired held-item only: with the
+                # Deliver quest.advance retired in both item states. Held-item
+                # (93.7% top-3/at-or-above on advance-labelled rows): with the
                 # item in the bag there is nothing left to gather, so the
-                # decision is talk-now vs travel -- the head's. In
-                # missing-item states the rule advance stays as the anchor
-                # the farm.start proposal is measured against (slice 5).
+                # decision is talk-now vs travel -- the head's. Missing-item
+                # type-3 only (farm.start-labelled val rows: top-3 on 97.7%
+                # and at/above quest.advance on 91.9% of 172 rows, measured
+                # 2026-12-07): gather-vs-talk is the head's call, and the
+                # proposal layer re-offers quest.advance itself whenever the
+                # head ranks it top-3. Types 2/12 keep the anchor -- their
+                # measured cover sits below the bar.
                 if _type_id in DELIVER_TYPES:
                     _params_obj = _params(obj)
                     _item = (_params_obj.get("parameter1") if _type_id == 3
                              else _params_obj.get("parameter0"))
                     _inv = obs.get("inventory") or {} if isinstance(obs, dict) else {}
-                    if _item is not None and (_inv.get(_item) or _inv.get(str(_item))):
+                    _held = _item is not None and (_inv.get(_item) or _inv.get(str(_item)))
+                    if _held or (_type_id == 3 and _item is not None):
                         _plumbing = _args_for_tool("quest.advance", quest, obj, obs)
                         if _plumbing:
                             candidates = [

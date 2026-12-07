@@ -136,15 +136,25 @@ class TestNNProposal(unittest.TestCase):
         planned = _head({"farm.start": 10.0}).plan_objective(QUEST, 0, DELIVER, DELIVER_OBS)
         self.assertEqual(planned[0]["tool"], "farm.start")
         self.assertEqual(planned[0]["args"], {"resource": 1001})
-        # The held-item anchor (rule quest.advance) is still present.
-        self.assertIn("quest.advance", [c["tool"] for c in planned])
+        # Missing-item anchor retired (type-3 slice): the rule quest.advance
+        # is filtered like the held-item one; quest.advance appears only when
+        # the head itself rates it into the proposals (asserted below).
 
-        # A head that prefers delivering over farming: farm.start is absent --
-        # neither the rule call (filtered) nor a proposal (below best offered).
+        # A head that prefers delivering over farming: quest.advance leads
+        # (re-offered by the proposal layer, the rule call being filtered);
+        # farm.start may follow as a lower proposal but never leads.
         planned = _head({"quest.advance": 10.0, "farm.start": 1.0}).plan_objective(
             QUEST, 0, DELIVER, DELIVER_OBS)
-        self.assertNotIn("farm.start", [c["tool"] for c in planned])
         self.assertEqual(planned[0]["tool"], "quest.advance")
+        # A head that rates both below the surviving rule candidates: both are
+        # demoted below travel -- redecided by the model (as low proposals),
+        # never rule-forced to the front.
+        planned = _head({"quest.advance": -5.0, "farm.start": -10.0}).plan_objective(
+            QUEST, 0, DELIVER, DELIVER_OBS)
+        tools = [c["tool"] for c in planned]
+        self.assertEqual(tools[0], "nav.goto")
+        self.assertLess(tools.index("nav.goto"), tools.index("quest.advance"))
+        self.assertLess(tools.index("quest.advance"), tools.index("farm.start"))
 
     def test_deliver_advance_stays_rule_provided_when_item_held(self):
         from copy import deepcopy

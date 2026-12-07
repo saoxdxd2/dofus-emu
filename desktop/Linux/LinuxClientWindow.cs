@@ -3,6 +3,8 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Net.WebSockets;
+using System.Text;
 using Photino.NET;
 
 namespace DofusFarm.Engine
@@ -23,6 +25,7 @@ namespace DofusFarm.Engine
         private bool _nativeCloseRequested;
         private int _closedNotified;
         private int _evalSeq;
+        private volatile int _oauthDebugPort;
         private readonly ConcurrentDictionary<int, TaskCompletionSource<string>> _pendingEvals = new ConcurrentDictionary<int, TaskCompletionSource<string>>();
 
         public string InstanceId { get { return _options.InstanceId; } }
@@ -439,6 +442,7 @@ namespace DofusFarm.Engine
                             string profileDir = OAuthProfileDir();
                             try { System.IO.Directory.CreateDirectory(profileDir); } catch { }
                             debugPort = FindFreePort();
+                            _oauthDebugPort = debugPort;
 
                             var psi = new System.Diagnostics.ProcessStartInfo
                             {
@@ -450,16 +454,17 @@ namespace DofusFarm.Engine
                             psi.ArgumentList.Add("--no-first-run");
                             psi.ArgumentList.Add("--no-default-browser-check");
                             psi.ArgumentList.Add("--window-size=520,760");
-                            int oauthProxyPort = _options != null ? _options.ProxyPort : 0;
-                            if (oauthProxyPort > 0)
-                            {
-                                psi.ArgumentList.Add("--proxy-server=http://127.0.0.1:" + oauthProxyPort);
-                            }
-                            else if (_options != null && !string.IsNullOrEmpty(_options.Proxy) &&
-                                     _options.Proxy.IndexOf("DIRECT", StringComparison.OrdinalIgnoreCase) < 0)
-                            {
-                                psi.ArgumentList.Add("--proxy-server=" + _options.Proxy);
-                            }
+                            // No proxy for the OAuth browser, deliberately. The
+                            // guest grant sits behind an AWS WAF challenge whose
+                            // script (*.token.awswaf.com) the instance relay
+                            // cannot fetch (measured 2026-12-07: curl via
+                            // 127.0.0.1:8880 fails, direct returns 200), so a
+                            // proxied chromium stalls on the blank challenge
+                            // page forever and the 3-minute code poll expires.
+                            // Direct, the same profile passes the challenge
+                            // (cookie-based) and reaches login-authorized.
+                            // The game traffic still uses the instance proxy;
+                            // only this browser step goes direct.
                             psi.ArgumentList.Add("--app=" + oauthUrl);
                             chromeProc = System.Diagnostics.Process.Start(psi);
                         }
@@ -506,7 +511,17 @@ namespace DofusFarm.Engine
 
                             if (!string.IsNullOrEmpty(url) && url.IndexOf("code=", StringComparison.Ordinal) >= 0)
                             {
-                                DispatchOAuthCallback(url);
+                                // Exchange inside the authorizing chromium first:
+                                // the code is bound to that browser session, so
+                                // the game's own fetch (and a bare host POST)
+                                // answer AnkamaAuthorizationNotFound. Only fall
+                                // back to the deep-link dispatch when the
+                                // in-browser exchange is unavailable or fails.
+                                string codeOnly = ExtractCodeParam(url);
+                                bool exchanged = false;
+                                if (!string.IsNullOrEmpty(codeOnly) && debugPort > 0)
+                                    exchanged = TryExchangeViaOAuthBrowser(codeOnly, debugPort);
+                                if (!exchanged) DispatchOAuthCallback(url);
                                 break;
                             }
                         }
@@ -622,6 +637,178 @@ namespace DofusFarm.Engine
             return null;
         }
 
+        private static string ExtractCodeParam(string url)
+        {
+            int ci = url.IndexOf("code=", StringComparison.Ordinal);
+            if (ci < 0) return null;
+            string code = url.Substring(ci + 5);
+            int amp = code.IndexOf('&');
+            if (amp >= 0) code = code.Substring(0, amp);
+            return code;
+        }
+
+        /// <summary>
+        /// Exchange the authorization code from inside the OAuth chromium itself.
+        /// Measured 2026-12-07: the code is bound to the browser session that
+        /// authorized it -- the game's in-page fetch and a bare host POST both
+        /// answer AnkamaAuthorizationNotFound, seconds after issuance, with the
+        /// correct verifier. A fetch with credentials:'include' from an
+        /// auth.ankama.com page in that same chromium carries the authorizing
+        /// session, so the exchange succeeds there; the raw token JSON is then
+        /// handed to the game page through the existing webauth_tokens channel.
+        /// </summary>
+        private bool TryExchangeViaOAuthBrowser(string code, int port)
+        {
+            try
+            {
+                string verifier = UnquoteJs(ExecuteScriptAsync(
+                    "(function(){try{return localStorage.getItem('CODE_VERIFIER')||'';}catch(e){return '';}})()",
+                    3000).GetAwaiter().GetResult());
+                if (string.IsNullOrEmpty(verifier))
+                {
+                    Log("oauth chromium exchange: no verifier read from game page");
+                    return false;
+                }
+                if (ExchangeViaChromium(code, verifier, port, out string raw))
+                {
+                    SendGuestExchangeResult(code, true, raw);
+                    Log("oauth chromium exchange: tokens received");
+                    return true;
+                }
+                Log("oauth chromium exchange: failed");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                Log("oauth chromium exchange error: " + ex.Message);
+                return false;
+            }
+        }
+
+        private bool ExchangeViaChromium(string code, string verifier, int port, out string raw)
+        {
+            raw = null;
+            ClientWebSocket ws = null;
+            try
+            {
+                string wsUrl = null;
+                for (int attempt = 0; attempt < 3 && string.IsNullOrEmpty(wsUrl); attempt++)
+                {
+                    try
+                    {
+                        using (var wc = new System.Net.WebClient())
+                        {
+                            wc.Proxy = null;
+                            string json = wc.DownloadString("http://127.0.0.1:" + port + "/json/list");
+                            using (var doc = System.Text.Json.JsonDocument.Parse(json))
+                            {
+                                foreach (var tab in doc.RootElement.EnumerateArray())
+                                {
+                                    if (!tab.TryGetProperty("webSocketDebuggerUrl", out var w) ||
+                                        w.ValueKind != System.Text.Json.JsonValueKind.String) continue;
+                                    string u = tab.TryGetProperty("url", out var up) &&
+                                        up.ValueKind == System.Text.Json.JsonValueKind.String ? up.GetString() ?? "" : "";
+                                    if (u.IndexOf("auth.ankama.com", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                                        u.IndexOf("dofustouch", StringComparison.OrdinalIgnoreCase) < 0)
+                                    {
+                                        wsUrl = w.GetString();
+                                        break;
+                                    }
+                                    if (string.IsNullOrEmpty(wsUrl)) wsUrl = w.GetString();
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                    if (string.IsNullOrEmpty(wsUrl) && attempt == 0)
+                    {
+                        try
+                        {
+                            using (var wc = new System.Net.WebClient())
+                            {
+                                wc.Proxy = null;
+                                wc.DownloadString("http://127.0.0.1:" + port + "/json/new?https://auth.ankama.com/");
+                            }
+                            Thread.Sleep(2500);
+                        }
+                        catch { }
+                    }
+                }
+                if (string.IsNullOrEmpty(wsUrl)) return false;
+
+                string expr =
+                    "(async()=>{try{" +
+                    "const b=new URLSearchParams({grant_type:'authorization_code',client_id:'18',code:" + JsonQuote(code) +
+                    ",code_verifier:" + JsonQuote(verifier) +
+                    ",redirect_uri:'dofustouch://authorized'});" +
+                    "const r=await fetch('https://auth.ankama.com/token',{method:'POST',credentials:'include'," +
+                    "headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b.toString()});" +
+                    "const t=await r.text();" +
+                    "return JSON.stringify({status:r.status,body:t});" +
+                    "}catch(e){return JSON.stringify({status:0,error:String(e)});}})()";
+                string request = "{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":" + JsonQuote(expr) + ",\"awaitPromise\":true,\"returnByValue\":true}}";
+
+                using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+                {
+                    ws = new ClientWebSocket();
+                    ws.ConnectAsync(new Uri(wsUrl), cts.Token).GetAwaiter().GetResult();
+                    byte[] sendBytes = Encoding.UTF8.GetBytes(request);
+                    ws.SendAsync(new ArraySegment<byte>(sendBytes), WebSocketMessageType.Text, true, cts.Token).GetAwaiter().GetResult();
+
+                    var buffer = new byte[65536];
+                    var message = new StringBuilder();
+                    while (true)
+                    {
+                        var result = ws.ReceiveAsync(new ArraySegment<byte>(buffer), cts.Token).GetAwaiter().GetResult();
+                        if (result.MessageType == WebSocketMessageType.Close) return false;
+                        message.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
+                        if (!result.EndOfMessage) continue;
+
+                        string text = message.ToString();
+                        message.Clear();
+                        using (var doc = System.Text.Json.JsonDocument.Parse(text))
+                        {
+                            var root = doc.RootElement;
+                            if (!root.TryGetProperty("id", out var idProp) ||
+                                idProp.ValueKind != System.Text.Json.JsonValueKind.Number ||
+                                idProp.GetInt32() != 1) continue;
+                            if (!root.TryGetProperty("result", out var res) ||
+                                !res.TryGetProperty("result", out var rr) ||
+                                !rr.TryGetProperty("value", out var val) ||
+                                val.ValueKind != System.Text.Json.JsonValueKind.String) return false;
+                            string payload = val.GetString() ?? "";
+                            using (var pdoc = System.Text.Json.JsonDocument.Parse(payload))
+                            {
+                                var pr = pdoc.RootElement;
+                                int status = pr.TryGetProperty("status", out var st) ? st.GetInt32() : 0;
+                                string body = pr.TryGetProperty("body", out var bo) &&
+                                    bo.ValueKind == System.Text.Json.JsonValueKind.String ? bo.GetString() : null;
+                                Log("oauth chromium exchange: POST /token -> " + status +
+                                    (string.IsNullOrEmpty(body) ? "" : " " +
+                                        (body.IndexOf("access_token", StringComparison.Ordinal) >= 0 ? "tokens received" : Snippet(body))));
+                                if (status == 200 && !string.IsNullOrEmpty(body) &&
+                                    body.IndexOf("access_token", StringComparison.Ordinal) >= 0)
+                                {
+                                    raw = body;
+                                    return true;
+                                }
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("oauth chromium exchange transport error: " + ex.Message);
+                return false;
+            }
+            finally
+            {
+                try { ws?.Dispose(); } catch { }
+            }
+        }
+
         /// <summary>Normalize a login-authorized URL into the deep link and hand it to the client.</summary>
         private void DispatchOAuthCallback(string url)
         {
@@ -677,6 +864,17 @@ namespace DofusFarm.Engine
                     if (string.IsNullOrEmpty(verifier))
                     {
                         SendGuestExchangeResult(code, false, null);
+                        return;
+                    }
+
+                    // Prefer the authorizing chromium (cookie-bound code, see
+                    // TryExchangeViaOAuthBrowser); fall back to the bare host
+                    // POST below only when no OAuth browser is available.
+                    if (_oauthDebugPort > 0 &&
+                        ExchangeViaChromium(code, verifier, _oauthDebugPort, out string rawChromium))
+                    {
+                        Log("webauth_exchange: POST /token via oauth chromium -> 200 tokens received");
+                        SendGuestExchangeResult(code, true, rawChromium);
                         return;
                     }
 
