@@ -103,7 +103,8 @@ namespace DofusFarm
             try
             {
                 File.WriteAllText(temp, value);
-                if (!MoveFileEx(temp, path, 0))
+                bool moved = MoveFileEx(temp, path, 0x1);   // MOVEFILE_REPLACE_EXISTING
+                if (!moved)
                     throw new IOException("Could not publish request file " + path);
                 return path;
             }

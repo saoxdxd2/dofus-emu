@@ -154,7 +154,7 @@ namespace DofusFarm.Engine
                 catch (Exception ex)
                 {
                     _running = false;
-                    try { if (listener != null) listener.Stop(); } catch { }
+                    try { if (listener != null) listener.Stop(); } catch (Exception stopEx) { Debug.WriteLine("[WARN] AgentBridge.StopListener: " + stopEx.Message); }
                     if (ReferenceEquals(_listener, listener)) _listener = null;
                     _thread = null;
                     if (published) UnpublishPort();
@@ -197,7 +197,7 @@ namespace DofusFarm.Engine
             catch (Exception ex)
             {
                 _running = false;
-                try { if (osListener != null) osListener.Stop(); } catch { }
+                try { if (osListener != null) osListener.Stop(); } catch (Exception stopEx) { Debug.WriteLine("[WARN] AgentBridge.StopOsListener: " + stopEx.Message); }
                 if (ReferenceEquals(_listener, osListener)) _listener = null;
                 _thread = null;
                 if (osPortPublished) UnpublishPort();
