@@ -557,10 +557,10 @@ namespace DofusFarm.UI
                     _sentinelProcess = Process.Start(psi);
 
                     Thread.Sleep(900);
-                    int sentinelPort = NetworkSettings.BrainPort;
+                    int sentinelPort = NetworkSettings.SentinelPort;
                     if (_sentinelProcess != null && _sentinelProcess.HasExited)
                     {
-                        if (IsLocalPortListening(sentinelPort))
+                        if (IsSentinelResponding(sentinelPort))
                         {
                             try { _sentinelProcess.Dispose(); } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); }
                             _sentinelProcess = null;
@@ -580,24 +580,24 @@ namespace DofusFarm.UI
 
 
 
-        private static bool IsLocalPortListening(int port)
+        private static bool IsSentinelResponding(int port)
 
         {
 
             try
 
             {
-
-                using (var c = new System.Net.Sockets.TcpClient())
-
+                using (var handler = new System.Net.Http.HttpClientHandler { UseProxy = false })
+                using (var client = new System.Net.Http.HttpClient(handler)
+                       { Timeout = TimeSpan.FromMilliseconds(700) })
+                using (var response = client.GetAsync(
+                           "http://127.0.0.1:" + port.ToString() + "/health")
+                       .GetAwaiter().GetResult())
                 {
-
-                    IAsyncResult ar = c.BeginConnect("127.0.0.1", port, null, null);
-
-                    if (!ar.AsyncWaitHandle.WaitOne(300)) return false;
-
-                    try { c.EndConnect(ar); return true; } catch { return false; }
-
+                    if (response.StatusCode != System.Net.HttpStatusCode.OK) return false;
+                    string body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                    return Regex.IsMatch(body,
+                        "\\\"service\\\"\\s*:\\s*\\\"dofus-sentinel-ai\\\"");
                 }
 
             }
@@ -4013,6 +4013,29 @@ namespace DofusFarm.UI
                     // A held lock or a log another writer still has open is not fatal:
                     // the new loop appends to a fresh file only when this one is gone,
                     // and the operator sees why if it is not.
+                    Log(string.Format("[RESET] {0}: could not clear {1}: {2}",
+                                      slot, Path.GetFileName(path), ex.Message));
+                }
+            }
+
+            // Named autopilot children keep mutable experience and schedule
+            // state under their instance key. A profile reset is a new client,
+            // so remove those stores with its trajectory and objective ledger.
+            string[] learningDirs = new string[]
+            {
+                Path.Combine(NetworkSettings.AppDataRoot, "experience", slot),
+                Path.Combine(NetworkSettings.AppDataRoot, "planning", slot),
+            };
+            foreach (string path in learningDirs)
+            {
+                try
+                {
+                    if (!Directory.Exists(path)) continue;
+                    Directory.Delete(path, true);
+                    Log("[RESET] " + slot + ": cleared " + Path.GetFileName(path));
+                }
+                catch (Exception ex)
+                {
                     Log(string.Format("[RESET] {0}: could not clear {1}: {2}",
                                       slot, Path.GetFileName(path), ex.Message));
                 }

@@ -89,13 +89,13 @@ def main() -> None:
     args = p.parse_args()
 
     data = np.load(Path(args.data) / "map_relations.npz", allow_pickle=False)
-    meta = json.loads((Path(args.data) / "manifest.json").read_text())
+    meta = json.loads((Path(args.data) / "manifest.json").read_text(encoding="utf-8"))
     import onnxruntime as ort
     session = ort.InferenceSession(args.model, providers=["CPUExecutionProvider"])
-    model_meta = json.loads((Path(args.model).with_name("report.json")).read_text())
+    model_meta = json.loads((Path(args.model).with_name("report.json")).read_text(encoding="utf-8"))
     if model_meta["feature_order_hash"] != meta["feature_order_hash"]:
         raise SystemExit("feature hash mismatch -- refuse to compare")
-    payload = json.loads(Path(args.head_json).read_text())
+    payload = json.loads(Path(args.head_json).read_text(encoding="utf-8"))
     w, b = payload["w"], float(payload["b"])
 
     h = hidden_rows(session, data)

@@ -139,10 +139,10 @@ def check_client() -> tuple:
 
 def check_brain() -> tuple:
     try:
-        from combat.brain_service import brain_is_up
+        from combat.brain_service import BRAIN_PORT, brain_is_up
         if brain_is_up():
-            return True, "brain answering on 8891"
-        return False, "brain not answering on 8891"
+            return True, "brain answering on %d" % BRAIN_PORT
+        return False, "brain not answering on %d" % BRAIN_PORT
     except Exception as exc:  # noqa: BLE001
         return False, "brain probe failed: %s" % exc
 

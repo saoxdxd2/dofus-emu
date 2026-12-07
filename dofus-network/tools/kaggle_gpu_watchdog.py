@@ -63,7 +63,7 @@ def stage(kernel_dir, workdir, slug, title, enable_gpu, machine_shape):
     dest = Path(workdir) / "kernel"
     shutil.copytree(kernel_dir, dest, dirs_exist_ok=True)
     meta_path = dest / "kernel-metadata.json"
-    meta = json.loads(meta_path.read_text())
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
     meta["id"] = f"tajdinenizar/{slug}"
     meta["title"] = title
     meta["enable_gpu"] = bool(enable_gpu)
@@ -78,7 +78,7 @@ def stage(kernel_dir, workdir, slug, title, enable_gpu, machine_shape):
     # Leave docker_image_pinning_type unset: the CLI rejects unknown metadata
     # fields with a 400 on SaveKernel, and the default pin already resolves.
     meta.pop("docker_image_pinning_type", None)
-    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return dest, meta
 
 
@@ -177,14 +177,14 @@ def main():
 
 
 def meta_title(kernel_dir):
-    meta = json.loads((Path(kernel_dir) / "kernel-metadata.json").read_text())
+    meta = json.loads((Path(kernel_dir) / "kernel-metadata.json").read_text(encoding="utf-8"))
     return meta.get("title", "Kaggle run")
 
 
 def write_ledger(ledger):
     path = Path("data/kaggle_watchdog_ledger.json")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(ledger, indent=2) + "\n")
+    path.write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

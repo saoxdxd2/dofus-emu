@@ -8,6 +8,7 @@ using System.Media;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -39,7 +40,7 @@ namespace DofusFarm.Engine
 
         private readonly ClientLaunchOptions _options;
         public ClientLaunchOptions Options { get { return _options; } }
-        private static int SentinelPort { get { return int.TryParse(Environment.GetEnvironmentVariable("DOFUS_SENTINEL_PORT") ?? "", out var _sp) && _sp > 0 ? _sp : (8800 + 90); } }
+        private static int SentinelPort { get { return DofusFarm.Engine.NetworkSettings.SentinelPort; } }
         private readonly string _instanceId;
         private string _lastGuestCode;
         private string _lastGuestTokensRaw;
@@ -2081,8 +2082,13 @@ namespace DofusFarm.Engine
         {
             try
             {
-                string payload = string.Format("{{\"instance_id\":\"{0}\",\"sender\":\"{1}\",\"text\":\"{2}\",\"is_mod\":{3}}}",
-                    _instanceId, QuoteEscape(sender), QuoteEscape(text), isMod ? "true" : "false");
+                string payload = JsonSerializer.Serialize(new
+                {
+                    instance_id = _instanceId,
+                    sender,
+                    text,
+                    is_mod = isMod,
+                });
                 string response = PostJson(string.Format("http://127.0.0.1:{0}/sentinel/eval_chat", SentinelPort), payload);
                 if (!string.IsNullOrEmpty(response) && response.Contains("\"is_threat\":true"))
                 {
@@ -2135,9 +2141,13 @@ namespace DofusFarm.Engine
                         using (var client = new System.Net.WebClient())
                         {
                             client.Headers[System.Net.HttpRequestHeader.ContentType] = "application/json";
+                            client.Headers[System.Net.HttpRequestHeader.Authorization] = LocalSecret.Bearer;
                             client.Encoding = Encoding.UTF8;
-                            string escapedText = queryText.Replace("\"", "\\\"");
-                            string payload = string.Format("{{\"command\":\"{0}\",\"target_slot\":\"{1}\"}}", escapedText, _instanceId);
+                            string payload = JsonSerializer.Serialize(new
+                            {
+                                command = queryText,
+                                target_slot = _instanceId,
+                            });
                             string response = client.UploadString(string.Format("http://127.0.0.1:{0}/sentinel/parse_command", SentinelPort), "POST", payload);
 
                             if (!string.IsNullOrEmpty(response))

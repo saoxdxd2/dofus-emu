@@ -37,6 +37,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import logging
+
+from agent.file_lock import file_lock
+
 logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -257,7 +260,14 @@ class FightCalibrator:
     def from_dict(cls, payload: Dict[str, Any]) -> Optional["FightCalibrator"]:
         if not isinstance(payload, dict):
             return None
-        features = [str(x) for x in payload.get("features") or []]
+        if (payload.get("version", CALIBRATOR_VERSION) != CALIBRATOR_VERSION
+                or payload.get("model_version", MODEL_VERSION) != MODEL_VERSION):
+            return None
+        raw_features = payload.get("features")
+        if not isinstance(raw_features, list) or not raw_features or not all(
+                isinstance(name, str) and name for name in raw_features):
+            return None
+        features = list(raw_features)
         mean = _float_list(payload.get("mean"))
         scale = _float_list(payload.get("scale"))
         coef = _float_list(payload.get("coef"))
@@ -265,13 +275,20 @@ class FightCalibrator:
             return None
         if not (len(features) == len(mean) == len(scale) == len(coef)):
             return None
+        try:
+            intercept = float(payload.get("intercept") or 0.0)
+            n = int(payload.get("n") or 0)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(intercept) or n < 0:
+            return None
         return cls(
             features=features,
             mean=mean,
             scale=scale,
             coef=coef,
-            intercept=float(payload.get("intercept") or 0.0),
-            n=int(payload.get("n") or 0),
+            intercept=intercept,
+            n=n,
             source=str(payload.get("source") or "unknown"),
             trained_at=payload.get("trained_at"),
             metrics=dict(payload.get("metrics") or {})
@@ -294,7 +311,13 @@ def _float_list(raw: Any) -> Optional[List[float]]:
     for value in raw:
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             return None
-        out.append(float(value))
+        try:
+            value = float(value)
+        except (ValueError, OverflowError):
+            return None
+        if not math.isfinite(value):
+            return None
+        out.append(value)
     return out
 
 
@@ -1769,23 +1792,32 @@ class FightOutcomeLog:
         self.pending = None
         self._write(row)
 
-    def rows(self) -> List[Dict[str, Any]]:
-        """Every row this log has written, oldest first. Unreadable lines skipped."""
+    def rows(self, session: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Rows oldest first, optionally limited to one run. Bad lines are skipped."""
         out: List[Dict[str, Any]] = []
         if not self.path.exists():
             return out
-        with self.path.open(encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    out.append(json.loads(line))
-                except ValueError:
-                    continue
+        try:
+            with file_lock(self.path):
+                if not self.path.exists():
+                    return out
+                with self.path.open(encoding="utf-8", errors="replace") as handle:
+                    for line in handle:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            continue
+                        if (isinstance(row, dict)
+                                and (session is None or row.get("session") == session)):
+                            out.append(row)
+        except OSError as exc:
+            logger.debug("[fight_estimate] outcome log read failed: %s", exc)
         return out
 
-    def summary(self) -> Dict[str, Any]:
+    def summary(self, session: Optional[str] = None) -> Dict[str, Any]:
         """Wins, losses, draws and open fights -- with an interval, not a ratio.
 
         A bare `wins / fights` cannot be read: 13 of 13 is not 100%, and an
@@ -1795,18 +1827,29 @@ class FightOutcomeLog:
         """
         from combat.outcome_stats import Tally
 
-        return Tally.from_outcome_rows(self.rows()).summary()
+        return Tally.from_outcome_rows(self.rows(session=session)).summary()
 
-    def line(self) -> str:
+    def line(self, session: Optional[str] = None) -> str:
         from combat.outcome_stats import Tally
 
-        return Tally.from_outcome_rows(self.rows()).line()
+        return Tally.from_outcome_rows(self.rows(session=session)).line()
+
+    def summary_for_session(self, session: str) -> Dict[str, Any]:
+        """Run-scoped report; the unfiltered summary remains for calibration."""
+        return self.summary(session=session)
+
+    def line_for_session(self, session: str) -> str:
+        return self.line(session=session)
 
     def _write(self, row: Dict[str, Any]) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            payload = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+            with file_lock(self.path):
+                with self.path.open("ab") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
         except OSError as exc:
             logger.debug("[fight_estimate] outcome log write failed: %s", exc)
 

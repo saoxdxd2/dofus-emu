@@ -5,10 +5,10 @@ and three app restarts earlier, on the dev interpreter rather than the shipped o
 current run believed it had started its own. Nothing could see that, because every component was
 checked by a different owner with a different question: the C# supervisor asked "is the proxy
 running", `brain_service` asked "does /health answer", the page asked "did my request work". A
-healthy answer from a leftover process satisfies all three and is still wrong. `HTTPServer`'s
-default SO_REUSEADDR makes it worse: on Windows it permits a second listener on the same port, so
-traffic splits between two instance tables instead of failing loudly (`agent/serve.py:65` and
-`aipanel.cs:1501` recorded the same shape on :8895).
+healthy answer from a leftover process satisfies all three and is still wrong. The duplicate
+listener incident on Windows came from `HTTPServer`'s default SO_REUSEADDR behavior (`agent/serve.py`
+and `aipanel.cs` recorded two instance tables on :8895); the Python service now requests an
+exclusive Windows bind to stop that race.
 
 WHAT THIS IS. A declared list of components with a probe, an owner test, and an action -- walked in
 dependency order, once per ensure, producing one report. It does not invent a supervisor: the C#
@@ -29,6 +29,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -41,7 +42,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from agent.bridge import opener_for
-from agent.config import net_daemon_port
+from agent.config import combat_brain_port, net_daemon_port
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,51 @@ TOKEN_MAX_AGE_S = 6 * 3600.0
 SESSION_TOKEN_ENV = "DOFUS_SESSION_TOKEN"
 
 
+def _linux_proc_owner_pid(port: int) -> Optional[int]:
+    """Find an IPv4 listener through /proc when `ss` is unavailable or hides its PID."""
+    try:
+        rows = Path("/proc/net/tcp").read_text(encoding="ascii").splitlines()[1:]
+    except OSError:
+        return None
+    inodes = set()
+    wanted = int(port)
+    for row in rows:
+        fields = row.split()
+        if len(fields) < 10 or fields[3] != "0A":  # TCP_LISTEN
+            continue
+        try:
+            address, hex_port = fields[1].rsplit(":", 1)
+            local_port = int(hex_port, 16)
+        except (IndexError, ValueError):
+            continue
+        if local_port == wanted and address in ("0100007F", "00000000"):
+            inodes.add(fields[9])
+    if not inodes:
+        return None
+    try:
+        processes = os.scandir("/proc")
+    except OSError:
+        return None
+    with processes:
+        for process in processes:
+            if not process.name.isdigit():
+                continue
+            try:
+                descriptors = os.scandir(os.path.join(process.path, "fd"))
+            except OSError:
+                continue
+            with descriptors:
+                for descriptor in descriptors:
+                    try:
+                        target = os.readlink(descriptor.path)
+                    except OSError:
+                        continue
+                    if target.startswith("socket:[") and target.endswith("]"):
+                        if target[8:-1] in inodes:
+                            return int(process.name)
+    return None
+
+
 def run_token(path: Path = TOKEN_FILE, now: Optional[float] = None,
               write: bool = True) -> str:
     """This session's token: reused if fresh, created otherwise, and put in the environment.
@@ -73,14 +119,7 @@ def run_token(path: Path = TOKEN_FILE, now: Optional[float] = None,
     *authorisation*, and only the host mints the latter. See SESSION_TOKEN_ENV.
     """
     stamp = float(now if now is not None else time.time())
-    token = ""
-    try:
-        if path.exists():
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            if stamp - float(payload.get("created", 0)) < TOKEN_MAX_AGE_S:
-                token = str(payload.get("token") or "")
-    except (OSError, ValueError):
-        token = ""
+    token = _stored_run_token(path, stamp)
     if not token:
         token = secrets.token_hex(8)
         if write:
@@ -94,13 +133,48 @@ def run_token(path: Path = TOKEN_FILE, now: Optional[float] = None,
     return token
 
 
+def _stored_run_token(path: Path = TOKEN_FILE, now: Optional[float] = None) -> str:
+    """Read a fresh session token without creating one or changing the environment."""
+    stamp = float(now if now is not None else time.time())
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return ""
+        age = stamp - float(payload.get("created", 0))
+        if 0 <= age < TOKEN_MAX_AGE_S:
+            return str(payload.get("token") or "")
+    except (OSError, TypeError, ValueError):
+        pass
+    return ""
+
+
 def owner_pid(port: int, parse: Optional[Callable[[str], List[str]]] = None) -> Optional[int]:
-    """The PID listening on 127.0.0.1:<port>, from `netstat -ano`, or None.
+    """The PID listening on 127.0.0.1:<port>, or None when it cannot be identified.
 
     Deliberately not psutil: nothing new has to be installed on the shipped runtime for this to
-    work, and the answer we need is one column of a command that already exists on every Windows.
+    work. Windows uses `netstat -ano`; Linux uses `ss -ltnp` with a `/proc` fallback.
     """
     if parse is None:
+        if sys.platform.startswith("linux"):
+            try:
+                text = subprocess.run(["ss", "-ltnpH"], capture_output=True, text=True,
+                                      timeout=8).stdout
+            except (OSError, subprocess.SubprocessError):
+                return _linux_proc_owner_pid(port)
+            wanted = str(int(port))
+            for line in text.splitlines():
+                fields = line.split()
+                if len(fields) < 5 or fields[0].upper() != "LISTEN":
+                    continue
+                host, separator, local_port = fields[3].rpartition(":")
+                host = host.strip("[]")
+                if not separator or local_port != wanted or host not in (
+                        "127.0.0.1", "0.0.0.0"):
+                    continue
+                match = re.search(r"(?:^|[, (])pid=(\d+)", line)
+                if match:
+                    return int(match.group(1))
+            return _linux_proc_owner_pid(port)
         try:
             text = subprocess.run(["netstat", "-ano"], capture_output=True, text=True,
                                   timeout=8).stdout
@@ -109,9 +183,9 @@ def owner_pid(port: int, parse: Optional[Callable[[str], List[str]]] = None) -> 
         lines = text.splitlines()
     else:
         lines = parse("")
-    needle = "127.0.0.1:%d" % int(port)
+    needles = ("127.0.0.1:%d" % int(port), "0.0.0.0:%d" % int(port))
     for line in lines:
-        if needle in line and "LISTENING" in line.upper():
+        if any(needle in line for needle in needles) and "LISTENING" in line.upper():
             parts = line.split()
             try:
                 return int(parts[-1])
@@ -122,6 +196,11 @@ def owner_pid(port: int, parse: Optional[Callable[[str], List[str]]] = None) -> 
 
 def process_name(pid: int) -> str:
     """Image name for a PID, best effort; "" when it cannot be had."""
+    if sys.platform.startswith("linux"):
+        try:
+            return Path("/proc/%d/comm" % int(pid)).read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            return ""
     try:
         text = subprocess.run(["tasklist", "/fi", "PID eq %d" % int(pid), "/fo", "csv", "/nh"],
                               capture_output=True, text=True, timeout=8).stdout
@@ -136,17 +215,35 @@ def process_command_line(pid: int) -> str:
 
     Needed because a leftover process from before the identity field exists cannot prove itself
     over /health -- but the operating system still knows what script it was started with, and the
-    orphan on :8891 was visibly `combat_ai_server.py 8891` in `wmic` output.
+    orphan on :8891 was visibly `combat_ai_server.py 8891` in the OS command line.
     """
-    try:
-        text = subprocess.run(["wmic", "process", "where", "ProcessId=%d" % int(pid),
-                               "get", "CommandLine", "/value"],
-                              capture_output=True, text=True, timeout=8).stdout
-    except (OSError, subprocess.SubprocessError):
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path("/proc/%d/cmdline" % int(pid)).read_bytes()
+            return raw.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except (OSError, ValueError):
+            return ""
+    if os.name != "nt":
         return ""
-    for line in text.splitlines():
-        if line.startswith("CommandLine="):
-            return line[len("CommandLine="):].strip()
+    commands = (
+        ["wmic", "process", "where", "ProcessId=%d" % int(pid), "get", "CommandLine", "/value"],
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         "$p = Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId=%d'; "
+         "if ($null -ne $p) { $p.CommandLine }" % int(pid)],
+    )
+    for command in commands:
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=8)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode != 0:
+            continue
+        if command[0] == "wmic":
+            for line in result.stdout.splitlines():
+                if line.startswith("CommandLine=") and line[len("CommandLine="):].strip():
+                    return line[len("CommandLine="):].strip()
+        elif result.stdout.strip():
+            return result.stdout.strip()
     return ""
 
 
@@ -168,7 +265,7 @@ def _tcp_open(port: int, timeout: float = 0.35) -> bool:
 
 # -- probes -------------------------------------------------------------------------------
 
-def probe_brain(port: int = 8891, timeout: float = 1.5) -> Dict[str, Any]:
+def probe_brain(port: int = combat_brain_port(), timeout: float = 1.5) -> Dict[str, Any]:
     """The combat brain: /health plus the identity it volunteers."""
     body = _http_json("http://127.0.0.1:%d/health" % int(port), timeout=timeout)
     if not isinstance(body, dict):
@@ -313,7 +410,8 @@ def start_tunnel(port: int = 40000) -> Dict[str, Any]:
 
 
 def attest_exit(port: int = 40000, fetch: Optional[Callable[[str], Optional[str]]] = None,
-                store: Path = TOKEN_FILE.parent / "egress_attestation.json") -> Dict[str, Any]:
+                store: Path = TOKEN_FILE.parent / "egress_attestation.json",
+                persist: bool = True) -> Dict[str, Any]:
     """Ask an IP echo THROUGH the tunnel. Answering proves the tunnel carries traffic.
 
     Honest limit, stated because it is the kind of claim that gets over-read: this cannot prove a
@@ -340,11 +438,13 @@ def attest_exit(port: int = 40000, fetch: Optional[Callable[[str], Optional[str]
         # A different WARP exit is not a leak, but it does change the account's apparent geography,
         # so it is surfaced rather than treated as normal.
         out["note"] = "exit changed from %s" % previous
-    try:
-        store.parent.mkdir(parents=True, exist_ok=True)
-        store.write_text(json.dumps({"exit": body, "at": round(time.time(), 3)}), encoding="utf-8")
-    except OSError as exc:
-        logger.warning("[orchestrator] status write failed: %s", exc)
+    if persist:
+        try:
+            store.parent.mkdir(parents=True, exist_ok=True)
+            store.write_text(json.dumps({"exit": body, "at": round(time.time(), 3)}),
+                             encoding="utf-8")
+        except OSError as exc:
+            logger.warning("[orchestrator] status write failed: %s", exc)
     return out
 
 
@@ -357,12 +457,12 @@ def relay_leak_risk(port: int = 8880) -> Optional[str]:
     return "-allow-direct" if "-allow-direct" in line else None
 
 
-def probe_egress(port: int = 40000) -> Dict[str, Any]:
+def probe_egress(port: int = 40000, persist: bool = True) -> Dict[str, Any]:
     """The tunnel endpoint: is it listening, and does traffic actually leave through it?"""
     open_it = _tcp_open(port)
     if not open_it:
         return {"answering": False, "port_open": False, "problem": "down"}
-    attested = attest_exit(port=port)
+    attested = attest_exit(port=port, persist=persist)
     row = {"answering": True, "port_open": True, "attestation": attested}
     if not attested.get("ok"):
         row["problem"] = attested.get("problem", "egress-unreachable")
@@ -386,20 +486,44 @@ COMPONENTS: List[Dict[str, Any]] = [
     {"name": "relay", "port": 8880, "probe": probe_relay, "owned": False,
      "expect": "dofus-net-proxy.exe", "depends": ["egress"],
      "note": "host-owned; two of these on 8880 is the failure this file was written for"},
-    {"name": "brain", "port": 8891, "probe": probe_brain, "owned": True,
-     "expect": "combat_ai_server.py", "depends": ["relay"],
-     "note": "the fight decisions; owned here, so a foreign answer is reaped and restarted"},
+    {"name": "brain", "port": combat_brain_port(), "probe": probe_brain, "owned": True,
+     "expect": "combat_ai_server.py", "depends": [],
+     "note": "local fight inference; it has no relay dependency and is owned here"},
     {"name": "agent", "port": net_daemon_port(), "probe": probe_tcp, "owned": False,
      "expect": "python.exe", "depends": [],
      "note": "this process answers it when run_brain.py is the one running"},
 ]
 
 
+def dependency_names(component: Dict[str, Any]) -> List[str]:
+    """All declared prerequisites, including transitive prerequisites, once each."""
+    by_name = {item["name"]: item for item in COMPONENTS}
+    ordered: List[str] = []
+    seen = set()
+
+    def visit(name: str) -> None:
+        if name in seen:
+            return
+        seen.add(name)
+        ordered.append(name)
+        dependency = by_name.get(name)
+        if dependency:
+            for ancestor in dependency.get("depends", []):
+                visit(ancestor)
+
+    for name in component.get("depends", []):
+        visit(name)
+    return ordered
+
+
 def classify(component: Dict[str, Any], token: str,
-             identity_key: str = "token") -> Dict[str, Any]:
+             identity_key: str = "token",
+             probe_kwargs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """one row of the report: state is about *ownership*, not just liveness."""
     probe = component.get("probe")
-    got = probe(component["port"]) if probe else {"answering": None, "port_open": None}
+    got = (probe(component["port"], **probe_kwargs) if probe and probe_kwargs else
+           probe(component["port"]) if probe else
+           {"answering": None, "port_open": None})
     row = {"component": component["name"], "port": component["port"],
            "owned_by_this_pipeline": component["owned"],
            "expect": component["expect"], "note": component["note"]}
@@ -435,6 +559,8 @@ def classify(component: Dict[str, Any], token: str,
                 # "mine, unluckily unlabelled" -- an unlabelled process is exactly the leftover we
                 # are trying to catch, so it is called foreign and the owner decides.
                 row["run"] = "foreign-unlabelled"
+            elif not token:
+                row["run"] = "ownership-unknown"
             elif seen == token:
                 row["run"] = "this-run"
             else:
@@ -448,55 +574,84 @@ def classify(component: Dict[str, Any], token: str,
     return row
 
 
-def status(token: Optional[str] = None) -> Dict[str, Any]:
-    token = token or os.environ.get(SESSION_TOKEN_ENV) or run_token(write=False)
-    rows = [classify(c, token) for c in COMPONENTS]
+def status(token: Optional[str] = None, *, persist_egress: bool = True) -> Dict[str, Any]:
+    token = token or _stored_run_token()
+    rows = [classify(c, token,
+                     probe_kwargs={"persist": persist_egress} if c["name"] == "egress" else None)
+            for c in COMPONENTS]
     return {"token": token, "checked_at": round(time.time(), 3),
             "components": rows,
             "problems": [r["component"] for r in rows
-                         if r["state"] != "answering" or r.get("run") in ("foreign",
-                                                                          "foreign-unlabelled")]}
+                         if r["state"] != "answering" or r.get("run") in (
+                             "foreign", "foreign-unlabelled", "ownership-unknown")]}
 
 
 def plan(token: Optional[str] = None) -> List[Dict[str, Any]]:
     """What `ensure` would do, without touching a process."""
-    report = status(token)
+    # It still probes live services, but does not update the historical exit-attestation file.
+    report = status(token, persist_egress=False)
     actions = []
+    rows_by_name = {row["component"]: row for row in report["components"]}
     for row in report["components"]:
         component = next(c for c in COMPONENTS if c["name"] == row["component"])
         actionable = component["owned"] or component.get("starter")
         if not actionable:
             actions.append({"component": row["component"], "action": "report-only",
                              "reason": "owned by the host, not this pipeline"})
+        elif component["name"] != "egress":
+            dependencies = [rows_by_name.get(name, {"component": name,
+                                                     "state": "unknown_dependency"})
+                            for name in dependency_names(component)]
+            unavailable = [item for item in dependencies
+                           if item.get("state") != "answering"]
+            if unavailable and not (row.get("state") == "answering"
+                                    and row.get("run") == "this-run"):
+                actions.append({"component": row["component"],
+                                "action": "blocked-dependency",
+                                "dependencies": dependencies,
+                                "reason": "required component is not answering"})
+                continue
+            if row["state"] == "down":
+                actions.append({"component": row["component"], "action": "start",
+                                "reason": "nothing answering :%d" % row["port"]})
+            elif row["state"] == "bound-not-answering":
+                actions.append({"component": row["component"],
+                                "action": "reap-then-start",
+                                "reason": "socket answers, /health does not"})
+            elif row.get("run") in ("foreign", "foreign-unlabelled"):
+                actions.append({"component": row["component"],
+                                "action": "reap-then-start",
+                                "reason": "answers /health but is not this run "
+                                         "(owner pid %s)" % row.get("owner_pid")})
+            elif row.get("run") == "ownership-unknown":
+                actions.append({"component": row["component"],
+                                "action": "ownership-unknown",
+                                "reason": "no fresh session token is available to judge this listener"})
+            else:
+                actions.append({"component": row["component"], "action": "reuse",
+                                "reason": "this run answers it"})
         elif component["name"] == "egress" and row["state"] != "answering":
             actions.append({"component": row["component"], "action": "start-tunnel",
                             "reason": "state %s; wireproxy from bin/warp, never a direct route"
                                       % row["state"]})
-        elif row["state"] == "down":
-            actions.append({"component": row["component"], "action": "start",
-                            "reason": "nothing answering :%d" % row["port"]})
-        elif row["state"] == "bound-not-answering":
-            actions.append({"component": row["component"], "action": "reap-then-start",
-                            "reason": "socket answers, /health does not"})
-        elif row.get("run") in ("foreign", "foreign-unlabelled"):
-            actions.append({"component": row["component"], "action": "reap-then-start",
-                            "reason": "answers /health but is not this run (owner pid %s)"
-                                      % row.get("owner_pid")})
         else:
             actions.append({"component": row["component"], "action": "reuse",
-                            "reason": "this run answers it"})
+                            "reason": "already answering"})
     return actions
 
 
 def ensure(token: Optional[str] = None, sleep: Callable[[float], None] = time.sleep,
            actor: Optional[Callable[[Dict[str, Any], str], Dict[str, Any]]] = None,
            timeout_s: float = 60.0) -> Dict[str, Any]:
-    """Walk the components in dependency order, act on the owned ones, verify, and report.
+    """Walk components in dependency order, gate starts on prerequisites, verify, and report.
 
     `actor` defaults to `combat.brain_service.ensure_brain`: keeping one brain-ensure path means
     the orchestrator cannot drift from what the autopilot does when it starts a brain itself.
+    Every transitive prerequisite is probed live before a foreign listener is reaped or a managed
+    component is started; an already-running component from this session is left reusable.
     """
-    token = token or os.environ.get(SESSION_TOKEN_ENV) or run_token(write=False)
+    token = token or _stored_run_token() or run_token(write=True)
+    os.environ[SESSION_TOKEN_ENV] = token
     if actor is None:
         from combat.brain_service import ensure_brain as default_actor
 
@@ -527,6 +682,21 @@ def ensure(token: Optional[str] = None, sleep: Callable[[float], None] = time.sl
                             "action": "start-tunnel" if did else "re-attest",
                             "started": did, "verified": verified})
             continue
+        dependency_states = []
+        for dependency_name in dependency_names(component):
+            dependency = next((item for item in COMPONENTS
+                               if item["name"] == dependency_name), None)
+            dependency_states.append(classify(dependency, token) if dependency else
+                                     {"component": dependency_name,
+                                      "state": "unknown_dependency"})
+        dependency_unavailable = [item for item in dependency_states
+                                  if item.get("state") != "answering"]
+        if dependency_unavailable and not (
+                row.get("state") == "answering" and row.get("run") == "this-run"):
+            actions.append({"component": component["name"], "action": "blocked-dependency",
+                            "dependencies": dependency_states,
+                            "reason": "required component is not answering"})
+            continue
         if row.get("run") in ("foreign", "foreign-unlabelled"):
             # brain_service refuses to kill a server it cannot identify -- right, because guessing
             # there means starting a second brain over one that is answering fine. Ownership is
@@ -535,7 +705,10 @@ def ensure(token: Optional[str] = None, sleep: Callable[[float], None] = time.sl
             # predates the identity field cannot name itself any other way.
             try:
                 from combat.brain_service import reap_foreign_brain
-                verdict = reap_foreign_brain(None, pid=row.get("owner_pid"))
+                identity = row.get("identity")
+                verdict = reap_foreign_brain(
+                    {"identity": identity} if isinstance(identity, dict) else None,
+                    pid=row.get("owner_pid"))
             except Exception as exc:                          # noqa: BLE001 - reported, not fatal
                 verdict = {"reaped": False, "reason": "%s: %s" % (type(exc).__name__, exc)}
             actions.append({"component": component["name"], "action": "reap", "reap": verdict})
@@ -544,7 +717,8 @@ def ensure(token: Optional[str] = None, sleep: Callable[[float], None] = time.sl
                 while time.monotonic() < deadline and _tcp_open(component["port"]):
                     time.sleep(0.4)
         state, detail = actor(component, token)
-        actions.append({"component": component["name"], "action": state, "detail": detail})
+        actions.append({"component": component["name"], "action": state, "detail": detail,
+                        "dependencies": dependency_states})
         deadline = time.monotonic() + max(1.0, timeout_s)
         verified = None
         while time.monotonic() < deadline:

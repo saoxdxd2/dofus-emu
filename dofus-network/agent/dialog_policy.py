@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 logger = logging.getLogger(__name__)
 
+import hashlib
 import json
 import os
 import re
@@ -39,9 +40,34 @@ _DATA_PATH = Path(os.environ.get("DOFUS_DIALOG_KEYWORDS_PATH") or (Path(__file__
 def _load_dialog_data() -> Dict[str, Any]:
     if _DATA_PATH.exists():
         try:
-            return json.loads(_DATA_PATH.read_text(encoding="utf-8"))
+            payload = json.loads(_DATA_PATH.read_text(encoding="utf-8"))
         except Exception as exc:
             logger.debug("ignored %s", exc, exc_info=True)
+            return {}
+        if not isinstance(payload, dict):
+            logger.warning("dialog keyword data must be a JSON object; using built-in defaults")
+            return {}
+        clean: Dict[str, Any] = {}
+        for key in ("leave_words", "enter_words", "closing_phrases"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                clean[key] = [item for item in value
+                              if isinstance(item, str) and item.strip()]
+            elif value is not None:
+                logger.warning("dialog keyword field %s must be a list; using defaults", key)
+        elements = payload.get("element_keywords")
+        element_names = {"earth", "fire", "water", "air"}
+        if (isinstance(elements, dict) and set(elements) == element_names
+                and all(isinstance(words, list)
+                        and any(isinstance(item, str) and item.strip() for item in words)
+                        for words in elements.values())):
+            clean["element_keywords"] = {
+                name: [item for item in words if isinstance(item, str) and item.strip()]
+                for name, words in elements.items()
+            }
+        elif elements is not None:
+            logger.warning("dialog element_keywords has an invalid shape; using defaults")
+        return clean
     return {}
 
 
@@ -84,11 +110,17 @@ class DialogScorer:
     # -- token -> embedding ---------------------------------------------------
 
     def _embed(self, text: str) -> np.ndarray:
-        """Hash tokens into a fixed-dim embedding (deterministic, no vocab)."""
+        """Hash tokens into a fixed-dim embedding (deterministic, no vocab).
+
+        Stable across processes: the builtin hash() is salted per process for
+        str, which made every learned direction meaningless after a restart.
+        """
         tokens = _tokens(text)
         vec = np.zeros(self._dim, dtype=np.float64)
         for tok in tokens:
-            h = abs(hash(tok)) % self._dim
+            h = int.from_bytes(
+                hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest(),
+                "little") % self._dim
             vec[h] += 1.0
         norm = np.linalg.norm(vec)
         if norm > 0:

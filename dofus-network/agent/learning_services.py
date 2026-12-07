@@ -1,9 +1,10 @@
 """Learning services shared by the CLI and the multi-instance brain daemon.
 
 One owner retains one experience store for its lifetime. Its lock serializes
-posterior updates and saves from daemon threads; separate processes must still
-not write the same experience files concurrently. Objective and schedule state
-belong to a single pilot, rather than to the shared store.
+posterior updates and saves from daemon threads. Separate CLI processes use
+instance-scoped files because those locks cannot coordinate across processes.
+Objective and schedule state belong to a single pilot, rather than to the shared
+store.
 """
 from __future__ import annotations
 
@@ -72,19 +73,35 @@ def _instance_key(instance: str) -> str:
 
 class LearningServices:
     def __init__(self, root: Optional[Path] = None, *,
-                 isolate_schedule: bool = False) -> None:
+                 isolate_schedule: bool = False,
+                 isolate_experience: bool = False) -> None:
         self.root = Path(root) if root is not None else app_data_root()
         self.isolate_schedule = isolate_schedule
+        self.isolate_experience = isolate_experience
         self._experience: Optional[_SharedExperienceStore] = None
+        self._experiences: dict[str, _SharedExperienceStore] = {}
         self._lock = threading.RLock()
 
-    def _store(self) -> _SharedExperienceStore:
+    def _store(self, key: str = "default") -> _SharedExperienceStore:
         with self._lock:
-            if self._experience is None:
-                self._experience = _SharedExperienceStore(
-                    log_path=self.root / "experience.jsonl",
-                    snapshot_path=self.root / "posteriors.json")
-            return self._experience
+            if not self.isolate_experience:
+                if self._experience is None:
+                    self._experience = _SharedExperienceStore(
+                        log_path=self.root / "experience.jsonl",
+                        snapshot_path=self.root / "posteriors.json")
+                return self._experience
+            store = self._experiences.get(key)
+            if store is None:
+                # Keep the historical single-client files readable. Named
+                # desktop children get separate files because their process
+                # locks cannot protect a shared ExperienceStore snapshot.
+                store_root = (self.root if key == "default"
+                              else self.root / "experience" / key)
+                store = _SharedExperienceStore(
+                    log_path=store_root / "experience.jsonl",
+                    snapshot_path=store_root / "posteriors.json")
+                self._experiences[key] = store
+            return store
 
     def attach(self, pilot: Any, *, enable_schedule: bool = True) -> None:
         instance = str(getattr(pilot.runtime, "instance", None) or "default")
@@ -98,7 +115,8 @@ class LearningServices:
             logger.warning("objective ledger unavailable: %s: %s", type(exc).__name__, exc)
 
         try:
-            pilot.experience = self._store()
+            pilot.experience = (self._store(key) if self.isolate_experience
+                               else self._store())
             # seed_from_store iterates params directly, so it participates in
             # the same lock as record()/save() from already-running siblings.
             with pilot.experience.lock:
@@ -115,7 +133,8 @@ class LearningServices:
             from planning.live_tap import attach as attach_schedule_tap
 
             # Each tap owns its current player/goal and writes graph/cache/state
-            # files. Only its experience store is shared across daemon pilots.
+            # files. Daemon pilots share experience in-process; CLI child
+            # processes isolate both kinds of mutable learning state.
             tap_root = (self.root / "planning" / key
                         if self.isolate_schedule else self.root)
             pilot.schedule_tap = attach_schedule_tap(pilot.experience, root=tap_root)

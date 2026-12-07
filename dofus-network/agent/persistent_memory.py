@@ -29,9 +29,7 @@ cannot replace each other's learning with their own older snapshots.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from copy import deepcopy
-import errno
 import json
 import os
 import tempfile
@@ -44,6 +42,7 @@ from agent.action_memory import (
     FAIL_VERDICTS, SOLUTION_ARG_KEYS, ActionMemory, call_signature, context_signature,
     label_call,
 )
+from agent.file_lock import file_lock as _file_lock
 from agent.paths import app_data_root
 
 DEFAULT_PATH = app_data_root() / "learned_memory.json"
@@ -52,51 +51,6 @@ DEFAULT_PATH = app_data_root() / "learned_memory.json"
 # string because JSON object keys must be strings, and a tuple would round-trip as a
 # list that no longer hashes the same way.
 _SEP = "\x1f"
-
-
-@contextmanager
-def _file_lock(path: Path):
-    """Serialize writers across threads/processes; the OS releases a dead owner's lock.
-
-    Lock a stable sidecar, not the JSON inode that ``os.replace`` changes. A bounded
-    wait keeps an unavailable store from indefinitely holding up a client loop.
-    """
-    with path.with_name(path.name + ".lock").open("a+b") as handle:
-        if os.name == "nt":
-            import msvcrt
-
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            def acquire():
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            def release():
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            def acquire():
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            def release():
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        deadline = time.monotonic() + 5.0
-        while True:
-            try:
-                acquire()
-                break
-            except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                    raise
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("learned-memory writer is busy") from exc
-                time.sleep(0.01)
-        try:
-            yield
-        finally:
-            release()
 
 
 def context_key(context: Optional[Tuple]) -> str:

@@ -13,6 +13,8 @@ with what the client provided.
 from __future__ import annotations
 
 import json
+import logging
+import sqlite3
 import threading
 from functools import lru_cache
 from pathlib import Path
@@ -20,6 +22,8 @@ from typing import Any, Dict, Optional, Tuple
 
 from knowledge.alias_index import StaticAliasIndex
 from knowledge.store import CanonicalStore
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_STORE = (
     Path(__file__).resolve().parents[1] / "data" / "knowledge" / "dofus_knowledge.sqlite"
@@ -56,14 +60,20 @@ def load_default_store(path: Optional[Path] = None) -> Optional[CanonicalStore]:
     key = str(target)
     with _STORE_LOCK:
         cached = _STORE_CACHE.get(key)
-    if cached is not None:
-        return cached
-    try:
-        store = CanonicalStore(target)
-    except FileNotFoundError:
-        return None
-    with _STORE_LOCK:
-        return _STORE_CACHE.setdefault(key, store)
+        if cached is not None:
+            return cached
+        store = None
+        try:
+            store = CanonicalStore(target)
+            store.validate()
+        except (FileNotFoundError, OSError, sqlite3.DatabaseError, ValueError) as exc:
+            if store is not None:
+                store.close()
+            if not isinstance(exc, FileNotFoundError):
+                logger.warning("canonical knowledge store unavailable; using static index: %s", exc)
+            return None
+        _STORE_CACHE[key] = store
+        return store
 
 
 @lru_cache(maxsize=2)

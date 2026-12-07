@@ -104,11 +104,8 @@ namespace DofusFarm.UI
         private CancellationTokenSource _streamCts;
         private int _streamsStarted;
         private WF.Timer _serviceTimer;
-        // The sentinel is the brain daemon, and `NetworkSettings.BrainPort` is where
-        // that port is decided -- it already reads `DOFUS_BRAIN_PORT`. This class kept
-        // its own copy, including a literal the port audit then flagged; a second
-        // definition of one port is how two services quietly drift onto it.
-        private static readonly int SentinelPort = DofusFarm.Engine.NetworkSettings.BrainPort;
+        // The singleton sentinel has its own port contract; the combat brain is separate.
+        private static readonly int SentinelPort = DofusFarm.Engine.NetworkSettings.SentinelPort;
         private bool _brainHadInstances;
         private string _idleTrainingUnavailableReason;
         // This is the agent/net daemon, separate from the sentinel. The port and
@@ -876,6 +873,7 @@ namespace DofusFarm.UI
                 return;
             }
 
+            var launched = new List<KeyValuePair<Process, string>>();
             try
             {
                 foreach (string instance in targets)
@@ -921,24 +919,79 @@ namespace DofusFarm.UI
                               : ("[" + instance + "] ! " + e.Data));
                     };
                     p.Exited += delegate { OnChildExited(p); };
-                    p.Start();
-                    p.BeginOutputReadLine();
-                    p.BeginErrorReadLine();
                     lock (_procLock)
                     {
+                        // Register before starting so an immediate exit callback
+                        // cannot run first and leave a dead process in the running
+                        // list. The callback takes this same lock.
                         _procs.Add(p);
                         _instanceByProc[p] = instance;
+                        try { p.Start(); }
+                        catch
+                        {
+                            _procs.Remove(p);
+                            _instanceByProc.Remove(p);
+                            throw;
+                        }
+                        launched.Add(new KeyValuePair<Process, string>(p, instance));
+                        p.BeginOutputReadLine();
+                        p.BeginErrorReadLine();
                     }
                     Append("[ai] " + mode + " started (" + (instance ?? "default instance")
                           + ", pid " + p.Id.ToString() + ", " + steps.ToString() + " steps, policy "
                           + (policyOverride ?? _settings.Policy) + ")");
                 }
                 if (_log != null) _log("[AI] " + mode + " loop started");
-                SetRunningUi(true);
+                SetRunningUi(IsRunning);
             }
             catch (Exception ex)
             {
+                // A multi-instance launch may fail after earlier children have
+                // started. Stop only children created by this launch; unrelated
+                // instance loops must keep running.
+                foreach (KeyValuePair<Process, string> child in launched)
+                {
+                    Process process = child.Key;
+                    try
+                    {
+                        string stop = StopFilePath(child.Value);
+                        Directory.CreateDirectory(Path.GetDirectoryName(stop));
+                        File.WriteAllText(stop, "partial launch failed");
+                    }
+                    catch (Exception stopError)
+                    {
+                        Debug.WriteLine("[WARN] aipanel: partial child cleanup failed: "
+                                        + stopError.Message);
+                    }
+                    bool exited = false;
+                    try
+                    {
+                        exited = process.WaitForExit(1500);
+                        if (!exited)
+                        {
+                            try { process.Kill(); }
+                            catch (Exception killError) { Debug.WriteLine("[WARN] aipanel: " + killError.Message); }
+                            exited = process.WaitForExit(2000);
+                        }
+                    }
+                    catch (Exception waitError)
+                    {
+                        Debug.WriteLine("[WARN] aipanel: partial child wait failed: "
+                                        + waitError.Message);
+                    }
+                    if (exited)
+                    {
+                        lock (_procLock)
+                        {
+                            _procs.Remove(process);
+                            _instanceByProc.Remove(process);
+                        }
+                    }
+                    else
+                        Append("[ai] partial child is still running; it remains tracked for Stop");
+                }
                 Append("[ai] failed to start: " + ex.Message);
+                SetRunningUi(IsRunning);
             }
         }
 

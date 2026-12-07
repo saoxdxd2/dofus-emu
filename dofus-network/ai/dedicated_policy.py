@@ -219,7 +219,7 @@ def _torch() -> Any:
 def build_model(n_tools: int, hidden: int = 128, gru: int = 64,
                 steps: int = HISTORY_STEPS, token: int = HISTORY_TOKEN,
                 base: int = FEATURE_COUNT, dropout: float = 0.2,
-                extra: int = 0) -> Any:
+                extra: int = 0, sweet: bool = False) -> Any:
     """`extra` is the number of dims appended after the token window.
 
     The GRU reads a rectangular (steps, token) block, so anything that is not a
@@ -248,6 +248,17 @@ def build_model(n_tools: int, hidden: int = 128, gru: int = 64,
                                        nn.Dropout(dropout))
             self.tool = nn.Linear(192, n_tools)
             self.value = nn.Linear(192, 1)
+            # Sweet layer (the shipped graph's router/expert head): a context
+            # router over the raw base features gates a shared expert MLP over
+            # the trunk, added to the tool logits under its own scale. Default
+            # off -- the plain head above is the shipped in-tree baseline.
+            self.sweet = bool(sweet)
+            if self.sweet:
+                self.router = nn.Sequential(
+                    nn.Linear(base, 32), nn.SiLU(), nn.Linear(32, n_tools))
+                self.expert = nn.Sequential(
+                    nn.Linear(192, 32), nn.SiLU(), nn.Linear(32, n_tools))
+                self.sweet_scale = nn.Parameter(torch.ones(1))
             # Folded into the logits so the exported graph is calibrated on its own:
             # a consumer that reads a probability should not have to know this number.
             self.logit_scale = nn.Parameter(torch.ones(1))
@@ -262,7 +273,11 @@ def build_model(n_tools: int, hidden: int = 128, gru: int = 64,
             if self.extra:
                 z = torch.cat([z, x[:, cut:]], dim=1)
             z = self.trunk(z)
-            return self.tool(z) * self.logit_scale, self.value(z)
+            logits = self.tool(z) * self.logit_scale
+            if self.sweet:
+                gates = torch.sigmoid(self.router(x[:, :self.base]))
+                logits = logits + self.sweet_scale * gates * self.expert(z)
+            return logits, self.value(z)
 
     return DedicatedPolicy()
 
@@ -423,7 +438,7 @@ def train(data: Dict[str, np.ndarray], val: Dict[str, np.ndarray],
           targets: str = "soft",
           hidden: int = 128, gru: int = 64, steps: int = HISTORY_STEPS,
           token: int = HISTORY_TOKEN, extra: int = 0,
-          cila: bool = False, cila_bound: float = 2.0,
+          cila: bool = False, cila_bound: float = 2.0, sweet: bool = False,
           dropout: float = 0.2, select_frac: float = 0.15,
           calib_metric: str = "ece",
           seed: int = 7, device: str = "cpu", verbose: bool = True) -> Any:
@@ -437,7 +452,7 @@ def train(data: Dict[str, np.ndarray], val: Dict[str, np.ndarray],
     np.random.seed(seed)
     fit, select = select_split(data, select_frac, seed)
     model = build_model(len(tools), hidden=hidden, gru=gru, steps=steps,
-                        token=token, dropout=dropout, extra=extra)
+                        token=token, dropout=dropout, extra=extra, sweet=sweet)
     model.to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
@@ -587,6 +602,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                              "window; measured worse than the per-step form on the "
                              "same split (0.9172 vs 0.9204 optimal), kept for "
                              "reproducibility and requires --obs-history")
+    parser.add_argument("--sweet-layer", action="store_true",
+                        help="add the shipped graph's router/expert sweet layer "
+                             "(router over raw base features gating a shared "
+                             "expert MLP over the trunk, added to tool logits)")
     parser.add_argument("--obs-history", action="store_true",
                         help="widen each history token with that step's observation "
                              "summary (on_target/hops/stale/known/has_needed); the "
@@ -625,6 +644,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         value_weight=args.value_weight, dropout=args.dropout,
                         targets=args.targets, token=token, extra=extra,
                         cila=bool(args.cila), cila_bound=args.cila_bound,
+                        sweet=bool(args.sweet_layer),
                         select_frac=args.select_frac, seed=args.seed,
                         device=args.device)
     metrics = info["val"] or {}
@@ -635,6 +655,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               "obs_history": obs,
                               "cila": bool(args.cila),
                               "derived": derived,
+                              "sweet_layer": bool(args.sweet_layer),
                               "seed": args.seed},
                       hist_dim=(in_dim - FEATURE_COUNT))
     summary = {"out": str(out), "arch": ARCH, "input": in_dim,

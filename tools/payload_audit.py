@@ -240,7 +240,10 @@ REQUIRED = (
     #
     # Setup installs the base Python requirements. install-python-ai.bat uses the optional list.
     "requirements.txt", "requirements-ai.txt",
-    "dofus-network/data/knowledge/", "dofus-network/data/cache/",
+    "dofus-network/data/knowledge/",
+    # Runtime fallback when the generated SQLite knowledge store is absent.
+    "dofus-network/data/knowledge/static_alias_index.json",
+    "dofus-network/data/cache/",
     "runtimes/python/python.exe", "client/www/",
     "dofus-net-proxy.exe", "DofusFarm.exe", *CPU_ASSETS,
 )

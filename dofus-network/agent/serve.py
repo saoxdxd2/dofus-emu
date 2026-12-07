@@ -40,18 +40,21 @@ import logging
 import os
 import socket
 import sys
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import parse_qs, urlsplit, urlparse
+from urllib.parse import parse_qs, urlparse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from agent.bridge import local_secret
-from agent.config import net_daemon_port
+from agent.http_safety import (BoundedThreadingMixIn, bodyless_request,
+                               content_length,
+                               host_allowed, origin_allowed)
+from agent.config import (net_daemon_port, normalize_sentinel_url,
+                          sentinel_url as default_sentinel_url)
 from agent.console_guard import install as install_console_guard
 from agent.executor import ToolExecutor
 from agent.jsonio import dumps_bytes, loads
@@ -75,44 +78,33 @@ EXIT_PORT_TAKEN = 3
 # requests. There is no login: every legitimate caller runs as this user and
 # reads the same file (agent/bridge.py:local_headers()).
 
-_ALLOWED_ORIGIN_HOSTS = {"dofus.local", "dofus.localhost", "127.0.0.1", "localhost", "::1"}
-
-
 def _origin_allowed(origin: str) -> bool:
-    if not origin:
-        return True
-    try:
-        parsed = urlsplit(origin)
-    except ValueError:
-        return False
-    if parsed.scheme not in ("http", "https"):
-        return False
-    return (parsed.hostname or "").lower() in _ALLOWED_ORIGIN_HOSTS
+    return origin_allowed(origin)
 
 
 def _host_allowed(host: str, port: int) -> bool:
     """Reject DNS rebinding: a browser resolving evil.example to 127.0.0.1
     still sends `Host: evil.example`, which is not one of these."""
-    if not host:
-        return True
-    host = host.strip().lower()
-    return host in {"127.0.0.1:%d" % port, "localhost:%d" % port, "[::1]:%d" % port}
+    return host_allowed(host, port)
 
 
 def _bearer_matches(supplied: str, secret: str) -> bool:
+    """Match the Bearer form or legacy raw form accepted by the host and relay."""
     if not secret:
         return False
-    return hmac.compare_digest(supplied or "", "Bearer " + secret)
+    value = (supplied or "").strip()
+    return (hmac.compare_digest(value, "Bearer " + secret)
+            or hmac.compare_digest(value, secret))
 
 
 def service_present(host: str, port: int) -> bool:
     """Whether something already answers on this address.
 
-    HTTPServer sets SO_REUSEADDR, which on Windows is close to SO_REUSEPORT:
-    a second daemon binds an occupied port without an error and from then on
-    the two answer an arbitrary share of the requests. Measured 2026-10-29:
-    pids 17476 and 9996 both held :8895, each with its own instance table, so
-    a stop or a status read could land on the daemon that knew nothing.
+    This is a fast preflight. `AgentHTTPServer.server_bind()` also requests an
+    exclusive Windows bind, which closes the race where two launchers pass this
+    probe before either one owns the port. The original duplicate-listener
+    incident was measured 2026-10-29: pids 17476 and 9996 both held :8895,
+    each with its own instance table.
     """
     probe_host = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
     try:
@@ -122,8 +114,18 @@ def service_present(host: str, port: int) -> bool:
         return False
 
 
-class AgentHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
+class AgentHTTPServer(BoundedThreadingMixIn, HTTPServer):
+
+    def server_bind(self) -> None:
+        # HTTPServer enables SO_REUSEADDR by default. On Windows that can let a
+        # second process bind the same address and split requests between two
+        # independent instance tables. Request exclusive ownership before bind.
+        if os.name == "nt":
+            self.allow_reuse_address = False
+            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if exclusive is not None:
+                self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        super().server_bind()
 
     # TCPServer defaults the accept backlog to 5. 128 is the common Linux
     # default and costs nothing idle; a stdlib-depth queue is simply too short
@@ -133,21 +135,8 @@ class AgentHTTPServer(ThreadingHTTPServer):
     # recorded in the 2026-11-07 stress report as unconfirmed.
     request_queue_size = 128
 
-    # Hard cap on handler threads. `ThreadingMixIn` spawns one thread per
-    # accepted connection and the handler timeout only bounds how long each
-    # *lives*: a client opening thousands of sockets at once still reserved
-    # thousands of thread stacks before any of them timed out. With the cap,
-    # excess connections wait in the accept backlog (128) and beyond that the
-    # kernel drops the SYN, which is backpressure instead of an address-space
-    # exhaustion.
-    #
-    # 512, not 64: taking a slot blocks the accept loop, so the cap is also the
-    # number of connections the plane will answer while they are all stalled.
-    # At 64 a 160-socket half-open flood starved `/agent/health` for the whole
-    # handler timeout -- the stress harness caught it as "control plane stopped
-    # answering" (measured 2026-11-07, health timed out after 8 s). 512 is far
-    # above any real fan-out and above the flood size that test uses, so health
-    # keeps answering, while a 10k-socket flood is still bounded at 512 threads.
+    # Same bounded handler pool as Sentinel and combat; preserving 512 keeps
+    # health responsive under the 160-connection half-open stress case.
     max_concurrent_requests = 512
 
     def __init__(
@@ -165,31 +154,6 @@ class AgentHTTPServer(ThreadingHTTPServer):
         self.brain = brain
         self.observation_only = observation_only
         self.local_policy = LocalPolicy()
-        self._slots = threading.BoundedSemaphore(self.max_concurrent_requests)
-
-    # -- concurrency ceiling -------------------------------------------------
-
-    def process_request(self, request, client_address) -> None:
-        """Take a slot before spawning the handler thread.
-
-        Runs on the accept thread, so blocking here stops new connections from
-        being accepted rather than refusing them: they queue in the backlog and
-        are served as slots free. The slot is released in
-        ``process_request_thread``'s ``finally``; if the thread cannot even be
-        started it is released here.
-        """
-        self._slots.acquire()
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self._slots.release()
-            raise
-
-    def process_request_thread(self, request, client_address) -> None:
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._slots.release()
 
     def handle_error(self, request, client_address) -> None:
         """A client that hangs up is not a server error.
@@ -231,6 +195,11 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         return origin if origin and _origin_allowed(origin) else None
 
     def _authorized(self, require_token: bool = True) -> bool:
+        # Match the desktop parser: ambiguous security headers must not be
+        # interpreted differently by different HTTP stacks.
+        for name in ("Host", "Origin", "Authorization", "Content-Type"):
+            if len(self.headers.get_all(name, []) or []) > 1:
+                return False
         if not _host_allowed(self.headers.get("Host", ""), self.server.server_port):
             return False
         origin = (self.headers.get("Origin") or "").strip()
@@ -244,6 +213,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         body = dumps_bytes(payload)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         origin = self._cors_origin()
         if origin:
@@ -267,11 +237,14 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self._send_json(status, payload)
 
     def _read_json(self) -> Optional[Dict[str, Any]]:
+        # This service supports one bounded Content-Length body only. Reject
+        # chunked or ambiguous framing so unread bytes cannot become a second
+        # request on the persistent HTTP/1.1 connection.
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
+            length = content_length(self.headers, 8 * 1024 * 1024)
+        except (ValueError, OverflowError):
             return None
-        if length <= 0 or length > 8 * 1024 * 1024:
+        if length <= 0:
             return None
         try:
             raw = self.rfile.read(length)
@@ -279,11 +252,17 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             # A body that stops arriving must not become a traceback: the
             # handler timeout (15 s) fires here and the caller gets a 400.
             return None
+        if len(raw) != length:
+            return None
         try:
             payload = loads(raw)
         except (ValueError, UnicodeDecodeError):
             return None
         return payload if isinstance(payload, dict) else None
+
+    def _bodyless_request(self) -> bool:
+        """Reject framed bodies on methods whose handlers do not consume a body."""
+        return bodyless_request(self.headers)
 
     def _query(self) -> Dict[str, str]:
         parsed = urlparse(self.path)
@@ -294,6 +273,9 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:  # noqa: N802 - base signature
         # A preflight never carries the Authorization header, so it is answered
         # without one -- but only for an allowed Origin/Host pair.
+        if not self._bodyless_request():
+            self._send_fail(400, {"error": "OPTIONS requests cannot carry a body"})
+            return
         if not self._authorized(require_token=False):
             self._send_fail(403, {"error": "forbidden"})
             return
@@ -310,6 +292,9 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802 - base signature
+        if not self._bodyless_request():
+            self._send_fail(400, {"error": "GET requests cannot carry a body"})
+            return
         if not self._authorized():
             self._send_fail(401, {"error": "unauthorized"})
             return
@@ -484,12 +469,21 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
 
 
 def _port_number(value: str) -> int:
+    """A TCP port, where 0 means "let the OS pick a free one".
+
+    Port 0 is the convention every suite in this tree binds with, so a service
+    started from a test can never collide with a concurrent job; rejecting it
+    made `run_brain.py --port 0` exit before it bound, which is exactly the
+    shape of a service that silently never starts. 0 is a legal *request*; the
+    kernel replaces it with a real port, and the caller reads the bound port
+    back from the "listening on" line.
+    """
     try:
         port = int(value)
     except (TypeError, ValueError) as exc:
-        raise argparse.ArgumentTypeError("port must be an integer from 1 to 65535") from exc
-    if not 1 <= port <= 65535:
-        raise argparse.ArgumentTypeError("port must be an integer from 1 to 65535")
+        raise argparse.ArgumentTypeError("port must be an integer from 0 to 65535") from exc
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be an integer from 0 to 65535")
     return port
 
 
@@ -507,9 +501,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--instance", default="default")
     parser.add_argument("--recorder-dir", type=Path,
                         default=RECORDER_ROOT)
-    parser.add_argument("--sentinel-url",
-                        default=os.environ.get("DOFUS_SENTINEL_URL",
-                                               "http://127.0.0.1:8890"))
+    parser.add_argument("--sentinel-url", type=normalize_sentinel_url,
+                        default=default_sentinel_url())
     parser.add_argument("--directive-url", default=None,
                         help="default: the port the app published to bridge_port.txt")
     parser.add_argument("--schedule", action="store_true",
@@ -532,7 +525,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     # that outlives the host that opened it. See agent/console_guard.py.
     install_console_guard()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-    args = build_parser().parse_args(argv)
+    try:
+        args = build_parser().parse_args(argv)
+    except ValueError as exc:
+        logger.error("Invalid service configuration: %s", exc)
+        return 2
 
     # The saved-snapshot replay worker is an offline library. Its installation
     # must never turn the desktop service into a live control plane.
@@ -579,8 +576,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         except Exception as exc:  # noqa: BLE001
             logger.debug("schedule wiring failed: %s; running without objective context", exc)
 
-    server = AgentHTTPServer((args.host, args.port), runtime, recorder,
-                             observation_only=observation_only)
+    try:
+        server = AgentHTTPServer((args.host, args.port), runtime, recorder,
+                                 observation_only=observation_only)
+    except OSError as exc:
+        if service_present(args.host, args.port):
+            logger.error("another dofus agent service won the bind race on %s:%s",
+                         args.host, args.port)
+            return EXIT_PORT_TAKEN
+        logger.error("could not bind dofus agent service on %s:%s: %s",
+                     args.host, args.port, exc)
+        return 2
     logger.info(f"Dofus agent service listening on http://{args.host}:{server.server_port} "
                 f"({len(TOOL_SCHEMA['tools'])} tools, policy {type(runtime.policy).__name__}, "
                 f"trajectory {recorder.path})")

@@ -77,7 +77,7 @@ irreversible action can teach the wrong lesson:
 1. **Feasibility** — a level-1 character cannot fight a level-200 monster. This is
    a gate, not a cost penalty.
 2. **Safety** — `safe.stop`, spend limits, session caps. Never a learned policy.
-3. **The tool schema** — 28 tools (see `CURRENT.md` §7), typed args. The model does
+3. **The tool schema** — 31 tools (see `CURRENT.md` §7), typed args. The model does
    not get to invent one, however much evidence it thinks it has.
 
 Everything else is fair game.
@@ -228,7 +228,10 @@ Event(kind="beta", key="drop:31631", value=0.02, weight=900, source="live")
 * simulated and test events are counted in `store.rejected_events`, not applied;
 * the append-only log (`data/kb/experience.jsonl`) is the **source of truth**;
   `store.replay()` rebuilds every posterior from it, so a corrupted snapshot is
-  recoverable and every estimate is auditable down to the observation that moved it;
+  recoverable and every estimate is auditable down to the observation that moved it.
+  On open, the store compares the snapshot's recorded log size with the current log
+  and replays if they differ (older snapshots compare row counts); snapshots are
+  replaced atomically after the log is synced;
 * `store.summary()` prints every parameter with mean, p05/p95 and sample count —
   "why does the bot think this farm is 300 minutes" has an answer.
 

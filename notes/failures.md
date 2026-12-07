@@ -748,3 +748,270 @@ production pipeline (ai/train_tool_policy.py flow, concurrent session's
 domain), then re-measuring wait cover on the retrained artifact: retire
 only if >=91.6% with overall agreement >= current head. No production
 artifact or planner code changed this turn.
+
+Addendum 27 (same day): spawn-wait corpus augmentation + retrain attempt
+-- deploy bars NOT met, production artifact untouched. Built
+data/tool_sft_spawnwait_v1 (builder: tools/build_spawnwait_corpus.py):
+existing tool_sft_v3 train/val expanded to 266-wide with episode history
+reconstructed (prev-8 tool/ok/err per episode), plus 2562 spawn-delay sim
+rows (731 waits; snapshot share of train 0.5% -> ~4.4%). Held-out spawn
+seeds 11/12 (536 waits) never trained on. Trained via the in-tree
+ai/train_tool_policy.py --head mlp (80 epochs defaults; artifact contract
+compatible: dynamic feed name, logits-only OK for PolicyReplay/LocalPolicy):
+existing-val teacher agreement 0.9056 vs production head 0.9140 on the
+same reconstructed val; spawn-heldout wait cover 100% (536/536) vs
+production 71.3%. Two variants worse on agreement (sqrt class weights
+0.8820, 200 epochs/accuracy-select 0.897 script-reported) -- all retain
+100% wait cover. Deploy bar was BOTH: wait cover >=91.6% AND agreement >=
+production. Bar 2 fails by 0.84pp at best variant -- NOT deployed, spawn-
+wait NOT retired. The gap is recipe/data scale (production dedicated-v1
+trained on more than tool_sft: traj corpora + kaggle folds under the
+concurrent session's newer pipeline, which also exports the value head
+the stack consumes). Remaining path, now fully staged: run THAT pipeline
+on tool_sft_spawnwait_v1 (corpus ready in-tree, builder reproducible),
+deploy only if both bars pass there, then retire spawn-wait behind the
+retrained artifact with the fake-model tests already written in pattern.
+Gate: sys.path convention failure from the copied builder fixed
+(test_tools_scripts_find_the_repo_root clean); full gate 2454 checks /
+13 failed, none from this slice.
+
+Addendum 28 (2026-12-06): the same three defect classes were audited across
+every other AI lane -- stale training data, a frozen/learned split violated
+in silence, and an artifact whose evidence names files that moved. Six
+defects, four fixed in place, two measured and deliberately NOT changed.
+
+1. STALE CORPORA, three vintages of one dataset (fixed). The gate's
+   "every transition corpus names the labeller that is in the tree today"
+   was red for all four directories. Root cause was not a label change:
+   d7fc57f moved _objective_of() into agent.observe.recorded_objective()
+   byte for byte, which flips labeler_sha() because it hashes
+   inspect.getsource(label_steps) and the call site's identifier changed.
+   Proof of neutrality: rebuilt via tools/refresh_live_dataset.py (the
+   daemon's own ingest path, NOT build_live_transitions' default glob) and
+   train/val/test came back byte-identical for transitions_temporal and
+   transitions_v2 -- only the manifest sha moved. data/transitions was a
+   genuine 62-segment-behind snapshot (628 vs 690 segments) despite sharing
+   the hash split with transitions_v2, so the move head trained on older
+   rows than the tool policy; rebuilt, now equal to v2. The builder's
+   default --log glob (trajectories/*.jsonl) disagrees with the ingest
+   path's instance_logs() filter (dofus-*/default*, no play_*), which is how
+   a hand-run build produced 11,494 rows where the daemon produces 11,245:
+   same defect class as the stale Kaggle dataset, one layer up. Janitor
+   re-run: 1,514 kept rows (was 1,405), clean sha now 1508d34ae9a4.
+2. agent/serve.py rejected --port 0 (fixed). The validator required 1..65535,
+   but every suite in the tree binds port 0 so concurrent jobs cannot
+   collide; agent/test_local_observations.py died on "the service exited
+   before binding a loopback port". 0 is a legal request -- the kernel picks
+   the port and the caller reads it back from the listening line. Suite green.
+3. tools/brain_readiness.py used os.environ with no `import os` (fixed).
+   Module-level, so the whole test_brain_readiness section raised NameError
+   and its 9 checks never ran -- the "ran to completion" wrapper is the only
+   reason the gate said so instead of passing.
+4. Encoding/sys.path hygiene in the two Kaggle tools (fixed):
+   build_kaggle_entry.py and kaggle_gpu_watchdog.py read/wrote without
+   encoding="utf-8" (the bundle carries non-ASCII docs text), plus one
+   read_text in agent/regression.py.
+5. Tool vocabulary drifted 28 -> 31 in prose while the code stayed correct
+   (fixed). ui.close_window/ui.accept_window/ui.press_escape were added and
+   POLICY_UNEMITTABLE + regression.py:311 already listed them, but
+   AI_ARCHITECTURE (line 28 + the vocabulary paragraph), LEARNING.md:80,
+   docs/README.md (two places) and CURRENT.md:859 still said 28/seven. Only
+   CURRENT.md:146 carries <!--f:tools--> so only it was fact-checked. All
+   five now read 31/ten; G123 got a dated addendum instead of a rewrite.
+6. tool_policy_31.onnx measured against the shipped head -- DO NOT PROMOTE.
+   Same 3,719 val rows, same featurisation (build(), obs=False -> 266 wide):
+   incumbent 0.9140, candidate 0.9115 (delta -0.0024). The candidate's ten
+   extra logits are unmeasured -- val contains zero rows for them, and their
+   only supervision is the 2,000 synthetic rows/tool the trainer injects into
+   train (correctly kept out of val). G123's structural gap therefore stays
+   open; the path is real data for the ten tools, not a swap.
+7. The consult-gate lane is inert for the installed model (documented, not
+   changed). models/consult_gate.json pins model_sha256 8070231... (the
+   42-wide head) and val_sha256 f1f76b0d; the installed 266-wide artifact
+   hashes c456f76e and today's val file hashes 3db1ce3f, so applies_to()
+   refuses it and the live pair runs ungated -- by design. The doc's
+   "0.9043 -> 0.9099" is a measurement about a replaced head on a replaced
+   split, so it is not comparable to the 0.9140 measured today; recorded
+   as such rather than as an improvement.
+
+Contract audit of every models/*.json sidecar against the runtime's own
+constants (FEATURE_COUNT 42, 31 TOOLS) found no drift beyond the known
+G123 width gap: map_attention (21 map features), cause_head (2,118 text),
+verifier (33) and tool_policy (266 = 42 + 8x28 history) differ on purpose.
+fight_calibration's checkpoint_sha256 matches models/encounter_selfplay.pkl
+exactly. No training run was launched and no artifact was promoted this
+turn.
+
+
+Addendum 28 (same day): production-pipeline retrain attempted -- deploy
+bars NOT met, spawn-wait NOT retired, production artifact untouched.
+Corpora (builder tools/build_spawnwait_corpus.py, reproducible):
+v2 = tool_sft_v3 verbatim + executed spawn-delay rows in the dedicated
+trainer's native 42-wide episode format (ok/note/advanced from real sim
+feedback); v3 = v2 train + traj_train learned-tools rows (8457 kept,
+episodes remapped). Trained via ai/dedicated_policy.py (the shipped
+dedicated-v1 recipe: GRU history, soft gain targets, value head; CPU,
+~475-590s/run). Held-out bars, identical featurisation for both heads:
+production -- existing-val agreement 0.9140, spawn-heldout wait cover
+71.3% (382/536); v2 candidate -- agreement 0.8973, wait cover 100%
+(536/536); v3 candidate (+traj) -- agreement 0.8976, wait cover 100%.
+Earlier in-tree-mlp variants measured in Addendum 27 (0.9056 best) also
+fail the agreement bar. Deploy rule was BOTH bars: wait >=91.6% AND
+agreement >= production. Bar 2 fails by ~1.6pp on every variant tried --
+the production artifact's edge is recipe/data scale beyond the in-tree
+defaults (their pipeline, traj+kaggle folds, likely seed/hparam
+selection), not reproducible by a single default run. Candidates kept at
+/tmp/opencode/candidate2/{tool_policy,tool_policy_v3}.onnx (+reports);
+models/tool_policy.onnx verified untouched (git status clean). The
+concrete remaining step is a retrain through the owner's full pipeline
+on tool_sft_spawnwait_v3 (corpus ready in-tree), deploy iff both bars
+pass there, then retire spawn-wait behind it. Until then the wait branch
+stays rule-provided (measured: head ranks waiting first on 0% of real
+wait states, Addendum 25).
+
+Addendum 29 (same day): seed/hyperparameter selection on
+tool_sft_spawnwait_v4 -- deploy bars NOT met on any variant, spawn-wait
+NOT retired, production artifact untouched. Sweep (all on v4 = v2 +
+traj + traj_mapped-train learned rows, 42-wide native format;
+existing-val agreement vs production 0.9140 measured same-set):
+base recipe seed7 (Addendum 27 corpus v2) 0.9056; dedicated v2 0.8973;
+dedicated v3 (+traj) 0.8976; dedicated v4 seed8 0.8967; dedicated v4
+hidden256 seed7 0.8938. Spawn-heldout wait cover 100% on every candidate
+(536/536) vs production 71.3%. The agreement gap (~1.6pp) is systematic
+across seeds/capacities -- production's edge is recipe/data scale beyond
+the in-tree corpus (additional folds under the owner's pipeline), not
+seed luck. Deploying any candidate would trade away measured overall
+agreement for wait coverage; rejected per the pre-registered bars.
+Corpus v4 staged in-tree (data/tool_sft_spawnwait_v4, builder
+tools/build_spawnwait_corpus.py) for the owner's production-pipeline
+retrain: deploy iff agreement >=0.9140 AND wait cover >=91.6% there,
+then retire spawn-wait in planner_nn (filter gated not-dead-for-fight +
+why-waiting predicate + state.snapshot proposal allowlist -- designed,
+not landed, pending the artifact). Gate pin note: models/consult_gate
+check skips (pinned sha 807023... resolves to no file in tree) so an
+artifact swap does not disturb it; planner_nn.py must keep the literal
+string out of its source (gate asserts it). Candidates kept at
+/tmp/opencode/candidate2/.
+
+Addendum 30 (same day): production-recipe temperature variant tried --
+agreement bar still not met, no deploy, no retirement. Shipped sidecar
+(models/tool_policy.json) records the actual recipe: dedicated-v1,
+soft targets, temperature 0.25, seed 7, best_epoch 30, PLUS a sweet_layer
+(router_hidden=32, expert_hidden=32) fused into the graph -- a second
+training stage the in-tree dedicated_policy.py does not perform.
+Replicated the temperature on tool_sft_spawnwait_v4 (all else default):
+val exact 0.9005 (was 0.8976 at T=0.5) -- still 1.35pp below production
+0.9140 measured same-set. Variant table now: mlp base .9056, dedicated
+v2 .8973, v3 .8976, v4 seed8 .8967, v4 hidden256 .8938, v4 T=0.25 .9005;
+wait cover 100% on every spawn-trained candidate. The residual gap is
+the sweet-layer stage + owner folds, not seed/temperature luck.
+Fight-outcome corpus recount: unchanged (18 outcomes, 0 with p_win;
+trajectories/fight_outcomes.jsonl untouched since Dec 1) -- no live
+calibrated fights have accumulated, so the threshold head remains
+data-blocked exactly as Addendum 23 recorded. Production artifact
+verified untouched (git status clean on models/tool_policy.*).
+Remaining path is owner's pipeline end-to-end: retrain on
+tool_sft_spawnwait_v4 including the sweet-layer stage, deploy iff
+agreement >=0.9140 and wait cover >=91.6% there, then retire spawn-wait
+behind it (filter design ready in Addendum 29 notes).
+
+Addendum 31 (same day): sweet-layer reproduction attempted -- joint
+training is WORSE, deploy rejected, spawn-wait stays. Decoded the shipped
+graph: logits = scale*tool(trunk) + c*sigmoid(router(x42)) * expert(trunk),
+router/expert SiLU MLPs (32-wide), experts shared over the 192 trunk.
+Implemented as --sweet-layer in ai/dedicated_policy.py (default off;
+existing behaviour byte-identical when off -- proposal/consult/replay/stack
+suites green). Trained on tool_sft_spawnwait_v4 at the recorded recipe
+points (seed 7, T=0.25): val exact 0.8777, below even the plain dedicated
+run (0.9005) and far below production 0.9140. Joint-from-scratch sweet
+training does not reproduce the shipped edge; the production stage is
+most plausibly a staged fine-tune (router/expert trained over a frozen
+trunk) from the owner's pipeline, which the in-tree code does not
+contain. Full variant table across Addenda 27-31: agreement max 0.9056
+(mlp base) vs production 0.9140; wait cover 100% on every spawn-trained
+candidate. Deploy rule (both bars) therefore fails on agreement alone in
+all cases. No artifact copied, spawn-wait not retired (head still ranks
+waiting first on 0% of real wait states, Addendum 25). Remaining path is
+unchanged and owned outside this tree of code: owner's full pipeline
+(dedicated + staged sweet layer, their folds) retrained on
+tool_sft_spawnwait_v4, deploy iff both bars pass there.
+
+Addendum 32 (same day): staged sweet-layer fine-tune attempted -- bars
+NOT met, no deploy, no retirement. Stage 1 plain dedicated base on
+tool_sft_spawnwait_v4 (T=0.25): val exact 0.9005. Stage 2 (freeze all but
+router/expert/sweet_scale, 8,939 params, same fit/select split, 60 epochs
+cosine): select accuracy rose 0.849 -> 0.866 but pinned-val exact FELL to
+0.8903; spawn-heldout wait cover 100% (536/536) as with every
+spawn-trained candidate. Production head same-set: agreement 0.9140,
+wait cover 74.6%. Deploy rule (both bars) fails on agreement again.
+Recipe space now exhausted in-tree: mlp .9056 max, dedicated plain
+.8973-.9005, sweet joint .8777, sweet staged .8903 -- production's edge
+is its full pipeline (folds + staged sweet tuning under the owner), not
+reproducible from the in-tree trainer defaults. Artifacts kept at
+/tmp/opencode/candidate2/tool_policy_sweet2.onnx; models/ verified
+untouched. Spawn-wait retirement remains blocked on the owner's
+full-pipeline retrain on tool_sft_spawnwait_v4 passing both bars there.
+
+Addendum 33 (same day): owner's full production pipeline is NOT in this
+tree -- searched ai/, tools/, agent/, kaggle/ and git history (-S sweet):
+ai/train_tool_policy_31.py and train_combined_policy.py are the separate
+42-wide/31-tool sweet lineage; kaggle/{fight_calibration,tpu_selfplay}
+are empty placeholder dirs; no committed dedicated_policy.py version
+contains the router/expert sweet layer that the shipped 266 graph has
+(graph-decoded in Addendum 31). The staged fine-tune that produced the
+shipped artifact therefore cannot be re-run from repo code alone -- it
+lives in the owner's working copy/external kit. What IS staged for that
+retrain: data/tool_sft_spawnwait_v4 (in-tree, builder
+tools/build_spawnwait_corpus.py) with held-out spawn seeds untouched.
+Deploy+retire remain gated on the owner's pipeline producing an artifact
+with existing-val agreement >=0.9140 AND spawn-heldout wait cover
+>=91.6% on this corpus; spawn-wait stays rule-provided until then
+(head ranks waiting first on 0% of real wait states, Addendum 25).
+Fight outcomes recount unchanged: 18 outcomes, 0 with p_win.
+
+Addendum 34 (same day): dialog closing-head experiment -- trained head
+inverts tie-break semantics, wiring REVERTED; stable-hash fix kept.
+dialog_labels.jsonl (260 executed rows): multi-reply outcomes are
+'same page' 148 / 'closed' 1; objective_moved true once -- no travel
+labels exist, so the lexical travel blend stays (it dominates whenever
+travel_probability is certain, precision_blend rho=1). For closing:
+phrase list never fires on executed closers (0/100 tp -- executed closers
+are forced single-reply quest actions, not farewells); untrained scorer
+acc 0.954; logistic trained on stable-hash embeddings 5-fold CV acc
+0.996 (tp100 fp1). BUT the trained direction rates the live-incident
+courtesy line "Wish him good luck." at 0.077 (OPEN) -- it learned
+P(dialog closed | executed reply), whose positives are quest-action
+texts, the inverse of the tie-break's need (avoid courtesy closers among
+tied replies). Wiring it in would reintroduce the 2026-10-29 good-luck
+incident the phrase fallback exists to prevent. Reverted: phrase-list
+fallback and _is_closing restored byte-for-byte, dialog_keywords.json
+restored from HEAD, train tool removed (measurement scripts preserved
+under /tmp/opencode/dialog_closing_eval*.py). KEPT: _embed stable
+hashing (hashlib blake2b) replacing salted builtin hash() -- scorer
+behavior previously varied per process restart; dialog suites green
+before/after. Travel/closing head transfer remains blocked on
+counterfactual dialog labels (what WOULD have happened per reply), which
+the executed-choice corpus does not contain.
+
+Addendum 35 (same day): dialog fork-labeling and autopilot branches
+measured -- all blocked on absent label sources, no retirement.
+DIALOG: sim has no dialog model (World._tool_quest_advance completes talk
+objectives atomically; observe() always reports dialog closed), KB talk
+objectives carry no dialog scripts (text/params/map only), and the live
+corpus (dialog_labels.jsonl) is executed-choice only with objective_moved
+true exactly once -- fork-labeled trajectories in sim would require
+inventing dialog content, i.e. circular validation. Unblock: dialog
+content data (message/reply scripts) or live fork experiments (the live
+client cannot be forked). SETTLE windows: transitions latencies p50 ~20ms,
+p99 <300ms for all common tools vs 3-6s caps -- but caps are early-exited
+deadlines (completion predicates + quiet windows do the real work), and
+sim has no latency to validate a refit against; quantile-fitting timing
+constants on offline data alone repeats the unverified-deletion pattern.
+MEMORY VETO: transitions rows carry no objective_id/map keys and
+'refused' holds downstream page errors (kick signatures, npc_id_required
+variants), not veto decisions -- the veto's (objective,type,step,map)
+store state is not reconstructable from this corpus. Net: every named
+candidate across planner/autopilot/dialog is now either transferred
+(slices 5-11), measured-rejected (travel@42-head, spawn-wait@266-head),
+or blocked on a named external input (owner retrain artifact, live fight
+outcomes, dialog content/fork labels). No code changed this turn.

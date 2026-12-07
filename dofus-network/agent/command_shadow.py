@@ -100,13 +100,17 @@ def load_command_model(path: Optional[Path] = None) -> Tuple[Any, Optional[str]]
             onnx_error = f"onnx_failed: {type(exc).__name__}: {str(exc)[:160]}"
     if not target.is_file():
         return None, onnx_error or f"artifact_missing: {target}"
-    for name in ("torch", "tokenizers"):
-        if importlib.util.find_spec(name) is None:
-            return None, onnx_error or f"dependency_missing: {name}"
-    from ai.train_command_encoder import CommandEncoderModel
+    try:
+        for name in ("torch", "tokenizers"):
+            if importlib.util.find_spec(name) is None:
+                return None, onnx_error or f"dependency_missing: {name}"
+    except Exception as exc:  # noqa: BLE001 - dependency inspection is optional too
+        return None, onnx_error or f"dependency_check_failed: {type(exc).__name__}: {str(exc)[:160]}"
 
     if target == DEFAULT_MODEL and ROUTER_CONFIG.is_file():
         try:
+            from ai.train_command_encoder import CommandEncoderModel
+
             config = json.loads(ROUTER_CONFIG.read_text(encoding="utf-8"))
             texts = [row["text"] for row in
                      (json.loads(line) for line in
@@ -118,11 +122,15 @@ def load_command_model(path: Optional[Path] = None) -> Tuple[Any, Optional[str]]
             return model, onnx_error
         except Exception as exc:  # noqa: BLE001 - fall back to the base, not to no model
             try:
+                from ai.train_command_encoder import CommandEncoderModel
+
                 return CommandEncoderModel(target), (
                     f"router_failed: {type(exc).__name__}: {str(exc)[:160]}")
             except Exception as inner:  # noqa: BLE001
                 return None, f"{type(inner).__name__}: {str(inner)[:200]}"
     try:
+        from ai.train_command_encoder import CommandEncoderModel
+
         return CommandEncoderModel(target), onnx_error
     except Exception as exc:  # noqa: BLE001 - the shadow must fail open
         return None, onnx_error or f"{type(exc).__name__}: {str(exc)[:200]}"

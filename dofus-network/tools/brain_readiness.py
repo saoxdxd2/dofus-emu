@@ -1,9 +1,9 @@
 """Is the live board the brain receives actually usable? Measured, not assumed.
 
-Why this exists. The page sends `fight.state` to ``127.0.0.1:8891`` for every turn, and the
-server answers only if the payload satisfies its observation contract. Whether the *live*
-payload does is not a question about the model -- it is a question about the fields the page
-emits -- so it can be answered from the snapshots the loop already recorded.
+Why this exists. The page sends `fight.state` to the configured local combat brain for every
+turn, and the server answers only if the payload satisfies its observation contract. Whether
+the *live* payload does is not a question about the model -- it is a question about the fields
+the page emits -- so it can be answered from the snapshots the loop already recorded.
 
 Reads only. The board rows come from ``Autopilot._record_fight_board``
 (``fight_boards.jsonl`` under the shared app-data root); each carries the contract the loop
@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Tuple

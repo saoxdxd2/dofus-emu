@@ -7,19 +7,21 @@
 > for current startup and service behavior. Details here remain useful as
 > design history, but re-check all code references and measurements.
 
-This document answers *"what do I type, what listens on what port, and what model
-is actually in the loop?"* It is a map of the **running** system, not a plan.
-Live status is in `resume.md` (session handoff); the reasoning behind decisions lives in
-`PROJECT_LOG.md`; `PLAN.md` was the status source through 2026-10-26 and is historical. Every port, path and number below was read from the code on
-2026-10-26; anything unmeasured says so.
+This document records what the system map said on **2026-10-26**: what commands,
+ports, and model paths were believed to be in use at that revision. It is not a map
+of the current running system. Live startup and service ownership are in the
+[repository README runtime map](../../README.md#runtime-path); `resume.md` is a
+session handoff, and `PROJECT_LOG.md` holds the design reasoning. Every port, path
+and number below was read from the code on 2026-10-26; anything unmeasured says so.
 
 ---
 
-## 1. Services and ports
+## 1. Services and ports (2026-10-26 snapshot)
 
-Five services cooperate. The host starts one brain daemon, and the daemon runs
-one Autopilot per instance; the combat brain and Sentinel remain separate
-loopback services.
+The 2026-10-26 design described five cooperating services. At that revision, the
+host was expected to start one brain daemon, with one Autopilot per instance; the
+combat brain and Sentinel were separate loopback services. This table preserves
+that design snapshot, not current process wiring.
 
 | service | entry point | port | job |
 |---|---|---|---|
@@ -28,6 +30,15 @@ loopback services.
 | **Combat AI** | `combat/combat_ai_server.py` `run_server()`, started by the autopilot through `combat/brain_service.py` | **8891** | `POST /v1/combat/decide` — solver + learned ranker + live policy |
 | **Sentinel** | `networkhealth/sentinel.py` `run_sentinel_service()` | **8890** | health/telemetry + `nav.goto` name→map resolution |
 | **Directive bridge** | `agent/bridge.py` (host owns the listener) | **8893** (fallback) | `POST /directive` → client tool call; the *real* port is read from `%LOCALAPPDATA%\DofusFarm\bridge_port.txt` |
+
+Port overrides stay separate: `DOFUS_SENTINEL_PORT` configures the Sentinel, while
+`DOFUS_BRAIN_PORT` configures the combat AI only.
+Python clients use `DOFUS_SENTINEL_URL` to select a Sentinel base URL instead
+of that local port. It must be an HTTP(S) URL without embedded credentials,
+query, or fragment; invalid values stop the service with a configuration error.
+The agent, Sentinel, and combat HTTP handlers share the same loopback auth-header
+and request-framing checks; handler concurrency is capped and stalled bodies time
+out so local clients cannot allocate unbounded request threads.
 
 Facts about ports that have burned time before:
 
@@ -853,7 +864,7 @@ Thirteen tests cover rejection and output preservation. No dataset was rebuilt
 and no training or promotion followed this check.
 
 **Constraint corpus.** `python -m agent.constraint_corpus --generate --out
-data/constraint_synthetic.jsonl` writes **2,600** rows (25 tools — the registry was 25 when that corpus was cut; it is 28 now and
+data/constraint_synthetic.jsonl` writes **2,600** rows (25 tools — the registry was 25 when that corpus was cut; it is 31 now and
 `regression.py:509` requires ≥50 rows for each of the 28 — × 8 causes × 13
 variants). The controller routes **100% cause / 100% action** on these taxonomy
 probes; this does not establish that their tool/precondition combinations can

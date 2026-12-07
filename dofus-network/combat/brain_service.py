@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -43,10 +44,11 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from agent.bridge import opener_for
+from agent.config import combat_brain_port
 
 REPO_ROOT = Path(__file__).resolve().parent.parent          # .../dofus-network
 BRAIN_SCRIPT = REPO_ROOT / "combat" / "combat_ai_server.py"
-BRAIN_PORT = int(os.environ.get("DOFUS_BRAIN_PORT", "8891"))
+BRAIN_PORT = combat_brain_port()
 # The checkpoint declares 4 spell slots and loads a JAX graph; measured cold start on this
 # machine (import jax + load params + warm-up) was ~10 s. The bound is not a "give up" clock:
 # past it the loop continues either way, because the page's own fallback is still a decision.
@@ -222,10 +224,11 @@ def reap_foreign_brain(body: Optional[Dict[str, object]],
     an orchestrator that kills "whatever holds the port" is a tool that eventually kills someone's
     unrelated server. Two proofs are accepted, in order:
 
-    1. the health body names the same script file as `BRAIN_SCRIPT` (a server built after the
-       identity field existed);
-    2. the operating system's command line for the owning PID names `combat_ai_server.py` -- needed
-       because the leftover actually found on :8891 predates field 1 and cannot volunteer it.
+    1. the health body names the same script file as `BRAIN_SCRIPT`, and the OS confirms that the
+       reported process is running that script (a server built after the identity field existed);
+    2. the operating system's command line for the owning PID names the expected
+       `dofus-network/combat/combat_ai_server.py` path -- needed because the leftover actually
+       found on :8891 predates field 1 and cannot volunteer it.
 
     Neither proof available, or `DOFUS_NO_REAP=1`, and nothing is killed: the caller gets a refusal
     with the reason and the pipeline reports the process instead of guessing at it.
@@ -235,6 +238,11 @@ def reap_foreign_brain(body: Optional[Dict[str, object]],
     if os.environ.get("DOFUS_NO_REAP") == "1":
         return {"reaped": False, "reason": "reaping disabled by DOFUS_NO_REAP=1",
                 "pid": pid if pid is not None else identity.get("pid")}
+    reported_pid = identity.get("pid")
+    if (isinstance(pid, int) and isinstance(reported_pid, int)
+            and pid != reported_pid):
+        return {"reaped": False, "reason": "listener PID does not match the health identity",
+                "pid": pid, "identity_pid": reported_pid, "script": identity.get("script")}
     target = pid if isinstance(pid, int) else identity.get("pid")
     script = str(identity.get("script") or "")
     proven_by = None
@@ -242,17 +250,30 @@ def reap_foreign_brain(body: Optional[Dict[str, object]],
         ours = bool(script) and Path(script).resolve() == BRAIN_SCRIPT.resolve()
     except OSError:
         ours = False
-    if ours:
-        proven_by = "health-identity"
-    elif isinstance(target, int) and target > 0:
+    if isinstance(target, int) and target > 0 and (not ours or killer is None):
         if reader is None:
             try:
                 from net.orchestrator import process_command_line as found
                 reader = found
             except Exception:                                  # noqa: BLE001 - no proof available
                 reader = lambda p: ""                          # noqa: E731
-        ours = BRAIN_SCRIPT.name in (reader(int(target)) or "")
-        proven_by = "command-line" if ours else None
+        try:
+            command_line = reader(int(target)) or ""
+        except Exception:                                      # noqa: BLE001 - no proof available
+            command_line = ""
+        if ours:
+            expected = os.path.normcase(str(BRAIN_SCRIPT.resolve())).replace("\\", "/")
+            observed = os.path.normcase(command_line).replace("\\", "/")
+            ours = bool(command_line) and expected in observed
+            proven_by = "health-identity-and-command-line" if ours else None
+        else:
+            observed = os.path.normcase(command_line).replace("\\", "/")
+            ours = "/dofus-network/combat/combat_ai_server.py" in observed
+            proven_by = "command-line" if ours else None
+    elif ours:
+        # A custom killer is an explicit caller-supplied action; production termination always
+        # verifies the OS command line.
+        proven_by = "health-identity"
     if not ours:
         return {"reaped": False,
                 "reason": "the owner is not provably this brain script; refusing to kill what we "
@@ -263,11 +284,14 @@ def reap_foreign_brain(body: Optional[Dict[str, object]],
     try:
         if killer is not None:
             killer(target)
-        else:
+        elif os.name == "nt":
             subprocess.run(["taskkill", "/PID", str(target), "/F"],
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, text=True, timeout=10, check=True)
+        else:
+            os.kill(target, signal.SIGTERM)
     except (OSError, subprocess.SubprocessError) as exc:
-        return {"reaped": False, "reason": "taskkill failed: %s" % exc, "pid": target}
+        return {"reaped": False, "reason": "process termination failed: %s" % exc,
+                "pid": target}
     return {"reaped": True, "pid": target, "proven_by": proven_by, "script": script,
             "interpreter": identity.get("interpreter"), "token": identity.get("token")}
 
@@ -307,7 +331,17 @@ def ensure_brain(port: int = BRAIN_PORT, dry_run: bool = False,
         return "dry_run", {"reason": "dry run does not start services"}
     # `DOFUS_SESSION_TOKEN`, not `DOFUS_RUN_TOKEN`: the latter is the shared loopback auth
     # secret, and reading it here conflated "which run started you" with "may I call you".
-    token = run_token if run_token is not None else os.environ.get("DOFUS_SESSION_TOKEN", "")
+    # Resolve through the orchestrator so a long-lived autopilot renews an expired token before
+    # it starts a child process. The import is local to keep this module import-cheap.
+    if run_token is None:
+        try:
+            from net.orchestrator import run_token as current_run_token
+            token = current_run_token(write=True)
+        except ImportError:
+            token = os.environ.get("DOFUS_SESSION_TOKEN", "")
+    else:
+        token = str(run_token)
+        os.environ["DOFUS_SESSION_TOKEN"] = token
     model = is_up(port)
     if model:
         body = ident(port)

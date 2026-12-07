@@ -79,7 +79,7 @@ The import refuses to overwrite an existing private memory file. An operator who
 
 1. `MainForm` initializes the WebView2 backend, starts the C# proxy supervisor, and binds the loopback agent bridge. Each client instance gets an isolated WebView2 profile and a Go relay on its instance port.
 2. The agent bridge receives Python tool directives at `/directive`, checks the shared local bearer secret, selects the requested client instance, and invokes `window.__agentDirective(...)` in that page. It publishes its actual port in `bridge_port.txt` under the shared app-data root (`DOFUS_APP_DATA_ROOT`, or the platform's per-user `DofusFarm` directory); consumers must read that file because the default port can be occupied.
-3. When AI starts, `AiPanel` launches `dofus-network/run_brain.py` as a loopback observation-only service for health/control probing. `run_brain.py` adds `--brain`; `agent.serve` maps that flag to observation-only mode, so `/agent/observe` and `/agent/preview` are available but live control and `/brain/start` are rejected. The AI panel's offline preview buttons run separate one-shot `run_brain.py --preview...` commands. Although `agent.brain_daemon.BrainDaemon` implements multi-instance control, this service entrypoint does not construct or attach one.
+3. When AI starts, `AiPanel` launches `dofus-network/run_brain.py` as a loopback observation-only service for health, observation, and preview requests. `run_brain.py` adds `--brain`; `agent.serve` maps that flag to observation-only mode, so `/agent/observe` and `/agent/preview` are available but live control and `/brain/start` are rejected. The AI panel's offline preview buttons run separate one-shot `run_brain.py --preview...` commands. Although `agent.brain_daemon.BrainDaemon` implements multi-instance control, this service entrypoint does not construct or attach one.
 4. Therefore, the current live autopilot path is one `run_autopilot.py` child per selected instance. Each child sends directives through the C# bridge and records its own trajectory. The observation/preview service is not the process running those live loops.
 
 ### Local service ports
@@ -89,7 +89,7 @@ The import refuses to overwrite an existing private memory file. An operator who
 | Per-instance Go relay | 8880 + slot | `network.ini` / `DOFUS_BASE_PORT` | WebView2 network traffic |
 | Sentinel | 8890 | `DOFUS_BRAIN_PORT` | Sentinel health and command endpoints |
 | C# agent bridge | 8893 | `DOFUS_BRIDGE_BASE_PORT` or `DOFUS_BRIDGE_PORTS` | Python-to-WebView2 directives; actual port is published in `bridge_port.txt` |
-| Python agent observation/preview service | 8895 | `DOFUS_NET_DAEMON_PORT` | Health/control probing; HTTP observation/preview endpoints are available, while desktop preview uses a one-shot CLI |
+| Python agent observation/preview service | 8895 | `DOFUS_NET_DAEMON_PORT` | Health, observation, and preview requests; live autopilot runs in per-instance child processes |
 
 The desktop agent and bridge processes use the per-user `DofusFarm` data directory for their shared secret and runtime state. The Node service under `server/` is a separate loopback testbed; its documented gate status says it is not yet wire-compatible with the Dofus Touch 1.75 login and map flow.
 

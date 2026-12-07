@@ -3070,7 +3070,8 @@ def test_map_attention_only_permutes_what_it_is_given() -> None:
     builder = runpy.run_path(str(REPO_ROOT / "tools" / "build_kaggle_entry.py"),
                              run_name="regression_check")
     check("the Kaggle entry bundles the head the trainer imports",
-          (REPO_ROOT / "kaggle" / "map_attention" / "kaggle_entry.py").read_text()
+          (REPO_ROOT / "kaggle" / "map_attention" / "kaggle_entry.py").read_text(
+              encoding="utf-8")
           == builder["build"](),
           "a stale entry would fail at /kaggle/src with ModuleNotFoundError")
     check("the experimental variants are mirrored byte for byte",

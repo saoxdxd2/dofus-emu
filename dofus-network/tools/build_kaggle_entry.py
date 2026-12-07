@@ -34,11 +34,11 @@ _sys.modules["ttt_head"] = _ttt_module
 
 
 def build() -> str:
-    head = (KDIR / "ttt_head.py").read_text().replace(FUTURE, "")
-    variants = (KDIR / "ttt_variants.py").read_text().replace(FUTURE, "")
+    head = (KDIR / "ttt_head.py").read_text(encoding="utf-8").replace(FUTURE, "")
+    variants = (KDIR / "ttt_variants.py").read_text(encoding="utf-8").replace(FUTURE, "")
     variants = variants.replace("from agent.ttt_head import",
                                 "from ttt_head import")
-    train = (KDIR / "train.py").read_text().replace(FUTURE, "")
+    train = (KDIR / "train.py").read_text(encoding="utf-8").replace(FUTURE, "")
     if not train.endswith(MARKER):
         raise SystemExit("train.py main block no longer matches the generator")
     train = train[: -len(MARKER)]
@@ -58,5 +58,5 @@ _sys.modules["ttt_variants"] = _var_module
 
 if __name__ == "__main__":
     out = build()
-    (KDIR / "kaggle_entry.py").write_text(out)
+    (KDIR / "kaggle_entry.py").write_text(out, encoding="utf-8")
     print(f"wrote {KDIR / 'kaggle_entry.py'} ({len(out)} bytes)")

@@ -4,7 +4,7 @@ Three backends (see ``agent.schema``):
 
 * ``local``      — the DofusDB cache in ``data/cache`` (knowledge.search,
                     quest.list). Always available, no game required.
-* ``sentinel``   — the Sentinel service on ``127.0.0.1:8890`` (nav.goto).
+* ``sentinel``   — the Sentinel service (``127.0.0.1:8890`` by default; nav.goto).
 * ``directive``  — a commander directive POSTed to the client bridge. The
                     bridge (C# + injected JS) performs the action in the live
                     client and reports the outcome.
@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.bridge import directive_url as bridge_directive_url, local_headers, opener_for
+from agent.config import normalize_sentinel_url, sentinel_url as default_sentinel_url
 from generated.contracts import BridgeDirective
 from agent.jsonio import dumps_bytes, iter_array, loads
 from agent.observe import redact_packet_secrets
@@ -993,8 +994,8 @@ class ToolExecutor:
         recorder: Optional[TrajectoryRecorder] = None,
         fight_advisor=None,
     ) -> None:
-        env_sentinel = os.environ.get("DOFUS_SENTINEL_URL", "http://127.0.0.1:8890")
-        self.sentinel_url = (sentinel_url or env_sentinel).rstrip("/")
+        self.sentinel_url = normalize_sentinel_url(
+            sentinel_url if sentinel_url is not None else default_sentinel_url())
         self.directive_url = directive_url or bridge_directive_url()
         env_timeout = float(os.environ.get("DOFUS_DIRECTIVE_TIMEOUT", 6.0))
         self.timeout = float(timeout if timeout is not None else env_timeout)
@@ -2009,7 +2010,8 @@ class ToolExecutor:
                 return ToolResult(
                     tool="nav.goto", ok=False, source=source,
                     error=("could not resolve zaap name against the Sentinel zaap table "
-                           "(is the Sentinel running on 8890 and is the name right?)"))
+                           "(is the Sentinel running at %s and is the name right?)"
+                           % self.sentinel_url))
             x, y, matched = resolved
             target = (x, y)
             target_name = f"zaap {matched} [{x}, {y}]"

@@ -27,6 +27,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from knowledge.schema import SCHEMA_VERSION
+
 LANGUAGES = ("fr", "en", "es", "de", "pt")
 
 _NAME_COLUMN = {lang: f"name_{lang}" for lang in LANGUAGES}
@@ -135,6 +137,32 @@ class CanonicalStore:
 
     def close(self) -> None:
         self._con.close()
+
+    def validate(self) -> None:
+        """Check the schema needed by objective and entity lookups.
+
+        SQLite opens lazily in `_ThreadLocalConnection`; an existing empty or
+        stale-schema database otherwise appears healthy until the first lookup.
+        """
+        meta = self.meta()
+        if meta.get("schema_version") != str(SCHEMA_VERSION):
+            raise ValueError("knowledge store schema version is missing or unsupported")
+        self._con.execute(
+            "SELECT kind, entity_id, name_fr, name_en, name_es, name_de, name_pt "
+            "FROM entities LIMIT 0"
+        )
+        self._con.execute(
+            "SELECT quest_id, name_json, level_min, level_max, category_id, "
+            "is_dungeon, is_event, is_party, start_json, source FROM quests LIMIT 0"
+        )
+        self._con.execute(
+            "SELECT quest_id, step_index, step_id, name_json, description_json, "
+            "optimal_level FROM quest_steps LIMIT 0"
+        )
+        self._con.execute(
+            "SELECT objective_id, quest_id, step_index, objective_index, type_id, "
+            "text_json, map_id, coords_json, params_json FROM quest_objectives LIMIT 0"
+        )
 
     def __enter__(self) -> "CanonicalStore":
         return self

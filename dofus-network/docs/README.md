@@ -24,14 +24,14 @@ in the same table.
 | document | what it answers | still current? |
 |---|---|---|
 | **`HANDOFF.md`** | Onboarding: what this is, what state it is in, how to verify, the vocabulary, the traps | **yes — read first (2026-11-11)** |
-| **`CURRENT.md`** | How to run it: services/ports, the 7-stage loop, think-token pacing, policy modes, model inventory, combat pipeline, the 28 tools | **yes — the running-system map** |
+| **`CURRENT.md`** | How to run it: services/ports, the 7-stage loop, think-token pacing, policy modes, model inventory, combat pipeline, the 31 tools | **yes — the running-system map** |
 | **`KNOWN_GAPS.md`** | What is *not* true yet, each with evidence (forecaster dark, no vision, live fight, test-gate history). Opens with a 121-row index so a reader can jump to one entry instead of reading the file | **yes — honest limits** |
 | **`AI_ARCHITECTURE.md`** | What the AI is: what a default run loads (§A), the opt-in lanes (§B), and the frozen research that can be ignored (§C) | **yes — live/opt-in/frozen map (2026-11-07)** |
 | **`COMBAT_POLICY_PLAN.md`** | What to do next about the per-turn planner: five established facts, what is ruled out *with the number that rules it out*, and the one remaining lever with a mechanism (policy iteration), plus six measurement rules | **yes — the only plan with an acceptance criterion (2026-11-11)** |
 | `ARCH_REASSESSMENT.md` | The architectural argument: evidence, 35 sections (`0`, `A`–`K`, `L`–`XIV`, `N.8`–`N.13`), ordered work list. Opens with a section index | reasoning; its status column is superseded by `CURRENT.md` |
 | `BASELINE.md` | The recorded live baseline required by criterion (5) of Full Auto | yes — a measurement, not status |
 | `BRAIN_DAEMON.md` | One Python process for all instances: `/brain/*` API, per-instance threads, locks, host integration | yes — implemented 2026-10-27 |
-| `PLANNING.md` | **How the agent is meant to think** — planner tiers and the RAM budget, then the strategist plan (two brains, many heads), economy and the strategy bandit. Two documents merged 2026-11-07 | design, not shipped — read `CURRENT.md` for what runs; the `hdv.buy` example predates the 28-tool vocabulary |
+| `PLANNING.md` | **How the agent is meant to think** — planner tiers and the RAM budget, then the strategist plan (two brains, many heads), economy and the strategy bandit. Two documents merged 2026-11-07 | design, not shipped — read `CURRENT.md` for what runs; the `hdv.buy` example predates the 31-tool vocabulary |
 | `PIPELINE.md` | The data path: corpus → training → serving → logging | yes — model widths/counts superseded by `CURRENT.md` |
 | `TRAINING_PLAN.md` | One shared learned brain (≤30M total / ≤10M active); the harness as its gym | user direction, 2026-10-27 — design, not shipped |
 | `docs/archive/dofus-network/PLAN.md` | The older living plan and its status tables — **moved out 2026-11-07** | **historical — status now lives in `CURRENT.md` and `resume.md`** |

@@ -10,17 +10,16 @@ cannot learn a policy from labels a human wrote about a game it never played.
 This loop closes that: it observes, chooses, acts, labels the outcome, and
 decides whether to continue -- on its own, for minutes or hours.
 
-What it deliberately will not do
---------------------------------
-* **It never buys.** `ExchangeBidHouseBuyMessage` spends money irreversibly at
-  whatever price is on the listing, and there is no undo. Supply is safe to
-  automate; demand is not.
-* **It never invents a price.** A listing without an explicit integer price is
-  refused before it reaches the client.
-* **It never treats a listing as revenue.** Putting an item on the market is
-  controllable; *someone buying it* is not. A successful `hdv.list` is recorded
-  as `listing_open` with an expected fill time, never as kamas earned. Conflating
-  the two is how a bot learns a drop rate that never happened.
+Market and listing boundaries
+-----------------------------
+* `hdv.buy` can spend kamas. The rule planner proposes it for a missing delivery
+  item when it has a cached listing, and sends that listing's uid, unit price,
+  and matching `max_price`. The client page requires a positive price and
+  refuses a price above the supplied maximum.
+* A sale listing needs an explicit integer price or a client-resolved market
+  price rule.
+* A successful `hdv.list` is recorded as `listing_open`, never as kamas earned;
+  the buyer controls whether and when the listing fills.
 
 The four labels it emits (and why they matter)
 ----------------------------------------------
@@ -78,6 +77,7 @@ from agent.paths import app_data_root
 from agent.verifier import (LISTING_TOOLS, READ_ONLY_TOOLS, Verdict, Verifier, changed_keys,
                             promise_state, split_attribution)
 from agent.gate import RuleGate
+from agent.file_lock import file_lock
 from agent.action_memory import (ActionMemory, context_signature, label_call,
                                 call_signature as _mem_sig)
 try:  # durable memory is an upgrade, not a dependency: the loop must start without it
@@ -1272,16 +1272,10 @@ class Autopilot:
         self.fight_board_path = self.log_path.with_name("fight_boards.jsonl")
         self._fight_board_at = 0.0
         self._fight_board_key: Optional[bytes] = None
-        # Maintained in memory: stat() per step / per board was one syscall per
-        # append just to decide whether to rotate.
         try:
             self._log_size = self.log_path.stat().st_size
         except OSError:
             self._log_size = 0
-        try:
-            self._fight_log_size = self.fight_board_path.stat().st_size
-        except OSError:
-            self._fight_log_size = 0
         executor = getattr(runtime, "executor", None)
         if executor is not None and getattr(executor, "fights", None) is None:
             executor.fights = self.fights
@@ -2111,23 +2105,26 @@ class Autopilot:
     def _append_fight_log(self, record: Dict[str, Any]) -> None:
         try:
             self.fight_board_path.parent.mkdir(parents=True, exist_ok=True)
-            if self._fight_log_size >= LOG_MAX_BYTES:
-                stamp = time.strftime("%Y%m%d-%H%M%S")
-                rotated = self.fight_board_path.with_name(
-                    f"{self.fight_board_path.stem}.{stamp}"
-                    f"{self.fight_board_path.suffix}")
-                suffix = 0
-                while rotated.exists():
-                    suffix += 1
-                    rotated = self.fight_board_path.with_name(
-                        f"{self.fight_board_path.stem}.{stamp}-{suffix}"
-                        f"{self.fight_board_path.suffix}")
-                self.fight_board_path.rename(rotated)
-                self._fight_log_size = 0
             blob = _fast_dumps(_redact(record)) + b"\n"
-            with self.fight_board_path.open("ab") as handle:
-                handle.write(blob)
-            self._fight_log_size += len(blob)
+            with file_lock(self.fight_board_path):
+                try:
+                    current_size = self.fight_board_path.stat().st_size
+                except FileNotFoundError:
+                    current_size = 0
+                if current_size >= LOG_MAX_BYTES:
+                    stamp = time.strftime("%Y%m%d-%H%M%S")
+                    rotated = self.fight_board_path.with_name(
+                        f"{self.fight_board_path.stem}.{stamp}"
+                        f"{self.fight_board_path.suffix}")
+                    suffix = 0
+                    while rotated.exists():
+                        suffix += 1
+                        rotated = self.fight_board_path.with_name(
+                            f"{self.fight_board_path.stem}.{stamp}-{suffix}"
+                            f"{self.fight_board_path.suffix}")
+                    self.fight_board_path.rename(rotated)
+                with self.fight_board_path.open("ab") as handle:
+                    handle.write(blob)
         except OSError as exc:
             logger.debug(f"[autopilot] could not write fight board log: {exc}")
 
@@ -5333,14 +5330,20 @@ class Autopilot:
         if log is None or not hasattr(log, "summary"):
             return {}
         try:
-            return dict(log.summary())
+            session_summary = getattr(log, "summary_for_session", None)
+            report = (session_summary(self.session) if callable(session_summary)
+                      else log.summary())
+            return dict(report)
         except Exception:  # noqa: BLE001 - a report must not fail a shutdown
             return {}
 
     def _fight_line(self) -> str:
         log = getattr(self, "fight_log", None)
         try:
-            return log.line() if log is not None else "no fight log"
+            if log is None:
+                return "no fight log"
+            session_line = getattr(log, "line_for_session", None)
+            return session_line(self.session) if callable(session_line) else log.line()
         except Exception:  # noqa: BLE001
             return "unreadable"
 
@@ -5979,7 +5982,8 @@ def build_parser() -> argparse.ArgumentParser:
                         action="store_false", default=True,
                         help="do not record fight board snapshots for training")
     parser.add_argument("--brain", choices=("auto", "off"), default="auto",
-                        help="auto: start the combat brain (127.0.0.1:8891) if nothing "
+                        help="auto: start the combat brain (port 8891 by default; "
+                             "DOFUS_BRAIN_PORT overrides) if nothing "
                              "serves it, so fights use the learned policy; "
                              "off: leave the page's heuristic fallback in charge")
     parser.add_argument("--command-shadow", choices=("auto", "off"), default="off",
@@ -6065,8 +6069,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         gate3_measured=gate3_measured,
         measured_build_hash=_resolve_build_hash() if gate3_measured else None,
     )
-    # The daemon uses the same setup, retaining its owner across pilot restarts.
-    learning = LearningServices()
+    # Desktop launches one child process per client. Keep its mutable learning
+    # files per instance because these store locks are process-local; the daemon
+    # instead shares one store among its in-process pilot threads.
+    learning = LearningServices(isolate_schedule=True, isolate_experience=True)
     learning.attach(pilot)
     try:
         summary = pilot.run()

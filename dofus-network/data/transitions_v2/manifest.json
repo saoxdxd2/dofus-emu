@@ -59,7 +59,7 @@
  "instance_days": 51,
  "label_rule": "source-identified actions use their latest evidence revision; unconfirmed outcomes stay unknown; read deltas have no inferred owner",
  "label_version": 4,
- "labeler_sha": "d466fda2aca9",
+ "labeler_sha": "1508d34ae9a4",
  "levels": {
   "1": 2033,
   "10": 13,

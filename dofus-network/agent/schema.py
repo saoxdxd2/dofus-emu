@@ -9,7 +9,7 @@ these names — change a name here and every layer follows.
 Backends:
 
 * ``local``     — answered from ``data/cache/*`` (no game needed).
-* ``sentinel``  — HTTP call to the Sentinel service (``127.0.0.1:8890``).
+* ``sentinel``  — HTTP call to the Sentinel service (``127.0.0.1:8890`` by default).
 * ``directive`` — emitted to the client bridge as a commander directive; the
                   in-client JS (``mobile-disguise.js``) performs it and reports
                   the result back.

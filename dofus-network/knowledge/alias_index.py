@@ -37,6 +37,10 @@ from typing import Any, Dict, Optional
 from knowledge.store import _KIND_ALIASES, _PLACEHOLDER
 
 SCHEMA = 1
+OBJECTIVE_COLUMNS = (
+    "quest_id", "step_index", "objective_index", "type_id", "map_id",
+    "coords", "params", "text_fr", "text_en",
+)
 
 
 class StaticAliasIndex:
@@ -53,14 +57,24 @@ class StaticAliasIndex:
                 "tools/build_static_alias_index.py" % (schema, SCHEMA)
             )
         self.path = Path(path)
-        self._quests: Dict[str, Dict[str, Any]] = payload.get("quests") or {}
+        for key in ("quests", "objectives", "entities"):
+            if not isinstance(payload.get(key), dict):
+                raise ValueError("static alias index %s must be an object" % key)
+        manifest = payload.get("manifest")
+        if manifest is None:
+            manifest = {}
+        if not isinstance(manifest, dict):
+            raise ValueError("static alias index manifest must be an object")
+        self._quests: Dict[str, Dict[str, Any]] = payload["quests"]
         columns = payload.get("objective_columns")
-        if not isinstance(columns, list) or not columns:
-            raise ValueError("static alias index has no objective_columns")
-        self._columns = [str(name) for name in columns]
+        if columns != list(OBJECTIVE_COLUMNS):
+            raise ValueError("static alias index objective_columns do not match schema 1")
+        self._columns = list(OBJECTIVE_COLUMNS)
         self._objectives: Dict[str, Dict[str, Any]] = {}
-        for key, row in (payload.get("objectives") or {}).items():
+        for key, row in payload["objectives"].items():
             if isinstance(row, list):
+                if len(row) != len(self._columns):
+                    continue
                 # Packed by the builder: eight fixed columns, `text_fr`/`text_en`
                 # as bare strings. Decoded here so every caller keeps seeing the
                 # store's dict shape.
@@ -68,19 +82,30 @@ class StaticAliasIndex:
                 texts = {}
                 for lang in ("fr", "en"):
                     value = decoded.pop("text_" + lang, None)
-                    if value:
+                    if isinstance(value, str) and value:
                         texts[lang] = value
                 decoded["text"] = texts
                 self._objectives[key] = decoded
             elif isinstance(row, dict):
-                self._objectives[key] = row
-        self._entities: Dict[str, Dict[str, str]] = payload.get("entities") or {}
-        self.manifest: Dict[str, Any] = payload.get("manifest") or {}
+                clean = dict(row)
+                texts = row.get("text")
+                clean["text"] = ({lang: value for lang, value in texts.items()
+                                   if lang in ("fr", "en") and isinstance(value, str)}
+                                  if isinstance(texts, dict) else {})
+                self._objectives[key] = clean
+        self._entities: Dict[str, Dict[str, str]] = {
+            key: {lang: value for lang, value in row.items()
+                  if lang in ("fr", "en") and isinstance(value, str)}
+            for key, row in payload["entities"].items() if isinstance(row, dict)
+        }
+        self.manifest: Dict[str, Any] = manifest
 
     # -- names ---------------------------------------------------------------
 
     def name(self, kind: str, entity_id: int, lang: str = "fr") -> Optional[str]:
         kind = _KIND_ALIASES.get(kind.lower(), kind.lower())
+        if not isinstance(self._entities, dict):
+            return None
         row = self._entities.get("%s:%d" % (kind, int(entity_id)))
         if not isinstance(row, dict):
             return None
@@ -137,7 +162,7 @@ class StaticAliasIndex:
             "step_index": row.get("step_index"),
             "objective_index": row.get("objective_index"),
             "type_id": row.get("type_id"),
-            "texts": row.get("text") or {},
+            "texts": row.get("text") if isinstance(row.get("text"), dict) else {},
             "map_id": row.get("map_id"),
             "coords": row.get("coords"),
             "params": row.get("params"),
@@ -168,20 +193,25 @@ class StaticAliasIndex:
         # publishes `names`/`descriptions`. Mapping here keeps the on-disk shape
         # small without making the caller know which source it is reading.
         steps = []
-        for step in row.get("steps") or []:
+        raw_steps = row.get("steps")
+        for step in raw_steps if isinstance(raw_steps, list) else []:
             if not isinstance(step, dict):
                 continue
+            names = step.get("name")
+            descriptions = step.get("description")
             steps.append({
                 "step_index": step.get("step_index"),
                 "step_id": step.get("step_id"),
-                "names": step.get("name") or {},
-                "descriptions": step.get("description") or {},
+                "names": names if isinstance(names, dict) else {},
+                "descriptions": descriptions if isinstance(descriptions, dict) else {},
                 "optimal_level": step.get("optimal_level"),
-                "objective_ids": step.get("objective_ids") or [],
+                "objective_ids": (step.get("objective_ids")
+                                  if isinstance(step.get("objective_ids"), list) else []),
             })
+        names = row.get("name")
         return {
             "quest_id": int(quest_id),
-            "names": row.get("name") or {},
+            "names": names if isinstance(names, dict) else {},
             "level_min": row.get("level_min"),
             "level_max": row.get("level_max"),
             "category_id": row.get("category_id"),

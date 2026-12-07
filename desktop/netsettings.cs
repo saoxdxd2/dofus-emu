@@ -62,19 +62,24 @@ namespace DofusFarm.Engine
             }
         }
 
-        // Default brain sentinel daemon port
-        public static int BrainPort
+        // Default singleton sentinel port. Combat AI uses DOFUS_BRAIN_PORT and
+        // runs separately on 8891.
+        public static int SentinelPort
         {
             get
             {
-                int bp;
-                return int.TryParse(Environment.GetEnvironmentVariable("DOFUS_BRAIN_PORT") ?? "", out bp) && bp > 0 ? bp : (8800 + 90);
+                int port;
+                return int.TryParse(Environment.GetEnvironmentVariable("DOFUS_SENTINEL_PORT") ?? "", out port)
+                    && port > 0 && port <= 65535 ? port : (8800 + 90);
             }
         }
 
+        [Obsolete("Use SentinelPort; DOFUS_BRAIN_PORT configures the separate combat brain.")]
+        public static int BrainPort { get { return SentinelPort; } }
+
         // Default net daemon port -- a different service from the sentinel above,
         // which is why it has its own name and its own override rather than sharing
-        // BrainPort. `aipanel.cs` and `mainform.cs` each held this number privately;
+        // SentinelPort. `aipanel.cs` and `mainform.cs` each held this number privately;
         // one definition here is what stops the two copies disagreeing.
         public static int NetDaemonPort
         {

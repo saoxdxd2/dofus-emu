@@ -1,39 +1,40 @@
-# AI_ARCHITECTURE — learned agent design and evidence (live, opt-in, frozen)
+# AI_ARCHITECTURE — learned agent design and evidence (runtime noted, opt-in, historical)
 
-> **Runtime note (checked 2026-12-06):** this document's `POST /brain/start`
-> description assumes a `BrainDaemon` is attached to the service. The current
-> `run_brain.py` entrypoint selects observation-only mode and does not attach
-> one; desktop live autopilot currently runs in per-instance child processes.
-> See the [current runtime map](../../README.md#runtime-path). The policy,
-> artifacts, and measurements below describe the AI implementation and its
-> evidence; they do not prove which process currently runs it.
+> **Runtime note (checked 2026-12-07):** the desktop starts `run_brain.py` as
+> an observation-only service, then launches live autopilot through one
+> `run_autopilot.py` child per selected instance. That CLI defaults to
+> `--policy planner`. The service does not attach `BrainDaemon`, so its
+> `/brain/start` endpoint is unavailable; daemon behavior below is design
+> history unless explicitly labeled otherwise. See the
+> [current runtime map](../../README.md#runtime-path) for host startup and
+> service ownership. This document's AI policy, artifacts, and measurements
+> describe implementation evidence, not the process that loads them.
 
-Updated 2026-11-07. This file answers **what exists and what a normal run loads**; the design
-rationale lives in `ARCH_REASSESSMENT.md`, `TRAINING_PLAN.md`, `PLANNING.md` and
-`PROJECT_LOG.md`, and open defects live in `KNOWN_GAPS.md`. Gate at this revision:
+**Design record dated 2026-11-07.** Sections 2–11 preserve the rationale and gate result from
+that revision; they are not a fresh runtime audit. The current process wiring is summarized in
+the runtime note above and the [README runtime map](../../README.md#runtime-path). The broader
+design rationale lives in `ARCH_REASSESSMENT.md`, `TRAINING_PLAN.md`, `PLANNING.md` and
+`PROJECT_LOG.md`, and open defects live in `KNOWN_GAPS.md`. Gate at the design-record revision:
 `python -m agent.regression` → **2,149 checks / 0 failed**.
 
 **If you are not changing the AI, read §A and stop.** §B is opt-in, §C is evidence kept for the
-record and safe to ignore.
-
-`POST /brain/start` runs `--policy planner`: one `run_brain.py` daemon on `127.0.0.1:8895`, one
-`Autopilot` thread per instance, shared models in one interpreter (`BRAIN_DAEMON.md`). The model
-may only **rank legal candidates**; a harness refusal is supervision
-(`docs/LEARNING.md`), not noise.
+record and safe to ignore. The model may only **rank legal candidates**; a harness refusal is
+supervision (`docs/LEARNING.md`), not noise.
 
 ## 0. The division of labour (permanent)
 
 | Layer | Owner | Examples | Can a model ever own it? |
 |---|---|---|---|
-| **Legality** | code | tool registry (`data/capabilities.json` via `agent/features.py:TOOLS`, 28 tools), arg schema (`agent/schema.py`), `args_for_tool` | never |
+| **Legality** | code | tool registry (`data/capabilities.json` via `agent/features.py:TOOLS`, 31 tools), arg schema (`agent/schema.py`), `args_for_tool` | never |
 | **Safety / recovery** | code | stop file, kick/disconnect recovery, `_farm_allowed` guard, repeat/no-op guards | never |
 | **Knowledge** | data | quest graph, map graph, client-reported observed quests | never (it is content, not a decision) |
 | **Decision** | model | what to do next, which tool, which dialog reply, whether the world moved | yes — and it must, that is the whole project |
 
-**Tool vocabulary (updated 2026-11-07).** The legal registry is **28 tools**: the 21 the shipped
-49K policy was trained on plus seven rule-only tools (`hdv.buy`, `inv.equip`, `hdv.prices`,
-`tap.interactive`, `ui.tap`, `ui.icons`, `shop.buy`). The head keeps **21 trained logits**; the
-seven unlearned tools are rule-only until a new head is trained. The legal registry and the
+**Tool vocabulary (updated 2026-12-06).** The legal registry is **31 tools**: the 21 the shipped
+49K policy was trained on plus ten rule-only tools (`hdv.buy`, `inv.equip`, `hdv.prices`,
+`tap.interactive`, `ui.tap`, `ui.icons`, `shop.buy`, `ui.close_window`, `ui.accept_window`,
+`ui.press_escape`). The head keeps **21 trained logits**; the
+ten unlearned tools are rule-only until a new head is trained. The legal registry and the
 learned head are separate contracts, so adding a capability does not silently change the model's
 output width. Semantic classes (read-only, moves, lists) are declared on each capability in
 `data/capabilities.json`, and `agent/verifier.py` derives `READ_ONLY_TOOLS` / `MOVE_TOOLS` /
@@ -47,9 +48,9 @@ directive tool has no client handler.
 | decides | code | artifact | load condition |
 |---|---|---|---|
 | objective choice, tool call, retries | `agent/planner.py`, `agent/planner_nn.py`, `agent/autopilot.py`, `agent/runtime.py`, `agent/executor.py` | none (rules) | always |
-| which tool, among 21 trained logits | `agent/planner_nn.py` (ONNX) | `models/tool_policy.onnx` + `tool_policy.json` (42 numbers → 21) | lazily under `--policy planner` (the daemon default) |
+| which tool, among 21 trained logits | `agent/planner_nn.py` (ONNX) | `models/tool_policy.onnx` + `tool_policy.json` (42 numbers → 21) | lazily under `--policy planner` (the `run_autopilot.py` CLI default) |
 | candidate ranking over the policy | `agent/foresight.py`, `agent/ensemble.py` | `models/foresight_v1`, `models/tool_stack.json` | with the policy under `--ensemble act` (default) |
-| when to defer the head to the rules | `agent/consult_gate.py` | `models/consult_gate.json` | fail-open when the artifact is present |
+| when to defer the head to the rules | `agent/consult_gate.py` | `models/consult_gate.json` | fail-open, and **sha-bound**: the artifact names the 42-wide head, so it is inert for the installed 266-wide one |
 | verdict on every step | `agent/verifier.py` (rules) | none | always; the verifier head is opt-in (§B) |
 | parsed user goals | `agent/commands.py`, `agent/runtime.py` (rules) | none | always; the command model is shadow-only (§B) |
 | knowledge (quests, maps, items) | `planning/kb.py` | packed arrays under `data/cache` | always |
@@ -58,6 +59,16 @@ directive tool has no client handler.
 Held-out evidence for the live pair: the tool policy scores **0.9043** on the episode-held-out
 split and the consult gate moves that to **0.9099** (3,719 rows, paired-sign p = 0.0002); the
 measurement and its random-answer control are in `agent/consult_gate.py`'s header.
+
+**Re-measured 2026-12-06 — both numbers describe artifacts that are no longer in the tree.**
+Scored on today's `data/tool_sft_v3/val.jsonl` (3,719 rows, sha256 `3db1ce3f`), the **installed**
+266-wide head is **0.9140**. That is *not* an improvement on 0.9043: the 2026-11-04 measurement was
+taken on a different val file (sha256 `f1f76b0d`), so the two numbers are not comparable and neither
+supersedes the other. The gate artifact pins `model_sha256` `8070231…`, which is the **42-wide** head;
+the installed model's sha is `c456f76e…`, so `consult_gate.applies_to` refuses it and the live pair
+runs **ungated** — by design, and the artifact's own `note` says so. What is therefore wrong is only
+this paragraph's tense: the gate is a measured result about a head that was replaced, not a live
+component. Refitting it to the 266-wide head needs a fresh val split and a fresh sha pin.
 
 ## B. Opt-in — works, but a normal run does not load it
 

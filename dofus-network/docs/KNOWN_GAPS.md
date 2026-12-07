@@ -8257,6 +8257,18 @@ fail instead: the policy's tools must be a subset of the vocabulary, and the set
 be exactly the seven above. Warning suites stay the place to read *why*; this is the place that stops
 the set from changing without somebody deciding to change it.
 
+**Addendum (2026-12-06): the set did grow, and the guard held while the prose did not.** The
+registry is now **31 tools**, so the gap is **21 of 31** and the rule-only set is **ten**:
+`ui.close_window`, `ui.accept_window` and `ui.press_escape` joined it. `POLICY_UNEMITTABLE`
+already listed all ten and `agent/regression.py:311` already asserted the three new window tools
+in the schema, `capabilities.json` and the feature registry, so the *code* never drifted. The
+prose did: `AI_ARCHITECTURE.md` (line 28 and the tool-vocabulary paragraph), `LEARNING.md:80`,
+`docs/README.md` (two places) and the aside in `CURRENT.md:859` all still said 28/seven, and
+`CURRENT.md:146` — the one carrying `<!--f:tools-->` — was the only place a fact check could
+reach. All five now read 31/ten. The lesson is the same one G123 was written about: a number
+that is checked in one file is still a claim in the four that are not, so a vocabulary change
+needs a grep, not just a green gate.
+
 ## G124. Four exported combat names cannot be imported, because the reasoner needs a wheel this runtime deliberately does not have *(measured 2026-11-13)*
 
 **Symptom.** `from combat import TinyRecursiveReasoner` raises
@@ -8730,7 +8742,10 @@ observed rows, 64 with text — had no effect: it is only consulted after the st
 the `store is None` branch had exactly one assertion in the whole suite: "returns the
 observation unchanged". A missing build artifact looks like that test passing.
 
-**Fixed, two layers.**
+**Fixed, two layers.** The canonical store now validates its schema version and the
+tables used by objective/entity lookups when it loads. An empty, unreadable, or
+schema-incompatible SQLite file is treated as unavailable and can use the same static-index
+fallback, instead of looking healthy until the first live lookup fails.
 
 1. `tools/build_static_alias_index.py` builds `data/knowledge/static_alias_index.json`
    (4.28 MB, budget 5 MB) from sources the repo already has: `data/cache/quests_full.json`

@@ -21,13 +21,13 @@ import argparse
 import atexit
 import hmac
 import os
+import socket
 import sys
 import threading
 import time
 import tracemalloc
-import urllib.parse
 from collections import OrderedDict
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -37,6 +37,10 @@ for _path in (REPO_ROOT, REPO_ROOT / "dofus-network"):
         sys.path.insert(0, str(_path))
 
 from agent.bridge import local_secret
+from agent.config import combat_brain_port
+from agent.http_safety import (BoundedThreadingMixIn, bodyless_request, content_length,
+                               host_allowed, origin_allowed,
+                               security_headers_unambiguous)
 from agent.jsonio import dumps_bytes, loads
 import logging
 logger = logging.getLogger(__name__)
@@ -84,32 +88,20 @@ RUNTIME = _runtime_identity()
 # JSON content type. `/health` stays readable without a token (redacted), so a
 # stale/foreign process can still be detected before it is reaped.
 
-_ALLOWED_ORIGIN_HOSTS = {"dofus.local", "dofus.localhost", "127.0.0.1", "localhost", "::1"}
 _RATE_LOCK = threading.Lock()
 _RATE_TIMES: list[float] = []
 _RATE_MAX_PER_SECOND = 40
 
 
 def _origin_allowed(origin: str) -> bool:
-    if not origin:
-        return True
-    try:
-        parsed = urllib.parse.urlsplit(origin)
-    except ValueError:
-        return False
-    if parsed.scheme not in ("http", "https"):
-        return False
-    return (parsed.hostname or "").lower() in _ALLOWED_ORIGIN_HOSTS
+    return origin_allowed(origin)
 
 
 #: How often the SSE health stream emits a snapshot.
 STREAM_INTERVAL_S = 1.0
 
 def _host_allowed(host: str, port: int) -> bool:
-    if not host:
-        return True
-    host = host.strip().lower()
-    return host in {"127.0.0.1:%d" % port, "localhost:%d" % port, "[::1]:%d" % port}
+    return host_allowed(host, port)
 
 
 def _bearer_matches(supplied: str, secret: str) -> bool:
@@ -597,12 +589,15 @@ class CombatRequestHandler(BaseHTTPRequestHandler):
     # The page sends one request per turn; keep-alive avoids a new loopback
     # connection for every turn.
     protocol_version = "HTTP/1.1"
+    timeout = 15
 
     def _cors_origin(self) -> str:
         origin = (self.headers.get("Origin") or "").strip()
         return origin if origin and _origin_allowed(origin) else ""
 
     def _authorized(self, require_token: bool = True) -> bool:
+        if not security_headers_unambiguous(self.headers):
+            return False
         if not _host_allowed(self.headers.get("Host", ""), self.server.server_port):
             return False
         origin = (self.headers.get("Origin") or "").strip()
@@ -614,8 +609,11 @@ class CombatRequestHandler(BaseHTTPRequestHandler):
 
     def _reply(self, data: Dict[str, Any], status: int = 200) -> None:
         body = dumps_bytes(data)
+        if status >= 400:
+            self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
         origin = self._cors_origin()
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
@@ -623,7 +621,7 @@ class CombatRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-        if self.headers.get("Connection", "").lower() == "close":
+        if self.headers.get("Connection", "").lower() == "close" or status >= 400:
             self.send_header("Connection", "close")
             self.close_connection = True
         self.send_header("Content-Length", str(len(body)))
@@ -631,6 +629,9 @@ class CombatRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_OPTIONS(self):
+        if not bodyless_request(self.headers):
+            self._reply({"ok": False, "error": "OPTIONS requests cannot carry a body"}, 400)
+            return
         if not self._authorized(require_token=False):
             self._reply({"ok": False, "error": "forbidden"}, 403)
             return
@@ -724,10 +725,22 @@ class CombatRequestHandler(BaseHTTPRequestHandler):
             time.sleep(STREAM_INTERVAL_S)
 
     def do_GET(self):
+        if not security_headers_unambiguous(self.headers):
+            self._reply({"ok": False, "error": "ambiguous security headers"}, 400)
+            return
+        if not bodyless_request(self.headers):
+            self._reply({"ok": False, "error": "GET requests cannot carry a body"}, 400)
+            return
+        if not self._authorized(require_token=False):
+            self._reply({"ok": False, "error": "forbidden"}, 403)
+            return
         if self.path == "/health":
             self._reply(self._health_payload(include_token=self._authorized(require_token=True)))
             return
         if self.path in ("/v1/combat/profile", "/profile"):
+            if not self._authorized(require_token=True):
+                self._reply({"ok": False, "error": "forbidden"}, 403)
+                return
             self._reply(profile_payload())
             return
         if self.path == "/health/stream":
@@ -742,6 +755,12 @@ class CombatRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path in ("/v1/combat/reset", "/profile/reset"):
+            if not self._authorized():
+                self._reply({"ok": False, "error": "unauthorized"}, 401)
+                return
+            if not bodyless_request(self.headers):
+                self._reply({"ok": False, "error": "reset requests cannot carry a body"}, 400)
+                return
             with _LATENCY_LOCK:
                 _LATENCY_HISTORY.clear()
             self._reply({"status": "ok", "cleared": True})
@@ -763,16 +782,25 @@ class CombatRequestHandler(BaseHTTPRequestHandler):
                          "reason": "rate_limited"}, 429)
             return
         try:
-            length = int(self.headers.get("Content-Length", 0) or 0)
-        except (TypeError, ValueError):
-            self._reply({"ok": False, "action": None,
-                         "reason": "bad_request:invalid_content_length"}, 400)
-            return
-        if length > 8 * 1024 * 1024:
+            length = content_length(self.headers, 8 * 1024 * 1024)
+        except OverflowError:
             self._reply({"ok": False, "action": None,
                          "reason": "bad_request:body_too_large"}, 413)
             return
-        raw = self.rfile.read(max(0, length))
+        except ValueError as exc:
+            self._reply({"ok": False, "action": None,
+                         "reason": "bad_request:" + str(exc)}, 400)
+            return
+        try:
+            raw = self.rfile.read(length)
+        except TimeoutError:
+            self._reply({"ok": False, "action": None,
+                         "reason": "bad_request:incomplete_request_body"}, 400)
+            return
+        if len(raw) != length:
+            self._reply({"ok": False, "action": None,
+                         "reason": "bad_request:incomplete_request_body"}, 400)
+            return
         try:
             payload = loads(raw) if raw else {}
             if not isinstance(payload, dict):
@@ -786,7 +814,7 @@ class CombatRequestHandler(BaseHTTPRequestHandler):
         pass
 
 
-class ExclusiveHTTPServer(ThreadingHTTPServer):
+class ExclusiveHTTPServer(BoundedThreadingMixIn, HTTPServer):
     """Binds WITHOUT SO_REUSEADDR, so a shared port fails instead of silently splitting.
 
     `HTTPServer.allow_reuse_address` is True by default, and on Windows SO_REUSEADDR means a
@@ -797,10 +825,17 @@ class ExclusiveHTTPServer(ThreadingHTTPServer):
     """
 
     allow_reuse_address = False
-    daemon_threads = True
+    request_queue_size = 128
+
+    def server_bind(self) -> None:
+        if sys.platform.startswith("win"):
+            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if exclusive is not None:
+                self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        super().server_bind()
 
 
-DEFAULT_BRAIN_PORT = int(os.environ.get("DOFUS_BRAIN_PORT", "8891"))
+DEFAULT_BRAIN_PORT = combat_brain_port()
 DEFAULT_BRAIN_HOST = os.environ.get("DOFUS_BRAIN_HOST", "127.0.0.1")
 
 
@@ -873,7 +908,7 @@ def run_server(port: int = DEFAULT_BRAIN_PORT,
         except Exception as exc:  # noqa: BLE001 - a warm-up must not block the API
             logger.debug(f"warm-up failed: {type(exc).__name__}: {exc}")
     try:
-        server = ThreadingHTTPServer((host, int(port)), CombatRequestHandler)
+        server = ExclusiveHTTPServer((host, int(port)), CombatRequestHandler)
     except OSError as exc:
         logger.debug(f"[ERROR] cannot bind 127.0.0.1:{port}: {exc}")
         logger.debug(f"Stop the process already using 127.0.0.1:{port}, or start this "
@@ -887,12 +922,13 @@ def run_server(port: int = DEFAULT_BRAIN_PORT,
         server.serve_forever()
     except KeyboardInterrupt:
         logger.debug("\nshutting down")
-        server.shutdown()
+    finally:
+        server.server_close()
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("port", nargs="?", type=int, default=8891)
+    parser.add_argument("port", nargs="?", type=int, default=DEFAULT_BRAIN_PORT)
     parser.add_argument("--checkpoint", default=str(DEFAULT_CHECKPOINT))
     parser.add_argument("--beam-width", type=int, default=8)
     parser.add_argument("--max-actions", type=int, default=4)

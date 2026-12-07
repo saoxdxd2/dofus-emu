@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -467,36 +469,123 @@ class ExperienceStore:
         # a throwaway store). Production sets {"live", "manual"}.
         self.sources_allowed: Optional[set] = {"live", "manual"}
         self.rejected_events = 0
+        self._snapshot_log_bytes: Optional[int] = None
         self._load()
+        self._recover_snapshot()
 
     # -- persistence ---------------------------------------------------------
 
     def _load(self) -> None:
-        if self.snapshot_path.exists():
-            try:
-                payload = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                payload = {}
-            for key, blob in (payload.get("params") or {}).items():
-                factory = _KINDS.get(blob.get("kind", ""))
+        try:
+            payload = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
+        except (ValueError, OSError, UnicodeDecodeError):
+            return
+        if not isinstance(payload, dict):
+            return
+        params = payload.get("params") or {}
+        if isinstance(params, dict):
+            for key, blob in params.items():
+                if not isinstance(key, str) or not isinstance(blob, dict):
+                    continue
+                kind = blob.get("kind", "")
+                if not isinstance(kind, str):
+                    continue
+                factory = _KINDS.get(kind)
                 if factory is not None:
-                    self.params[key] = factory.from_dict(blob)
-            self.events_seen = int(payload.get("events_seen") or 0)
-            credits = payload.get("outcome_credit") or {}
-            if isinstance(credits, dict):
-                self.outcome_credit = {
-                    k: v for k, v in list(credits.items())[-256:]
-                    if isinstance(v, dict) and v.get("key") in self.params
-                    and v.get("value") in (None, 0.0, 1.0) and type(v.get("revision")) is int}
+                    try:
+                        self.params[key] = factory.from_dict(blob)
+                    except (TypeError, ValueError, KeyError, OverflowError, AttributeError):
+                        continue
+        try:
+            self.events_seen = max(0, int(payload.get("events_seen") or 0))
+        except (TypeError, ValueError, OverflowError):
+            self.events_seen = 0
+        log_bytes = payload.get("log_bytes")
+        if type(log_bytes) is int and log_bytes >= 0:
+            self._snapshot_log_bytes = log_bytes
+        credits = payload.get("outcome_credit") or {}
+        if isinstance(credits, dict):
+            self.outcome_credit = {
+                k: v for k, v in list(credits.items())[-256:]
+                if isinstance(v, dict) and isinstance(v.get("key"), str)
+                and v.get("key") in self.params
+                and v.get("value") in (None, 0.0, 1.0) and type(v.get("revision")) is int}
+
+    def _log_event_count(self) -> Optional[int]:
+        """Count usable log rows when upgrading a snapshot without a byte marker."""
+        if not self.log_path.exists():
+            return None
+        count = 0
+        try:
+            with self.log_path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if (isinstance(row, dict) and isinstance(row.get("kind"), str)
+                            and isinstance(row.get("key"), str)
+                            and "value" in row):
+                        count += 1
+        except (OSError, UnicodeDecodeError):
+            return None
+        return count
+
+    def _recover_snapshot(self) -> None:
+        """Replay log rows missing from an old, torn, or stale snapshot."""
+        try:
+            log_bytes = self.log_path.stat().st_size
+        except OSError:
+            return
+        if self._snapshot_log_bytes is not None:
+            stale = log_bytes != self._snapshot_log_bytes
+        else:
+            log_count = self._log_event_count()
+            stale = log_count is not None and log_count != self.events_seen
+        if not stale:
+            return
+        try:
+            self.replay()
+        except OSError:
+            # Keep the loaded snapshot if the log cannot be read right now.
+            return
+        try:
+            self.save()
+        except OSError:
+            # The replayed in-memory state remains usable; a later save can retry.
+            pass
 
     def save(self) -> None:
         self.flush_log()
         self.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-        self.snapshot_path.write_text(json.dumps({
+        try:
+            log_bytes = self.log_path.stat().st_size
+        except OSError:
+            log_bytes = 0
+        payload = {
             "events_seen": self.events_seen,
+            "log_bytes": log_bytes,
             "params": {key: value.to_dict() for key, value in self.params.items()},
             "outcome_credit": self.outcome_credit,
-        }, indent=1), encoding="utf-8")
+        }
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                    "w", encoding="utf-8", dir=str(self.snapshot_path.parent),
+                    prefix=self.snapshot_path.name + ".", suffix=".tmp", delete=False) as handle:
+                temporary = handle.name
+                json.dump(payload, handle, indent=1)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, str(self.snapshot_path))
+            temporary = None
+            self._snapshot_log_bytes = log_bytes
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
 
     def flush_log(self) -> None:
         if not self.pending:
@@ -505,33 +594,46 @@ class ExperienceStore:
         with self.log_path.open("a", encoding="utf-8", newline="\n") as handle:
             for event in self.pending:
                 handle.write(json.dumps(event.to_dict(), ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         self.pending.clear()
 
     def replay(self) -> int:
         """Rebuild every posterior from the event log. Returns events replayed."""
+        if not self.log_path.exists():
+            self.params.clear()
+            self.outcome_credit.clear()
+            self.events_seen = 0
+            return 0
+        # Read first so an I/O failure does not discard a usable loaded snapshot.
+        with self.log_path.open("r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.readlines()
         self.params.clear()
         self.outcome_credit.clear()
         self.events_seen = 0
-        if not self.log_path.exists():
-            return 0
         count = 0
-        with self.log_path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+                if (not isinstance(row, dict) or not isinstance(row.get("kind"), str)
+                        or not isinstance(row.get("key"), str)
+                        or "value" not in row):
                     continue
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                self._apply(Event(
+                event = Event(
                     kind=row["kind"], key=row["key"], value=float(row["value"]),
                     weight=float(row.get("weight", 1.0)),
                     predicted=row.get("predicted"), ts=float(row.get("ts", 0.0)),
                     source=row.get("source", "live"),
-                    context=row.get("context") or {}, meta=row.get("meta") or {},
-                ))
-                count += 1
+                    context=row.get("context") if isinstance(row.get("context"), dict) else {},
+                    meta=row.get("meta") if isinstance(row.get("meta"), dict) else {},
+                )
+                self._apply(event)
+            except (ValueError, TypeError, KeyError, OverflowError):
+                continue
+            count += 1
         self.events_seen = count
         return count
 

@@ -927,6 +927,8 @@ class LivePolicy:
         table: Optional[Dict[str, Any]] = None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("monster spell table root is not an object")
             slots = data.get("observed_damage") or []
             if slots:
                 table = {}
@@ -936,7 +938,7 @@ class LivePolicy:
                     key = "%s|%s|%s" % (slot.get("name"), slot.get("level"),
                                         slot.get("spell_id"))
                     table[key] = slot
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError, AttributeError):
             table = None
         self._two_ply_cache = (stamp, table)
         return table

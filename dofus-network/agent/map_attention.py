@@ -152,17 +152,28 @@ class MapAttention:
 
 def _validate(meta: Dict[str, Any], path: Path) -> Optional[str]:
     """Return a reason to refuse the artifact, or None when it is usable."""
+    if not isinstance(meta, dict):
+        return "sidecar root is not an object"
     want = MR.FEATURE_ORDER_HASH
     got = meta.get("feature_order_hash")
     if got != want:
         return ("feature order drift: artifact %s, runtime %s -- retrain, do not "
                 "serve a permuted vector" % (got, want))
-    if int(meta.get("feature_dim", -1)) != MR.FEATURE_DIM:
-        return "feature_dim %s != %d" % (meta.get("feature_dim"), MR.FEATURE_DIM)
-    if int(meta.get("context_dim", -1)) != MR.CONTEXT_DIM:
-        return "context_dim %s != %d" % (meta.get("context_dim"), MR.CONTEXT_DIM)
-    if int(meta.get("max_candidates", -1)) != MAX_CANDIDATES:
-        return "max_candidates %s != %d" % (meta.get("max_candidates"), MAX_CANDIDATES)
+    expected = {
+        "feature_dim": MR.FEATURE_DIM,
+        "context_dim": MR.CONTEXT_DIM,
+        "max_candidates": MAX_CANDIDATES,
+    }
+    for key, value in expected.items():
+        raw = meta.get(key, -1)
+        if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
+            return "%s is not an integer: %r" % (key, raw)
+        try:
+            actual = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            return "%s is not an integer: %r" % (key, raw)
+        if actual != value:
+            return "%s %s != %d" % (key, raw, value)
     return None
 
 

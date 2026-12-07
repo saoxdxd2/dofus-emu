@@ -1,5 +1,5 @@
 {
- "corpus": "C:\\Users\\sao\\Documents\\dofus-emu\\dofus-network\\data\\transitions",
+ "corpus": "/home/sao/Documents/dofus-emu/dofus-network/data/transitions",
  "drift": {
   "features": 42,
   "features_compared": 42,
@@ -11,9 +11,9 @@
    {
     "feature": 33,
     "flagged": true,
-    "live_mean": 0.8932,
+    "live_mean": 0.8904,
     "name": "err_none",
-    "out_of_range_share": 0.893,
+    "out_of_range_share": 0.89,
     "ref_mean": 0.0,
     "reference_constant": true,
     "z": null
@@ -21,9 +21,9 @@
    {
     "feature": 13,
     "flagged": true,
-    "live_mean": 0.2868,
+    "live_mean": 0.2662,
     "name": "type_other",
-    "out_of_range_share": 0.287,
+    "out_of_range_share": 0.266,
     "ref_mean": 0.0,
     "reference_constant": true,
     "z": null
@@ -31,9 +31,9 @@
    {
     "feature": 5,
     "flagged": true,
-    "live_mean": 0.0776,
+    "live_mean": 0.144,
     "name": "type_5",
-    "out_of_range_share": 0.078,
+    "out_of_range_share": 0.144,
     "ref_mean": 0.0,
     "reference_constant": true,
     "z": null
@@ -41,9 +41,9 @@
    {
     "feature": 14,
     "flagged": true,
-    "live_mean": 0.9566,
+    "live_mean": 0.9597,
     "name": "has_param0",
-    "out_of_range_share": 0.043,
+    "out_of_range_share": 0.04,
     "ref_mean": 1.0,
     "reference_constant": true,
     "z": null
@@ -51,7 +51,7 @@
    {
     "feature": 34,
     "flagged": true,
-    "live_mean": 0.0014,
+    "live_mean": 0.0013,
     "name": "err_structural",
     "out_of_range_share": 0.001,
     "ref_mean": 0.0,
@@ -61,22 +61,22 @@
    {
     "feature": 41,
     "flagged": true,
-    "live_mean": 0.0214,
+    "live_mean": 0.0246,
     "name": "kamas",
     "out_of_range_share": 1.0,
     "ref_mean": 0.5771,
     "reference_constant": false,
-    "z": -3.43
+    "z": -3.41
    },
    {
     "feature": 37,
     "flagged": true,
-    "live_mean": 0.1053,
+    "live_mean": 0.1083,
     "name": "err_other",
     "out_of_range_share": 0.0,
     "ref_mean": 0.9307,
     "reference_constant": false,
-    "z": -3.25
+    "z": -3.24
    },
    {
     "feature": 19,
@@ -90,29 +90,29 @@
    }
   ],
   "in_coverage": false,
-  "max_abs_z": 3.43,
+  "max_abs_z": 3.41,
   "median_abs_z": 0.46,
-  "path": "C:\\Users\\sao\\Documents\\dofus-emu\\dofus-network\\data\\tool_sft_v3",
+  "path": "/home/sao/Documents/dofus-emu/dofus-network/data/tool_sft_v3",
   "per_feature": [
    {
     "feature": 0,
     "flagged": false,
-    "live_mean": 0.3623,
+    "live_mean": 0.3362,
     "name": "type_0",
     "out_of_range_share": 0.0,
     "ref_mean": 0.2298,
     "reference_constant": false,
-    "z": 0.32
+    "z": 0.25
    },
    {
     "feature": 1,
     "flagged": false,
-    "live_mean": 0.1068,
+    "live_mean": 0.0991,
     "name": "type_1",
     "out_of_range_share": 0.0,
     "ref_mean": 0.1356,
     "reference_constant": false,
-    "z": -0.08
+    "z": -0.11
    },
    {
     "feature": 2,
@@ -137,19 +137,19 @@
    {
     "feature": 4,
     "flagged": false,
-    "live_mean": 0.1032,
+    "live_mean": 0.0958,
     "name": "type_4",
     "out_of_range_share": 0.0,
     "ref_mean": 0.0605,
     "reference_constant": false,
-    "z": 0.18
+    "z": 0.15
    },
    {
     "feature": 5,
     "flagged": true,
-    "live_mean": 0.0776,
+    "live_mean": 0.144,
     "name": "type_5",
-    "out_of_range_share": 0.078,
+    "out_of_range_share": 0.144,
     "ref_mean": 0.0,
     "reference_constant": true,
     "z": null
@@ -157,12 +157,12 @@
    {
     "feature": 6,
     "flagged": false,
-    "live_mean": 0.0633,
+    "live_mean": 0.0588,
     "name": "type_6",
     "out_of_range_share": 0.0,
     "ref_mean": 0.0623,
     "reference_constant": false,
-    "z": 0.0
+    "z": -0.01
    },
    {
     "feature": 7,
@@ -227,9 +227,9 @@
    {
     "feature": 13,
     "flagged": true,
-    "live_mean": 0.2868,
+    "live_mean": 0.2662,
     "name": "type_other",
-    "out_of_range_share": 0.287,
+    "out_of_range_share": 0.266,
     "ref_mean": 0.0,
     "reference_constant": true,
     "z": null
@@ -237,9 +237,9 @@
    {
     "feature": 14,
     "flagged": true,
-    "live_mean": 0.9566,
+    "live_mean": 0.9597,
     "name": "has_param0",
-    "out_of_range_share": 0.043,
+    "out_of_range_share": 0.04,
     "ref_mean": 1.0,
     "reference_constant": true,
     "z": null
@@ -247,7 +247,7 @@
    {
     "feature": 15,
     "flagged": false,
-    "live_mean": 0.0633,
+    "live_mean": 0.0588,
     "name": "has_param1",
     "out_of_range_share": 0.0,
     "ref_mean": 0.5253,
@@ -257,7 +257,7 @@
    {
     "feature": 16,
     "flagged": true,
-    "live_mean": 0.34,
+    "live_mean": 0.3395,
     "name": "n_params",
     "out_of_range_share": 1.0,
     "ref_mean": 0.5084,
@@ -267,12 +267,12 @@
    {
     "feature": 17,
     "flagged": false,
-    "live_mean": 0.6726,
+    "live_mean": 0.6242,
     "name": "obj_map",
     "out_of_range_share": 0.0,
     "ref_mean": 0.7791,
     "reference_constant": false,
-    "z": -0.26
+    "z": -0.37
    },
    {
     "feature": 18,
@@ -307,12 +307,12 @@
    {
     "feature": 21,
     "flagged": false,
-    "live_mean": 0.8406,
+    "live_mean": 0.8521,
     "name": "inv_stacks",
     "out_of_range_share": 0.0,
     "ref_mean": 0.0976,
     "reference_constant": false,
-    "z": 2.8
+    "z": 2.85
    },
    {
     "feature": 22,
@@ -327,22 +327,22 @@
    {
     "feature": 23,
     "flagged": false,
-    "live_mean": 0.1843,
+    "live_mean": 0.1711,
     "name": "on_target",
     "out_of_range_share": 0.0,
     "ref_mean": 0.5384,
     "reference_constant": false,
-    "z": -0.71
+    "z": -0.74
    },
    {
     "feature": 24,
     "flagged": false,
-    "live_mean": 0.5974,
+    "live_mean": 0.5784,
     "name": "hops_to_target",
     "out_of_range_share": 0.0,
     "ref_mean": 0.2277,
     "reference_constant": false,
-    "z": 1.25
+    "z": 1.18
    },
    {
     "feature": 25,
@@ -357,12 +357,12 @@
    {
     "feature": 26,
     "flagged": false,
-    "live_mean": 0.0521,
+    "live_mean": 0.0537,
     "name": "level",
     "out_of_range_share": 0.0,
     "ref_mean": 0.2152,
     "reference_constant": false,
-    "z": -0.97
+    "z": -0.96
    },
    {
     "feature": 27,
@@ -387,17 +387,17 @@
    {
     "feature": 29,
     "flagged": false,
-    "live_mean": 0.3966,
+    "live_mean": 0.4112,
     "name": "active_count",
     "out_of_range_share": 0.0,
     "ref_mean": 0.7564,
     "reference_constant": false,
-    "z": -1.25
+    "z": -1.2
    },
    {
     "feature": 30,
     "flagged": false,
-    "live_mean": 0.0003,
+    "live_mean": 0.0025,
     "name": "fail_streak",
     "out_of_range_share": 0.0,
     "ref_mean": 0.0978,
@@ -407,29 +407,29 @@
    {
     "feature": 31,
     "flagged": false,
-    "live_mean": 0.9993,
+    "live_mean": 0.9914,
     "name": "last_ok",
     "out_of_range_share": 0.0,
     "ref_mean": 0.7862,
     "reference_constant": false,
-    "z": 0.52
+    "z": 0.5
    },
    {
     "feature": 32,
     "flagged": false,
-    "live_mean": 0.2179,
+    "live_mean": 0.2095,
     "name": "last_tool",
-    "out_of_range_share": 0.254,
+    "out_of_range_share": 0.268,
     "ref_mean": 0.2554,
     "reference_constant": false,
-    "z": -0.31
+    "z": -0.37
    },
    {
     "feature": 33,
     "flagged": true,
-    "live_mean": 0.8932,
+    "live_mean": 0.8904,
     "name": "err_none",
-    "out_of_range_share": 0.893,
+    "out_of_range_share": 0.89,
     "ref_mean": 0.0,
     "reference_constant": true,
     "z": null
@@ -437,7 +437,7 @@
    {
     "feature": 34,
     "flagged": true,
-    "live_mean": 0.0014,
+    "live_mean": 0.0013,
     "name": "err_structural",
     "out_of_range_share": 0.001,
     "ref_mean": 0.0,
@@ -467,12 +467,12 @@
    {
     "feature": 37,
     "flagged": true,
-    "live_mean": 0.1053,
+    "live_mean": 0.1083,
     "name": "err_other",
     "out_of_range_share": 0.0,
     "ref_mean": 0.9307,
     "reference_constant": false,
-    "z": -3.25
+    "z": -3.24
    },
    {
     "feature": 38,
@@ -507,33 +507,33 @@
    {
     "feature": 41,
     "flagged": true,
-    "live_mean": 0.0214,
+    "live_mean": 0.0246,
     "name": "kamas",
     "out_of_range_share": 1.0,
     "ref_mean": 0.5771,
     "reference_constant": false,
-    "z": -3.43
+    "z": -3.41
    }
   ],
   "rows": 19686,
   "status": "compared"
  },
- "generated_at": "2026-11-17T22:14:17Z",
+ "generated_at": "2026-12-06T23:32:38Z",
  "kept": {
-  "actions": 1045,
+  "actions": 1154,
   "actions_advance": 17,
-  "actions_moved": 478,
-  "paired": 1405,
+  "actions_moved": 514,
+  "paired": 1514,
   "reads": 360,
-  "test": 554,
-  "total": 1405,
-  "train": 615,
-  "val": 236,
-  "with_features": 1405
+  "test": 646,
+  "total": 1514,
+  "train": 420,
+  "val": 448,
+  "with_features": 1514
  },
  "label_rule": "source-identified actions use their latest evidence revision; unconfirmed outcomes stay unknown; read deltas have no inferred owner",
  "label_version": 3,
- "labeler_sha": "d466fda2aca9",
+ "labeler_sha": "1508d34ae9a4",
  "leaks": {
   "detail": {},
   "segments": 0
@@ -547,10 +547,10 @@
   "breeds": {
    "1": 411,
    "12": 60,
-   "4": 934
+   "4": 1043
   },
   "characters": {
-   "4404438": 881,
+   "4404438": 990,
    "4422236": 53,
    "4425019": 298,
    "4434090": 60,
@@ -568,18 +568,22 @@
    "2026-11-08": 462,
    "2026-11-09": 10,
    "2026-11-11": 216,
-   "2026-11-12": 57
+   "2026-11-12": 57,
+   "2026-11-22": 11,
+   "2026-12-04": 58,
+   "2026-12-05": 40
   },
-  "days_n": 11,
+  "days_n": 14,
   "goals": {
-   "do all the quests": 993,
+   "auto": 81,
+   "do all the quests": 1001,
    "join the fight": 2,
    "plz do all the quests": 318,
    "recover the last page of the aqueduct blueprints": 1
   },
   "instances": {
    "default": 352,
-   "dofus-01": 883,
+   "dofus-01": 992,
    "dofus-02": 2,
    "dofus-03": 55,
    "dofus-05": 113
@@ -590,7 +594,7 @@
    "11": 286,
    "12": 415,
    "13": 65,
-   "15": 273,
+   "15": 382,
    "18": 50,
    "2": 161,
    "22": 3,
@@ -603,105 +607,104 @@
    "1": 150,
    "4": 145,
    "45": 342,
-   "5": 109,
+   "5": 218,
    "6": 89
   },
-  "sessions": 15,
+  "sessions": 18,
   "sources": {
    "default.20261026-074102-070180.jsonl": 351,
    "default.jsonl": 1,
    "dofus-01.20261108-205337-063447.jsonl": 290,
-   "dofus-01.jsonl": 593,
+   "dofus-01.jsonl": 702,
    "dofus-02.20261029-022349-419629.jsonl": 2,
-   "dofus-03.jsonl": 55,
+   "dofus-03.20261120-051643-530134.jsonl": 55,
    "dofus-05.jsonl": 113
   }
  },
  "quarantine": {
   "by_reason": {
-   "no_features": 324,
-   "tutorial": 9235,
-   "unpaired": 117
+   "no_features": 341,
+   "tutorial": 9386,
+   "unpaired": 122
   },
   "examples": [
    {
-    "id": "fea456505087f024#0",
+    "id": "c7e8d9b6a965a158#0",
     "reasons": [
-     "no_features"
-    ],
-    "split": "train",
-    "tool": "state.snapshot"
-   },
-   {
-    "id": "5882296cb839e943#0",
-    "reasons": [
-     "no_features"
-    ],
-    "split": "train",
-    "tool": "state.snapshot"
-   },
-   {
-    "id": "42c02f6344dc0867#0",
-    "reasons": [
-     "unpaired",
-     "no_features"
+     "tutorial"
     ],
     "split": "train",
     "tool": "safe.stop"
    },
    {
-    "id": "3418878344e509b3#0",
+    "id": "7cd7faba83e1e025#0",
     "reasons": [
-     "no_features"
+     "tutorial"
+    ],
+    "split": "train",
+    "tool": "nav.goto"
+   },
+   {
+    "id": "7cd7faba83e1e025#1",
+    "reasons": [
+     "tutorial"
     ],
     "split": "train",
     "tool": "state.snapshot"
    },
    {
-    "id": "1e07ea476a348fec#0",
+    "id": "7cd7faba83e1e025#2",
     "reasons": [
-     "no_features"
+     "tutorial"
     ],
     "split": "train",
     "tool": "state.snapshot"
    },
    {
-    "id": "441c63e51915c7ea#0",
+    "id": "7cd7faba83e1e025#3",
     "reasons": [
-     "no_features"
+     "tutorial"
+    ],
+    "split": "train",
+    "tool": "state.snapshot"
+   },
+   {
+    "id": "7cd7faba83e1e025#4",
+    "reasons": [
+     "tutorial"
     ],
     "split": "train",
     "tool": "state.snapshot"
    }
   ],
-  "total": 9563
+  "total": 9731
  },
- "reference": "C:\\Users\\sao\\Documents\\dofus-emu\\dofus-network\\data\\tool_sft_v3",
+ "reference": "/home/sao/Documents/dofus-emu/dofus-network/data/tool_sft_v3",
  "rows": {
-  "test": 1384,
-  "total": 10968,
-  "train": 8238,
-  "val": 1346
+  "test": 1299,
+  "total": 11245,
+  "train": 8533,
+  "val": 1413
  },
  "schema": {
   "fatal": [],
   "label_version": 3,
   "stale_rows": 0,
-  "v3_rows": 10968,
+  "v3_rows": 11245,
   "warnings": [
    "multi_character: 5 character(s) in one corpus"
   ]
  },
  "source_manifest": {
   "label_version": 4,
-  "rows": 10968,
+  "rows": 11245,
   "split_policy": "hash",
-  "x_coverage_pct": 98.1
+  "x_coverage_pct": 98.0
  },
  "version": 1,
  "written": {
-  "test": 554,
-  "train": 615,
-  "val": 236
+  "test": 646,
+  "train": 420,
+  "val": 448
  }
 }

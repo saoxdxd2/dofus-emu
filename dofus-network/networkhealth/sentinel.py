@@ -5,7 +5,8 @@ Hosts the shared per-machine services:
 2. Heuristic message classifier (moderator tags and bot-check phrases)
 3. Vision & modal captcha inspector (regex over text)
 
-Exposes a fast local HTTP server on http://127.0.0.1:8890 for WebView2 client instances.
+Exposes a fast local HTTP server on http://127.0.0.1:8890 by default for WebView2 client
+instances; ``DOFUS_SENTINEL_PORT`` configures another local port.
 The service imports without torch: the retired THX-01 ModernBERT classifier was
 removed 2026-11-07, and the forecaster loads its checkpoint lazily.
 """
@@ -13,24 +14,21 @@ removed 2026-11-07, and the forecaster loads its checkpoint lazily.
 from __future__ import annotations
 
 import hmac
-
 import json
 import logging
-
-
+import math
+import os
 import re
-
+import socket
 import sys
-
+import tempfile
 import threading
-
 import time
-
+import urllib.parse
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from socketserver import ThreadingMixIn
-from typing import Any, List
-import urllib.parse
+from typing import Any, List, Optional
 
 
 # Ensure networkhealth is in path
@@ -42,6 +40,10 @@ if str(_DOFUS_NETWORK) not in sys.path:
     sys.path.insert(0, str(_DOFUS_NETWORK))
 
 from agent.bridge import local_secret
+from agent.config import sentinel_port
+from agent.http_safety import (BoundedThreadingMixIn, bodyless_request, content_length,
+                               host_allowed, origin_allowed,
+                               security_headers_unambiguous)
 from networkhealth.inference import MultiInstanceNetworkHealth, NetworkForecaster
 from data.game_data_extractor import GameDataRepository, SpellInfo
 from combat.damage_calculator import (
@@ -164,9 +166,19 @@ class SingletonVisionInspector:
         }
 
 
-class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+class ThreadedHTTPServer(BoundedThreadingMixIn, HTTPServer):
+    request_queue_size = 128
+    # The desktop starts this singleton on every launch and reuses the listener
+    # when a second process cannot bind. Reuse-address would permit duplicate
+    # listeners on Windows and split state between independent sentinels.
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        if sys.platform.startswith("win"):
+            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if exclusive is not None:
+                self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        super().server_bind()
 
 
 def _safe_char_stats(d: dict[str, Any] | None) -> CharacterStats:
@@ -188,27 +200,15 @@ def _safe_target_stats(d: dict[str, Any] | None) -> TargetStats:
 # data-exposure and a CPU-exhaustion problem. Same bearer/Origin/Host contract
 # as the agent; liveness routes stay readable so a supervisor can probe them.
 
-_ALLOWED_ORIGIN_HOSTS = {"dofus.local", "dofus.localhost", "127.0.0.1", "localhost", "::1"}
 _MAX_BODY = 1 << 20
 
 
 def _origin_allowed(origin: str) -> bool:
-    if not origin:
-        return True
-    try:
-        parsed = urllib.parse.urlsplit(origin)
-    except ValueError:
-        return False
-    if parsed.scheme not in ("http", "https"):
-        return False
-    return (parsed.hostname or "").lower() in _ALLOWED_ORIGIN_HOSTS
+    return origin_allowed(origin)
 
 
 def _host_allowed(host: str, port: int) -> bool:
-    if not host:
-        return True
-    host = host.strip().lower()
-    return host in {"127.0.0.1:%d" % port, "localhost:%d" % port, "[::1]:%d" % port}
+    return host_allowed(host, port)
 
 
 def _bearer_matches(supplied: str, secret: str) -> bool:
@@ -235,8 +235,12 @@ class SentinelHTTPHandler(BaseHTTPRequestHandler):
     classifier = MessageClassifier()
     vision = SingletonVisionInspector.get_instance()
     network_engine = MultiInstanceNetworkHealth(CHECKPOINT_PATH) if CHECKPOINT_PATH.exists() else None
-    forecaster = NetworkForecaster()
-    _forecasters: dict = {}
+    # One mutable forecast history per recent client instance. The lock protects
+    # both LRU membership and each forecaster's Kalman/EWMA updates.
+    _forecasters: OrderedDict[str, NetworkForecaster] = OrderedDict()
+    _forecasters_lock = threading.Lock()
+    _max_forecasters = 64
+    timeout = 15
     repo = GameDataRepository.get_instance()
     memory = EpisodicSkillMemory.get_instance()
     world_graph = DofusWorldGraph()
@@ -253,6 +257,8 @@ class SentinelHTTPHandler(BaseHTTPRequestHandler):
         return origin if origin and _origin_allowed(origin) else ""
 
     def _authorized(self, require_token: bool = True) -> bool:
+        if not security_headers_unambiguous(self.headers):
+            return False
         if not _host_allowed(self.headers.get("Host", ""), self.server.server_port):
             return False
         origin = (self.headers.get("Origin") or "").strip()
@@ -264,18 +270,26 @@ class SentinelHTTPHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, data: dict[str, Any]) -> None:
         payload = json.dumps(data).encode("utf-8")
+        if status >= 400:
+            self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(payload)))
         origin = self._cors_origin()
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Vary", "Origin")
+        if status >= 400:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(payload)
 
     def do_OPTIONS(self) -> None:
+        if not bodyless_request(self.headers):
+            self._send_json(400, {"error": "OPTIONS requests cannot carry a body"})
+            return
         if not self._authorized(require_token=False):
             self._send_json(403, {"error": "forbidden"})
             return
@@ -310,7 +324,7 @@ class SentinelHTTPHandler(BaseHTTPRequestHandler):
                 "total_monsters": len(self.repo.monsters_by_id),
             },
             "ui_dispatcher": ui_telemetry,
-            "port": 8890,
+            "port": self.server.server_port,
             "time": time.time(),
         }
 
@@ -343,6 +357,15 @@ class SentinelHTTPHandler(BaseHTTPRequestHandler):
             time.sleep(1.0)
 
     def do_GET(self) -> None:
+        if not security_headers_unambiguous(self.headers):
+            self._send_json(400, {"error": "ambiguous security headers"})
+            return
+        if not bodyless_request(self.headers):
+            self._send_json(400, {"error": "GET requests cannot carry a body"})
+            return
+        if not self._authorized(require_token=False):
+            self._send_json(403, {"error": "forbidden"})
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
@@ -366,20 +389,41 @@ class SentinelHTTPHandler(BaseHTTPRequestHandler):
             if not self._authorized():
                 self._send_json(401, {"error": "unauthorized"})
                 return
-            instance_id = qs.get("instance_id", ["slot-0"])[0]
-            fc = self._forecasters.get(instance_id)
-            if fc is None:
-                fc = NetworkForecaster()
-                self._forecasters[instance_id] = fc
+            instance_id = (qs.get("instance_id", ["slot-0"])[0] or "slot-0").strip()
+            if (not instance_id or len(instance_id) > 128
+                    or any(ord(char) < 32 for char in instance_id)):
+                self._send_json(400, {"error": "invalid_instance_id"})
+                return
             rtt_ms = None
             if "rtt_ms" in qs:
                 try:
                     rtt_ms = float(qs["rtt_ms"][0])
                 except ValueError:
-                    rtt_ms = None
-            received = _query_int(qs, "received", 0)
-            sent = max(_query_int(qs, "sent", 1), 1)
-            snap = fc.observe(rtt_ms, received=received, sent=sent)
+                    self._send_json(400, {"error": "invalid_rtt_ms"})
+                    return
+                if not math.isfinite(rtt_ms) or not 0 <= rtt_ms <= 1_000_000:
+                    self._send_json(400, {"error": "invalid_rtt_ms"})
+                    return
+            try:
+                received = _query_int(qs, "received", 0)
+                sent = _query_int(qs, "sent", 1)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            if received < 0 or sent < 0:
+                self._send_json(400, {"error": "invalid_packet_counts"})
+                return
+            sent = max(sent, 1)
+            with self._forecasters_lock:
+                fc = self._forecasters.get(instance_id)
+                if fc is None:
+                    if len(self._forecasters) >= self._max_forecasters:
+                        self._forecasters.popitem(last=False)
+                    fc = NetworkForecaster()
+                    self._forecasters[instance_id] = fc
+                else:
+                    self._forecasters.move_to_end(instance_id)
+                snap = fc.observe(rtt_ms, received=received, sent=sent)
             self._send_json(200, {
                 "status": "ok",
                 "instance_id": instance_id,
@@ -513,14 +557,21 @@ class SentinelHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(415, {"error": "unsupported_media_type"})
             return
         try:
-            content_len = int(self.headers.get("Content-Length", 0) or 0)
-        except (TypeError, ValueError):
-            self._send_json(400, {"error": "invalid_content_length"})
-            return
-        if content_len > _MAX_BODY:
+            content_len = content_length(self.headers, _MAX_BODY)
+        except OverflowError:
             self._send_json(413, {"error": "body_too_large"})
             return
-        body = self.rfile.read(content_len) if content_len > 0 else b"{}"
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        try:
+            body = self.rfile.read(content_len) if content_len > 0 else b"{}"
+        except TimeoutError:
+            self._send_json(400, {"error": "incomplete_request_body"})
+            return
+        if len(body) != content_len:
+            self._send_json(400, {"error": "incomplete_request_body"})
+            return
 
         try:
             req = json.loads(body.decode("utf-8"))
@@ -533,12 +584,27 @@ class SentinelHTTPHandler(BaseHTTPRequestHandler):
 
         if self.path in ("/sentinel/telemetry/ui", "/telemetry/ui"):
             status_file = REPO_ROOT / "data" / "ui_dispatcher_status.json"
+            temporary = None
             try:
                 status_file.parent.mkdir(parents=True, exist_ok=True)
-                status_file.write_text(json.dumps(req), encoding="utf-8")
+                with tempfile.NamedTemporaryFile(
+                        "w", encoding="utf-8", delete=False,
+                        dir=str(status_file.parent), prefix=status_file.name + ".") as handle:
+                    temporary = handle.name
+                    json.dump(req, handle)
+                os.replace(temporary, status_file)
+                temporary = None
                 self._send_json(200, {"status": "ok", "ui_dispatcher": req})
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
+            finally:
+                if temporary is not None:
+                    try:
+                        os.unlink(temporary)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        logger.debug("could not remove telemetry temp file: %s", exc)
             return
 
         elif self.path == "/sentinel/eval_chat":
@@ -884,7 +950,8 @@ class SentinelHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not_found"})
 
 
-def run_sentinel_service(host: str = "127.0.0.1", port: int = 8890) -> None:
+def run_sentinel_service(host: str = "127.0.0.1", port: Optional[int] = None) -> None:
+    port = sentinel_port() if port is None else int(port)
     logger.info(f"Starting Singleton AI Sentinel Daemon on http://{host}:{port}...")
     server = ThreadedHTTPServer((host, port), SentinelHTTPHandler)
     logger.info("Serving Singleton AI Sentinel for all 4 instances with ZERO RAM DUPLICATION.")
@@ -892,7 +959,8 @@ def run_sentinel_service(host: str = "127.0.0.1", port: int = 8890) -> None:
         server.serve_forever()
     except KeyboardInterrupt:
         logger.info("Shutting down Sentinel Daemon...")
-        server.shutdown()
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":
