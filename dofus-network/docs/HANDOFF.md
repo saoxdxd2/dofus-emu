@@ -9,7 +9,7 @@ See [Linux runtime validation](LINUX_RUNTIME_VALIDATION.md) for native host evid
 and the remaining live acceptance.
 
 This document exists because the repository's knowledge is real but scattered across `resume.md`
-(6,011<!--f:resume_lines--> lines), `docs/KNOWN_GAPS.md` (8,855<!--f:known_gaps_lines-->), `docs/ARCH_REASSESSMENT.md`
+(6,011<!--f:resume_lines--> lines), `docs/KNOWN_GAPS.md` (8,870<!--f:known_gaps_lines-->), `docs/ARCH_REASSESSMENT.md`
 (6,906<!--f:arch_lines-->) and five daily memory logs — and a new reader cannot tell which of those is
 authoritative for which question, nor what the private vocabulary means. Read this file first; it
 routes, it does not replace. The three sizes are rendered from the files themselves
@@ -178,7 +178,7 @@ and the register keeps a one-line row for each closed one so the pointer survive
 
 **The read budget, stated so it can be checked:** a session that reads HANDOFF plus the three
 indexes has read about 600 lines and knows what each document contains. Reading the three
-documents whole is 6,011<!--f:resume_lines--> + 8,855<!--f:known_gaps_lines--> + 6,906<!--f:arch_lines--> lines, and is only
+documents whole is 6,011<!--f:resume_lines--> + 8,870<!--f:known_gaps_lines--> + 6,906<!--f:arch_lines--> lines, and is only
 correct when the task is to audit one of them.
 
 ---

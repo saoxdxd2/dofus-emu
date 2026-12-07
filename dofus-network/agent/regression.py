@@ -2941,6 +2941,10 @@ def test_measured_sizes_say_their_unit() -> None:
         checked = 0
         for version, chars, byts in rows_by_build:
             archive = build_dir / ("script.js.vendor-%s" % version)
+            if not archive.exists():
+                # 27dba08 retired the vendor bundle out of build/ into archive/script-js/,
+                # so the build dir alone no longer names the 3.3.11 artifact.
+                archive = ROOT / "archive" / "script-js" / ("script.js.vendor-%s" % version)
             src = archive if archive.exists() else build_dir / "script.js.bak"
             if not src.exists():
                 # Both are runtime state the updater leaves behind and `.gitignore` covers,
