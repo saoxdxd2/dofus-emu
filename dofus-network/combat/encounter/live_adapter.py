@@ -82,16 +82,19 @@ def load_graph():
     return levels, monsters, name_to_id
 
 
-def expected_damage(level_row: dict) -> Tuple[float, int, float]:
-    """(damage, element_idx, heal) — dominant-element expected value,
-    mirroring combat/encounter/build_dataset._spell_row semantics."""
-    by_elem: Dict[int, float] = {}
+def expected_damage(level_row: dict) -> Tuple[float, int, float, float, float]:
+    """(damage, element_idx, heal, dmg_min, dmg_max) — dominant-element
+    expected value with its roll bounds, mirroring
+    combat/encounter/build_dataset._spell_row semantics."""
+    by_elem: Dict[int, Tuple[float, float, float]] = {}
     heal = 0.0
     for eff in (level_row.get("effects") or []):
         # dice_num/dice_side are the roll MIN/MAX (battle_solver convention),
         # and duplicate same-id rows are tiers: the strongest applies.
         lo = eff.get("dice_num") or 0
         hi = eff.get("dice_side") or lo
+        if lo >= 10000 or hi >= 100000:
+            continue  # sentinel/mechanic rows (e.g. spell 2174 rolls of 10000)
         val = eff.get("value") or 0
         avg = (lo + hi) / 2.0 if (lo or hi) else float(val)
         eid = eff.get("effect_id")
@@ -99,22 +102,27 @@ def expected_damage(level_row: dict) -> Tuple[float, int, float]:
             heal = max(heal, avg)
         elif eid in EFFECT_ELEMENT and (lo or hi):
             elem = EFFECT_ELEMENT[eid]
-            by_elem[elem] = max(by_elem.get(elem, 0.0), avg)
+            prev = by_elem.get(elem)
+            if prev is None or avg > prev[0]:
+                by_elem[elem] = (avg, float(lo), float(hi))
     # critical effects are a separate roll in game; env has no crit channel
     if by_elem:
-        elem = max(by_elem, key=by_elem.get)
-        return by_elem[elem], elem, heal
-    return 0.0, 0, heal
+        elem = max(by_elem, key=lambda e: by_elem[e][0])
+        dmg, dmin, dmax = by_elem[elem]
+        return dmg, elem, heal, dmin, dmax
+    return 0.0, 0, heal, 0.0, 0.0
 
 
 def spell_row_from_level(level_row: dict) -> dict:
-    dmg, elem, heal = expected_damage(level_row)
+    dmg, elem, heal, dmin, dmax = expected_damage(level_row)
     return {
         "spell_id": level_row["spell_id"],
         "ap": float(level_row.get("ap_cost") or 0),
         "rmin": float(level_row.get("min_range") or 0),
         "rmax": float(level_row.get("range") or 0),
         "damage": dmg,
+        "dmg_min": dmin,
+        "dmg_max": dmax,
         "heal": heal if dmg == 0 else 0.0,
         "element": elem,
         "ally": dmg == 0 and heal > 0,
@@ -229,6 +237,13 @@ class FightAdapter:
             "spell_element": table("element", lambda r: float(r["element"])),
             "spell_ally": table("ally", lambda r: 1.0 if r["ally"] else 0.0),
         }
+        tables["spell_dmg_min"] = table("dmg_min", lambda r: r.get("dmg_min", 0.0))
+        tables["spell_dmg_max"] = table("dmg_max", lambda r: r.get("dmg_max", 0.0))
+        _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
+        for _ai, _rows in slots.items():
+            for _si, _r in enumerate(_rows):
+                _ids[0, _ai, _si] = int(_r["spell_id"])
+        tables["spell_ids"] = _ids
         tables["spell_ally"] = tables["spell_ally"].astype(bool)
         tables["spell_element"] = tables["spell_element"].astype(np.int32)
 
@@ -357,6 +372,113 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
             if opps:
                 out[f.get("id")] = min(manhattan(c, o["cell"]) for o in opps)
         return out
+
+    if getattr(cfg, "sequential_casts", False):
+        seq_steps: List[dict] = []
+        seq_unmapped = Counter()
+        _slot_actors = [next(f for f in fighters0 if f.get("is_me"))] + \
+                       [f for f in fighters0 if not f.get("is_me")]
+        for cast in casts:
+            want_slot = slot_of(cast.get("source"))
+            want_team = 0 if cast.get("source") == player_id else 1
+            for _guard in range(2 * cfg.n_actors + 2):
+                if bool(state["done"][0]):
+                    break
+                if int(state["acting_team"][0]) == want_team \
+                        and int(state["turn_pos"][0]) == want_slot:
+                    break
+                _pass = {"move": np.ones((1, cfg.n_actors), dtype=np.int32),
+                         "spell": np.full((1, cfg.n_actors), cfg.spells, dtype=np.int32),
+                         "target": np.zeros((1, cfg.n_actors), dtype=np.int32)}
+                state = enc_env.step(state, _pass, tables, cfg)
+                seq_unmapped["inserted_pass_step"] += 1
+            if bool(state["done"][0]):
+                seq_unmapped["fight_already_done"] += 1
+                continue
+            sid = cast.get("spell")
+            if sid not in slot_spells.get(want_slot, []):
+                seq_unmapped[f"spell_not_bound:{sid}"] += 1
+                continue
+            s_slot = slot_spells[want_slot].index(sid)
+            if float(state["ap"][0, want_slot]) \
+                    < float(tables["spell_ap"][0, want_slot, s_slot]) - 1e-6:
+                seq_unmapped["ap_overflow_casts"] += 1
+                continue
+            _pd = snap_actor_dists(snap_before_idx(cast.get("_seg_idx", 0)))
+            if _pd:
+                from combat.encounter.backend import XP
+                _dists = [float(_pd.get(f.get("id"), int(state["dist"][0, i])))
+                          for i, f in enumerate(_slot_actors)]
+                _dists += [float(state["dist"][0, i])
+                           for i in range(len(_slot_actors), cfg.n_actors)]
+                state = {**state, "dist": XP.asarray([_dists], dtype=XP.float32)}
+            _mv = 1
+            if not bool(state["moved"][0, want_slot]):
+                _adb = snap_actor_dists(snap_before_idx(cast.get("_seg_idx", 0)))
+                _ada = snap_actor_dists(cast.get("_snap") or start)
+                _db, _da = _adb.get(cast.get("source")), _ada.get(cast.get("source"))
+                _mv = 0 if (_db is not None and _da is not None and _da < _db) else (
+                    2 if (_db is not None and _da is not None and _da > _db) else 1)
+            acts = {"move": np.ones((1, cfg.n_actors), dtype=np.int32),
+                    "spell": np.full((1, cfg.n_actors), cfg.spells, dtype=np.int32),
+                    "target": np.zeros((1, cfg.n_actors), dtype=np.int32)}
+            acts["spell"][0, want_slot] = s_slot
+            acts["move"][0, want_slot] = _mv
+            acts["target"][0, want_slot] = (slot_of(cast.get("target"))
+                                            if cast.get("target") is not None else 0)
+            state = enc_env.step(state, acts, tables, cfg)
+            snap = snap_at_or_after(cast.get("_seg_idx", 0))
+            env_hp = [float(state["hp"][0, i]) for i in range(cfg.n_actors)]
+            rec_hp = {f.get("id"): f.get("hp") for f in (snap.get("fighters") or [])} if snap else {}
+            comp = {}
+            for si, f in enumerate(_slot_actors):
+                rhp = rec_hp.get(f.get("id"))
+                comp[str(f.get("id"))] = {"env_hp": env_hp[si], "recorded_hp": rhp,
+                                          "abs_err": (abs(env_hp[si] - rhp) if rhp is not None else None)}
+            seq_steps.append({"team": want_team, "spell_id": sid, "actor_slot": want_slot,
+                              "spell_slot": int(s_slot),
+                              "target_slot": int(acts["target"][0, want_slot]),
+                              "env_hp": env_hp,
+                              "recorded_tick_round": snap.get("round") if snap else None,
+                              "hp_compare": comp, "env_done": bool(state["done"][0]),
+                              "unmapped_so_far": dict(seq_unmapped)})
+        hp_errs = [c["abs_err"] for s in seq_steps for c in s["hp_compare"].values()
+                   if c["abs_err"] is not None]
+        _tt = 0
+        _prev_team = None
+        for _c in casts:
+            _t = 0 if _c.get("source") == player_id else 1
+            if _t != _prev_team:
+                _tt += 1
+                _prev_team = _t
+        return {
+            "fight_id": start.get("fight_id"),
+            "map_id": start.get("map_id"),
+            "actors": [{"slot": i, "name": f.get("name"), "id": f.get("id"),
+                        "is_me": bool(f.get("is_me"))} for i, f in enumerate(fighters0)],
+            "slot_spells": {str(k): v for k, v in slot_spells.items()},
+            "grades_used": grades_used,
+            "assumptions": adapter.assumptions,
+            "casts_recorded": len(casts), "team_turns": _tt,
+            "steps_replayed": len(seq_steps),
+            "unmapped": dict(seq_unmapped),
+            "hp_abs_err_mean": (sum(hp_errs) / len(hp_errs)) if hp_errs else None,
+            "hp_abs_err_max": max(hp_errs) if hp_errs else None,
+            "steps": seq_steps,
+            "caveats": [
+                "sequential micro-step replay: one env step per recorded cast",
+                "env damage is deterministic expected value: per-step HP error "
+                "includes live dice/crit variance by construction",
+                "player resists/power and initiatives are documented defaults, "
+                "not recorded values",
+                "recorder poll gaps can omit casts; comparisons after unmapped "
+                "casts are contaminated (see unmapped_so_far)",
+            ],
+            "unsupported_fields": ["cells/LoS/placement (env is 1-D distance)",
+                                   "dice variance + crits (env damage is expected value)",
+                                   "effects/shields/durations beyond mech-table columns",
+                                   "multiple spells per actor-turn beyond env AP-loop repeats"],
+        }
 
     steps_report = []
     unmapped = Counter()

@@ -1,0 +1,18 @@
+{
+  "jobs": [
+    {
+      "class": "bellaphone",
+      "rc": 0,
+      "exists": true,
+      "bytes": 815125,
+      "seconds": 98.2,
+      "io_read_mb": 37.8,
+      "io_write_mb": 0.8,
+      "host_used_mib": 4811.1,
+      "host_total_mib": 7714.3,
+      "peak_rss_mib": 1845.1,
+      "gpu": null
+    }
+  ],
+  "smoke": true
+}

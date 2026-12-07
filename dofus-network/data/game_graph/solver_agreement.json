@@ -1,0 +1,48 @@
+{
+  "aggregate": {
+    "turns": 3,
+    "solver_pass": 3,
+    "no_snapshot": 7
+  },
+  "rates": {
+    "exact_first": 0.0,
+    "spell_only": 0.0,
+    "target_only": 0.0,
+    "neither": 0.0,
+    "solver_pass": 100.0,
+    "exact_sequence": 0.0
+  },
+  "per_fight": {
+    "fight_3173.json": {
+      "turns": 1,
+      "solver_pass": 1
+    },
+    "fight_3174.json": {
+      "no_snapshot": 2
+    },
+    "fight_3175.json": {
+      "no_snapshot": 2
+    },
+    "fight_3440.json": {
+      "turns": 1,
+      "solver_pass": 1
+    },
+    "fight_3539.json": {
+      "no_snapshot": 3
+    },
+    "fight_3541.json": {
+      "turns": 1,
+      "solver_pass": 1
+    }
+  },
+  "examples": [
+    "fight_3173.json round~0: solver PASS vs actual [(61, -1)]",
+    "fight_3440.json round~0: solver PASS vs actual [(61, -1)]",
+    "fight_3541.json round~0: solver PASS vs actual [(61, -2), (61, -1)]"
+  ],
+  "caveats": [
+    "boards reconstructed from 1s polls + map terrain; my_stats absent (AP from fighter rows)",
+    "solver top-1 plan from plan_candidates vs actual first cast of the turn",
+    "player turns segmented by contiguous casts with poll-gap splitting (heuristic)"
+  ]
+}

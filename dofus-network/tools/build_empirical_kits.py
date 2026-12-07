@@ -1,0 +1,109 @@
+"""Build smoothed per-monster spell-choice distributions from harvests.
+
+Observed casts come from data/game_graph/live_fights/*.json (bridge rings)
+and /tmp/opencode/fight_capture.jsonl segments carrying fighter tables.
+Static kits + races come from data/game_graph/monsters.jsonl.
+Output: data/game_graph/enemy_kits_empirical.json (runtime probs for
+combat.encounter.opponent_empirical.load_empirical).
+
+Run: python3 tools/build_empirical_kits.py
+"""
+from __future__ import annotations
+
+import json
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from combat.encounter.opponent_empirical import build_probs  # noqa: E402
+
+GG = ROOT / "data/game_graph"
+CAPTURE = Path("/tmp/opencode/fight_capture.jsonl")
+
+
+def load_name_to_id():
+    m = {}
+    for l in (ROOT / "data/dataset_v2/entities_monsters.jsonl").read_text(encoding="utf-8").splitlines():
+        if l.strip():
+            r = json.loads(l)
+            m[r["name"]] = r["id"]
+    return m
+
+
+def collect_observed():
+    """{monster_id: Counter(spell->count)} from bridge harvests + recorder."""
+    name_to_id = load_name_to_id()
+    observed: dict[int, Counter] = defaultdict(Counter)
+
+    for path in sorted((GG / "live_fights").glob("fight_*.json")):
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        id2name = {}
+        player_ids = set()
+        for poll in rec.get("polls") or []:
+            for f in poll.get("fighters") or []:
+                if f.get("id") is not None and f.get("name"):
+                    id2name[f["id"]] = f["name"]
+                    if f.get("is_me"):
+                        player_ids.add(f["id"])
+        for row in rec.get("battle_log") or []:
+            if row.get("type") != "GameActionFightSpellCastMessage" or row.get("spell") is None:
+                continue
+            if row.get("source") in player_ids:
+                continue
+            name = id2name.get(row.get("source"))
+            mid = name_to_id.get(name) if name else None
+            if mid is not None:
+                observed[mid][int(row["spell"])] += 1
+
+    if CAPTURE.is_file():
+        rows = []
+        for l in CAPTURE.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                rows.append(json.loads(l))
+            except Exception:
+                pass
+        id2name, player_ids = {}, set()
+        for r in rows:
+            if r.get("event") == "fight_start":
+                id2name, player_ids = {}, set()
+            for f in r.get("fighters") or []:
+                if f.get("id") is not None and f.get("name"):
+                    id2name[f["id"]] = f["name"]
+                    if f.get("is_me"):
+                        player_ids.add(f["id"])
+            for x in r.get("new_log") or []:
+                if x.get("type") != "GameActionFightSpellCastMessage" or x.get("spell") is None:
+                    continue
+                if x.get("source") in player_ids:
+                    continue
+                name = id2name.get(x.get("source"))
+                mid = name_to_id.get(name) if name else None
+                if mid is not None:
+                    observed[mid][int(x["spell"])] += 1
+    return observed
+
+
+def main() -> int:
+    observed = collect_observed()
+    static_by_id, race_by_id = {}, {}
+    for l in (GG / "monsters.jsonl").read_text(encoding="utf-8").splitlines():
+        if l.strip():
+            r = json.loads(l)
+            static_by_id[r["monster_id"]] = r.get("spell_ids") or []
+            race_by_id[r["monster_id"]] = r.get("race")
+    probs = build_probs(observed, static_by_id, race_by_id)
+    out = {str(mid): {str(sid): round(p, 6) for sid, p in d.items()}
+           for mid, d in sorted(probs.items())}
+    path = GG / "enemy_kits_empirical.json"
+    path.write_text(json.dumps(out) + "\n", encoding="utf-8")
+    total = sum(sum(c.values()) for c in observed.values())
+    print(f"observed casts: {total} across {len(observed)} monsters")
+    print(f"wrote {path}: {len(out)} monster distributions")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

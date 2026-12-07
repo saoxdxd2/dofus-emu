@@ -1,0 +1,59 @@
+{
+  "aggregate": {
+    "turns": 17,
+    "spell_only": 3,
+    "actual_pass_solver_cast": 9,
+    "exact_first": 3,
+    "neither": 2
+  },
+  "rates": {
+    "exact_first": 17.6,
+    "spell_only": 17.6,
+    "target_only": 0.0,
+    "neither": 11.8,
+    "solver_pass": 0.0,
+    "exact_sequence": 0.0,
+    "actual_pass_agree": 0.0
+  },
+  "per_fight": {
+    "fight_3578.json": {
+      "turns": 2,
+      "spell_only": 1,
+      "actual_pass_solver_cast": 1
+    },
+    "fight_3642.json": {
+      "turns": 3,
+      "spell_only": 1,
+      "actual_pass_solver_cast": 1,
+      "exact_first": 1
+    },
+    "fight_3644.json": {
+      "turns": 4,
+      "neither": 2,
+      "actual_pass_solver_cast": 2
+    },
+    "fight_3645.json": {
+      "turns": 4,
+      "spell_only": 1,
+      "actual_pass_solver_cast": 3
+    },
+    "fight_3646.json": {
+      "turns": 1,
+      "exact_first": 1
+    },
+    "fight_3737.json": {
+      "turns": 3,
+      "exact_first": 1,
+      "actual_pass_solver_cast": 2
+    }
+  },
+  "examples": [
+    "fight_3644.json turn@8 round=0: solver=(65,0) actual=(61,-3) solver_seq=[(65, 0), (80, 0)] actual_seq=[(61, -3), (61, -2)]",
+    "fight_3644.json turn@10 round=1: solver=(65,0) actual=(61,-1) solver_seq=[(65, 0), (80, 0)] actual_seq=[(61, -1)]"
+  ],
+  "caveats": [
+    "boards are full fight.state payloads at turn-start poll (pre-cast state approx by <=1s)",
+    "solver top-1 plan vs actual first cast of the turn",
+    "fights driven by FarmBot local planner (not user manual play)"
+  ]
+}

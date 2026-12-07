@@ -2347,3 +2347,218 @@ stat-curriculum 4096 (seed 59), 1024 samples x 300 iters x 4 epochs x
 8192 minibatch. v6 (from-scratch minibatch) still running; harvest both,
 shadow-eval on encounters_heldout_real, live A/B only for a checkpoint
 >= heuristic there.
+
+Addendum 89 (same day): sim adapter dist/run-action bugs fixed; v7 shadow
+= heuristic parity. Live retest (fight 3578, bridge+recorder): capture
+healthy (ring 30 rows, casts+losses flowing). Replay exposed two adapter
+bugs: (1) dist sync imposed one scalar (player<->first-enemy Manhattan)
+on all slots -- env gates each caster on its OWN dist entry, so enemy
+casts whiffed in env while landing live. Fixed: per-actor
+nearest-opponent distances from pre-cast snapshots, move inference per
+caster. (2) Run mapping applied only the first cast of a team turn; env
+applies ALL acting-team actors factored per step. Fixed: first cast per
+actor assigned, AP-overflow counted per actor budget. Remaining replay
+error is structural, not adapter error: env repeats one spell per actor
+per turn (AP loop) while live turns mix spells (utility 7667 then damage
+7665; player multi-spell turns), and recorder poll streams miss casts
+(bridge harvest unions are complete -- batch uses those). Batch after
+fixes: all-steps HP err mean 23.0 -> 19.5, clean err 5.0, alive agreement
+0.961 (73/76). v7 (production warm-start, stat-curriculum, minibatch
+300x4x8192, devices=2): shadow on encounters_heldout_real (n=265):
+policy 39.25% vs heuristic 39.62% -- parity within noise (group1/group2
+tied; group3 10.0 vs 13.3). Warm-start closed the from-scratch gap
+(-2.4pp -> -0.4pp). Gate (policy >= heuristic) not strictly met: no live
+A/B yet. Next arms: continue-training v7 checkpoint on real-stats set
+and/or population ES (combat/encounter/es.py) warm-started -- the
+population dimension is the remaining GPU leverage (v7 log: devices=2
+data-parallel only; win-rate plateaued at heuristic parity from iter ~90).
+
+Addendum 90 (same day): M1 opponent agreement measured -- heuristic
+opponent is systematically wrong about mob spell choice. Method
+(tools/opponent_agreement.py): replay harvested bridge fights, predict
+each enemy cast with heuristic_actions from the pre-cast snapshot
+(per-actor dist sync, acting_team=1, within-turn AP decremented by actual
+costs), compare spell+target. n=30 evaluated enemy casts (of ~47; rest
+no-snapshot/actor-missing): exact spell+target 16.7%, spell match 20%,
+target match 60%. Damaging-spell subset (n=18): exact 27.8%, spell 27.8%,
+target 100% (trivially: damaging casts target the player, heuristic's
+default). Dominant confusions are predicted PASS vs actual casts
+(7673/7671/7667/7655) -- partly snapshot-timing artifact (pre-cast poll
+predates mob movement -> range fail), partly real: mobs cast ally-targeted
+utility spells (7667-class, dmg=0 in tables) the damage-greedy heuristic
+never selects, and rotate damaging spells instead of always picking max
+expected damage (spell match 27.8% even when target is right). Implication:
+policies trained vs heuristic_actions learn to exploit its passivity and
+max-damage predictability -- a concrete sim-to-live gap with measured
+size. Fix path: training opponent = empirical mob model (per-monster
+observed cast distributions from harvests, incl. utility/ally casts),
+not heuristic_actions; measure again post-fix via this same harness.
+
+Addendum 91 (same day): sequential-cast env redesign + empirical opponent
+specified (docs/ENV_SEQUENTIAL_SPEC.md). Design: flag-gated micro-step
+turns (move once, then per-cast steps with persistent AP/MP, turn flips
+only when all acting actors done) reusing action_masks unchanged (it
+already reads current ap/mp/dist); dice sampling behind
+stochastic_damage flag with min/max roll tables (expected-value default
+keeps parity adapter + old checkpoints valid, obs width unchanged so
+warm-start still applies). Empirical opponent: per-species spell-choice
+distributions conditioned on distance/AP buckets, hierarchically smoothed
+toward family pool (alpha=5), damaging->lowest-HP opponent, utility->
+most-injured ally, approach-then-hold movement; drop-in for
+heuristic_actions; validated leave-one-fight-out (criterion: damaging
+spell match >=35% vs heuristic 27.8%) before any training use. Shadow
+gate becomes vector: win rate primary, HP-left and rounds as guardrails.
+Migration order: env flags -> generator dice columns -> adapter
+micro-step replay (acceptance: contamination collapses to dice variance)
+-> LOFO opponent validation -> v8 training (sequential+dice+empirical)
+-> live A/B only if gate passes.
+
+Addendum 92 (same day): sequential-cast env implemented + verified.
+combat/encounter/env.py: Config.sequential_casts/stochastic_damage flags
+(default False = legacy team-step bit-exact). _step_sequential: per-actor
+micro-steps (move once with walk+snap, then one cast per step, AP deducted
+per cast; pass/auto-done advances turn_pos; team flip refills AP/MP, resets
+done/moved, round++ after team1; summons pool strike at flip; terminal
+mirrors legacy). action_masks narrows actor to turn_pos current and move to
+hold-only after moved. Dice sampling wired behind stochastic_damage
+(spell_dmg_min/max tables not yet emitted by generator -- expected-value
+fallback when absent). train.py: --sequential/--stochastic-damage flags,
+rollout length scaled, step(key=) threading. Smokes: manual micro-step
+sequence on fight-3440 spec (cast,cast->flip,enemy move,enemy pass->round2,
+refill) correct; trainer sequential smoke runs (cast_rate metric reads ~5%
+because scan length scales ~25x -- denominator artifact, behavior verified
+by argmax diagnostic: spell logit dominant, casts land). Adapter
+sequential replay (per-cast micro-steps, pass alignment, per-actor dist
+sync): fight 3578 all 8 casts mapped, enemy damage lands (was whiffing),
+remaining error = power=0 stat underestimation (~2x under-damage) +
+recorder poll gaps. Batch (6 bridge fights, sequential): clean HP err
+mean 5.0 -> 3.12 (max 25), all-steps 19.5 -> 18.3, alive agreement 0.965
+(141 comparisons). Next: generator dice columns + empirical opponent
+LOFO, then v8 training (sequential+dice+empirical, warm-start).
+
+Addendum 93 (same day): dice columns live; empirical opponent fails LOFO
+gate; v8 (sequential+dice+warm-start) launched. (1) Generator emits
+spell_dmg_min/max + spell_ids (adapter tables); sentinel rolls filtered
+(spell 2174 min=10000 rows skipped in expected_damage). Stochastic step
+verified: same cast, seeds 0-3 -> enemy HP 207/204/200/207 (roll
+35-39 scaled by power/resist), AP spent correctly. (2) LOFO opponent
+validation (tools/opponent_lofo.py, kits from other 5 fights predict the
+held fight): empirical damaging spell match 22.2% vs heuristic 27.8% --
+BELOW the >=35% gate; exact 22.2% vs est. heuristic paired same casts.
+Per spec section 5: heuristic opponent retained for training; empirical
+deferred (hybrid utility-injection variant noted as future work). Mob
+spell choice is more state-driven (range/AP) than species-habit-driven at
+this data scale (47 casts). (3) v7 checkpoint shadow on
+encounters_heldout_real_dice (n=1024, legacy semantics): policy 42.38%
+vs heuristic 43.07% (g1 48.5/48.8, g2 37.0/38.9, g3 13.5/15.1) -- plateau
+at parity persists across heldouts. (4) v8 launched QUEUED->RUNNING:
+sequential+dice semantics, production warm-start, curr_dice set (seed 53,
+4096 rows, stat sampling), 1024x300x4x8192 minibatch. Next: harvest v8,
+shadow eval (cfg carries sequential flag from checkpoint), live A/B only
+if >= heuristic.
+
+Addendum 94 (same day): queue saga resolved as pool variance + user cancels.
+v8 (internet-off profile) sat QUEUED 10+ min. Deleted and re-pushed with
+enable_internet=true (probe-verified faster pool at that moment: internet-on
+RUNNING in 18s vs internet-off QUEUED >185s in controlled A/B), but the new
+run was CANCEL_ACKNOWLEDGED within ~90s (user-side cancel, consistent with
+prior "i stopped v6"). State now: no encounter-training kernel exists;
+dataset dofusfarm-encounters-gen (curr_dice + init_params) ready; builder
+stages internet=true metadata. Bundle is one push away when wanted.
+Lesson stands from probes: queue duration is pool-dependent and time-varying;
+>5s queue proves nothing alone, but a >10min queue on TWO kernels while the
+sibling pool starts in seconds is actionable evidence to flip pools.
+
+Addendum 95 (same day): M3 solver agreement measured (v1, harvest fights).
+Method: tools/solver_agreement_harvest.py -- for each player turn in
+bridge-harvested fights (full fight.state payloads, live_fights2/), build
+Board.from_fight_state at the pre-turn snapshot (budgets restored from
+my_stats), compare BattleSolver top-plan first cast vs actual first cast
+(FarmBot-driven fights, so this is solver-vs-FarmBot agreement, not vs
+human). Result on 3 fights / 9 turns: exact spell+target 11.1%,
+spell-only +22.2% (spell agreement 33.3%), neither 22.2%,
+actual-pass/solver-cast 44.4% (segmentation artifacts: 1s polls misassign
+casts across turn windows; treat pass categories as unreliable in v1).
+Daemon-board variant (solver_agreement_daemon.py) abandoned: daemon
+boards carry no battle_log (pre-ring capture) and are dominated by dummy
+training-hall fights; spell_cast_counts diffs are ambiguous across round
+resets. Harvester upgraded to full-payload polls (live_fights2) -- 3 of 6
+target fights saved at time of writing, harvest continues in background.
+M2 (live shadow brain disagreement + latency) remains the next measurement;
+needs combat_ai_server on :8891 with a chosen checkpoint + one live fight
+with shadow queries logged per turn.
+
+Addendum 96 (same day): M3 interim + M2 shadow first data. M3
+(solver_agreement_harvest, full-payload harvests): on 3 fights/9 turns
+exact_first 11.1%, spell agreement 33.3% (solver top plan first cast vs
+FarmBot actual first cast). Pass-category counts unreliable (1s-poll turn
+segmentation). Daemon-board variant abandoned (no battle_log in daemon
+capture; dummy-fight dominated; spell-0 filter bug in extraction found
+and fixed to kind=="cast"). M2 shadow (combat_ai_server :8899, v7
+checkpoint, numpy backend, FarmBot executes locally via :8891 absence):
+brain decide latency 5-50ms warm (809ms first cold query) -- well inside
+FarmBot's 4s budget. Brain-vs-actual alignment by round is poll-fragile
+(placement queries, mid-turn duplicates): raw pairs show brain proposing
+casts on turns FarmBot passes and spell/target divergences on shared
+turns (e.g. brain 70->-3 vs actual 61->-1; brain 61->-1 vs actual 61->-2).
+Server startup is flaky via subprocess spawn (cold jax import >90s
+sometimes); detached setsid start + health poll is the reliable path.
+Auth: Bearer local_secret (401 without). Harvest v2 still running at
+time of writing (4/6 fights); final M3 rerun pending its completion.
+
+Addendum 97 (same day): M3 final (6 fights, 17 turns) + M2 shadow data.
+Harvest v2 completed (6/6 fights, elapsed 275s, full payloads).
+M3 solver-vs-FarmBot first-cast agreement: exact (spell+target) 17.6%,
+spell-only +17.6% (spell agreement 35.3%), neither 11.8%,
+actual-pass/solver-cast 52.9% (turn-segmentation artifacts dominate this
+bucket: 1s polls misassign casts across turn windows; solver_pass = 0%).
+Reading: solver is a substantially different decision-maker than the JS
+FarmBot planner on the same boards -- agreement is low enough that
+solver-as-actor would be a behavior change, not a drop-in; whether it's
+better is exactly what matched live fights must decide. M2 shadow
+(brain :8899 v7 checkpoint vs FarmBot local execution): steady-state
+decide latency 5-50ms (cold first query 809ms), well inside FarmBot's 4s
+brain budget -- latency is not a blocker for live A/B. Brain raw
+proposals diverge from FarmBot actuals on shared turns (examples in
+shadow_m2.json); round-index alignment is poll-fragile, poll-window
+alignment (harvester v2 style) is the fix for quantitative M2. Next:
+matched live A/B (brain ON via :8891 checkpoint swap vs OFF local) on
+weakest-group stratum, metrics win/HP-left/rounds from recorder rings.
+
+Addendum 98 (same day): v8 cancelled by user (queue), relaunched fixed.
+User rule stands: a >5s queue reads as hanging to them; the queued
+internet-on v2 was cancelled by the user at their instruction and the
+kernel deleted. Relaunched fixed version (RUNNING within 2s): fixes are
+(1) rollout scan length for sequential mode 1200 -> 720 micro-steps (the
+exact worst case to the round cap: 2*24 rounds*5 actors*3; the previous
+(1+casts_per_turn) multiplier padded every scan ~1.7x past episode end --
+pure wasted GPU), (2) iters 300 -> 120 at epochs=4/minibatch=8192 (~360
+updates/iter, ~43k total -- the previous config would have spent 3x the
+compute re-processing the same 1024 encounters), (3) warm-start from
+production checkpoint retained, sequential+dice retained, internet=true
+pool retained. If this run still cannot beat heuristic in shadow, the
+problem is our setup (semantics/data), not the NN -- next levers are
+env fidelity (dice in heldout distribution, mech columns) and population
+ES, not more iterations of the same.
+
+Addendum 99 (same day): Kaggle encounter kernel now logs resource usage so the
+RAM-vs-IO question is answerable from the log instead of a blind OOM. The
+entry (tools/build_encounter_training.py template) prints at start: cpus /
+MemTotal / MemAvailable / per-GPU name+total (nvidia-smi) / jax devices, plus
+a fixed reference block for this local host (8 cpus, 7714MiB RAM, no GPU,
+measured 2026-12-07). It prints [res] probes before/after each class
+(peak RSS via getrusage, host MemAvailable, cumulative read/write bytes from
+/proc/self/io, nvidia-smi used/total/util per GPU), writes
+resource_report.json next to the checkpoints, and ends with a [compare]
+block: local host vs this host, peak RSS vs host RAM, worst-class io_read,
+and a bottleneck hint (RAM if RSS>90% of host, IO if any class reads >2GB,
+else compute-bound). Local reference numbers are embedded as measured on
+2026-12-07, not inferred. The final summary block is wrapped so it can never
+fail the kernel after checkpoints are written. DOFUS_CLASS=<name> env var
+restricts the loop to one class for quick validation. Verified locally:
+DOFUS_SMOKE=1 DOFUS_CLASS=bellaphone prints the full [env]/[res]/[compare]
+sequence, exit 0, peak RSS 1.85GiB over ~98s/class on this host (CPU only,
+16 classes smoke = OK). The 24.5GiB failure was a GPU-side alloc in the
+pmap full-batch loss gather (devices=2 path bypasses minibatching); the fix
+(--devices 1, minibatch 8192) keeps host RSS ~1.9GiB; GPU telemetry will show
+whether the T4s are the binding constraint via [res] used/total lines.

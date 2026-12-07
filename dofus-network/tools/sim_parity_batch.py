@@ -43,8 +43,12 @@ def to_segment(rec: dict) -> list:
 
 
 def main() -> int:
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sequential", action="store_true")
+    parsed = ap.parse_args()
     files = sorted(LIVE.glob("fight_*.json"))
-    adapter = FightAdapter(Config())
+    adapter = FightAdapter(Config(sequential_casts=parsed.sequential))
     per_fight = []
     clean_errs, all_errs = [], []
     alive_agree = alive_total = 0

@@ -154,7 +154,7 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
                 "move_mask": masks["move"], "spell_mask": masks["spell"],
                 "target_mask": masks["target"], "actor_mask": masks["actor"],
             }
-            state = step(state, acts, tables, cfg)
+            state = step(state, acts, tables, cfg, key=k2)
             return (state, k2), out
         (state, _), out = jax.lax.scan(body, (state0, key), None, length=length)
         out["winner"] = state["winner"]
@@ -192,7 +192,7 @@ def make_eval_rollout(cfg: Config, length: int, opponent: str = "random",
                         for k in ("move", "spell", "target")}
             else:
                 acts = chosen
-            state = step(state, acts, tables, cfg)
+            state = step(state, acts, tables, cfg, key=k2)
             return (state, k2), None
         (state, _), _ = jax.lax.scan(body, (state0, key), None, length=length)
         return state
@@ -314,8 +314,19 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     if args.hidden < 1 or args.layers < 0:
         raise ValueError("hidden must be positive and layers nonnegative")
     cfg = Config(allies=args.allies, enemies=args.enemies,
-                 max_rounds=args.max_rounds, spells=args.spells)
+                 max_rounds=args.max_rounds, spells=args.spells,
+                 sequential_casts=bool(getattr(args, "sequential", False)),
+                 stochastic_damage=bool(getattr(args, "stochastic_damage", False)))
     length = 2 * cfg.max_rounds
+    if cfg.sequential_casts:
+        # Worst-case micro-steps to the round cap: per round, both teams'
+        # actors each take at most (move + casts + pass) micro-steps, and
+        # casts are AP-bounded to ~2 typical. The *2 multiplier matches the
+        # worst case at typical 2-cast turns without padding the scan far
+        # past episode end (the previous (1+casts_per_turn) multiplier
+        # padded every rollout ~1.7x and blew the trajectory-batch memory
+        # that OOM'd the 24.5GiB gather at batch 1024).
+        length = length * cfg.n_actors * 2
     tables, spec = load_encounters(Path(args.data), args.samples)
     slots = int(spec["hp"].shape[1])
     if slots != cfg.n_actors:
@@ -558,6 +569,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--minibatch", type=int, default=0,
                    help="trajectory minibatch size for PPO update epochs "
                         "(0 = legacy full-batch epochs; single-device path only)")
+    p.add_argument("--sequential", action="store_true",
+                   help="sequential-cast micro-step turns (env flag; rollout length scales up)")
+    p.add_argument("--stochastic-damage", action="store_true",
+                   help="sample dice damage in step (needs spell_dmg_min/max tables)")
     p.add_argument("--max-rounds", type=int, default=24)
     p.add_argument("--spells", type=int, default=4,
                    help="real spell slots per actor, matching the corpus --slots; "

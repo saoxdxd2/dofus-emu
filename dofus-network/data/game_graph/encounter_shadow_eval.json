@@ -1,26 +1,26 @@
 {
-  "checkpoint": "/tmp/opencode/enc_train_v4/encounter_policy_gen.pkl",
-  "data": "data/game_graph/encounters_heldout_big.npz",
-  "n_encounters": 1015,
+  "checkpoint": "/tmp/opencode/enc_train_v7/encounter_policy_gen.pkl",
+  "data": "data/game_graph/encounters_heldout_real_dice.npz",
+  "n_encounters": 1024,
   "arms": {
     "policy": {
-      "win_rate": 0.2946,
-      "draw_rate": 0.0571,
+      "win_rate": 0.4238,
+      "draw_rate": 0.0176,
       "by_group": {
-        "1": 0.4902,
-        "2": 0.106,
-        "3": 0.0233
+        "1": 0.4851,
+        "2": 0.3704,
+        "3": 0.1349
       }
     },
     "heuristic": {
-      "win_rate": 0.3074,
-      "draw_rate": 0.0581,
+      "win_rate": 0.4307,
+      "draw_rate": 0.0176,
       "by_group": {
-        "1": 0.4956,
-        "2": 0.1391,
-        "3": 0.0399
+        "1": 0.4878,
+        "2": 0.3889,
+        "3": 0.1508
       }
     }
   },
-  "policy_minus_heuristic_win": -0.0128
+  "policy_minus_heuristic_win": -0.0069
 }

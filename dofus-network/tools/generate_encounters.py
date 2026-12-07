@@ -45,6 +45,8 @@ def main() -> int:
                     help="allow boss/miniboss monsters into the pool (final curriculum tier)")
     ap.add_argument("--real-stats", action="store_true",
                     help="fix player power/resist/hp at harvested-real values (held-out sets)")
+    ap.add_argument("--class-name", default="",
+                    help="breed name: build the player kit from that class's spells at --player-level")
     args = ap.parse_args()
     rng = random.Random(args.seed)
     adapter = FightAdapter(Config())
@@ -76,6 +78,39 @@ def main() -> int:
     # player loadout from first harvested fight
     first = json.loads(sorted((GG / "live_fights").glob("fight_*.json"))[0].read_text(encoding="utf-8"))
     player_spells = first.get("spells") or []
+    class_spell_ids = None
+    if args.class_name:
+        breeds = [json.loads(l) for l in
+                  (GG / "breeds.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        want = args.class_name.lower()
+        breed = next((b for b in breeds if want in str(b.get("name") or "").lower()), None)
+        if breed is None:
+            raise SystemExit(f"breed {args.class_name!r} not in game graph "
+                             f"({[b.get('name') for b in breeds][:15]})")
+        class_spell_ids = list(breed.get("spells") or [])
+        # resolve each to its best level row <= player level, keep the spell's
+        # own level id so the adapter can price it exactly
+        by_spell = {}
+        for line in (GG / "spells.jsonl").read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            sp = json.loads(line)
+            if sp["spell_id"] in class_spell_ids:
+                by_spell[sp["spell_id"]] = sp
+        player_spells = []
+        for sid in class_spell_ids:
+            sp = by_spell.get(sid)
+            if not sp or not sp.get("levels"):
+                continue
+            elig = [lv for lv in sp["levels"]
+                    if (lv.get("min_player_level") or 0) <= args.player_level]
+            lv = max(elig, key=lambda x: x.get("min_player_level") or 0) if elig else sp["levels"][0]
+            player_spells.append({"id": sid, "name": f"spell{sid}", "level": 1,
+                                  "spell_level_id": lv["level_id"],
+                                  "ap_cost": lv.get("ap_cost"),
+                                  "min_range": lv.get("min_range"),
+                                  "range": lv.get("range")})
+        print(f"class kit {args.class_name}: {len(player_spells)} spells at level {args.player_level}")
     p0 = next((p for p in (first.get("polls") or []) if p.get("fighters")), {})
     me = next((f for f in p0.get("fighters") or [] if f.get("is_me")), {})
     player_hp, player_ap, player_mp = me.get("hp") or 200, me.get("ap") or 6, me.get("mp") or 3
@@ -89,7 +124,8 @@ def main() -> int:
         return rng.choice(grades) if grades else None
 
     rows = {k: [] for k in ("spell_ap", "spell_damage", "spell_heal", "spell_rmin", "spell_rmax",
-                            "spell_element", "spell_ally", "hp", "max_hp", "ap_max", "mp_max",
+                            "spell_element", "spell_ally", "spell_dmg_min", "spell_dmg_max",
+                            "spell_ids", "hp", "max_hp", "ap_max", "mp_max",
                             "power", "res", "dist", "initiative", "alive")}
     meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [], "first_team": []}
     band_lo, band_hi = args.player_level - 5, args.player_level + 15
@@ -163,11 +199,12 @@ def main() -> int:
         meta["monster_id"].append(mids[: cfg.n_actors])
         meta["boss"].append(bosses[: cfg.n_actors])
         meta["group"].append(len(fighters) - 1)
-        meta["_classes"].append("Sram")
+        meta["_classes"].append(args.class_name or "Sram")
         meta["first_team"].append(0)
 
     out = {k: np.stack(v) for k, v in rows.items()}
     out["spell_element"] = out["spell_element"].astype(np.int32)
+    out["spell_ids"] = out["spell_ids"].astype(np.int32)
     out["spell_ally"] = out["spell_ally"].astype(bool)
     out["alive"] = out["alive"].astype(bool)
     out["level"] = np.asarray(meta["level"], dtype=np.float32)

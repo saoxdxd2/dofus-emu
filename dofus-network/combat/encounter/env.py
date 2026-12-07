@@ -47,6 +47,8 @@ class Config:
     max_dist: int = 12
     casts_per_turn: int = 4
     moves: int = 3
+    sequential_casts: bool = False
+    stochastic_damage: bool = False
 
     @property
     def n_actors(self) -> int:
@@ -117,6 +119,11 @@ def initial_state(spec: Dict[str, jax.Array],
         "done": jnp.zeros((batch,), dtype=bool),
         "winner": jnp.full((batch,), -1, dtype=jnp.int32),
     }
+    if getattr(cfg, "sequential_casts", False):
+        _cand = (state["team"] == state["acting_team"][:, None]) & alive
+        state["turn_pos"] = jnp.argmax(_cand.astype(jnp.int32), axis=1).astype(jnp.int32)
+        state["actor_done"] = jnp.zeros_like(alive)
+        state["moved"] = jnp.zeros_like(alive)
     if all(key in tables for key in SUMMON_TABLES):
         # One mean-field swarm per team rather than new actor slots. Actors would have to be
         # inserted into the initiative order, given kits, and carried through `observe`, and the
@@ -179,8 +186,10 @@ def _element_resist(res: jax.Array, target: jax.Array,
 def step(state: Dict[str, jax.Array],
          actions: Dict[str, jax.Array],
          tables: Dict[str, jax.Array],
-         cfg: Config) -> Dict[str, jax.Array]:
+         cfg: Config, key=None) -> Dict[str, jax.Array]:
     """Apply one team's turn. ``actions`` has move [B,N], spell [B,N], target [B,N]."""
+    if getattr(cfg, "sequential_casts", False):
+        return _step_sequential(state, actions, tables, cfg, key=key)
     hp = state["hp"]
     max_hp = state["max_hp"]
     ap = state["ap"]
@@ -426,6 +435,195 @@ def step(state: Dict[str, jax.Array],
     return out
 
 
+def _step_sequential(state, actions, tables, cfg, key=None):
+    """One micro-step: the current actor (``turn_pos`` on the acting team)
+    moves once and/or casts once, or passes. Flag-gated by
+    ``cfg.sequential_casts``; legacy team-step ``step`` is untouched when
+    the flag is off. Semantics mirror the legacy body per cast: walk with
+    snap-to-range first (once per actor-turn), then a single legal cast
+    with AP deducted once. Team flips (with refill, timed-mod expiry and
+    summon-pool strike) happen only when every alive acting actor is done.
+    """
+    hp = state["hp"]; max_hp = state["max_hp"]; ap = state["ap"]; mp = state["mp"]
+    dist = state["dist"]; alive = state["alive"]; team = state["team"]
+    acting = state["acting_team"]; power = state["power"]; res = state["res"]
+    batch = hp.shape[0]; rows = jnp.arange(batch); n = cfg.n_actors
+    pass_index = cfg.spells
+    turn_pos = state["turn_pos"]; actor_done = state["actor_done"]; moved = state["moved"]
+    ap_mod = state.get("ap_mod", jnp.zeros_like(ap))
+    mp_mod = state.get("mp_mod", jnp.zeros_like(mp))
+    mod_rounds = state.get("mod_rounds", jnp.zeros_like(ap))
+    has_summons = all(k in tables for k in SUMMON_TABLES)
+    if has_summons:
+        pool_hp = state.get("pool_hp", jnp.zeros((batch, 2)))
+        pool_dmg = state.get("pool_dmg", jnp.zeros((batch, 2)))
+        pool_cap = jnp.stack([jnp.sum(max_hp * (team == t), axis=1) for t in range(2)], axis=1)
+    move_a = actions["move"].astype(jnp.int32)
+    spell_a = actions["spell"].astype(jnp.int32)
+    target_a = actions["target"].astype(jnp.int32)
+    still_running = ~state["done"]
+
+    for i in range(n):
+        act = (turn_pos == i) & alive[:, i] & (team[:, i] == acting) \
+            & ~actor_done[:, i] & still_running
+        s = spell_a[:, i]
+        f = _take_actor_spell(tables, i, jnp.minimum(s, pass_index))
+        is_pass = s == pass_index
+        want_move = move_a[:, i] != 1
+        moved_before = moved[:, i]
+        do_walk = act & ~moved_before & (want_move | ~is_pass)
+        budget = jnp.where(act, mp[:, i], 0.0)
+        direction = jnp.where(move_a[:, i] == 0, -1.0,
+                              jnp.where(move_a[:, i] == 2, 1.0, 0.0))
+        walked = jnp.clip(dist[:, i] + direction * budget, 1.0, float(cfg.max_dist))
+        seg_lo = jnp.minimum(dist[:, i], walked); seg_hi = jnp.maximum(dist[:, i], walked)
+        land_lo = jnp.maximum(seg_lo, f["rmin"]); land_hi = jnp.minimum(seg_hi, f["rmax"])
+        snap = act & do_walk & ~is_pass & ~f["ally"] \
+            & ~((walked >= f["rmin"]) & (walked <= f["rmax"])) & (land_lo <= land_hi)
+        new_dist = jnp.where(snap, jnp.clip(walked, land_lo, land_hi), walked)
+        dist = at(dist)[:, i].set(jnp.where(do_walk, new_dist, dist[:, i]))
+        moved = at(moved)[:, i].set(jnp.where(do_walk, True, moved[:, i]))
+        mp = at(mp)[:, i].set(jnp.where(do_walk, 0.0, mp[:, i]))
+
+        tgt = jnp.clip(target_a[:, i], 0, n - 1)
+        tgt_team = _gather_target(team, tgt)
+        same_side = tgt_team == team[:, i]
+        team_ok = jnp.where(f["ally"], same_side, ~same_side)
+        in_range = (dist[:, i] >= f["rmin"]) & (dist[:, i] <= f["rmax"])
+        range_ok = jnp.where(f["ally"], jnp.ones_like(in_range), in_range)
+        resist = _element_resist(res, tgt, f["element"])
+        if getattr(cfg, "stochastic_damage", False) and key is not None \
+                and "spell_dmg_min" in tables and jax is not None:
+            _idx = jnp.minimum(s, tables["spell_dmg_min"].shape[2] - 1)
+            _dmin = tables["spell_dmg_min"][rows, i, _idx]
+            _dmax = tables["spell_dmg_max"][rows, i, _idx]
+            key, k_dmg = jax.random.split(key)
+            _roll = jnp.minimum(
+                jnp.floor(_dmin + jax.random.uniform(k_dmg, (batch,)) * (_dmax - _dmin + 1.0)),
+                _dmax)
+            damage = jnp.floor(_roll * (100.0 + power[:, i]) / 100.0
+                               * (100.0 - resist) / 100.0)
+        else:
+            damage = jnp.floor(f["damage"] * (100.0 + power[:, i]) / 100.0
+                               * (100.0 - resist) / 100.0)
+        heal = jnp.floor(f["heal"] * (100.0 + power[:, i]) / 100.0)
+        tgt_alive = _gather_target(alive, tgt)
+        legal = act & ~is_pass & (ap[:, i] >= f["ap"]) & tgt_alive & team_ok & range_ok
+        hit = jnp.where(legal & ~f["ally"], jnp.maximum(damage, 0.0), 0.0)
+        mend = jnp.where(legal & f["ally"], heal, 0.0)
+        if has_summons:
+            tgt_pool = _gather_target(team, tgt)
+            standing = _gather_target(pool_hp, tgt_pool)
+            striking = _gather_target(pool_dmg, tgt_pool)
+            absorb = jnp.minimum(hit, standing)
+            hp = at(hp)[rows, tgt].add(mend - (hit - absorb))
+            pool_hp = at(pool_hp)[rows, tgt_pool].add(-absorb)
+            pool_dmg = at(pool_dmg)[rows, tgt_pool].set(
+                striking * ((standing - absorb) / jnp.maximum(standing, 1.0)))
+        else:
+            hp = at(hp)[rows, tgt].add(mend - hit)
+        landed = legal & ~f["ally"]
+        if has_summons:
+            called = legal & (f["bodies"] > 0)
+            own = team[:, i]
+            pool_hp = jnp.minimum(
+                at(pool_hp)[rows, own].add(
+                    jnp.where(called, f["bodies"] * f["summon_hp"], 0.0)), pool_cap)
+            pool_dmg = jnp.minimum(
+                at(pool_dmg)[rows, own].add(
+                    jnp.where(called, f["bodies"] * f["summon_damage"], 0.0)), pool_cap)
+        if "spell_kill" in tables:
+            hp_after = _gather_target(hp, tgt)
+            hp = at(hp)[rows, tgt].set(
+                jnp.where(landed & (f["kill"] > 0), 0.0, hp_after))
+        if "spell_push" in tables:
+            moved_tgt = jnp.clip(dist[rows, tgt] + f["push"], 1.0, float(cfg.max_dist))
+            dist = at(dist)[rows, tgt].set(jnp.where(landed, moved_tgt, dist[rows, tgt]))
+        if "spell_ap_delta" in tables or "spell_mp_delta" in tables:
+            landed_mod = landed & ((f["ap_delta"] != 0.0) | (f["mp_delta"] != 0.0))
+            ap_mod = at(ap_mod)[rows, tgt].add(jnp.where(landed_mod, f["ap_delta"], 0.0))
+            mp_mod = at(mp_mod)[rows, tgt].add(jnp.where(landed_mod, f["mp_delta"], 0.0))
+            rounds = jnp.where(landed_mod, jnp.maximum(f["duration"], 1.0), 0.0)
+            mod_rounds = at(mod_rounds)[rows, tgt].set(
+                jnp.where(landed_mod, jnp.maximum(mod_rounds[rows, tgt], rounds),
+                          mod_rounds[rows, tgt]))
+        ap = at(ap)[:, i].set(jnp.where(legal, ap[:, i] - f["ap"], ap[:, i]))
+        ap = jnp.maximum(ap, 0.0)
+        mp = jnp.maximum(mp, 0.0)
+        alive = hp > 0.0
+        min_ap = jnp.min(tables["spell_ap"][:, i, :], axis=1)
+        pass_done = act & is_pass & (moved_before | ~want_move)
+        auto_done = act & ~is_pass & (ap[:, i] < min_ap)
+        actor_done = at(actor_done)[:, i].set(
+            jnp.where(pass_done | auto_done, True, actor_done[:, i]))
+
+    cur_done = _gather_target(actor_done, turn_pos) | ~_gather_target(alive, turn_pos)
+    slots = jnp.arange(n)[None, :]
+    remaining = alive & (team == acting[:, None]) & ~actor_done
+    has_next = jnp.any(remaining & (slots > turn_pos[:, None]), axis=1)
+    advance = cur_done & still_running
+    flip = advance & ~has_next
+    first_next = jnp.argmax(
+        (remaining & (slots > turn_pos[:, None])).astype(jnp.int32), axis=1).astype(jnp.int32)
+
+    if has_summons:
+        foes = alive & (team != acting[:, None])
+        n_foes = jnp.sum(foes, axis=1)
+        swing = jnp.where(flip & still_running & (n_foes > 0), pool_dmg[rows, acting], 0.0)
+        each = jnp.floor(swing / jnp.maximum(n_foes, 1.0))
+        guard = 1 - acting
+        standing = pool_hp[rows, guard]
+        intercept = jnp.minimum(swing, standing)
+        dealt = jnp.maximum(each - jnp.floor(intercept / jnp.maximum(n_foes, 1.0)), 0.0)
+        hp = hp - jnp.where(foes, dealt[:, None], 0.0)
+        pool_hp = at(pool_hp)[rows, guard].add(-intercept)
+        pool_dmg = at(pool_dmg)[rows, guard].set(
+            pool_dmg[rows, guard] * ((standing - intercept) / jnp.maximum(standing, 1.0)))
+
+    hp = jnp.clip(hp, 0.0, max_hp)
+    alive = hp > 0.0
+    acted = (team == acting[:, None])
+    expired = flip[:, None] & acted & (mod_rounds <= 0)
+    ap_mod = jnp.where(expired, 0.0, ap_mod)
+    mp_mod = jnp.where(expired, 0.0, mp_mod)
+    mod_rounds = jnp.where(flip[:, None] & acted, jnp.maximum(mod_rounds - 1, 0), mod_rounds)
+    next_acting = jnp.where(flip, 1 - acting, acting)
+    next_team_acts = (team == next_acting[:, None]) & alive
+    ap = jnp.where(flip[:, None] & next_team_acts,
+                   jnp.maximum(state["ap_max"] + ap_mod, 0.0), ap)
+    mp = jnp.where(flip[:, None] & next_team_acts,
+                   jnp.maximum(state["mp_max"] + mp_mod, 0.0), mp)
+    actor_done = jnp.where(flip[:, None] & next_team_acts, False, actor_done)
+    moved = jnp.where(flip[:, None] & next_team_acts, False, moved)
+    cand_next = alive & (team == next_acting[:, None]) & ~actor_done
+    first_of_next = jnp.argmax(cand_next.astype(jnp.int32), axis=1).astype(jnp.int32)
+    new_turn_pos = jnp.where(flip, first_of_next,
+                             jnp.where(advance, first_next, turn_pos))
+    next_round = state["round"] + (flip & (acting == 1)).astype(jnp.int32)
+    team_alive = jnp.stack([
+        jnp.any(alive & (team == t), axis=1) for t in range(2)], axis=1)
+    terminal = (~team_alive[:, 0]) | (~team_alive[:, 1]) \
+        | (flip & (next_round >= cfg.max_rounds))
+    both_dead = (~team_alive[:, 0]) & (~team_alive[:, 1])
+    winner = jnp.where(
+        terminal,
+        jnp.where(both_dead, 2,
+                  jnp.where(~team_alive[:, 0], 1,
+                            jnp.where(~team_alive[:, 1], 0, 2))),
+        -1).astype(jnp.int32)
+    done = state["done"] | terminal
+    final_acting = jnp.where(done, acting, next_acting)
+    out = {**state, "hp": hp, "ap": ap, "mp": mp, "ap_mod": ap_mod, "mp_mod": mp_mod,
+           "mod_rounds": mod_rounds, "dist": dist, "alive": alive,
+           "acting_team": final_acting, "round": next_round, "done": done,
+           "winner": jnp.where(done, winner, state["winner"]),
+           "turn_pos": new_turn_pos, "actor_done": actor_done, "moved": moved}
+    if has_summons:
+        out["pool_hp"] = pool_hp
+        out["pool_dmg"] = pool_dmg
+    return out
+
+
 def observe(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
             cfg: Config,
             acting_team: Optional[jax.Array] = None,
@@ -554,8 +752,16 @@ def action_masks(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
     batch = alive.shape[0]
     n = cfg.n_actors
     s2 = cfg.n_spells
+    if getattr(cfg, "sequential_casts", False) and "turn_pos" in state:
+        act = act & (jnp.arange(n)[None, :] == state["turn_pos"][:, None])
+        if "actor_done" in state:
+            act = act & ~state["actor_done"]
 
     move_mask = jnp.broadcast_to(act[:, :, None], (batch, n, getattr(cfg, "n_moves", 3)))
+    if getattr(cfg, "sequential_casts", False) and "moved" in state:
+        _hold = jnp.zeros_like(move_mask)
+        _hold = at(_hold)[:, :, 1].set(act & state["moved"])
+        move_mask = jnp.where((act & state["moved"])[:, :, None], _hold, move_mask)
     spell_mask = jnp.zeros((batch, n, s2), dtype=bool)
     target_mask = jnp.zeros((batch, n, s2, n), dtype=bool)
 

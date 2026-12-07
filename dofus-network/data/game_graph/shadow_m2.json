@@ -1,0 +1,105 @@
+{
+  "summary": {
+    "brain_turn_queries": 3,
+    "turn_starts_detected": 3,
+    "actual_cast_turns": 3,
+    "agreement": {
+      "exact": 0,
+      "spell_only": 0,
+      "target_only": 0,
+      "neither": 0,
+      "brain_pass": 2,
+      "actual_pass_solver_cast": 1,
+      "no_actual": 0
+    },
+    "latency_ms": {
+      "n": 3,
+      "mean": 238.4,
+      "max": 643.6,
+      "all": [
+        643.6,
+        40.7,
+        30.9
+      ]
+    },
+    "note": "queries at turn-start polls only; alignment by poll windows from harvester-style capture"
+  },
+  "rows": [
+    {
+      "turn": 0,
+      "brain": {
+        "type": "move",
+        "cell": 259,
+        "path": [
+          244,
+          259
+        ]
+      },
+      "actual": null,
+      "cat": "brain_pass"
+    },
+    {
+      "turn": 1,
+      "brain": {
+        "type": "cast",
+        "spellId": 61,
+        "targetId": -1,
+        "cell": 272
+      },
+      "actual": null,
+      "cat": "actual_pass_solver_cast"
+    },
+    {
+      "turn": 2,
+      "brain": {
+        "type": "move",
+        "cell": 272,
+        "path": [
+          258,
+          272
+        ]
+      },
+      "actual": null,
+      "cat": "brain_pass"
+    }
+  ],
+  "queries": [
+    {
+      "poll": 23,
+      "round": 0,
+      "rtt_ms": 643.6,
+      "resp_action": {
+        "type": "move",
+        "cell": 259,
+        "path": [
+          244,
+          259
+        ]
+      }
+    },
+    {
+      "poll": 39,
+      "round": 1,
+      "rtt_ms": 40.7,
+      "resp_action": {
+        "type": "cast",
+        "spellId": 61,
+        "targetId": -1,
+        "cell": 272
+      }
+    },
+    {
+      "poll": 59,
+      "round": 2,
+      "rtt_ms": 30.9,
+      "resp_action": {
+        "type": "move",
+        "cell": 272,
+        "path": [
+          258,
+          272
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "empirical": {
+    "n": 30,
+    "exact%": 13.3,
+    "spell%": 16.7,
+    "target%": 60.0,
+    "counts": {
+      "total": 30,
+      "target_ok": 18,
+      "spell_ok": 5,
+      "exact": 4,
+      "actual_unbound": 1
+    }
+  },
+  "heuristic": {
+    "n": 30,
+    "exact%": 16.7,
+    "spell%": 20.0,
+    "target%": 60.0,
+    "counts": {
+      "total": 30,
+      "target_ok": 18,
+      "spell_ok": 6,
+      "actual_unbound": 1,
+      "exact": 5
+    }
+  },
+  "empirical_damaging": {
+    "n": 18,
+    "exact%": 22.2,
+    "spell%": 22.2,
+    "target%": 100.0
+  },
+  "heuristic_damaging": {
+    "n": 18,
+    "exact%": 27.8,
+    "spell%": 27.8,
+    "target%": 100.0
+  },
+  "gate_damaging_spell_ge_35pct": false,
+  "caveats": [
+    "kits built per fold from other fights only (LOFO); static lists + family smoothing included",
+    "snapshot timing approximate (1s polls); AP decremented by actual cast costs within turns",
+    "empirical predictor is distribution mode (deterministic), matching heuristic argmax-style comparison"
+  ]
+}

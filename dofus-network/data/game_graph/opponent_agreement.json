@@ -1,0 +1,143 @@
+{
+  "aggregate": {
+    "n": 30,
+    "exact%": 16.7,
+    "spell_match%": 20.0,
+    "target_match%": 60.0,
+    "counts": {
+      "total": 30,
+      "target_only": 13,
+      "neither": 11,
+      "spell_only": 1,
+      "actual_spell_unbound": 1,
+      "exact": 5,
+      "actor_not_in_snapshot": 4
+    }
+  },
+  "damaging_subset": {
+    "n": 18,
+    "exact%": 27.8,
+    "spell_match%": 27.8,
+    "target_match%": 100.0
+  },
+  "by_monster": {
+    "Blue Piwi": {
+      "n": 6,
+      "exact%": 16.7,
+      "spell_match%": 33.3,
+      "target_match%": 66.7,
+      "counts": {
+        "total": 6,
+        "target_only": 3,
+        "spell_only": 1,
+        "actual_spell_unbound": 1,
+        "neither": 1,
+        "exact": 1
+      }
+    },
+    "Green Piwi": {
+      "n": 4,
+      "exact%": 50.0,
+      "spell_match%": 50.0,
+      "target_match%": 50.0,
+      "counts": {
+        "total": 4,
+        "exact": 2,
+        "neither": 2
+      }
+    },
+    "Pink Piwi": {
+      "n": 4,
+      "exact%": 0.0,
+      "spell_match%": 0.0,
+      "target_match%": 50.0,
+      "counts": {
+        "total": 4,
+        "target_only": 2,
+        "neither": 2
+      }
+    },
+    "Purple Piwi": {
+      "n": 7,
+      "exact%": 14.3,
+      "spell_match%": 14.3,
+      "target_match%": 71.4,
+      "counts": {
+        "total": 7,
+        "target_only": 4,
+        "neither": 2,
+        "exact": 1
+      }
+    },
+    "Red Piwi": {
+      "n": 5,
+      "exact%": 0.0,
+      "spell_match%": 0.0,
+      "target_match%": 60.0,
+      "counts": {
+        "total": 5,
+        "neither": 2,
+        "target_only": 3
+      }
+    },
+    "Yellow Piwi": {
+      "n": 4,
+      "exact%": 25.0,
+      "spell_match%": 25.0,
+      "target_match%": 50.0,
+      "counts": {
+        "total": 4,
+        "neither": 2,
+        "target_only": 1,
+        "exact": 1
+      }
+    }
+  },
+  "top_confusions_actual_to_pred": [
+    {
+      "actual": 7673,
+      "predicted": null,
+      "n": 3
+    },
+    {
+      "actual": 7655,
+      "predicted": null,
+      "n": 2
+    },
+    {
+      "actual": 7671,
+      "predicted": null,
+      "n": 2
+    },
+    {
+      "actual": 7667,
+      "predicted": null,
+      "n": 2
+    },
+    {
+      "actual": 7659,
+      "predicted": 7663,
+      "n": 1
+    },
+    {
+      "actual": 7661,
+      "predicted": null,
+      "n": 1
+    }
+  ],
+  "examples": [
+    "Red Piwi actual spell=7659 tgt=-2 pred spell=7663 tgt=4404438 round\u22480",
+    "Purple Piwi actual spell=7673 tgt=-2 pred spell=None tgt=4404438 round\u22481",
+    "Pink Piwi actual spell=7655 tgt=-3 pred spell=None tgt=4404438 round\u22480",
+    "Purple Piwi actual spell=7673 tgt=-2 pred spell=None tgt=4404438 round\u22480",
+    "Blue Piwi actual spell=7655 tgt=-2 pred spell=None tgt=4404438 round\u22480",
+    "Pink Piwi actual spell=7671 tgt=-1 pred spell=None tgt=4404438 round\u22481",
+    "Yellow Piwi actual spell=7673 tgt=-2 pred spell=None tgt=4404438 round\u22480",
+    "Green Piwi actual spell=7671 tgt=-1 pred spell=None tgt=4404438 round\u22480"
+  ],
+  "caveats": [
+    "state snapshots are 1s polls: casts between polls see approximate state",
+    "heuristic prediction uses expected-value tables (learned kits, adapter defaults)",
+    "within-turn AP decremented by actual cast costs; positions frozen at snapshot"
+  ]
+}

@@ -45,12 +45,22 @@ from __future__ import annotations
 import base64
 import json
 import os
+import resource
+import subprocess
 import sys
+import time
 import types
 import zlib
 from pathlib import Path
 
 _BLOBS = __BLOBS__
+
+# Measured on the local dev host on 2026-12-07 (linux x86_64, 8 cores,
+# 7,899,468 kB RAM, no GPU). Printed next to this host's live numbers so the
+# log shows whether the run was RAM-bound, I/O-bound or compute-bound and
+# whether the local box could ever host it.
+LOCAL_REF = {"name": "local-dev-host", "cpus": 8, "ram_total_mib": 7715.1,
+             "ram_avail_mib_at_measure": 3187.0, "gpu": None}
 
 
 def _load_modules():
@@ -69,6 +79,80 @@ def _load_modules():
         if parent_name in sys.modules:
             setattr(sys.modules[parent_name], leaf, mod)
         exec(compile(src, mod.__file__, "exec"), mod.__dict__)
+
+
+def _meminfo():
+    try:
+        d = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, rest = line.split(":", 1)
+                d[k] = int(rest.strip().split()[0]) / 1024.0
+        return d.get("MemTotal", 0.0), d.get("MemAvailable", 0.0)
+    except Exception:
+        return 0.0, 0.0
+
+
+def _peak_rss_mib():
+    try:
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    except Exception:
+        return 0.0
+
+
+def _io_counters():
+    try:
+        d = {}
+        with open("/proc/self/io") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                d[k.strip()] = int(v.strip())
+        return d.get("read_bytes", 0), d.get("write_bytes", 0)
+    except Exception:
+        return 0, 0
+
+
+def _gpu_stats():
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+             "--format=csv,noheader,nounits"], text=True, timeout=15).strip().splitlines()
+        gpus = []
+        for line in out:
+            name, used, total, util = [p.strip() for p in line.split(",")]
+            gpus.append({"name": name, "used_mib": float(used),
+                         "total_mib": float(total), "util_pct": float(util)})
+        return gpus
+    except Exception:
+        return None
+
+
+def _res(tag):
+    mt, avail = _meminfo()
+    r, w = _io_counters()
+    gpus = _gpu_stats()
+    gpu_s = "; ".join(f"{g['name']} {g['used_mib']:.0f}/{g['total_mib']:.0f}MiB util={g['util_pct']:.0f}%" for g in gpus) if gpus else "no-nvidia-smi"
+    print(f"[res] {tag} | peak_rss={_peak_rss_mib():.0f}MiB host_used={mt-avail:.0f}/{mt:.0f}MiB "
+          f"io_r={r/1e6:.0f}MB io_w={w/1e6:.0f}MB | {gpu_s}", flush=True)
+
+
+def _env_report():
+    mt, avail = _meminfo()
+    gpus = _gpu_stats()
+    print(f"[env] host: cpus={os.cpu_count()} ram_total={mt:.0f}MiB ram_avail={avail:.0f}MiB", flush=True)
+    if gpus:
+        for i, g in enumerate(gpus):
+            print(f"[env] gpu{i}: {g['name']} total={g['total_mib']:.0f}MiB", flush=True)
+        print("[env] note: jax preallocates ~75% of GPU memory by default; allocated != kernel working set", flush=True)
+    else:
+        print("[env] gpu: none detected (nvidia-smi missing) -> CPU run, expect very slow or OOM-failing config", flush=True)
+    print(f"[env] local reference: {LOCAL_REF['name']} cpus={LOCAL_REF['cpus']} "
+          f"ram={LOCAL_REF['ram_total_mib']:.0f}MiB gpu=none -> cannot host this run", flush=True)
+    try:
+        import jax
+        print(f"[env] jax devices: {jax.devices()}", flush=True)
+    except Exception as e:
+        print(f"[env] jax devices: unavailable ({e!r})", flush=True)
 
 
 def _find_init():
@@ -96,34 +180,99 @@ def _find_npz() -> Path:
     raise SystemExit("encounters_gen.npz not found")
 
 
+def _find_class_npzs() -> list:
+    """Per-class encounter sets: enc_<class>.npz files (class name from the file)."""
+    out = []
+    kaggle_in = Path("/kaggle/input")
+    roots = [kaggle_in] if kaggle_in.is_dir() else []
+    roots.append(Path(__file__).resolve().parent / "dataset")
+    seen = {}
+    for root in roots:
+        for p in sorted(Path(root).rglob("enc_*.npz")) if root.is_dir() else []:
+            name = p.stem[len("enc_"):]
+            if name not in seen:
+                seen[name] = p
+                out.append((name, p))
+    return out
+
+
 def main() -> int:
     _load_modules()
     from combat.encounter.train import main as train_main
-    data = _find_npz()
     out_dir = Path("/kaggle/working") if Path("/kaggle/working").is_dir() else Path(__file__).resolve().parent / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "encounter_policy_gen.pkl"
     smoke = os.environ.get("DOFUS_SMOKE") == "1"
-    argv = ["--data", str(data), "--out", str(out_path),
-            "--samples", "64" if smoke else "1024",
-            "--iters", "2" if smoke else "300",
-            "--epochs", "4", "--minibatch", "8192", "--eval-every", "10",
-            "--save-every", "20", "--opponent", "heuristic"]
+    _env_report()
+    _res("start")
     _init = _find_init()
-    if _init is not None:
-        argv += ["--init", str(_init)]
-        print("warm-start init:", _init, flush=True)
-    print("data:", data, "out:", out_path, "smoke:", smoke, flush=True)
-    rc = train_main(argv)
-    summary = {"data": str(data), "out": str(out_path), "rc": int(rc or 0),
-               "exists": out_path.is_file(),
-               "bytes": out_path.stat().st_size if out_path.is_file() else 0}
-    print(json.dumps(summary), flush=True)
+    class_sets = _find_class_npzs()
+    jobs = class_sets or [("gen", _find_npz())]
+    only = os.environ.get("DOFUS_CLASS")
+    if only:
+        jobs = [j for j in jobs if j[0] == only.lower()]
+    summary = {"jobs": [], "smoke": smoke}
+    resources = []
+    for name, data in jobs:
+        out_path = out_dir / f"encounter_policy_{name}.pkl"
+        argv = ["--data", str(data), "--out", str(out_path),
+                "--samples", "64" if smoke else "1024",
+                "--iters", "2" if smoke else "120",
+                "--epochs", "4", "--minibatch", "8192", "--eval-every", "10",
+                "--save-every", "20", "--opponent", "heuristic",
+                # Single device: the minibatch path only exists there, and it
+                # is what keeps the loss memory flat (the pmap full-batch path
+                # OOM'd at 24.5GiB on the sequential scan).
+                "--devices", "1",
+                "--sequential", "--stochastic-damage"]
+        if _init is not None:
+            argv += ["--init", str(_init)]
+        print(f"== class {name}: data={data} out={out_path}", flush=True)
+        _res(f"{name}.pre")
+        io0 = _io_counters()
+        t0 = time.time()
+        rc = train_main(argv)
+        dt = time.time() - t0
+        io1 = _io_counters()
+        _res(f"{name}.post")
+        mt, avail = _meminfo()
+        gpus = _gpu_stats()
+        row = {"class": name, "rc": int(rc or 0), "exists": out_path.is_file(),
+               "bytes": out_path.stat().st_size if out_path.is_file() else 0,
+               "seconds": round(dt, 1),
+               "io_read_mb": round((io1[0] - io0[0]) / 1e6, 1),
+               "io_write_mb": round((io1[1] - io0[1]) / 1e6, 1),
+               "host_used_mib": round(mt - avail, 1), "host_total_mib": round(mt, 1),
+               "peak_rss_mib": round(_peak_rss_mib(), 1),
+               "gpu": gpus}
+        resources.append(row)
+        summary["jobs"].append(row)
+        print(json.dumps(row), flush=True)
+    _res("final")
+    # Resource summary must never fail the run: the class checkpoints are
+    # already on disk by this point.
+    try:
+        mt, avail = _meminfo()
+        gpus = _gpu_stats()
+        res = {"local_reference": LOCAL_REF,
+               "host": {"cpus": os.cpu_count(), "ram_total_mib": round(mt, 1), "ram_avail_mib": round(avail, 1),
+                        "gpu": gpus},
+               "classes": resources}
+        (out_dir / "resource_report.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+        peak_rss = max((r["peak_rss_mib"] for r in resources), default=0.0)
+        worst_io_r = max((r["io_read_mb"] for r in resources), default=0.0)
+        gpu_line = ("; ".join(f"{g['name']} {g['used_mib']:.0f}/{g['total_mib']:.0f}MiB" for g in gpus) if gpus else "no-nvidia-smi")
+        print(f"[compare] local dev host : {LOCAL_REF['cpus']} cpu / {LOCAL_REF['ram_total_mib']:.0f}MiB / no-gpu -> cannot host this run", flush=True)
+        print(f"[compare] this host      : {os.cpu_count()} cpu / {mt:.0f}MiB / {gpu_line}", flush=True)
+        print(f"[compare] peak host RSS seen: {peak_rss:.0f}MiB (host total {mt:.0f}MiB); worst-class io_read {worst_io_r:.0f}MB", flush=True)
+        bound = "RAM" if peak_rss > 0.9 * mt else ("IO" if worst_io_r > 2000 else "compute (GPU/CPU) - RAM and I/O have headroom")
+        print(f"[compare] bottleneck hint: {bound}", flush=True)
+    except Exception as e:
+        print(f"[compare] resource summary failed (non-fatal): {e!r}", flush=True)
     try:
         (out_dir / "encounter_training_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     except Exception:
         pass
-    return 0 if summary["exists"] else 1
+    return 0 if all(r["exists"] for r in summary["jobs"]) else 1
 
 
 if __name__ == "__main__":
@@ -173,7 +322,7 @@ def main() -> int:
         "is_private": True,
         "enable_gpu": True,
         "enable_tpu": False,
-        "enable_internet": False,
+        "enable_internet": True,  # internet-on GPU pool schedules faster (probe-verified)
         "machine_shape": "NvidiaTeslaT4",
         "dataset_sources": [DATASET_SLUG],
         "competition_sources": [],

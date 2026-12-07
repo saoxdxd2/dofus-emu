@@ -1,0 +1,32 @@
+{
+  "aggregate": {
+    "turns": 150,
+    "actual_pass_agree": 115,
+    "actual_pass_solver_cast": 23,
+    "solver_pass": 12
+  },
+  "rates": {
+    "exact_first": 0.0,
+    "spell_only": 0.0,
+    "target_only": 0.0,
+    "neither": 0.0,
+    "solver_pass": 8.0,
+    "ambiguous_actual": 0.0,
+    "actual_pass_agree": 76.7
+  },
+  "examples": [
+    "fight 1594 round 84: solver PASS vs actual spell=0 tgt=None",
+    "fight 1594 round 120: solver PASS vs actual spell=0 tgt=None",
+    "fight 1594 round 136: solver PASS vs actual spell=0 tgt=None",
+    "fight 1603 round 57: solver PASS vs actual spell=0 tgt=None",
+    "fight 1603 round 102: solver PASS vs actual spell=0 tgt=None",
+    "fight 1603 round 118: solver PASS vs actual spell=0 tgt=None",
+    "fight 1606 round 0: solver PASS vs actual spell=0 tgt=None",
+    "fight 1607 round 62: solver PASS vs actual spell=0 tgt=None"
+  ],
+  "caveats": [
+    "boards are autopilot/FarmBot-driven fights (not user manual fights)",
+    "actual cast = first new player SpellCast in next board's battle_log delta",
+    "solver top-1 plan via plan_candidates(k=5); pass plan included by design"
+  ]
+}
