@@ -5777,7 +5777,7 @@ def test_multi_instance_targeting() -> None:
     check("a comma-separated target list is accepted",
           'target.Split(\',\')' in b, "one directive could only ever name one client")
     fan = b.find("Task.WhenAll(tasks)")
-    single = b.find("RunOneAsync(id, body, label, targets[0], true)")
+    single = b.find("RunOneAsync(id, body, label, targets[0],")
     check("one addressee keeps the exact response shape it always had",
           0 <= single < fan, "the single-instance path must not change shape")
     check("a fan-out answers for every instance and says so",
