@@ -51,6 +51,30 @@ DEFAULT_SNAPSHOT = DEFAULT_LOG.with_name("posteriors.json")
 DAY = 86_400.0
 
 
+def _finite_json_numbers(value: Any) -> bool:
+    """Reject non-finite numbers, including ones nested in event metadata."""
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, dict):
+        return all(_finite_json_numbers(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_finite_json_numbers(item) for item in value)
+    return True
+
+
+def _finite_scalar(value: Any) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError("non-standard JSON number: " + value)
+
+
 # ---------------------------------------------------------------------------
 # posteriors
 # ---------------------------------------------------------------------------
@@ -477,10 +501,11 @@ class ExperienceStore:
 
     def _load(self) -> None:
         try:
-            payload = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
+            payload = json.loads(self.snapshot_path.read_text(encoding="utf-8"),
+                                 parse_constant=_reject_json_constant)
         except (ValueError, OSError, UnicodeDecodeError):
             return
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or not _finite_json_numbers(payload):
             return
         params = payload.get("params") or {}
         if isinstance(params, dict):
@@ -520,10 +545,11 @@ class ExperienceStore:
             with self.log_path.open("r", encoding="utf-8") as handle:
                 for line in handle:
                     try:
-                        row = json.loads(line)
+                        row = json.loads(line, parse_constant=_reject_json_constant)
                     except ValueError:
                         continue
-                    if (isinstance(row, dict) and isinstance(row.get("kind"), str)
+                    if (isinstance(row, dict) and _finite_json_numbers(row)
+                            and isinstance(row.get("kind"), str)
                             and isinstance(row.get("key"), str)
                             and "value" in row):
                         count += 1
@@ -617,8 +643,9 @@ class ExperienceStore:
             if not line:
                 continue
             try:
-                row = json.loads(line)
-                if (not isinstance(row, dict) or not isinstance(row.get("kind"), str)
+                row = json.loads(line, parse_constant=_reject_json_constant)
+                if (not isinstance(row, dict) or not _finite_json_numbers(row)
+                        or not isinstance(row.get("kind"), str)
                         or not isinstance(row.get("key"), str)
                         or "value" not in row):
                     continue
@@ -702,7 +729,8 @@ class ExperienceStore:
 
     def record_outcome(self, key: str, outcome_id: str, value: Optional[float],
                        revision: int, source: str = "live") -> Posterior:
-        if value not in (None, 0.0, 1.0) or type(revision) is not int or revision < 1:
+        if ((value is not None and (not _finite_scalar(value) or value not in (0.0, 1.0)))
+                or type(revision) is not int or revision < 1):
             raise ValueError("invalid outcome revision")
         event = Event(kind="beta", key=key, value=0.0 if value is None else value,
                       weight=0.0 if value is None else 1.0, source=source, ts=round(time.time(), 3),
@@ -725,6 +753,13 @@ class ExperienceStore:
         that has no snapshot -- otherwise the log would record the observation but not the starting
         point it was shrunk toward, and a rebuild would land on a different number.
         """
+        finite_scalars = all(_finite_scalar(value) for value in
+                             (event.value, event.weight, event.ts)
+                             + (() if event.predicted is None else (event.predicted,)))
+        if (not finite_scalars
+                or not _finite_json_numbers((event.context, event.meta))):
+            self.rejected_events += 1
+            return self.params.get(event.key) or self._ensure(event.key, event.kind, **prior)
         if not self._accepts(event):
             self.rejected_events += 1
             posterior = self._ensure(event.key, event.kind, **prior)

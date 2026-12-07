@@ -78,6 +78,7 @@ from agent.verifier import (LISTING_TOOLS, READ_ONLY_TOOLS, Verdict, Verifier, c
                             promise_state, split_attribution)
 from agent.gate import RuleGate
 from agent.file_lock import file_lock
+from agent.paths import safe_instance_key
 from agent.action_memory import (ActionMemory, context_signature, label_call,
                                 call_signature as _mem_sig)
 try:  # durable memory is an upgrade, not a dependency: the loop must start without it
@@ -962,6 +963,11 @@ class Autopilot:
         self._command_shadow_status: Dict[str, Any] = {}
         self._command_shadow_rows = 0
         self.log_path = Path(log_path)
+        # The driver lock must be shared across launches even when they choose
+        # different log files. Keep this file in the canonical app-data root.
+        self._instance_lock_path = app_data_root() / (
+            "autopilot.%s.lock" % safe_instance_key(
+                str(getattr(runtime, "instance", None) or "default")))
         self.wired_to_storage: bool = True
         self.store: Optional[Any] = None
         if AppendStore is not None and self.log_path.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
@@ -3499,8 +3505,13 @@ class Autopilot:
         process is not held, so a crashed loop does not wedge the slot.
         """
         name = str(getattr(self.runtime, "instance", None) or "default")
-        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name)
-        path = self.log_path.parent / ("autopilot.%s.lock" % safe)
+        safe = safe_instance_key(name)
+        # `object.__new__` offline shims predate the constructor field; retain
+        # their local lock path while production pilots use shared app data.
+        path = getattr(self, "_instance_lock_path", None)
+        if path is None:
+            path = self.log_path.parent / ("autopilot.%s.lock" % safe)
+        path = Path(path)
         handle = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -3563,11 +3574,17 @@ class Autopilot:
             except OSError as exc:
                 logger.debug("[autopilot] handle close failed: %s", exc)
             self._lock_handle = None
-        try:
-            if getattr(self, "_lock_path", None) is not None:
-                self._lock_path.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.debug("[autopilot] lock path unlink failed: %s", exc)
+        # Production lock files must keep a stable inode: another process may
+        # already have opened it while waiting, and unlinking would let a third
+        # process create and lock a different inode under the same path. Tiny
+        # offline shims made with `object.__new__` use private temp directories;
+        # preserve their historical cleanup contract.
+        if getattr(self, "_instance_lock_path", None) is None:
+            try:
+                if getattr(self, "_lock_path", None) is not None:
+                    self._lock_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.debug("[autopilot] lock path unlink failed: %s", exc)
         try:
             if getattr(self, "_lock_path_global", None) is not None:
                 self._lock_path_global.unlink(missing_ok=True)

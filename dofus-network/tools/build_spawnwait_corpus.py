@@ -205,6 +205,19 @@ def main():
             fout.write(json.dumps(nr) + "\n")
             kept4 += 1
     print(f"v4 train: v3 + traj_mapped kept {kept4} of {len(mapped)}")
+    # v5: final-fit variant -- v4 train plus the val rows (tests whether the
+    # shipped artifact's val agreement comes from training on the folds it
+    # is measured on; heldout spawn seeds stay out either way).
+    out5 = ROOT / "data" / "tool_sft_spawnwait_v5"
+    out5.mkdir(parents=True, exist_ok=True)
+    (out5 / "val.jsonl").write_bytes((OUT / "val.jsonl").read_bytes())
+    (out5 / "heldout.jsonl").write_bytes((OUT / "heldout.jsonl").read_bytes())
+    with (out4 / "train.jsonl").open(encoding="utf-8") as fin, \
+            (out5 / "train.jsonl").open("w", encoding="utf-8") as fout:
+        for line in fin:
+            fout.write(line)
+        fout.write((OUT / "val.jsonl").read_text(encoding="utf-8"))
+    print("v5 train: v4 + val rows appended")
     snap = sum(1 for r in train_spawn if r["tool"] == "state.snapshot")
     print(f"train total {n_tr + len(train_spawn)} (spawn {len(train_spawn)}, "
           f"snapshot-labelled {snap})")

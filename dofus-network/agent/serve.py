@@ -51,8 +51,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from agent.bridge import local_secret
 from agent.http_safety import (BoundedThreadingMixIn, bodyless_request,
-                               content_length,
-                               host_allowed, origin_allowed)
+                               content_length, host_allowed, origin_allowed,
+                               security_headers_unambiguous)
 from agent.config import (net_daemon_port, normalize_sentinel_url,
                           sentinel_url as default_sentinel_url)
 from agent.console_guard import install as install_console_guard
@@ -195,11 +195,10 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         return origin if origin and _origin_allowed(origin) else None
 
     def _authorized(self, require_token: bool = True) -> bool:
-        # Match the desktop parser: ambiguous security headers must not be
-        # interpreted differently by different HTTP stacks.
-        for name in ("Host", "Origin", "Authorization", "Content-Type"):
-            if len(self.headers.get_all(name, []) or []) > 1:
-                return False
+        # Shared with the combat service so auth and routing headers have one
+        # duplicate-header policy across both local HTTP stacks.
+        if not security_headers_unambiguous(self.headers):
+            return False
         if not _host_allowed(self.headers.get("Host", ""), self.server.server_port):
             return False
         origin = (self.headers.get("Origin") or "").strip()

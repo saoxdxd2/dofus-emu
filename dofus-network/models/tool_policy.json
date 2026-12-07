@@ -24,20 +24,18 @@
     "fight.plan",
     "fight.estimate"
   ],
+  "params": 81367,
   "history": {
     "steps": 8,
     "token": 28,
     "dim": 224
   },
-  "best_epoch": 30,
-  "temperature": 0.25,
+  "best_epoch": 25,
+  "temperature": 0.45,
   "targets": "soft",
-  "seed": 7,
-  "params": 90305,
-  "sweet_layer": {
-    "router_hidden": 32,
-    "expert_hidden": 32,
-    "trained_at": "2026-11-13T01:19:44Z",
-    "method": "Context-Gated Dynamic Selection Router (Qwen/FastForward inspired)"
-  }
+  "obs_history": false,
+  "cila": false,
+  "derived": false,
+  "sweet_layer": false,
+  "seed": 7
 }

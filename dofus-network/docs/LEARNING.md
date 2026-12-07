@@ -230,8 +230,9 @@ Event(kind="beta", key="drop:31631", value=0.02, weight=900, source="live")
   `store.replay()` rebuilds every posterior from it, so a corrupted snapshot is
   recoverable and every estimate is auditable down to the observation that moved it.
   On open, the store compares the snapshot's recorded log size with the current log
-  and replays if they differ (older snapshots compare row counts); snapshots are
-  replaced atomically after the log is synced;
+  and replays if they differ (older snapshots compare row counts); non-finite
+  numbers are rejected on input and skipped during replay so one corrupt value
+  cannot poison a posterior; snapshots are replaced atomically after the log is synced;
 * `store.summary()` prints every parameter with mean, p05/p95 and sample count —
   "why does the bot think this farm is 300 minutes" has an answer.
 

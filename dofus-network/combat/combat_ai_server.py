@@ -99,6 +99,9 @@ def _origin_allowed(origin: str) -> bool:
 
 #: How often the SSE health stream emits a snapshot.
 STREAM_INTERVAL_S = 1.0
+# Health streams live until the reader disconnects, so bound them separately
+# to keep a pile of idle monitors from consuming every HTTP handler slot.
+_HEALTH_STREAM_SLOTS = threading.BoundedSemaphore(4)
 
 def _host_allowed(host: str, port: int) -> bool:
     return host_allowed(host, port)
@@ -688,7 +691,17 @@ class CombatRequestHandler(BaseHTTPRequestHandler):
         }
 
     def _stream_health(self) -> None:
-        """Server-sent events: one health snapshot per second until the reader leaves.
+        """Serve a bounded number of long-lived health streams."""
+        if not _HEALTH_STREAM_SLOTS.acquire(blocking=False):
+            self._reply({"ok": False, "error": "too many health streams"}, 503)
+            return
+        try:
+            self._write_health_stream()
+        finally:
+            _HEALTH_STREAM_SLOTS.release()
+
+    def _write_health_stream(self) -> None:
+        """Send one health snapshot per second until the reader leaves.
 
         The panel used to poll `/brain/status` on a one-second timer, so every status
         it showed was up to a second old and every poll opened a new socket against a

@@ -9,15 +9,13 @@ store.
 from __future__ import annotations
 
 import copy
-import hashlib
 import logging
-import re
 import threading
 from functools import wraps
 from pathlib import Path
 from typing import Any, Optional
 
-from agent.paths import app_data_root
+from agent.paths import app_data_root, safe_instance_key
 from planning.experience import ExperienceStore
 
 logger = logging.getLogger(__name__)
@@ -58,18 +56,6 @@ class _SharedExperienceStore(ExperienceStore):
             return copy.deepcopy(super().get(key))
 
 
-def _instance_key(instance: str) -> str:
-    """Keep ordinary slot names compatible, and contain all other names."""
-    reserved = {"CON", "PRN", "AUX", "NUL"}
-    reserved.update("%s%d" % (prefix, number)
-                    for prefix in ("COM", "LPT") for number in range(1, 10))
-    if (re.fullmatch(r"[A-Za-z0-9_-]{1,80}", instance)
-            and instance.upper() not in reserved):
-        return instance
-    # A digest avoids path traversal, Windows device names, and collisions from
-    # replacing every punctuation character with an underscore.
-    return "instance-" + hashlib.sha256(instance.encode("utf-8")).hexdigest()
-
 
 class LearningServices:
     def __init__(self, root: Optional[Path] = None, *,
@@ -105,7 +91,7 @@ class LearningServices:
 
     def attach(self, pilot: Any, *, enable_schedule: bool = True) -> None:
         instance = str(getattr(pilot.runtime, "instance", None) or "default")
-        key = _instance_key(instance)
+        key = safe_instance_key(instance)
         try:
             from agent.objective_ledger import ObjectiveLedger
 

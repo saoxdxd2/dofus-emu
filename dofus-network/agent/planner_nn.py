@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from agent.planner import QuestPlanner
+from agent.planner import QuestPlanner, _dead_for_fight
 from agent.policy_replay import PolicyReplay
 from agent.policy_replay import ToolBiasTracker, apply_tool_bias  # noqa: F401  (re-exported: test_calibration / tools/test_fit_tool_bias import them from here)
 
@@ -193,6 +193,20 @@ class NNPlanner(QuestPlanner, PolicyReplay):
                                 if not (_tool_of(c) == "quest.advance"
                                         and _args_of(c) == _plumbing)
                             ]
+                # Spawn-wait snapshot retired behind the deployed head
+                # (trained on spawn-delay trajectories; held-out wait cover
+                # 100%, sim parity exact -- notes/failures.md Addendum 43):
+                # wait-vs-fight is the head's call, re-proposed below via the
+                # snapshot allowlist (its correct args are {}). Revive
+                # snapshots (0 HP) are never filtered: different why-text,
+                # and gated by _dead_for_fight regardless.
+                if _type_id in KILL_TYPES and not _dead_for_fight(obs):
+                    candidates = [
+                        c for c in candidates
+                        if not (_tool_of(c) == "state.snapshot"
+                                and "waiting for a group" in str(
+                                    c.get("why", "") if isinstance(c, dict) else ""))
+                    ]
         except Exception:  # noqa: BLE001 -- filter is best-effort; rule candidates stand
             pass
 
@@ -215,8 +229,13 @@ class NNPlanner(QuestPlanner, PolicyReplay):
                 if not tool_name or tool_name in offered:
                     continue
                 proposed = args_for_tool(tool_name, quest, obj, obs)
-                if proposed:
-                    candidates = [*candidates, {"tool": tool_name, "args": proposed}]
+                # state.snapshot's correct args ARE {} (the wait/read action):
+                # the plumbing guard would wrongly skip it, so it alone is
+                # allowlisted. Inapplicable tools whose plumbing returns {}
+                # (e.g. fight.join on a text-only objective) stay blocked.
+                if proposed or tool_name == "state.snapshot":
+                    candidates = [*candidates,
+                                  {"tool": tool_name, "args": proposed or {}}]
                     added += 1
         except Exception:  # noqa: BLE001 -- proposal is best-effort; rule candidates stand
             pass

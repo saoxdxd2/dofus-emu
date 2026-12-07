@@ -2341,10 +2341,15 @@ namespace DofusFarm.UI
             string body = BrainRequest("GET", "/brain/status", null, timeoutMs);
             if (body == null) return null;
             Match list = Regex.Match(body, "\"active\"\\s*:\\s*\\[([^\\]]*)\\]");
-            if (!list.Success) return null;
+            bool observationOnly = Regex.IsMatch(body, "\"mode\"\\s*:\\s*\"observation\"")
+                                   && Regex.IsMatch(body, "\"live_control\"\\s*:\\s*false");
+            if (!list.Success && !observationOnly) return null;
             var active = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (Match item in Regex.Matches(list.Groups[1].Value, "\"([^\"]+)\""))
-                active.Add(item.Groups[1].Value);
+            if (list.Success)
+            {
+                foreach (Match item in Regex.Matches(list.Groups[1].Value, "\"([^\"]+)\""))
+                    active.Add(item.Groups[1].Value);
+            }
             // Publish the answer: the pill is painted from the cache, so a verified read
             // that did not update it would leave the row lying for another tick.
             lock (_brainLock)
@@ -2406,7 +2411,21 @@ namespace DofusFarm.UI
             DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
             while (true)
             {
-                if (!IsRunningNow(instanceId, 600)) return true;
+                HashSet<string> active = BrainActiveNow(600);
+                if (active != null)
+                {
+                    if (!active.Contains(instanceId) && !IsRunningNow(instanceId, 0))
+                        return true;
+                }
+                else if (!BrainProcessAlive() && !BrainAnswers()
+                         && !IsRunningNow(instanceId, 0))
+                {
+                    // With no daemon available, IsRunningNow checks locally
+                    // launched children. If the daemon exists but did not answer,
+                    // its state is unknown and reset must not assume it released
+                    // the client.
+                    return true;
+                }
                 if (DateTime.UtcNow >= deadline) return false;
                 // Poll interval between checks that the instance loop has gone away.
                 Thread.Sleep(150);

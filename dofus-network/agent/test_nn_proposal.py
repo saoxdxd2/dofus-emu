@@ -290,6 +290,51 @@ class TestNNProposal(unittest.TestCase):
         self.assertEqual([c["tool"] for c in planned[:2]],
                          ["quest.advance", "nav.goto"])
 
+    def test_spawnwait_snapshot_redecided_by_the_model(self):
+        # Kill objective on its map, target absent, exits published: the
+        # teacher waits (spawn-wait snapshot). The learned path filters that
+        # rule snapshot and re-offers state.snapshot (args {}) only when the
+        # head rates it -- wait-vs-fight is the head's call now.
+        from agent.planner import QuestPlanner
+
+        hunt = {"id": 14071, "type_id": 6, "type": "QuestObjectiveFightMonster",
+                "params": {"parameter0": 4194}, "map_id": 147064834,
+                "text": "Defeat 1 Popet"}
+        obs = {"map_id": 147064834, "cell": 300, "inventory": {},
+               "inventory_capacity": 40, "npcs": [],
+               "map": {"exits": [{"direction": "left", "map_id": 145489923,
+                                  "blocked": False, "cells": [1]}],
+                       "groups": [{"monster_ids": [999]}]}}
+        rule_calls = QuestPlanner().plan_objective(QUEST, 0, hunt, obs)
+        self.assertEqual([c["tool"] for c in rule_calls], ["state.snapshot"])
+        self.assertIn("waiting for a group", rule_calls[0]["why"])
+
+        planned = _head({"state.snapshot": 10.0}).plan_objective(QUEST, 0, hunt, obs)
+        self.assertEqual(planned[0]["tool"], "state.snapshot")
+        self.assertEqual(planned[0]["args"], {})
+
+        planned = _head({"fight.join": 10.0, "state.snapshot": 1.0}).plan_objective(
+            QUEST, 0, hunt, obs)
+        tools = [c["tool"] for c in planned]
+        self.assertEqual(tools[0], "fight.join")
+        self.assertIn("state.snapshot", tools)
+
+    def test_revive_snapshot_never_filtered(self):
+        # 0 HP with the target visible: the teacher answers with the revive
+        # snapshot (why names 0 HP). That call is planner-owned safety, not
+        # spawn-waiting -- it must survive filtering at any head score.
+        hunt = {"id": 14071, "type_id": 6, "type": "QuestObjectiveFightMonster",
+                "params": {"parameter0": 4194}, "map_id": 147064834,
+                "text": "Defeat 1 Popet"}
+        obs = {"map_id": 147064834, "cell": 300, "inventory": {},
+               "inventory_capacity": 40, "npcs": [],
+               "lifePoints": 0, "effectiveMaxLifePoints": 100,
+               "map": {"exits": [{"direction": "left", "map_id": 145489923,
+                                  "blocked": False, "cells": [1]}],
+                       "groups": [{"monster_ids": [4194]}]}}
+        planned = _head({"fight.join": 10.0}).plan_objective(QUEST, 0, hunt, obs)
+        self.assertIn("state.snapshot", [c["tool"] for c in planned])
+
     def test_no_model_keeps_rule_order(self):
         class _Headless(NNPlanner):
             def _ensure_model(self):

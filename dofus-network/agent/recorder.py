@@ -24,7 +24,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from agent.paths import app_data_root
+from agent.paths import app_data_root, safe_instance_key
 from agent.jsonio import dumps_bytes as _fast_dumps
 from agent.jsonio import loads as _fast_loads
 
@@ -209,7 +209,7 @@ class TrajectoryRecorder:
     ) -> None:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
-        safe_instance = re.sub(r"[^A-Za-z0-9_.-]+", "_", instance) or "default"
+        safe_instance = safe_instance_key(instance)
         self.instance = safe_instance
         self.max_bytes = max_bytes
         self.path = self.root / f"{safe_instance}.jsonl"

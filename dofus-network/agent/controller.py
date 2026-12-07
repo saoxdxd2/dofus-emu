@@ -35,7 +35,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from agent.paths import app_data_root
+from agent.paths import app_data_root, safe_instance_key
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +158,8 @@ class Controller:
                  failure_to_replan: int = 3, explore: float = 0.0,
                  seed: int = 0, state_key: Optional[str] = None) -> None:
         self.session = session
-        self.state_key = state_key or session or "default"
+        self.state_key = str(state_key or session or "default")
+        self._state_file_key = safe_instance_key(self.state_key)
         self.state_dir = Path(state_dir) if state_dir else app_data_root() / "controller"
         self.max_retries = max_retries
         self.drift_to_replan = drift_to_replan
@@ -200,7 +201,7 @@ class Controller:
         }
 
     def save(self, force: bool = False) -> None:
-        path = self.state_dir / (self.state_key + ".json")
+        path = self.state_dir / (self._state_file_key + ".json")
         now = time.time()
         if not force and self._last_save and now - self._last_save < self.save_interval and path.exists():
             return
@@ -216,7 +217,7 @@ class Controller:
             logger.debug("[controller] state save failed: %s", exc)
 
     def load(self) -> None:
-        path = self.state_dir / (self.state_key + ".json")
+        path = self.state_dir / (self._state_file_key + ".json")
         try:
             if not path.exists():
                 return

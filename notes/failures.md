@@ -1015,3 +1015,114 @@ candidate across planner/autopilot/dialog is now either transferred
 (slices 5-11), measured-rejected (travel@42-head, spawn-wait@266-head),
 or blocked on a named external input (owner retrain artifact, live fight
 outcomes, dialog content/fork labels). No code changed this turn.
+
+Addendum 36 (same day): live-log dialog mining -- executed multi-reply
+choices do not exist in the logs (n=1), dialog transfer stays blocked.
+Mined trajectories/default.jsonl (62MB stream): 1524 rows carry dialog
+replies, but only 110 are executed quest.advance dialog actions and
+exactly 1 has >=2 replies (98 closed / 12 newpage outcomes, traveled
+once). trajectories/autopilot.jsonl adds 12 dialog decisions (single-
+reply example shape). So executed-choice accuracy is unmeasurable
+(baseline and trained variants both 1/1 on the sole multi-reply row) and
+travel labels are a single positive. The recorded agent almost never
+answers multi-reply dialogs through quest.advance -- it snapshots/waits
+or closes -- so no log-derived corpus can train or evaluate a dialog
+chooser at usable scale. Trained-closing courtesy check on this stream
+scored 0.519 for "Wish him good luck." (vs 0.077 on dialog_labels in
+Addendum 34): sign flips with training subset, confirming the head's
+courtesy semantics are not identifiable from executed-only data. No
+wiring change (stable-hash fix from Addendum 34 stands). Unblocking
+input for dialog remains counterfactual labels: dialog content data for
+a faithful sim dialog model, or live fork experiments (impossible on the
+live client). Miner/eval scripts preserved under /tmp/opencode/
+(mine_dialog_eval.py, dialog_eval.py).
+
+Addendum 37 (same day): explore-direction retirement REJECTED on
+measurement (form mismatch + no volume). Over teacher trajectories
+(400 steps delay0: 1 explore state; 2000 steps delay5: 7 states, types
+3/1), _explore_with_memory direction calls NEVER equal plumbing
+args_for_tool output (0/8 equal): with an objective map_id present the
+plumbing returns the full destination {"map_id": need} while memory
+returns a first-hop {"direction": ...} -- the form the client refuses
+when non-adjacent (the 698953 incident). Filtering explore calls would
+replace memory-chosen first hops with destination ids; the head ranks
+nav.goto first in these states but the ARGS would be wrong-form.
+Sim also barely explores (8 states / 2400 steps combined) so no
+coverage claim is measurable at volume anyway. Explore stays
+planner-owned. With this, every audited planner/autopilot/dialog branch
+is transferred (slices 5-11), deletion-cleaned (slice 1-2), or
+measured-blocked with its unblocking input named (spawn-wait: owner
+retrain artifact; fight threshold: live p_win outcome volume; dialog:
+counterfactual labels; explore: live explore-heavy trajectories +
+direction-form plumbing). No code changed this turn.
+
+Addendum 38 (same day): production pipeline search exhausted -- it is not
+in this repository in any form. Checked: all 25+ local/remote branches'
+ai/dedicated_policy.py (only main has router code, and that is the
+graph-decoded --sweet-layer	flag from Addendum 31, swept into HEAD);
+every historical version at sweet-touching commits (be6d7ad 2026-11-13,
+901126d, 1e9bcbf, 15f9358, 7fc907c, 828f3aa -- none contains router/expert
+code; -S self.router hits were train_tool_policy_31.py, the separate
+42-wide/31-tool lineage); kaggle/ subdirs (map_attention TTT only,
+fight_calibration and tpu_selfplay are empty out/dataset placeholders);
+generated kaggle_entry.py. The shipped 266 sweet-layer artifact was
+trained by code that lives only in the owner's working copy / external
+kernels. Retraining "through the production pipeline" from this tree is
+therefore impossible; the in-tree approximations measured in Addenda
+27-32 (agreement 0.878-0.906 vs production 0.9140, wait cover 100%) are
+the ceiling here. Unblocking input is unchanged and external: the
+owner's pipeline (or its artifact retrained on
+data/tool_sft_spawnwait_v4, corpus staged in-tree). No code changed
+this turn.
+
+Addendum 39 (same day): equip-child inv.equip measured -- NOT retireable
+(vocabulary absence is decisive). Sim census (2000 steps, teacher):
+zero equip-child firings -- the sim curriculum never reaches an equip
+decomposition, so no volume exists to measure equality on. Code analysis
+of the subsets: preset variant args {preset_id} never equal plumbing
+(plumbing has no preset form); uid+slot variant never equal (plumbing
+never adds slot); uid-only variant equal iff the inventory scan's pick
+(_next_equip_uid: unworn-first, gid-aware worn matching, each uid twice
+then retired) coincides with params object_uid/uid -- a coincidence
+subset, state-dependent by construction. But the decisive blocker is
+vocabulary: inv.equip is NOT in LEARNED_TOOLS (the shipped head's 21
+outputs), so NNPlanner tool_scores has no inv.equip logit -- the filter
+would drop the rule call and the proposal loop (which iterates
+tool_scores) could never re-add it, silently breaking every equip
+objective whenever a model is loaded. Today inv.equip survives only
+because score() defaults missing tools to -1e9 and a sole candidate
+still executes. Retirement would require a head whose vocabulary
+includes inv.equip (the 31-tool _31 lineage has it, at 42-wide with its
+own agreement ceiling) -- a production-pipeline decision, not an
+NN-layer filter. No code changed.
+
+Addendum 40 (same day): head-based ready-objective re-ranking prototyped
+and REJECTED (no measurable effect). Extracted _ready_rank into an
+overridable _rank_ready_rows (behavior-preserving: sim planner/nn both
+119 quests, suites clean), then A/B'd two NNPlanner arms in sim (400
+steps, seeds 7 and 11): within-tier head-max-logit re-rank and pure head
+order both scored objectives=148 quests=119 max_repeat=1 -- identical to
+baseline on every arm. Ready-set contention (multiple rows where order
+changes the outcome) barely occurs in sim trajectories, and where it
+does the tier order already picks the actionable row. Wiring head
+re-ranking would add per-step featurization cost for zero measured gain,
+so the extraction was reverted (planner.py byte-clean vs HEAD); prototype
+preserved at /tmp/opencode/proto_choose.py for if live contention data
+ever shows otherwise.
+
+Addendum 41 (same day): final-fit (train+val) hypothesis tested --
+agreement bar still fails, no deploy, no retirement. Production sidecar
+records best_epoch=30/T=0.25/seed7; every in-tree variant (now eight:
+mlp base .9056, dedicated v2 .8973, v3 .8976, v4 seed8 .8967, v4
+hidden256 .8938, v4 T=0.25 .9005, sweet joint .8777, sweet staged
+.8903) lands 0.878-0.906 vs production 0.9140 same-set. Last untested
+recipe dimension: final-fit on train+val (tool_sft_spawnwait_v5,
+39,141 rows; spawn held-out seeds still excluded). Result: agreement
+0.9078 even with val rows in the training file -- the production edge
+is NOT val memorization; it is data scale/recipe beyond this tree
+(their folds + sweet stage under the owner pipeline). Wait cover 100%
+(536/536) as on every spawn-trained candidate. Deploy rule (both bars)
+fails on agreement alone. Production artifact untouched (git-clean);
+candidates at /tmp/opencode/candidate2/tool_policy_v5.onnx (+ earlier
+variants). Spawn-wait retirement remains gated on the owner's
+full-pipeline artifact over tool_sft_spawnwait_v4/v5 passing both bars.

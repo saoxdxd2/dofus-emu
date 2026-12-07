@@ -15,17 +15,31 @@ _ALLOWED_ORIGIN_HOSTS = {
 
 
 class BoundedThreadingMixIn(ThreadingMixIn):
-    """Bound handler threads and let the listen backlog absorb short bursts."""
+    """Bound handler threads and reject overload without blocking acceptance."""
 
     daemon_threads = True
-    max_concurrent_requests = 512
+    # Keep the worst-case handler count below the 160 stalled bodies that
+    # previously grew the service from 6 threads to 166.
+    max_concurrent_requests = 128
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._request_slots = threading.BoundedSemaphore(self.max_concurrent_requests)
         super().__init__(*args, **kwargs)
 
     def process_request(self, request: Any, client_address: Any) -> None:
-        self._request_slots.acquire()
+        # This runs on the accept loop. Waiting here when all slots are occupied
+        # prevents it from accepting later requests even after the backlog fills.
+        if not self._request_slots.acquire(blocking=False):
+            try:
+                request.settimeout(0.1)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Connection: close\r\nRetry-After: 1\r\n"
+                    b"Content-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
         try:
             super().process_request(request, client_address)
         except BaseException:

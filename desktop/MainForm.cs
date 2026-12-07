@@ -3884,9 +3884,12 @@ namespace DofusFarm.UI
             if (_aiPanel != null)
             {
                 if (!_aiPanel.StopInstance(inst.Name, "instance reset: client closed"))
-                    Log(string.Format("[RESET] {0}: its loop has not left yet; wiping anyway, the closed client ends it", inst.Name));
+                    Log(string.Format("[RESET] {0}: stop was not confirmed; checking loop status before touching the profile", inst.Name));
                 if (!_aiPanel.WaitForLoopGone(inst.Name, 10000))
-                    Log(string.Format("[RESET] {0}: its loop is still listed after the client closed; the relaunch may not start one", inst.Name));
+                {
+                    Log(string.Format("[RESET] {0}: its loop is still active after the client closed; leaving the profile untouched and cancelling reset", inst.Name));
+                    return false;
+                }
             }
 
             FarmEngine.ReleaseAccount(inst.Name);
@@ -3973,8 +3976,10 @@ namespace DofusFarm.UI
 
         /// <summary>Forget everything the AI knew about this slot.
         ///
-        /// A reset is a NEW instance, so the file that stopped the old loop, the log it
-        /// wrote and the lock it held have to go with the profile. Measured 2026-11-12:
+        /// A reset is a NEW instance, so the stop file and log from the old loop have to
+        /// go with the profile. The OS advisory lock file stays in place to preserve its
+        /// inode across contenders; its lock is released when the process closes it.
+        /// Measured 2026-11-12:
         /// 17 of the 55 recorded loop ends were "stop file present", and a reset that
         /// left that file behind produced a "fresh" instance whose loop exited on its
         /// first check -- the reset looked like it worked and the AI never ran.
@@ -3998,6 +4003,8 @@ namespace DofusFarm.UI
             {
                 AiPanel.StopFilePath(slot),
                 own,
+                // The OS advisory driver lock is persistent: removing it can split
+                // contenders across different inodes while another process waits.
                 own + ".lock",
             };
             foreach (string path in paths)
