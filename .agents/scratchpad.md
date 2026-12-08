@@ -204,3 +204,15 @@ Full combat discover: 585 tests, only 5 pre-existing jax-less-host errors
 Kaggle v2 STILL RUNNING (started before all Phase-1 changes; does NOT include retention,
   mech emission, or regenerated packs). v3 re-push needs v2 to return + dataset re-version
   + re-gen packs.
+
+## 2026-12-08 — grade cap corrected (user: character cap is 200)
+My added `<=200` on *monster grade* `level` was wrong; real bosses carry grades at
+monster level 220 (e.g. Nileza/Missiz/Sylargh/Klime/Comte Harebourg/Staff Deleghoul,
+Katamashii, Glour...; Grasmera 400-800; Silf 440; Tynril 245; trash 1000+). Removed.
+Correctly clamping only the *character* side: `boss_level = max(1,min(200, grade.level))`
+for kit + player level + hp curve; boss's own grade HP/AP/MP/res unaffected. `mate_ref`
+= actual grade level for adds matching. Verified sram 512 pack: all 55 bosses sampled incl
+3397 Nileza, `res_strip_push` kind present, player levels clamped [..,200]; player
+minor cap `1 <= grade.level`. Player level `args.player_level` cap 200 confirmed by user.
+V3 packs re-verified generated in /tmp/opencode/regen_v3 (sram); full re-gen + push
+still waits on Kaggle v2 RUNNING.
