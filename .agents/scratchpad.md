@@ -216,3 +216,32 @@ for kit + player level + hp curve; boss's own grade HP/AP/MP/res unaffected. `ma
 minor cap `1 <= grade.level`. Player level `args.player_level` cap 200 confirmed by user.
 V3 packs re-verified generated in /tmp/opencode/regen_v3 (sram); full re-gen + push
 still waits on Kaggle v2 RUNNING.
+
+## 2026-12-08 — mech emission reverted to OPT-IN (caught regression!) + replay-and-vary
+Regression found & fixed: my unconditional FightAdapter mech emission widened observe()
+49->69 for every consumer; a 49-wide checkpoint hits ValueError matmul mismatch. 
+FightAdapter(mech_tables=False) default; generate_encounters --mech-tables; verified
+both modes (mech keys present iff flag; rule_* boss packs always; parity restored).
+Verified claim correction: mech emission verified in OPT-IN mode, not unconditional.
+Repo recorded fights inventory (12 repo + 29 session captured; repo protocol frames
+GameActionFightSpellCast/LifePointsLost/PointsVariation/DispellableEffect/Death;
+NO movement frames; won=None in repo, session only HP-ticks; `record_fights.py`
+session not repo). Outcome inference recovered: repo losses fight_3642, fight_3646
+(+1 win? fight_3644); session 22W/7L trivial Piwi fights. Session can't rebuild
+opening board (no fighters/spells in fight_start). Repo `opening_board` restored
+recorded hp (was max() bug). 
+TOOL tools/replay_losses.py: replay lost + K variations + learned-vs-scripted + per-
+variation result + honest scope prints. Variations incl start_adjacent, start_close,
+hp +/- /full, ap/mp +/-, enemy hp -/+, weakest_enemy_only, fewer_enemies. 
+VERIFIED RESULT (2 inferred repo losses, 15 variations, learned checkpoint arm):
+  fight_3642 (recorded loss; 3 Piwi; recorded start hp 194/205): original replay
+     LOSE; scripted LOSE; variants won: weakest_enemy_only, fewer_enemies.
+  fight_3646 (recorded loss; 3 Piwi; recorded start hp 40/210!): original replay
+     LOSE; nothing wins.
+  NOT a claim about real in-game winnability; scalar env can't reproduce grid/
+     enemy kit/order/dice; `my_hp_+10%` etc are OPENING-BOARD perturbations only.
+Real requirement "make battles I lost winnable / retain losses and retry with small
+differences; fight head-on when it's better" -> implemented scalar version; faithful
+version needs Phase-2 grid sim + recorded fight replay + movement frames + real
+enemy kit + outcome. NOT fed back to training yet; Kaggle v2 RUNNING; re-update
+pipeline after harvest as user said.
