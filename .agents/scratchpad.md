@@ -245,3 +245,24 @@ differences; fight head-on when it's better" -> implemented scalar version; fait
 version needs Phase-2 grid sim + recorded fight replay + movement frames + real
 enemy kit + outcome. NOT fed back to training yet; Kaggle v2 RUNNING; re-update
 pipeline after harvest as user said.
+
+## 2026-12-08 — live progress harvest from Kaggle v2 logs + GATE BUG + LFS incident
+`kaggle kernels logs -f` streams! v2 progress at ~1h39m: classes processed alphabetically
+through pandawa; max tier results (attempt-1): bellaphone 89 cra 96(!) ecaflip 92 eniripsa 91
+enutrof 91 feca 95 foggernaut 88 iop 90 masqueraider 97(!) osamodas 93 pandawa 93 (of 103);
+  v1 said cra 75; v2 (fixed trainer) cra improved. But v2 pushed BEFORE Phase-1 changes.
+BOSS stage live results (first 10 classes, 12 iters): mobs_beaten ~0-4 but mobs_total=201!
+  BUG in MY boss stage wiring: `--stop-all-mobs-beaten` requires EVERY monster in pack
+  (boss + generated adds) in a winning board; can never fire; `all_mobs_beaten` misleading.
+  Per-rule win rates (mean over classes present): phase_damage ~0.25, melee_death ~0.03
+  (best class 0.30), reflect cra 0.72 (n=1 class; mean across classes dilutes),
+  none ~0.03; all other kinds ~0 at 12 iters. 
+FIX committed: boss stage drops `--stop-all-mobs-beaten`, adds `boss_total`/`boss_beaten`
+  (rule-bearing monster ids from `rule_kind` slots in corpus ∩ per_mob beaten),
+  `undecided`,`losses`, `rules`; rebuild kaggle_entry. (This fix is for v3; v2 already
+  pushed; v2 boss checkpoint outputs still produced.)
+LFS INCIDENT: repo uses git-lfs. `git add -A` sweeps had committed probe stubs over a
+  tracked `kaggle/encounter_training/out/encounter_policy_sram.pkl` LFS pointer; restored
+  original pointer+object from ccf582b (oid 2126fdf9..., size 815119), reverted my stub
+  commit. Scanned HEAD: no remaining small LFS objects. SCRATCHPAD `git add -A` sweeps
+  dangerous; stage explicitly.
