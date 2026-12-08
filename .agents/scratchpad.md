@@ -160,3 +160,23 @@ kaggle/encounter_training/dataset/enc_<class>_boss.npz; ladder boss stage warm-s
 from the class's furthest tier checkpoint via zero-pad 49->67 (probe-verified argv chain).
 Open: push dataset+kernel; 24-round cap leaves 2-12% boards undecided (now reported per mob
 as losses vs undecided); no real level-200 player stats (placeholder curve).
+
+## 2026-12-08 — Phase 1 kit retention LANDED; mech emission analysis
+Kaggle v2 still RUNNING (pushed before retention; not in this run).
+Committed 7a6e9f9: FightAdapter._rows_for_spell_ids retention key (-damage,-heal,-cond)
+cond ids kill=141 push=5,1041 pull=6,1042 summon=181,1011 (from mechanic.NAMED_KIND;
+AP/MP can't be typed on spells.jsonl because mechanic_columns needs raw-D2O keys AND
+vocab; but vocab EXISTS at recon/static/raw/class_Effects.json, 703 entries!).
+MEASURED (all 280 condition-carrying boss species, cond check any-level, paired):
+  baseline top4-damage loses cond spell on 48 (17%);  retention loses on 24 (9%);
+  remainder = bosses with >4 condition spells.
+CORRECTION to my earlier claim: effects vocabulary is NOT missing; it's class_Effects.json.
+What's actually blocked for MECH_TABLES emission:
+  spells.jsonl snake_case keys vs mechanic_columns camelCase D2O keys (adapter trivial);
+  vocab ok; kill/duration/ap_delta/mp_delta/summon extractable;
+  spell_push MAGNITUDE convention conflict: spells.jsonl pushes dice_num=N,dice_side=0;
+  mechanic_columns uses roll_expectation NdS; battle_solver uses client min_roll/max_roll;
+  need recorded client payload with min_roll/max_roll to pin.
+  summon_line needs Touch monster table shape; body-count convention unverified.
+Do NOT re-derive; start from above. Also mechanic.py header claims touch_source.slot drops
+spells with no damage/heal, but actual slot() has has_mechanic incl kill/push/ap/mp/summon.
