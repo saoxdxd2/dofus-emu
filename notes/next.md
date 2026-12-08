@@ -32,10 +32,10 @@ then STUCK); per-mob win gates via `--report-json`; conditioned stops
 resource instrumentation ([env]/[res]/[compare]); `tools/fight_autopsy.py`.
 
 Phase 1 — run the ladder, autopsy-driven:
-1. Early-exit the rollout scan when all boards are done (kills the 84–93%
-   padding; the difference between fitting a session and not).
-2. Push dataset (already `ready`) + kernel; per-class ladder from production
-   warm-start; conditioned stops end tiers early on gate pass.
+1. DONE: chunked early-exit rollout (single-device): sim 120–160 steps of 480
+   (was 84–93% padding), same valid-row counts, semantics unchanged.
+2. RUNNING: kernel pushed 2026-12-08 ~01:45Z, RUNNING at ~8s; per-class ladder
+   from production warm-start; conditioned stops end tiers early on gate pass.
 3. After every class/tier: `fight_autopsy.py` on the tier set → the exact mobs
    blocking advancement and their failure shape (sustain / burst / near-win).
 4. Focused boss packs for the blockers: K boards per never-beaten boss
@@ -62,5 +62,6 @@ Phase 2 — mechanics, only where autopsy proves a wall:
 
 Dataset `tajdinenizar/dofusfarm-encounters-gen` = 80 tier sets + init (ready).
 Kernel deleted after >5 s queue (user rule). Relaunch:
-`cd dofus-network && kaggle kernels push -p kaggle/encounter_training`.
+`cd dofus-network && kaggle kernels push -p kaggle/encounter_training`
+(current version RUNNING as of 2026-12-08 ~01:45Z).
 Local reference host: 8 cpu / 7,714 MiB / no GPU → training stays on Kaggle.

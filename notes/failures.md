@@ -2614,3 +2614,21 @@ metadata channel (monster_id/spell_id embeddings + boss flags on a shared
 trunk, per-class heads) -- changes the obs contract, so the 49x96 warm-start
 does NOT transfer to that model; decide before building; (3) two-GPU class
 sharding if the ladder still exceeds the session.
+
+Addendum 101 (2026-12-08): replan executed. Conditioned stops in train.py
+(--stop-all-mobs-beaten, --patience-evals, --max-minutes) wired into the
+Kaggle ladder entry. Chunked early-exit rollout (make_rollout now returns
+(legacy, chunked); single-device path uses chunked, 40-step chunks, host sync
+per chunk, zero-padded back with done_before=1 so the loss mask is unchanged):
+measured sim_steps 120-160 of 480 (was 84-93% post-fight padding), valid rows
+unchanged (~150/3840 on the 8-board probe), vf now moves (0.13-0.89).
+tools/fight_autopsy.py: production model on sram_real (1024 boards, bosses
+included) = win 35.3%, 68/187 mobs never beaten, 46 of them bosses. Failure
+shapes: sustain wall (Spimushuaia the Traveller, 23 rounds, enemy HP 1.00,
+Fire heal+steal), burst (Nebuchadnezzar, 3 rounds, AP-drain states), near-win
+(Nipul, enemy HP 0.06). Loss-correlated mechanics: pushback 0.13 vs 0.56,
+teleports 0.11, damage reduction 0.15, spell reflect 0.18, summons,
+invisibility. Caveat: ~1 board per boss in these sets -> focused per-boss
+packs are the next data step before per-boss verdicts. Kernel re-pushed and
+RUNNING at ~8s. Shared-metadata trunk (monster/spell/mechanic embeddings)
+deferred until autopsy proves which walls remain after focused packs.

@@ -33,3 +33,13 @@ Dirty worktree: yes (pre-existing uncommitted cleanup from this session) — do 
   (user rule: >5s queue = hung; do not sit on a queued kernel).
 - Next: harvest checkpoints when kernel completes -> eval on heldout -> live A/B only if >= heuristic.
 - Watch item: kernel log will show whether GPU (T4) or host RSS binds; compare vs local 1.85GiB/class peak.
+
+## 2026-12-08 — replan + ladder running
+- Replan at notes/next.md. Locked: per-class, warm-start production, conditioned stops,
+  per-fight autopsy (tools/fight_autopsy.py), boss mechanics = counters not iterations.
+- Chunked early-exit rollout landed (sim 120-160/480 steps). Conditioned stops wired.
+- Autopsy (prod, sram_real): 68/187 mobs never beaten, 46 bosses; sustain/burst/near-win
+  shapes; pushback/teleport/reflect/summons correlate with losses.
+- Kernel RUNNING (pushed ~01:45Z, started ~8s). Dataset = 80 tier sets + init, ready.
+- Next: harvest per-class reports/checkpoints; autopsy per tier; focused per-boss packs
+  for the blockers; metadata trunk only if walls persist after focused training.
