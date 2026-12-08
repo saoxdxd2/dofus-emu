@@ -75,6 +75,29 @@ MECH_TABLES = ("spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
 # like `MECH_TABLES`: a corpus that predates them gets the old fight, bit for bit.
 SUMMON_TABLES = ("spell_summon_bodies", "spell_summon_hp", "spell_summon_damage")
 
+# Boss-rule vocabulary, append-only, index == the `rule_kind` column value. `notes/boss_rules_contract.md`
+# is the source of truth; these tuples are the only copy of the codes in code so the corpus compiler
+# and the environment cannot disagree about what rule 6 means.
+RULE_KINDS = ("none", "invuln_trigger", "flat_reduction", "reflect", "heal_on_hit",
+              "ap_spend_death", "res_strip_push", "res_strip_element", "phase_damage",
+              "bodyguard", "revive", "heal_punish", "summon_vuln", "mp_inversion",
+              "melee_death", "damage_aura")
+RULE_INDEX = {name: index for index, name in enumerate(RULE_KINDS)}
+
+# `rule_p1` when `rule_kind == invuln_trigger`: which event opens the vulnerable window.
+TRIGGERS = ("none", "heal_ally", "push_hit", "summon_bodies", "kill_body",
+            "ap_at_least", "mp_drain", "no_damage_round", "multi_element",
+            "element_hit", "weapon_hit")
+TRIGGER_INDEX = {name: index for index, name in enumerate(TRIGGERS)}
+
+# Local short names; the numbers are what the traces carry.
+(_R_NONE, _R_INVULN, _R_FLAT, _R_REFLECT, _R_HEAL_ON_HIT, _R_AP_SPEND,
+ _R_STRIP_PUSH, _R_STRIP_ELEM, _R_PHASE, _R_BODYGUARD, _R_REVIVE,
+ _R_HEAL_PUNISH, _R_SUMMON_VULN, _R_MP_INV, _R_MELEE_DEATH, _R_AURA) = range(16)
+
+(_TR_NONE, _TR_HEAL_ALLY, _TR_PUSH, _TR_SUMMON, _TR_KILL_BODY, _TR_AP_AT_LEAST,
+ _TR_MP_DRAIN, _TR_NO_DAMAGE, _TR_MULTI_ELEM, _TR_ELEMENT, _TR_WEAPON) = range(11)
+
 
 def team_of(cfg: Config) -> jax.Array:
     return (jnp.arange(cfg.n_actors) >= cfg.allies).astype(jnp.int32)
@@ -132,6 +155,23 @@ def initial_state(spec: Dict[str, jax.Array],
         # its own damage each round, and both of those are one number per team.
         state["pool_hp"] = jnp.zeros((batch, 2))
         state["pool_dmg"] = jnp.zeros((batch, 2))
+    if "rule_kind" in spec:
+        # Rule columns are corpus-level, not per-spell: one boss rule per actor slot.
+        state["rule_kind"] = spec["rule_kind"].astype(jnp.int32)
+        for key in ("rule_p1", "rule_p2", "rule_p3"):
+            if key in spec:
+                state[key] = spec[key].astype(jnp.float32)
+            else:
+                state[key] = jnp.zeros((batch, cfg.n_actors), dtype=jnp.float32)
+        state["rule_window"] = jnp.zeros((batch, cfg.n_actors), dtype=jnp.float32)
+        state["rule_progress"] = jnp.zeros((batch, cfg.n_actors), dtype=jnp.float32)
+        state["res_strip"] = jnp.zeros((batch, cfg.n_actors, 5), dtype=jnp.float32)
+        state["strip_rounds"] = jnp.zeros((batch, cfg.n_actors), dtype=jnp.float32)
+        state["boss_dmg_taken"] = jnp.zeros((batch, cfg.n_actors), dtype=jnp.float32)
+        state["elem_mask"] = jnp.zeros((batch, cfg.n_actors), dtype=jnp.int32)
+        state["ap_spent"] = jnp.zeros((batch, cfg.n_actors), dtype=jnp.float32)
+        if "pool_hp" in state:
+            state["pool_bodies"] = jnp.zeros((batch, 2), dtype=jnp.float32)
     return state
 
 
@@ -183,6 +223,260 @@ def _element_resist(res: jax.Array, target: jax.Array,
     return picked[:, 0]
 
 
+def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
+               rule_kind, rule_p1, rule_p2, rule_p3, rule_window, res_strip,
+               strip_rounds, boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
+               pool_bodies, pool_cap, caster, tgt, f, legal, has_summons):
+    """One landed cast's boss-rule physics, applied at the point of the event.
+
+    Only called when the state carries `rule_kind`; the no-rule path keeps the
+    original arithmetic untouched. Every conditional here is array math so the
+    whole thing traces. Returns the arrays this cast mutated, plus `landed` and
+    the damage actually taken for the no-damage trigger.
+    """
+    rows = jnp.arange(hp.shape[0])
+    kind_t = _gather_target(rule_kind, tgt)
+    p1t = _gather_target(rule_p1, tgt)
+    p2t = _gather_target(rule_p2, tgt)
+    p3t = _gather_target(rule_p3, tgt)
+    win_t = _gather_target(rule_window, tgt)
+    tgt_team = _gather_target(team, tgt)
+    dist_t = _gather_target(dist, tgt)
+    landed = legal & ~f["ally"]
+
+    is_window = (kind_t == _R_INVULN) | (kind_t == _R_SUMMON_VULN)
+    invuln = is_window & (win_t <= 0.0)
+    vulnerable = is_window & (win_t > 0.0)
+
+    # Resistance is the base row minus the stacked strip on this element; a vulnerable
+    # window ignores resistance entirely (the guides' "vulnerable", not just "not immune").
+    resist = _element_resist(res, tgt, f["element"])
+    strip_row = _gather_target(res_strip, tgt)
+    safe_e = jnp.clip(f["element"].astype(jnp.int32), 0, strip_row.shape[1] - 1)
+    strip_val = jnp.take_along_axis(strip_row, safe_e[:, None], axis=1)[:, 0]
+    resist = resist - strip_val
+    resist = jnp.where(vulnerable, 0.0, resist)
+
+    # Flat reduction applies to the power-scaled damage before resistance.
+    raw = f["damage"] * (100.0 + power_i) / 100.0
+    raw = jnp.where(kind_t == _R_FLAT, jnp.maximum(raw - p1t, 0.0), raw)
+    damage = jnp.floor(raw * (100.0 - resist) / 100.0)
+
+    # Phase damage is the caster's own outgoing multiplier while its life is low.
+    kind_c = rule_kind[:, caster]
+    ratio_c = hp[rows, caster] / jnp.maximum(max_hp[rows, caster], 1.0)
+    phase = (kind_c == _R_PHASE) & (ratio_c < rule_p1[:, caster])
+    damage = jnp.where(phase, damage * rule_p2[:, caster], damage)
+
+    heal = jnp.floor(f["heal"] * (100.0 + power_i) / 100.0)
+    hit = jnp.where(landed & ~invuln, jnp.maximum(damage, 0.0), 0.0)
+    mend = jnp.where(legal & f["ally"], heal, 0.0)
+
+    # Heal-on-hit: on its cycle round the actor takes no damage and gains p2 per hit.
+    rf = round_b.astype(jnp.float32)
+    on_cycle = jnp.mod(rf, jnp.maximum(p1t, 1.0)) == 0.0
+    heal_hit = (kind_t == _R_HEAL_ON_HIT) & landed & ~invuln & (hit > 0.0) & on_cycle
+    hit = jnp.where(heal_hit, 0.0, hit)
+    mend = mend + jnp.where(heal_hit, p2t, 0.0)
+
+    # Bodyguard: a fraction of the damage reaching the actor is rerouted to the
+    # alive enemy with the highest HP (reroute is computed before the pool absorbs).
+    redir = jnp.where((kind_t == _R_BODYGUARD) & (hit > 0.0), hit * p1t, 0.0)
+    hit = hit - redir
+    enemy_of_t = (team != tgt_team[:, None]) & alive
+    guard_idx = jnp.argmax(jnp.where(enemy_of_t, hp, -1.0), axis=1)
+    redir = jnp.where(jnp.any(enemy_of_t, axis=1), redir, 0.0)
+
+    hp_in = hp
+    if has_summons:
+        standing = _gather_target(pool_hp, tgt_team)
+        striking = _gather_target(pool_dmg, tgt_team)
+        absorb = jnp.minimum(hit, standing)
+        hp = at(hp)[rows, tgt].add(mend - (hit - absorb))
+        pool_hp = at(pool_hp)[rows, tgt_team].add(-absorb)
+        ratio = (standing - absorb) / jnp.maximum(standing, 1.0)
+        pool_dmg = at(pool_dmg)[rows, tgt_team].set(striking * ratio)
+        if pool_bodies is not None:
+            # Bodies are a count, not an HP reserve: they vanish only when an existing
+            # swarm is wiped, so a body count granted by mp_inversion survives.
+            bodies = _gather_target(pool_bodies, tgt_team)
+            wiped = (standing > 0.0) & ((standing - absorb) <= 0.0)
+            pool_bodies = at(pool_bodies)[rows, tgt_team].set(
+                jnp.where(wiped, 0.0, bodies))
+        dealt = hit - absorb
+    else:
+        hp = at(hp)[rows, tgt].add(mend - hit)
+        dealt = hit
+    hp = at(hp)[rows, guard_idx].add(-redir)
+
+    # Reflect the damage actually taken back to the caster, while the window and parity hold.
+    active = ((kind_t == _R_REFLECT) & (rf < p1t)
+              & ((p3t == 0.0) | (jnp.mod(rf, 2.0) == jnp.mod(p3t, 2.0))))
+    hp = at(hp)[rows, caster].add(-jnp.where(active, dealt * p2t, 0.0))
+
+    # Element strip: p1*100 percent off the hit's element, p2 rounds, stacks per hit.
+    gate = p3t != 1.0
+    if pool_bodies is not None:
+        opp_bodies = jnp.where(tgt_team == 0, pool_bodies[:, 1], pool_bodies[:, 0])
+        gate = gate | (opp_bodies > 0.0)
+    strip_hit = (kind_t == _R_STRIP_ELEM) & landed & gate
+    strip_row = _gather_target(res_strip, tgt)
+    new_row = at(strip_row)[rows, safe_e].add(jnp.where(strip_hit, p1t * 100.0, 0.0))
+    res_strip = at(res_strip)[rows, tgt].set(new_row)
+    strip_rounds = at(strip_rounds)[rows, tgt].set(
+        jnp.where(strip_hit, jnp.maximum(strip_rounds[rows, tgt], p2t),
+                  strip_rounds[rows, tgt]))
+
+    # MP inversion: an MP-negative spell landing on the actor feeds its own swarm and heals it.
+    mp_neg = landed & (f["mp_delta"] < 0.0)
+    invert = (kind_t == _R_MP_INV) & mp_neg
+    hp = at(hp)[rows, tgt].add(jnp.where(invert, p2t, 0.0))
+    if pool_bodies is not None:
+        bodies = _gather_target(pool_bodies, tgt_team)
+        inc = jnp.where(invert, p1t, 0.0)
+        cap = _gather_target(pool_cap, tgt_team)
+        pool_bodies = at(pool_bodies)[rows, tgt_team].set(
+            jnp.minimum(bodies + inc, jnp.maximum(cap, 0.0)))
+
+    # Heal punish: a heal on an ally within 1 of the actor damages the healee.
+    heal_landed = legal & f["ally"] & (mend > 0.0)
+    punishers = ((rule_kind == _R_HEAL_PUNISH) & (team != tgt_team[:, None]) & alive
+                 & (jnp.abs(dist - dist_t[:, None]) <= 1.0))
+    punish_frac = jnp.max(jnp.where(punishers, rule_p1, 0.0), axis=1)
+    hp = at(hp)[rows, tgt].add(
+        -jnp.where(heal_landed, punish_frac * max_hp[rows, tgt], 0.0))
+
+    # Per-target trigger openings (mp drain, element hit, weapon hit).
+    open_mp = (kind_t == _R_INVULN) & (p1t == _TR_MP_DRAIN) & mp_neg
+    open_el = ((kind_t == _R_INVULN) & (p1t == _TR_ELEMENT) & landed
+               & (f["element"].astype(jnp.int32) == p3t.astype(jnp.int32)))
+    open_w = ((kind_t == _R_INVULN) & (p1t == _TR_WEAPON) & landed
+              & (dist[rows, caster] <= 1.0))
+    open_t = jnp.where(open_mp | open_el | open_w, p2t, 0.0)
+    rule_window = at(rule_window)[rows, tgt].set(
+        jnp.maximum(rule_window[rows, tgt], open_t))
+
+    # Heal-ally opens every invuln actor on the team opposing the healee.
+    heal_ally = ((rule_kind == _R_INVULN) & (rule_p1 == _TR_HEAL_ALLY)
+                 & (team != tgt_team[:, None]) & heal_landed[:, None] & alive)
+    rule_window = jnp.where(heal_ally, jnp.maximum(rule_window, rule_p2), rule_window)
+
+    # No-damage and multi-element bookkeeping.
+    boss_dmg_taken = at(boss_dmg_taken)[rows, tgt].add(dealt)
+    elem_bits = jnp.left_shift(1, safe_e)
+    elem_mask = at(elem_mask)[rows, tgt].set(
+        jnp.where(landed, elem_mask[rows, tgt] | elem_bits, elem_mask[rows, tgt]))
+
+    # Kill-body: a teammate of the actor died while the opposing team was acting.
+    died = (hp_in > 0.0) & (hp <= 0.0)
+    died0 = jnp.any(died & (team == 0), axis=1)
+    died1 = jnp.any(died & (team == 1), axis=1)
+    ally_died = jnp.where(team == 0, died0[:, None], died1[:, None])
+    kill_open = ((rule_kind == _R_INVULN) & (rule_p1 == _TR_KILL_BODY)
+                 & (team != acting[:, None]) & ally_died & (hp > 0.0))
+    rule_window = jnp.where(kill_open, jnp.maximum(rule_window, rule_p2), rule_window)
+
+    return {"hp": hp, "rule_window": rule_window, "res_strip": res_strip,
+            "strip_rounds": strip_rounds, "boss_dmg_taken": boss_dmg_taken,
+            "elem_mask": elem_mask, "pool_hp": pool_hp, "pool_dmg": pool_dmg,
+            "pool_bodies": pool_bodies, "landed": landed, "dealt": dealt}
+
+
+def _rule_end_of_turn(hp, alive, team, dist, ap_spent, round_b, ending,
+                      rule_kind, rule_p1, rule_p2, rule_window, boss_dmg_taken,
+                      elem_mask):
+    """Death and aura effects that fire when the ending team's turn closes."""
+    rf = round_b.astype(jnp.float32)
+    impose_ap = ((rule_kind == _R_AP_SPEND) & (rf[:, None] < rule_p1)
+                 & (team != ending[:, None]) & alive)
+    kill_ap = (jnp.any(impose_ap, axis=1)[:, None] & (team == ending[:, None])
+               & (ap_spent > 0.0) & alive)
+    hp = jnp.where(kill_ap, 0.0, hp)
+
+    impose_melee = ((rule_kind == _R_MELEE_DEATH) & (rf[:, None] < rule_p1)
+                    & (team != ending[:, None]) & alive)
+    kill_melee = (jnp.any(impose_melee, axis=1)[:, None] & (team == ending[:, None])
+                  & (dist <= 1.0) & alive)
+    hp = jnp.where(kill_melee, 0.0, hp)
+
+    gap = jnp.abs(dist[:, :, None] - dist[:, None, :])
+    aura_holder = (rule_kind == _R_AURA) & alive & (team != ending[:, None])
+    aura_hit = (gap <= rule_p2[:, None, :]) & aura_holder[:, None, :]
+    aura_dmg = jnp.sum(jnp.where(aura_hit, rule_p1[:, None, :], 0.0), axis=2)
+    takes_aura = (team == ending[:, None]) & alive
+    hp = jnp.where(takes_aura, hp - aura_dmg, hp)
+    boss_dmg_taken = boss_dmg_taken + jnp.where(takes_aura, aura_dmg, 0.0)
+
+    alive_after = hp > 0.0
+    bits = elem_mask & 1
+    for k in range(1, 5):
+        bits = bits + (jnp.right_shift(elem_mask, k) & 1)
+    no_dmg = ((rule_kind == _R_INVULN) & (rule_p1 == _TR_NO_DAMAGE)
+              & (team != ending[:, None]) & alive_after & (boss_dmg_taken <= 0.0))
+    multi = ((rule_kind == _R_INVULN) & (rule_p1 == _TR_MULTI_ELEM)
+             & (team != ending[:, None]) & alive_after & (bits >= 2))
+    opened = no_dmg | multi
+    rule_window = jnp.where(opened, jnp.maximum(rule_window, rule_p2), rule_window)
+
+    return {"hp": hp, "alive": alive_after,
+            "boss_dmg_taken": jnp.zeros_like(boss_dmg_taken),
+            "elem_mask": jnp.zeros_like(elem_mask),
+            "ap_spent": jnp.zeros_like(ap_spent),
+            "rule_window": rule_window}
+
+
+def _rule_start_of_turn(hp, max_hp, alive, team, starting, rule_kind, rule_p1,
+                        rule_p2, rule_window, rule_progress, res_strip,
+                        strip_rounds, pool_bodies):
+    """Windows, strips, summon-vulnerability checks and revives at a team's turn start."""
+    rows = jnp.arange(hp.shape[0])
+    n = hp.shape[1]
+    incoming = (team == starting[:, None])
+
+    rule_window = jnp.where(incoming & (rule_window > 0.0), rule_window - 1.0, rule_window)
+    strip_rounds = jnp.where(incoming & (strip_rounds > 0.0), strip_rounds - 1.0,
+                             strip_rounds)
+    res_strip = jnp.where((incoming & (strip_rounds <= 0.0))[:, :, None], 0.0, res_strip)
+
+    if pool_bodies is not None:
+        opp_bodies = jnp.where(team == 0, pool_bodies[:, 1][:, None],
+                               pool_bodies[:, 0][:, None])
+    else:
+        opp_bodies = jnp.zeros_like(rule_window)
+    summon_open = ((rule_kind == _R_SUMMON_VULN) & incoming & alive
+                   & (rule_p2 > 0.0) & (opp_bodies >= rule_p2))
+    rule_window = jnp.where(summon_open, jnp.maximum(rule_window, rule_p1), rule_window)
+
+    # Revive is per-holder-turn progress, so `rule_progress` is the counter and p1 the period.
+    rev_hold = (rule_kind == _R_REVIVE) & incoming & (rule_p1 > 0.0)
+    rule_progress = jnp.where(rev_hold, rule_progress + 1.0, rule_progress)
+    fire = rev_hold & (rule_progress >= jnp.maximum(rule_p1, 1.0))
+    any_fire = jnp.any(fire, axis=1)
+    rev_frac = jnp.max(jnp.where(fire, rule_p2, 0.0), axis=1)
+    dead_ally = (team == starting[:, None]) & ~alive
+    has_dead = jnp.any(dead_ally, axis=1)
+    rev_idx = jnp.argmax(jnp.where(dead_ally, max_hp, -1.0), axis=1)
+    revive = any_fire & has_dead
+    revive_hp = rev_frac * max_hp[rows, rev_idx]
+    slot = (jnp.arange(n)[None, :] == rev_idx[:, None])
+    hp = jnp.where(revive[:, None] & slot, revive_hp[:, None], hp)
+    alive = hp > 0.0
+    rule_progress = jnp.where(fire, 0.0, rule_progress)
+
+    return {"hp": hp, "alive": alive, "rule_window": rule_window,
+            "rule_progress": rule_progress, "res_strip": res_strip,
+            "strip_rounds": strip_rounds}
+
+
+def _rule_ap_trigger(ap, alive, team, starting, rule_kind, rule_p1, rule_p2,
+                     rule_p3, rule_window):
+    """ap_at_least fires after the incoming team's AP has been refilled."""
+    incoming = (team == starting[:, None])
+    opened = ((rule_kind == _R_INVULN) & (rule_p1 == _TR_AP_AT_LEAST)
+              & incoming & alive & (ap >= rule_p3))
+    return jnp.where(opened, jnp.maximum(rule_window, rule_p2), rule_window)
+
+
 def step(state: Dict[str, jax.Array],
          actions: Dict[str, jax.Array],
          tables: Dict[str, jax.Array],
@@ -218,6 +512,28 @@ def step(state: Dict[str, jax.Array],
         # the pool is measured in the same units as the fighters it stands in front of.
         pool_cap = jnp.stack([jnp.sum(max_hp * (team == t), axis=1)
                               for t in range(2)], axis=1)          # [B, 2]
+    # Boss-rule physics is presence-gated on the corpus column. With no `rule_kind` every
+    # block below is skipped and the old fight is reproduced bit for bit.
+    has_rules = "rule_kind" in state
+    if has_rules:
+        rule_kind = state["rule_kind"]
+        rule_p1 = state["rule_p1"]
+        rule_p2 = state["rule_p2"]
+        rule_p3 = state["rule_p3"]
+        rule_window = state["rule_window"]
+        rule_progress = state["rule_progress"]
+        res_strip = state["res_strip"]
+        strip_rounds = state["strip_rounds"]
+        boss_dmg_taken = state["boss_dmg_taken"]
+        elem_mask = state["elem_mask"]
+        ap_spent = state["ap_spent"]
+        if has_summons:
+            pool_bodies = state.get("pool_bodies", jnp.zeros((batch, 2)))
+        else:
+            pool_hp = None
+            pool_dmg = None
+            pool_bodies = None
+            pool_cap = None
 
     move = actions["move"].astype(jnp.int32)
     spell = actions["spell"].astype(jnp.int32)
@@ -289,28 +605,47 @@ def step(state: Dict[str, jax.Array],
             tgt_alive = _gather_target(alive, tgt)
             legal = (real & (ap[:, i] >= f["ap"]) & tgt_alive
                      & team_ok & range_ok)
-            hit = jnp.where(legal & ~f["ally"],
-                            jnp.maximum(damage, 0.0), 0.0)
-            mend = jnp.where(legal & f["ally"], heal, 0.0)
-            # A single scatter per cast: valid hits can overkill; healing caps
-            # below. The next repetition sees the target's updated life.
-            if has_summons:
-                # The swarm stands in front of the fighter it was summoned for, so the hit lands on
-                # bodies before it lands on the boss. `absorb` is 0 wherever there is no pool, and
-                # `hit - 0.0` is exact, so a board with no summon columns plays out unchanged.
-                tgt_pool = _gather_target(team, tgt)
-                standing = _gather_target(pool_hp, tgt_pool)
-                striking = _gather_target(pool_dmg, tgt_pool)
-                absorb = jnp.minimum(hit, standing)
-                hp = at(hp)[rows, tgt].add(mend - (hit - absorb))
-                pool_hp = at(pool_hp)[rows, tgt_pool].add(-absorb)
-                # Half a swarm hits for half: output travels with surviving bodies instead of
-                # sitting on the board as a free attack after the bodies are gone.
-                pool_dmg = at(pool_dmg)[rows, tgt_pool].set(
-                    striking * ((standing - absorb) / jnp.maximum(standing, 1.0)))
-            else:
-                hp = at(hp)[rows, tgt].add(mend - hit)
             landed = legal & ~f["ally"]
+            if has_rules:
+                # The rule path recomputes the damage per repetition: a strip applied by the
+                # previous hit, or a window the previous hit opened, must bite on this one.
+                out = _rule_cast(hp, max_hp, team, alive, dist, power[:, i], res,
+                                 state["round"], acting, rule_kind, rule_p1, rule_p2,
+                                 rule_p3, rule_window, res_strip, strip_rounds,
+                                 boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
+                                 pool_bodies, pool_cap, i, tgt, f, legal, has_summons)
+                hp = out["hp"]
+                rule_window = out["rule_window"]
+                res_strip = out["res_strip"]
+                strip_rounds = out["strip_rounds"]
+                boss_dmg_taken = out["boss_dmg_taken"]
+                elem_mask = out["elem_mask"]
+                pool_hp = out["pool_hp"]
+                pool_dmg = out["pool_dmg"]
+                if has_summons:
+                    pool_bodies = out["pool_bodies"]
+            else:
+                hit = jnp.where(legal & ~f["ally"],
+                                jnp.maximum(damage, 0.0), 0.0)
+                mend = jnp.where(legal & f["ally"], heal, 0.0)
+                # A single scatter per cast: valid hits can overkill; healing caps
+                # below. The next repetition sees the target's updated life.
+                if has_summons:
+                    # The swarm stands in front of the fighter it was summoned for, so the hit lands on
+                    # bodies before it lands on the boss. `absorb` is 0 wherever there is no pool, and
+                    # `hit - 0.0` is exact, so a board with no summon columns plays out unchanged.
+                    tgt_pool = _gather_target(team, tgt)
+                    standing = _gather_target(pool_hp, tgt_pool)
+                    striking = _gather_target(pool_dmg, tgt_pool)
+                    absorb = jnp.minimum(hit, standing)
+                    hp = at(hp)[rows, tgt].add(mend - (hit - absorb))
+                    pool_hp = at(pool_hp)[rows, tgt_pool].add(-absorb)
+                    # Half a swarm hits for half: output travels with surviving bodies instead of
+                    # sitting on the board as a free attack after the bodies are gone.
+                    pool_dmg = at(pool_dmg)[rows, tgt_pool].set(
+                        striking * ((standing - absorb) / jnp.maximum(standing, 1.0)))
+                else:
+                    hp = at(hp)[rows, tgt].add(mend - hit)
             if has_summons:
                 # The bodies arrive on every legal repetition of the cast, which is what the AP
                 # economy already does for damage: a summoner that can afford the spell four times
@@ -328,6 +663,14 @@ def step(state: Dict[str, jax.Array],
                     at(pool_dmg)[rows, own].add(
                         jnp.where(called, f["bodies"] * f["summon_damage"], 0.0)),
                     pool_cap)
+                if has_rules:
+                    pool_bodies = at(pool_bodies)[rows, own].add(
+                        jnp.where(called, f["bodies"], 0.0))
+                    # A summon landing on the opposing team opens a summon_bodies window.
+                    trig = ((rule_kind == _R_INVULN) & (rule_p1 == _TR_SUMMON)
+                            & (team != own[:, None]) & alive)
+                    rule_window = jnp.where(trig, jnp.maximum(rule_window, rule_p2),
+                                            rule_window)
             if "spell_kill" in tables:
                 # "Tue la cible": the target dies whatever the health bar says. 46 boss species
                 # carry it, and no amount of HP arithmetic on a damage column expresses it.
@@ -339,6 +682,23 @@ def step(state: Dict[str, jax.Array],
                 # window and the walk that reaches it one coupled problem instead of two.
                 moved = jnp.clip(dist[rows, tgt] + f["push"], 1.0, float(cfg.max_dist))
                 dist = at(dist)[rows, tgt].set(jnp.where(landed, moved, dist[rows, tgt]))
+                if has_rules:
+                    pushed = landed & (f["push"] != 0.0)
+                    pk = _gather_target(rule_kind, tgt)
+                    pp1 = _gather_target(rule_p1, tgt)
+                    pp2 = _gather_target(rule_p2, tgt)
+                    push_strip = (pk == _R_STRIP_PUSH) & pushed
+                    strip_row = _gather_target(res_strip, tgt)
+                    res_strip = at(res_strip)[rows, tgt].set(
+                        strip_row + jnp.where(push_strip, pp1 * 100.0, 0.0)[:, None])
+                    strip_rounds = at(strip_rounds)[rows, tgt].set(
+                        jnp.where(push_strip,
+                                  jnp.maximum(strip_rounds[rows, tgt], pp2),
+                                  strip_rounds[rows, tgt]))
+                    push_open = (pk == _R_INVULN) & (pp1 == _TR_PUSH) & pushed
+                    rule_window = at(rule_window)[rows, tgt].set(
+                        jnp.maximum(rule_window[rows, tgt],
+                                    jnp.where(push_open, pp2, 0.0)))
             if "spell_ap_delta" in tables or "spell_mp_delta" in tables:
                 # A reduction in AP or MP is a timed modifier in these tables -- the client writes
                 # "-#1 AP (2 turns)" -- so it bites on the victim's own turns, which is the only
@@ -353,6 +713,9 @@ def step(state: Dict[str, jax.Array],
                 mod_rounds = at(mod_rounds)[rows, tgt].set(
                     jnp.where(landed_mod, jnp.maximum(mod_rounds[rows, tgt], rounds),
                               mod_rounds[rows, tgt]))
+            if has_rules:
+                # AP spent this turn is what ap_spend_death reads at the turn boundary.
+                ap_spent = at(ap_spent)[:, i].add(jnp.where(legal, f["ap"], 0.0))
             ap = at(ap)[:, i].set(
                 jnp.where(legal, ap[:, i] - f["ap"], ap[:, i]))
             ap = jnp.maximum(ap, 0.0)
@@ -379,13 +742,36 @@ def step(state: Dict[str, jax.Array],
         pool_dmg = at(pool_dmg)[rows, guard].set(
             pool_dmg[rows, guard] * ((standing - intercept) / jnp.maximum(standing, 1.0)))
 
+    next_round = state["round"] + (acting == 1).astype(jnp.int32)
+    if has_rules:
+        # Both boundary phases are per-row; rows already finished are frozen.
+        run = ~state["done"]
+        end = _rule_end_of_turn(hp, alive, team, dist, ap_spent, state["round"],
+                                acting, rule_kind, rule_p1, rule_p2, rule_window,
+                                boss_dmg_taken, elem_mask)
+        hp = jnp.where(run[:, None], end["hp"], hp)
+        alive = jnp.where(run[:, None], end["alive"], alive)
+        rule_window = jnp.where(run[:, None], end["rule_window"], rule_window)
+        boss_dmg_taken = jnp.where(run[:, None], end["boss_dmg_taken"], boss_dmg_taken)
+        elem_mask = jnp.where(run[:, None], end["elem_mask"], elem_mask)
+        ap_spent = jnp.where(run[:, None], end["ap_spent"], ap_spent)
+        start = _rule_start_of_turn(hp, max_hp, alive, team, 1 - acting,
+                                    rule_kind, rule_p1, rule_p2, rule_window,
+                                    rule_progress, res_strip, strip_rounds,
+                                    pool_bodies)
+        hp = jnp.where(run[:, None], start["hp"], hp)
+        alive = jnp.where(run[:, None], start["alive"], alive)
+        rule_window = jnp.where(run[:, None], start["rule_window"], rule_window)
+        rule_progress = jnp.where(run[:, None], start["rule_progress"], rule_progress)
+        res_strip = jnp.where(run[:, None, None], start["res_strip"], res_strip)
+        strip_rounds = jnp.where(run[:, None], start["strip_rounds"], strip_rounds)
+
     hp = jnp.clip(hp, 0.0, max_hp)
     alive = hp > 0.0
 
     team_alive = jnp.stack([
         jnp.any(alive & (team == t), axis=1) for t in range(2)
     ], axis=1)                                            # [B, 2]
-    next_round = state["round"] + (acting == 1).astype(jnp.int32)
     terminal = (~team_alive[:, 0]) | (~team_alive[:, 1]) | (next_round >= cfg.max_rounds)
     both_dead = (~team_alive[:, 0]) & (~team_alive[:, 1])
     winner = jnp.where(
@@ -413,6 +799,11 @@ def step(state: Dict[str, jax.Array],
                    jnp.where(next_team_acts, jnp.maximum(state["ap_max"] + ap_mod, 0.0), 0.0))
     mp = jnp.where(done[:, None], mp,
                    jnp.where(next_team_acts, jnp.maximum(state["mp_max"] + mp_mod, 0.0), 0.0))
+    if has_rules:
+        # ap_at_least is the one trigger that reads the incoming team's refilled AP.
+        triggered = _rule_ap_trigger(ap, alive, team, next_acting, rule_kind,
+                                     rule_p1, rule_p2, rule_p3, rule_window)
+        rule_window = jnp.where(done[:, None], rule_window, triggered)
 
     out = {
         **state,
@@ -432,6 +823,16 @@ def step(state: Dict[str, jax.Array],
     if has_summons:
         out["pool_hp"] = pool_hp
         out["pool_dmg"] = pool_dmg
+    if has_rules:
+        out["rule_window"] = rule_window
+        out["rule_progress"] = rule_progress
+        out["res_strip"] = res_strip
+        out["strip_rounds"] = strip_rounds
+        out["boss_dmg_taken"] = boss_dmg_taken
+        out["elem_mask"] = elem_mask
+        out["ap_spent"] = ap_spent
+        if has_summons:
+            out["pool_bodies"] = pool_bodies
     return out
 
 
@@ -458,6 +859,21 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         pool_hp = state.get("pool_hp", jnp.zeros((batch, 2)))
         pool_dmg = state.get("pool_dmg", jnp.zeros((batch, 2)))
         pool_cap = jnp.stack([jnp.sum(max_hp * (team == t), axis=1) for t in range(2)], axis=1)
+    has_rules = "rule_kind" in state
+    if has_rules:
+        rule_kind = state["rule_kind"]; rule_p1 = state["rule_p1"]
+        rule_p2 = state["rule_p2"]; rule_p3 = state["rule_p3"]
+        rule_window = state["rule_window"]; rule_progress = state["rule_progress"]
+        res_strip = state["res_strip"]; strip_rounds = state["strip_rounds"]
+        boss_dmg_taken = state["boss_dmg_taken"]; elem_mask = state["elem_mask"]
+        ap_spent = state["ap_spent"]
+        if has_summons:
+            pool_bodies = state.get("pool_bodies", jnp.zeros((batch, 2)))
+        else:
+            pool_hp = None
+            pool_dmg = None
+            pool_bodies = None
+            pool_cap = None
     move_a = actions["move"].astype(jnp.int32)
     spell_a = actions["spell"].astype(jnp.int32)
     target_a = actions["target"].astype(jnp.int32)
@@ -509,20 +925,33 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         heal = jnp.floor(f["heal"] * (100.0 + power[:, i]) / 100.0)
         tgt_alive = _gather_target(alive, tgt)
         legal = act & ~is_pass & (ap[:, i] >= f["ap"]) & tgt_alive & team_ok & range_ok
-        hit = jnp.where(legal & ~f["ally"], jnp.maximum(damage, 0.0), 0.0)
-        mend = jnp.where(legal & f["ally"], heal, 0.0)
-        if has_summons:
-            tgt_pool = _gather_target(team, tgt)
-            standing = _gather_target(pool_hp, tgt_pool)
-            striking = _gather_target(pool_dmg, tgt_pool)
-            absorb = jnp.minimum(hit, standing)
-            hp = at(hp)[rows, tgt].add(mend - (hit - absorb))
-            pool_hp = at(pool_hp)[rows, tgt_pool].add(-absorb)
-            pool_dmg = at(pool_dmg)[rows, tgt_pool].set(
-                striking * ((standing - absorb) / jnp.maximum(standing, 1.0)))
-        else:
-            hp = at(hp)[rows, tgt].add(mend - hit)
         landed = legal & ~f["ally"]
+        if has_rules:
+            out = _rule_cast(hp, max_hp, team, alive, dist, power[:, i], res,
+                             state["round"], acting, rule_kind, rule_p1, rule_p2,
+                             rule_p3, rule_window, res_strip, strip_rounds,
+                             boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
+                             pool_bodies, pool_cap, i, tgt, f, legal, has_summons)
+            hp = out["hp"]; rule_window = out["rule_window"]
+            res_strip = out["res_strip"]; strip_rounds = out["strip_rounds"]
+            boss_dmg_taken = out["boss_dmg_taken"]; elem_mask = out["elem_mask"]
+            pool_hp = out["pool_hp"]; pool_dmg = out["pool_dmg"]
+            if has_summons:
+                pool_bodies = out["pool_bodies"]
+        else:
+            hit = jnp.where(legal & ~f["ally"], jnp.maximum(damage, 0.0), 0.0)
+            mend = jnp.where(legal & f["ally"], heal, 0.0)
+            if has_summons:
+                tgt_pool = _gather_target(team, tgt)
+                standing = _gather_target(pool_hp, tgt_pool)
+                striking = _gather_target(pool_dmg, tgt_pool)
+                absorb = jnp.minimum(hit, standing)
+                hp = at(hp)[rows, tgt].add(mend - (hit - absorb))
+                pool_hp = at(pool_hp)[rows, tgt_pool].add(-absorb)
+                pool_dmg = at(pool_dmg)[rows, tgt_pool].set(
+                    striking * ((standing - absorb) / jnp.maximum(standing, 1.0)))
+            else:
+                hp = at(hp)[rows, tgt].add(mend - hit)
         if has_summons:
             called = legal & (f["bodies"] > 0)
             own = team[:, i]
@@ -532,6 +961,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             pool_dmg = jnp.minimum(
                 at(pool_dmg)[rows, own].add(
                     jnp.where(called, f["bodies"] * f["summon_damage"], 0.0)), pool_cap)
+            if has_rules:
+                pool_bodies = at(pool_bodies)[rows, own].add(
+                    jnp.where(called, f["bodies"], 0.0))
+                trig = ((rule_kind == _R_INVULN) & (rule_p1 == _TR_SUMMON)
+                        & (team != own[:, None]) & alive)
+                rule_window = jnp.where(trig, jnp.maximum(rule_window, rule_p2),
+                                        rule_window)
         if "spell_kill" in tables:
             hp_after = _gather_target(hp, tgt)
             hp = at(hp)[rows, tgt].set(
@@ -539,6 +975,22 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         if "spell_push" in tables:
             moved_tgt = jnp.clip(dist[rows, tgt] + f["push"], 1.0, float(cfg.max_dist))
             dist = at(dist)[rows, tgt].set(jnp.where(landed, moved_tgt, dist[rows, tgt]))
+            if has_rules:
+                pushed = landed & (f["push"] != 0.0)
+                pk = _gather_target(rule_kind, tgt)
+                pp1 = _gather_target(rule_p1, tgt)
+                pp2 = _gather_target(rule_p2, tgt)
+                push_strip = (pk == _R_STRIP_PUSH) & pushed
+                strip_row = _gather_target(res_strip, tgt)
+                res_strip = at(res_strip)[rows, tgt].set(
+                    strip_row + jnp.where(push_strip, pp1 * 100.0, 0.0)[:, None])
+                strip_rounds = at(strip_rounds)[rows, tgt].set(
+                    jnp.where(push_strip, jnp.maximum(strip_rounds[rows, tgt], pp2),
+                              strip_rounds[rows, tgt]))
+                push_open = (pk == _R_INVULN) & (pp1 == _TR_PUSH) & pushed
+                rule_window = at(rule_window)[rows, tgt].set(
+                    jnp.maximum(rule_window[rows, tgt],
+                                jnp.where(push_open, pp2, 0.0)))
         if "spell_ap_delta" in tables or "spell_mp_delta" in tables:
             landed_mod = landed & ((f["ap_delta"] != 0.0) | (f["mp_delta"] != 0.0))
             ap_mod = at(ap_mod)[rows, tgt].add(jnp.where(landed_mod, f["ap_delta"], 0.0))
@@ -547,6 +999,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             mod_rounds = at(mod_rounds)[rows, tgt].set(
                 jnp.where(landed_mod, jnp.maximum(mod_rounds[rows, tgt], rounds),
                           mod_rounds[rows, tgt]))
+        if has_rules:
+            ap_spent = at(ap_spent)[:, i].add(jnp.where(legal, f["ap"], 0.0))
         ap = at(ap)[:, i].set(jnp.where(legal, ap[:, i] - f["ap"], ap[:, i]))
         ap = jnp.maximum(ap, 0.0)
         mp = jnp.maximum(mp, 0.0)
@@ -580,6 +1034,28 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         pool_dmg = at(pool_dmg)[rows, guard].set(
             pool_dmg[rows, guard] * ((standing - intercept) / jnp.maximum(standing, 1.0)))
 
+    if has_rules:
+        run = flip & ~state["done"]
+        end = _rule_end_of_turn(hp, alive, team, dist, ap_spent, state["round"],
+                                acting, rule_kind, rule_p1, rule_p2, rule_window,
+                                boss_dmg_taken, elem_mask)
+        hp = jnp.where(run[:, None], end["hp"], hp)
+        alive = jnp.where(run[:, None], end["alive"], alive)
+        rule_window = jnp.where(run[:, None], end["rule_window"], rule_window)
+        boss_dmg_taken = jnp.where(run[:, None], end["boss_dmg_taken"], boss_dmg_taken)
+        elem_mask = jnp.where(run[:, None], end["elem_mask"], elem_mask)
+        ap_spent = jnp.where(run[:, None], end["ap_spent"], ap_spent)
+        start = _rule_start_of_turn(hp, max_hp, alive, team, 1 - acting,
+                                    rule_kind, rule_p1, rule_p2, rule_window,
+                                    rule_progress, res_strip, strip_rounds,
+                                    pool_bodies)
+        hp = jnp.where(run[:, None], start["hp"], hp)
+        alive = jnp.where(run[:, None], start["alive"], alive)
+        rule_window = jnp.where(run[:, None], start["rule_window"], rule_window)
+        rule_progress = jnp.where(run[:, None], start["rule_progress"], rule_progress)
+        res_strip = jnp.where(run[:, None, None], start["res_strip"], res_strip)
+        strip_rounds = jnp.where(run[:, None], start["strip_rounds"], strip_rounds)
+
     hp = jnp.clip(hp, 0.0, max_hp)
     alive = hp > 0.0
     acted = (team == acting[:, None])
@@ -593,6 +1069,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                    jnp.maximum(state["ap_max"] + ap_mod, 0.0), ap)
     mp = jnp.where(flip[:, None] & next_team_acts,
                    jnp.maximum(state["mp_max"] + mp_mod, 0.0), mp)
+    if has_rules:
+        triggered = _rule_ap_trigger(ap, alive, team, 1 - acting, rule_kind,
+                                     rule_p1, rule_p2, rule_p3, rule_window)
+        rule_window = jnp.where((flip & ~state["done"])[:, None], triggered, rule_window)
     actor_done = jnp.where(flip[:, None] & next_team_acts, False, actor_done)
     moved = jnp.where(flip[:, None] & next_team_acts, False, moved)
     cand_next = alive & (team == next_acting[:, None]) & ~actor_done
@@ -621,6 +1101,16 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_summons:
         out["pool_hp"] = pool_hp
         out["pool_dmg"] = pool_dmg
+    if has_rules:
+        out["rule_window"] = rule_window
+        out["rule_progress"] = rule_progress
+        out["res_strip"] = res_strip
+        out["strip_rounds"] = strip_rounds
+        out["boss_dmg_taken"] = boss_dmg_taken
+        out["elem_mask"] = elem_mask
+        out["ap_spent"] = ap_spent
+        if has_summons:
+            out["pool_bodies"] = pool_bodies
     return out
 
 
@@ -660,6 +1150,19 @@ def observe(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         jnp.clip(state["initiative"] / 100.0, 0.0, 1.0),
         jnp.clip(state["power"] / 200.0, 0.0, 1.0),
     ] + [state["res"][..., k] / 100.0 for k in range(5)], axis=-1)
+
+    # The boss-rule block is presence-gated exactly like the mech/summon columns: a corpus
+    # without `rule_kind` keeps its old observation width, so every shipped checkpoint still
+    # reads the numbers it was trained on.
+    has_rules = "rule_kind" in state
+    if has_rules:
+        kind = state["rule_kind"]
+        one_hot = jnp.stack(
+            [(kind == k).astype(jnp.float32) for k in range(len(RULE_KINDS))], axis=-1)
+        base = jnp.concatenate(
+            [base, one_hot,
+             (state["rule_window"] / 8.0)[..., None],
+             (state["rule_progress"] / 8.0)[..., None]], axis=-1)
 
     # Spell columns are static per sample but batched: [B,N,S]. Damage and
     # heal are log-scaled: at level 60 the old linear clip saturated most
@@ -733,6 +1236,37 @@ def observe(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
                  state["pool_dmg"][:, 0] / safe[:, 0], state["pool_dmg"][:, 1] / safe[:, 1]]
         if "pool" in blind:
             glob = glob[:-4] + [z * 0.0 for z in glob[-4:]]
+    if has_rules:
+        kind = state["rule_kind"]
+        win_holder = ((kind == _R_INVULN) | (kind == _R_SUMMON_VULN)) & alive
+        win_count = jnp.maximum(jnp.sum(win_holder, axis=1), 1.0)
+        mean_window = jnp.sum(jnp.where(win_holder, state["rule_window"], 0.0),
+                              axis=1) / win_count
+        invuln_ratio = jnp.sum(
+            jnp.where(win_holder, (state["rule_window"] <= 0.0).astype(jnp.float32), 0.0),
+            axis=1) / win_count
+        rf = state["round"].astype(jnp.float32)
+        ref_holder = (kind == _R_REFLECT) & alive
+        ref_active = (ref_holder & (rf[:, None] < state["rule_p1"])
+                      & ((state["rule_p3"] == 0.0)
+                         | (jnp.mod(rf[:, None], 2.0) == jnp.mod(state["rule_p3"], 2.0))))
+        ref_count = jnp.maximum(jnp.sum(ref_holder, axis=1), 1.0)
+        reflect_ratio = jnp.sum(ref_active.astype(jnp.float32), axis=1) / ref_count
+        boss0 = jnp.any((kind != 0) & (team == 0), axis=1)
+        boss1 = jnp.any((kind != 0) & (team == 1), axis=1)
+        if "pool_hp" in state:
+            cap = jnp.stack([jnp.sum(state["max_hp"] * (team == t), axis=1)
+                             for t in range(2)], axis=1)
+            safe = jnp.maximum(cap, 1.0)
+            s0 = state["pool_hp"][:, 0] / safe[:, 0]
+            s1 = state["pool_hp"][:, 1] / safe[:, 1]
+        else:
+            s0 = jnp.zeros_like(rf)
+            s1 = jnp.zeros_like(rf)
+        boss_count = jnp.maximum(boss0.astype(jnp.float32) + boss1.astype(jnp.float32), 1.0)
+        boss_summon = (boss0.astype(jnp.float32) * s0
+                       + boss1.astype(jnp.float32) * s1) / boss_count
+        glob += [mean_window, invuln_ratio, reflect_ratio, boss_summon]
     glob = jnp.stack(glob, axis=-1)
     attn_mask = alive
     return obs, glob, attn_mask
