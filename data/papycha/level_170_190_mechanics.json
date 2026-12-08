@@ -1,0 +1,236 @@
+[
+  {
+    "papycha_boss": "Kolosso", "level": 190,
+    "dungeon": "Cavernes du Kolosso", "guide_url": "https://papycha.fr/cavernes-du-kolosso/",
+    "hp": "8000-12000", "ap_mp": "15/6",
+    "res": {"neutre": 25, "terre": 16, "feu": 22, "eau": 10, "air": 29},
+    "states": ["Invulnérable (start)"],
+    "key_spells": [
+      {"name": "melee cone", "effect": "heavy close-range cone damage"},
+      {"name": "attract & heal", "effect": "pulls and heals allies incl. Professeur Xa's resurrections"},
+      {"name": "Professeur Xa (sub-boss)", "effect": "permanent -10000 heals malus, removes 3-5 AP on hit, resurrects last killed monster every 3 turns at 25% HP, +500 damage to monsters on death"}
+    ],
+    "invulnerability": "Must be attacked by one of your ALLIED SUMMONS to become vulnerable.",
+    "strategies": [
+      "Kill order Blérom → Croleur → Professeur Xa → Kolosso; keep Xa and Kolosso at range (MP removal, placement).",
+      "Trap Kolosso in a corner with a Double/Sacrieur/Bloqueuse early, kill resurrected monsters immediately, then debuff with a summon and finish from range."
+    ]
+  },
+  {
+    "papycha_boss": "Fuji Givrefoux Nourricière", "level": 190,
+    "dungeon": "Cavernes Nourricières", "guide_url": "https://papycha.fr/cavernes-nourricieres/",
+    "hp": "10000-15000", "ap_mp": "12/4",
+    "res": {"neutre": -6, "terre": 6, "feu": 14, "eau": 12, "air": -11},
+    "states": ["Vulnerable from turn 1", "Tengu Givrefoux shares the room (Invulnérable + Lourd)"],
+    "key_spells": [
+      {"name": "diagonal ranged", "effect": "diagonals only, modifiable range, lifesteal + erosion"},
+      {"name": "melee instant kill", "effect": "kills her melee target and replaces it with a random Givrefoux"},
+      {"name": "AoE heal", "effect": "heals allies in an area"},
+      {"name": "monster death buff", "effect": "any monster death: all enemies +2 MP 1 turn, Fuji and Tengu +1000 damage"}
+    ],
+    "invulnerability": "Fuji: none. Tengu (same room): hit a Yomi with a WEAPON while aligned with Tengu AND place a Yokaï diagonally adjacent to Tengu in the same turn → vulnerable 4 turns.",
+    "strategies": [
+      "Focus Tengu first: debuff turns 1-2, kill inside his 4-turn window before summons overwhelm the small map.",
+      "Dedicate a character to MP removal/pushback/range reduction on Fuji — never let her reach melee; watch death-buff timing (+2 MP / +1000 damage)."
+    ]
+  },
+  {
+    "papycha_boss": "Grasmera", "level": 190,
+    "dungeon": "Cratère Minus", "guide_url": "https://papycha.fr/cratere-minus/",
+    "hp": "16000-23000", "ap_mp": "12/6",
+    "res": {"neutre": 50, "terre": 30, "feu": 30, "eau": 30, "air": 30},
+    "states": ["Lourd (shared with Grozilla)", "Masse Critique (turns 5,10,15...)", "Apocalypse (from Grozilla)"],
+    "key_spells": [
+      {"name": "Magnétisme", "effect": "1 AP 5 PO: pulls Grasmera onto target; target skips turn if Tyrannisé"},
+      {"name": "Météore", "effect": "4 AP 4 PO: 400-500 damage + infinite Météoroïde; bonus vs Tyrannisé"},
+      {"name": "Immaturation", "effect": "3 AP 1 PO 1/turn: summons a Krokille"},
+      {"name": "Fission", "effect": "if Grozilla is dead: auto-kills 1 character per turn"},
+      {"name": "Apocalypse", "effect": "if Grozilla applied Apocalypse: kills the entire team"}
+    ],
+    "invulnerability": "No invulnerability state.",
+    "strategies": [
+      "With Météoroïde stay out of Grozilla's Gravité (5 PO); with Tyrannisé stay out of Grasmera's Magnétisme (5 PO in line).",
+      "Kill BOTH Grasmera and Grozilla on the SAME turn (avoids Fission), keep them within 2 PO of each other on turns 6,11,16... (after Atomes Crochues on 5,10,15...) to prevent Apocalypse."
+    ]
+  },
+  {
+    "papycha_boss": "Founoroshi", "level": 190,
+    "dungeon": "Fabrique de Foux d'artifice", "guide_url": "https://papycha.fr/fabrique-de-foux-dartifice/",
+    "hp": "11000-15000", "ap_mp": "18/7",
+    "res": {"neutre": 15, "terre": 23, "feu": 10, "eau": 17, "air": 20},
+    "states": ["Invulnérable, re-applied every turn unless affected by feu"],
+    "key_spells": [
+      {"name": "invisibility & teleport", "effect": "invisible 1 turn and teleports onto an enemy"},
+      {"name": "area/lifesteal", "effect": "neutral AoE or Fire lifesteal with undodgeable -3 PO, -1 PA, -1 PM"}
+    ],
+    "invulnerability": "Each alive player lights a lanterne bombe on Founoroshi's turn; it explodes after 1 turn in a 3-cell cross: permanently removes regular Firefoux invulnerability (+400 Power 1 turn) and applies feu to Founoroshi → 1-turn vulnerability window before he re-applies it. Lanterns hit by another lantern chain-detonate and heal allies in AoE.",
+    "strategies": [
+      "Bring Sacrieur (swap before explosions) and Roublard. Move to center early, place lanterns in enemy paths on T1, detonate on T2+ (watch Firefoux death AoE).",
+      "Apply erosion between vulnerability windows."
+    ]
+  },
+  {
+    "papycha_boss": "Grolloum", "level": 190,
+    "dungeon": "Mine de Sakaï", "guide_url": "https://papycha.fr/mine-de-sakai/",
+    "hp": "11000-16000", "ap_mp": "20/6",
+    "res": {"neutre": 34, "terre": 21, "feu": 31, "eau": -5, "air": 24},
+    "states": ["Invulnérable (start)", "gains 8000 fixed resists on any MP-removal attempt"],
+    "key_spells": [
+      {"name": "Gelée Blanche", "effect": "cast on the monster Grolloum resurrects"},
+      {"name": "linear lifesteal", "effect": "~500-800 in a line, scales as HP drops"},
+      {"name": "self-heal", "effect": "~1500 HP per turn"},
+      {"name": "resurrection", "effect": "re-summons the last killed monster every 2 turns"}
+    ],
+    "invulnerability": "Kill the resurrected monster (while Gelée Blanche is active on it) in MELEE range of Grolloum → vulnerable 2 turns. NEVER attempt MP removal on Grolloum (+8000 fixed resists).",
+    "strategies": [
+      "Clear regular monsters while saving Gobus (0 MP) for last so it is easy to position next to Grolloum when resurrected, then repeat the 2-turn vulnerability cycles."
+    ]
+  },
+  {
+    "papycha_boss": "Korriandre", "level": 180,
+    "dungeon": "Antre du Korriandre", "guide_url": "https://papycha.fr/antre-du-korriandre/",
+    "hp": "8900-13000", "ap_mp": "15/6",
+    "res": {"neutre": 45, "terre": 9, "feu": 15, "eau": 5, "air": 17},
+    "states": ["Vulnerable from turn 1", "players in Champognisation (deadly mushroom glyph spawns on your cell each turn; start or end on it = OS)"],
+    "key_spells": [
+      {"name": "Riraule", "effect": "1-3 PO: resurrects an eliminated ally with part of its HP"},
+      {"name": "Loute", "effect": "1-4 PO line: heavy Water scaling with missing HP, pulls 3 cells, removes Dodge"},
+      {"name": "Hairpay", "effect": "1-6 PO: heavy Air lifesteal"},
+      {"name": "Paixe", "effect": "summons a Sporakne every 4 turns starting T1"}
+    ],
+    "invulnerability": "Vulnerable from turn 1.",
+    "strategies": [
+      "Kill Korriandre FIRST (stops resurrections), never start/end on mushroom glyphs, watch Sporakne push/pull chains onto glyphs. Never hit Mérulette with a spell unless allies are safe."
+    ]
+  },
+  {
+    "papycha_boss": "Kralamoure Géant", "level": 180,
+    "dungeon": "Antre du Kralamoure Géant", "guide_url": "https://papycha.fr/antre-du-kralamoure-geant/",
+    "hp": "3700-5300", "ap_mp": "18/-1",
+    "res": {"neutre": 900, "terre": 900, "feu": 900, "eau": 900, "air": 900},
+    "states": ["Pesanteur on all players until end of combat (Tourbe écrasante)"],
+    "key_spells": [
+      {"name": "Tourbe écrasante", "effect": "permanent Pesanteur on all players; +1000 Wisdom 6 turns"},
+      {"name": "Kracheau immobilisant", "effect": "unbewitches, Fire damage, poisons up to 2 targets/turn (healing a poisoned target without unbewitching removes their MP)"},
+      {"name": "Kraken", "effect": "+500 Vitality 2 turns"},
+      {"name": "Vulnérabilité de la Tourbière", "effect": "makes Kralamoure vulnerable; boosts all enemies +8000 Damage, +63 PO, +1000 Vitality 1 turn and summons +2 MP 1 turn"}
+    ],
+    "invulnerability": "Starts with 900% res. Hitting it with an element summons a tentacle next turn: Water→Quaternaire, Fire→Tertiaire, Earth→Secondaire, Air→Primaire (melee OS except T1). Trigger Vulnérabilité de la Tourbière (1-turn vulnerability) by having all 4 tentacles act in the same turn: Primaire must OS a summon, Secondaire/Tertiaire/Quaternaire must each hit in melee.",
+    "strategies": [
+      "Summon order T1 Water → T2 Fire → T3 Earth → T4 Air. Block the first 3 tentacles (e.g. Wasta) and block Kralamoure's LoS with Primaire."
+    ]
+  },
+  {
+    "papycha_boss": "Tanukouï San", "level": 180,
+    "dungeon": "Atelier du Tanukouï San", "guide_url": "https://papycha.fr/donjon-tanukoui-san/",
+    "hp": "8900-13000", "ap_mp": "16/6",
+    "res": {"neutre": 14, "terre": 28, "feu": 7, "eau": -8, "air": 5},
+    "states": ["Teinture", "jars cycle Modelage (70% ranged res) and Séchage (invulnerable)"],
+    "key_spells": [
+      {"name": "Touche Finale", "effect": "line: Earth lifesteal + pushback"},
+      {"name": "Teinture", "effect": "Fire damage, MP removal, applies Teinture (makes jar damage lethal)"},
+      {"name": "Coup de boules", "effect": "transforms a jar into Général de terre cuite (intercepts damage meant for Tanukouï San, can OS in melee)"},
+      {"name": "Sublimation", "effect": "+400 Power to an ally 2 turns"}
+    ],
+    "invulnerability": "Général de terre cuite intercepts all damage meant for Tanukouï San while alive. Hitting jars with Earth during Séchage prevents them from becoming drunk.",
+    "strategies": [
+      "Use MP reduction/placement (Féca, Enutrof). Kill Lolojiki and Shinibaru quickly (removes Anéantissement total OS on Teinture targets), immobilize the Général, then fight Tanukouï San at range out of line."
+    ]
+  },
+  {
+    "papycha_boss": "Bworker", "level": 180,
+    "dungeon": "Bworker", "guide_url": "https://papycha.fr/donjon-du-bworker/",
+    "hp": "9600-14000", "ap_mp": "12/9",
+    "res": {"neutre": 18, "terre": 28, "feu": 28, "eau": 18, "air": -13},
+    "states": ["Vulnerable from turn 1", "high MP dodge"],
+    "key_spells": [
+      {"name": "Sanction Bwork", "effect": "1 PO: neutral scaling with high remaining HP"},
+      {"name": "Correction Bwork", "effect": "1 PO: neutral scaling with missing HP"},
+      {"name": "Croutage", "effect": "1 PO: neutral + 4-cell pushback"}
+    ],
+    "invulnerability": "Vulnerable from turn 1; weak to Air (-13%).",
+    "strategies": [
+      "Keep Bworker at range (attacks only at 1 PO) and burst with Air damage. Watch Cybwork's sacrifice and Mama Bwork's reconstitution."
+    ]
+  },
+  {
+    "papycha_boss": "Ougah", "level": 180,
+    "dungeon": "Fungus", "guide_url": "https://papycha.fr/donjon-fungus/",
+    "hp": "8500", "ap_mp": "18/6",
+    "res": {"neutre": 18, "terre": 13, "feu": 11, "eau": 35, "air": 18},
+    "states": ["Hallucination (every other turn after taking damage)"],
+    "key_spells": [
+      {"name": "Hallucination", "effect": "while active, every hit HEALS Ougah for 5000 HP"},
+      {"name": "AoE fire", "effect": "~1000-2000 damage, ~10 modifiable PO"},
+      {"name": "summons", "effect": "up to 6 dungeon monsters at long range without LoS; buffs allies up to +6 PA/+6 PM; +50 Crit and +300 Power to summons per hit taken; lifesteal poison"}
+    ],
+    "invulnerability": "No invulnerability, but Hallucination heals 5000 HP per hit — unbewitch it or STOP attacking while active.",
+    "strategies": [
+      "Bring shields, healing, range reduction and an unbewitcher; monitor Hallucination and focus Ougah down quickly."
+    ]
+  },
+  {
+    "papycha_boss": "Père Fwetar", "level": 180,
+    "dungeon": "La maison du Papa Nowel", "guide_url": "https://papycha.fr/la-maison-du-papa-nowel/",
+    "hp": "9600-14000", "ap_mp": "10/2",
+    "res": {"neutre": -2, "terre": -2, "feu": 30, "eau": 30, "air": 30},
+    "states": ["gains MP on MP-removal attempts", "summons Poutchs every 3 turns from T1 (transforms into Bouftou Royal, Dragon Cochon, Dark Vlad, Minotoror, Mulou, +1 MP)"],
+    "key_spells": [
+      {"name": "Fwetage", "effect": "8-20 PO no LoS: ranged damage, lifesteal on crit"},
+      {"name": "Aspir'nenfan", "effect": "1-4 PO line: pulls target toward Père Fwetar"},
+      {"name": "Gobage", "effect": "1 PO: instant kill in melee"}
+    ],
+    "invulnerability": "No invulnerability; reconstitutes every 4 turns once low enough.",
+    "strategies": [
+      "Push him into a corner every turn (never remove MP), kill/block Peluche Wabbit first, clear all Poutchs before they accumulate AP, finish with Neutral/Earth damage."
+    ]
+  },
+  {
+    "papycha_boss": "Roi Skaille", "level": 170,
+    "dungeon": "Pyramide du Roi Skaille", "guide_url": "https://papycha.fr/pyramide-du-roi-skaille/",
+    "hp": "8800-13000", "ap_mp": "14/6",
+    "res": {"neutre": 10, "terre": 10, "feu": 7, "eau": 21, "air": -8},
+    "states": ["Pesanteur on self (Marécarnage) and on targets taking pushback damage from Déluge"],
+    "key_spells": [
+      {"name": "Mâtraque", "effect": "line: ~400-500 Neutral"},
+      {"name": "Barrage", "effect": "line no LoS: Earth scaling with remaining/missing HP (~500 at 1000 HP left)"},
+      {"name": "Déluge", "effect": "line: ~450-500 Water; pushes 3 cells; pushback damage applies Pesanteur and -15% ranged damage 2 turns"},
+      {"name": "Crocomandement", "effect": "+1 PA to self and allies 1 turn"},
+      {"name": "Crocortisone", "effect": "0-2 PO: 2-PO glyph around self intercepting damage dealt to monsters inside"},
+      {"name": "Marécarnage", "effect": "puts Roi Skaille in Pesanteur"}
+    ],
+    "invulnerability": "No invulnerability; Crocortisone intercepts damage to monsters inside his 2-PO glyph. (Guide's mechanics/achievements sections empty.)",
+    "strategies": []
+  },
+  {
+    "papycha_boss": "Tengu Givrefoux", "level": 170,
+    "dungeon": "Tanière Givrefoux", "guide_url": "https://papycha.fr/taniere-givrefoux/",
+    "hp": "7900-12000", "ap_mp": "15/5",
+    "res": {"neutre": 33, "terre": 13, "feu": 19, "eau": 28, "air": 21},
+    "states": ["Invulnérable + Lourd (start)"],
+    "key_spells": [
+      {"name": "line pull + melee", "effect": "pulls in a line, attacks only in melee, summons Yomi/Yokaï/Kami Givrefoux every 3 turns (max 2 active)"}
+    ],
+    "invulnerability": "In the SAME turn: (1) hit a Yomi Givrefoux with a WEAPON while aligned with Tengu (doing it improperly kills 2 allies), and (2) place a Yokaï Givrefoux DIAGONALLY adjacent/aligned with Tengu → vulnerable 4 turns. Yomi and Yokaï are Lourd.",
+    "strategies": [
+      "Kill the initial Yomi/Yokaï and use Tengu's summons to trigger vulnerability; kill Kami Givrefoux as well (often forced last due to fleeing AI)."
+    ]
+  },
+  {
+    "papycha_boss": "Nagate", "level": 170,
+    "dungeon": "Vallée de la Dame des Eaux", "guide_url": "https://papycha.fr/valee-de-la-dame-des-eaux/",
+    "hp": "8800-13000", "ap_mp": "14/—",
+    "res": {"neutre": 20, "terre": 31, "feu": 20, "eau": 35, "air": 20},
+    "states": ["Eaudommagé (below 60% HP)"],
+    "key_spells": [
+      {"name": "long-range unbewitchment", "effect": "long-range unbewitch"},
+      {"name": "Vampirisation", "effect": "Water lifesteal (replaced by Engloutissement below 60% HP)"},
+      {"name": "ally heal", "effect": "~600 HP ally heal"},
+      {"name": "Protection maternelle", "effect": "turn 1: invulnerable at range, allies +20% res, intercepts damage dealt to them"}
+    ],
+    "invulnerability": "Phase 1: Protection maternelle on T1 — invulnerable at range, intercepts damage to allies. Hit her allies (ideally AoE) to drop her below 60% HP (avoid killing Concombres: +100 damage to her). Phase 2 (<60%): +10% res and a 7-turn tsunami wipe timer; each monster killed in Phase 2 gives Nagate -7% res and +100 damage.",
+    "strategies": [
+      "Hide from LoS and AoE her crew in Phase 1; burst her quickly in Phase 2 before the 7-turn tsunami wipe."
+    ]
+  }
+]

@@ -1,0 +1,1031 @@
+[
+ {
+  "papycha_boss": "Belladone",
+  "dungeon": "[Donjon] Château de Belladone",
+  "level": 12,
+  "monster_ids": [
+   4227
+  ],
+  "en_names": [
+   "Belladonna"
+  ]
+ },
+ {
+  "papycha_boss": "Mucane",
+  "dungeon": "[Donjon] Mucane",
+  "level": 25,
+  "monster_ids": [
+   3652,
+   3685,
+   3699
+  ],
+  "en_names": [
+   "Mucane",
+   "Mucane",
+   "Mucane"
+  ]
+ },
+ {
+  "papycha_boss": "Piou Céleste",
+  "dungeon": "[Tanière] Piou",
+  "level": 25,
+  "monster_ids": [
+   3540
+  ],
+  "en_names": [
+   "Celestial Piwi"
+  ]
+ },
+ {
+  "papycha_boss": "Tournesol Affamé",
+  "dungeon": "[Donjon] Donjon des Champs",
+  "level": 30,
+  "monster_ids": [
+   799
+  ],
+  "en_names": [
+   "Famished Sunflower"
+  ]
+ },
+ {
+  "papycha_boss": "Mob l'Éponge",
+  "dungeon": "[Donjon] Donjon Ensablé",
+  "level": 35,
+  "monster_ids": [
+   928
+  ],
+  "en_names": [
+   "Sponge Mob"
+  ]
+ },
+ {
+  "papycha_boss": "Ploup Azuré",
+  "dungeon": "[Tanière] Ploup",
+  "level": 35,
+  "monster_ids": [
+   3531
+  ],
+  "en_names": [
+   "Azure Plop"
+  ]
+ },
+ {
+  "papycha_boss": "Bworkette",
+  "dungeon": "[Donjon] Donjon des Bworks",
+  "level": 40,
+  "monster_ids": [
+   792
+  ],
+  "en_names": [
+   "Bworkette"
+  ]
+ },
+ {
+  "papycha_boss": "Scarabosse Doré",
+  "dungeon": "[Donjon] Donjon des Scarafeuilles",
+  "level": 40,
+  "monster_ids": [
+   797
+  ],
+  "en_names": [
+   "Golden Scarabugly"
+  ]
+ },
+ {
+  "papycha_boss": "Batofu",
+  "dungeon": "[Donjon] Donjon des Tofus",
+  "level": 40,
+  "monster_ids": [
+   800
+  ],
+  "en_names": [
+   "Batofu"
+  ]
+ },
+ {
+  "papycha_boss": "Tofu Sombre",
+  "dungeon": "[Tanière] Tofu",
+  "level": 45,
+  "monster_ids": [
+   3537
+  ],
+  "en_names": [
+   "Dark Tofu"
+  ]
+ },
+ {
+  "papycha_boss": "Coffre des Forgerons",
+  "dungeon": "[Donjon] Donjon des Forgerons",
+  "level": 50,
+  "monster_ids": [
+   252
+  ],
+  "en_names": [
+   "Smiths' Chest"
+  ]
+ },
+ {
+  "papycha_boss": "Shin Larve",
+  "dungeon": "[Donjon] Donjon des Larves",
+  "level": 50,
+  "monster_ids": [
+   457
+  ],
+  "en_names": [
+   "Shin Larva"
+  ]
+ },
+ {
+  "papycha_boss": "Chafer Rônin",
+  "dungeon": "[Donjon] Donjon des Squelettes",
+  "level": 50,
+  "monster_ids": [
+   3238
+  ],
+  "en_names": [
+   "Ronin Chafer"
+  ]
+ },
+ {
+  "papycha_boss": "Corailleur Magistral",
+  "dungeon": "[Donjon] La Grotte Hesque",
+  "level": 50,
+  "monster_ids": [
+   1027
+  ],
+  "en_names": [
+   "Great Coralator"
+  ]
+ },
+ {
+  "papycha_boss": "Boostache",
+  "dungeon": "[Donjon] Maison Fantôme",
+  "level": 50,
+  "monster_ids": [
+   2975,
+   3651
+  ],
+  "en_names": [
+   "Boostache",
+   "Boostache"
+  ]
+ },
+ {
+  "papycha_boss": "Kwakwa",
+  "dungeon": "[Donjon] Nid du Kwakwa",
+  "level": 50,
+  "monster_ids": [
+   2995
+  ],
+  "en_names": [
+   "Kwakwa"
+  ]
+ },
+ {
+  "papycha_boss": "Sapik",
+  "dungeon": "[Donjon] Nowel",
+  "level": 50,
+  "monster_ids": [
+   1179,
+   4187
+  ],
+  "en_names": [
+   "Itzting",
+   "Itzting"
+  ]
+ },
+ {
+  "papycha_boss": "Bouftou Royal",
+  "dungeon": "[Donjon] Donjon des Bouftous",
+  "level": 55,
+  "monster_ids": [
+   147
+  ],
+  "en_names": [
+   "Royal Gobball"
+  ]
+ },
+ {
+  "papycha_boss": "Bouftou Sombre",
+  "dungeon": "[Tanière] Bouftou",
+  "level": 55,
+  "monster_ids": [
+   3523
+  ],
+  "en_names": [
+   "Dark Gobball"
+  ]
+ },
+ {
+  "papycha_boss": "Blop Royal",
+  "dungeon": "[Donjon] Blops",
+  "level": 60,
+  "monster_ids": [],
+  "en_names": []
+ },
+ {
+  "papycha_boss": "Wa Wabbit",
+  "dungeon": "[Donjon] Château du Wa Wabbit",
+  "level": 60,
+  "monster_ids": [
+   180
+  ],
+  "en_names": [
+   "Wa Wabbit"
+  ]
+ },
+ {
+  "papycha_boss": "Os Andeuk'Hou",
+  "dungeon": "[Donjon] Crique du Roc Ostique",
+  "level": 60,
+  "monster_ids": [
+   3553,
+   3650
+  ],
+  "en_names": [
+   "B'one Shot",
+   "B'one Shot"
+  ]
+ },
+ {
+  "papycha_boss": "Gelée Royale Citron",
+  "dungeon": "[Donjon] Gelaxième Dimension",
+  "level": 60,
+  "monster_ids": [
+   430
+  ],
+  "en_names": [
+   "Royal Lemon Jelly"
+  ]
+ },
+ {
+  "papycha_boss": "Kanniboul Ebil",
+  "dungeon": "[Donjon] Kanniboul",
+  "level": 60,
+  "monster_ids": [
+   2960
+  ],
+  "en_names": [
+   "Kanniball Andchain"
+  ]
+ },
+ {
+  "papycha_boss": "Zabelle",
+  "dungeon": "Temple de Bakara",
+  "level": 60,
+  "monster_ids": [
+   5377
+  ],
+  "en_names": [
+   "Zabelle"
+  ]
+ },
+ {
+  "papycha_boss": "Sanglier Sombre",
+  "dungeon": "[Tanière] Sanglier",
+  "level": 65,
+  "monster_ids": [
+   3535
+  ],
+  "en_names": [
+   "Dark Boar"
+  ]
+ },
+ {
+  "papycha_boss": "Gourlo le Terrible",
+  "dungeon": "[Donjon] Arche d'Otomaï",
+  "level": 70,
+  "monster_ids": [
+   1051,
+   3631
+  ],
+  "en_names": [
+   "Gourlo the Terrible",
+   "Gourlo the Terrible"
+  ]
+ },
+ {
+  "papycha_boss": "Craqueleur Légendaire",
+  "dungeon": "[Donjon] Donjon des Craqueleurs",
+  "level": 70,
+  "monster_ids": [
+   669
+  ],
+  "en_names": [
+   "Legendary Crackler"
+  ]
+ },
+ {
+  "papycha_boss": "Nelween",
+  "dungeon": "[Donjon] Laboratoire de Brumen Tinctorias",
+  "level": 70,
+  "monster_ids": [
+   3100
+  ],
+  "en_names": [
+   "Nelween"
+  ]
+ },
+ {
+  "papycha_boss": "Arakne Sombre",
+  "dungeon": "[Tanière] Arakne",
+  "level": 75,
+  "monster_ids": [
+   3533
+  ],
+  "en_names": [
+   "Dark Arachnee"
+  ]
+ },
+ {
+  "papycha_boss": "Wa Wobot",
+  "dungeon": "[Donjon] Terrier du Wa Wabbit",
+  "level": 80,
+  "monster_ids": [
+   3460
+  ],
+  "en_names": [
+   "Wa Wobot"
+  ]
+ },
+ {
+  "papycha_boss": "Troollogram",
+  "dungeon": "[Tanière] Troolls de Litneg",
+  "level": 85,
+  "monster_ids": [
+   3558
+  ],
+  "en_names": [
+   "Troologram"
+  ]
+ },
+ {
+  "papycha_boss": "Abraknyde Ancestral",
+  "dungeon": "[Donjon] Abraknydes",
+  "level": 90,
+  "monster_ids": [
+   173
+  ],
+  "en_names": [
+   "Ancestral Treechnid"
+  ]
+ },
+ {
+  "papycha_boss": "Colonimb Selim Quartz",
+  "dungeon": "[Donjon] Barrage Dure-Tête",
+  "level": 90,
+  "monster_ids": [
+   3585
+  ],
+  "en_names": [
+   "Major-Yoberal Selim Quartz"
+  ]
+ },
+ {
+  "papycha_boss": "Le Chouque",
+  "dungeon": "[Donjon] Le Chouque",
+  "level": 94,
+  "monster_ids": [
+   230,
+   3633,
+   3725
+  ],
+  "en_names": [
+   "LeChouque",
+   "LeChouque",
+   "LeChouque"
+  ]
+ },
+ {
+  "papycha_boss": "Troolligophrène",
+  "dungeon": "[Tanière] Troolls de la Chapelle",
+  "level": 95,
+  "monster_ids": [
+   3560
+  ],
+  "en_names": [
+   "Trooligophren"
+  ]
+ },
+ {
+  "papycha_boss": "Jorbak",
+  "dungeon": "[Donjon] Antre de l'infortuné",
+  "level": 100,
+  "monster_ids": [
+   2772
+  ],
+  "en_names": [
+   "Jorbak"
+  ]
+ },
+ {
+  "papycha_boss": "Dragon Cochon",
+  "dungeon": "[Donjon] Antre du Dragon Cochon",
+  "level": 100,
+  "monster_ids": [
+   113
+  ],
+  "en_names": [
+   "Dragon Pig"
+  ]
+ },
+ {
+  "papycha_boss": "Meulou",
+  "dungeon": "[Donjon] Canidés",
+  "level": 100,
+  "monster_ids": [
+   232
+  ],
+  "en_names": [
+   "Moowolf"
+  ]
+ },
+ {
+  "papycha_boss": "Koulosse",
+  "dungeon": "[Donjon] Caverne du Koulosse",
+  "level": 100,
+  "monster_ids": [
+   670
+  ],
+  "en_names": [
+   "Koolich"
+  ]
+ },
+ {
+  "papycha_boss": "Moon",
+  "dungeon": "[Donjon] Moon",
+  "level": 100,
+  "monster_ids": [
+   226,
+   3806
+  ],
+  "en_names": [
+   "Moon",
+   "Moon"
+  ]
+ },
+ {
+  "papycha_boss": "Halouine",
+  "dungeon": "[Donjon] Potager d'Halouine",
+  "level": 100,
+  "monster_ids": [
+   3306,
+   3649
+  ],
+  "en_names": [
+   "Al Howin",
+   "Al Howin"
+  ]
+ },
+ {
+  "papycha_boss": "Maître Corbac",
+  "dungeon": "[Donjon] Bibliothèque du Maître Corbac",
+  "level": 110,
+  "monster_ids": [
+   289
+  ],
+  "en_names": [
+   "Lord Crow"
+  ]
+ },
+ {
+  "papycha_boss": "PAPA NOWEL",
+  "dungeon": "[Donjon] La Caverne de Nowel",
+  "level": 110,
+  "monster_ids": [
+   872,
+   4189
+  ],
+  "en_names": [
+   "Father Kwismas",
+   "Father Kwismas"
+  ]
+ },
+ {
+  "papycha_boss": "Silf le Rasboul Majeur",
+  "dungeon": "[Donjon] Le Goulet du Rasboul",
+  "level": 110,
+  "monster_ids": [
+   1071
+  ],
+  "en_names": [
+   "Silf the Greater Bherb"
+  ]
+ },
+ {
+  "papycha_boss": "Rat Blanc",
+  "dungeon": "[Donjon] Rats de Bonta",
+  "level": 110,
+  "monster_ids": [
+   940
+  ],
+  "en_names": [
+   "White Rat"
+  ]
+ },
+ {
+  "papycha_boss": "Rat Noir",
+  "dungeon": "[Donjon] Rats de Brakmar",
+  "level": 110,
+  "monster_ids": [
+   939
+  ],
+  "en_names": [
+   "Black Rat"
+  ]
+ },
+ {
+  "papycha_boss": "Blop Multicolore Royal",
+  "dungeon": "[Donjon] Antre du Blop Multicolore",
+  "level": 120,
+  "monster_ids": [
+   1188
+  ],
+  "en_names": [
+   "Royal Rainbow Blop"
+  ]
+ },
+ {
+  "papycha_boss": "Crocabulia",
+  "dungeon": "[Donjon] Donjon des Dragoeufs",
+  "level": 120,
+  "monster_ids": [
+   854,
+   3630
+  ],
+  "en_names": [
+   "Crocabulia",
+   "Crocabulia"
+  ]
+ },
+ {
+  "papycha_boss": "Royalmouth",
+  "dungeon": "[Donjon] La Serre du Royalmouth",
+  "level": 120,
+  "monster_ids": [
+   2854
+  ],
+  "en_names": [
+   "Royal Mastogob"
+  ]
+ },
+ {
+  "papycha_boss": "Minotoror",
+  "dungeon": "[Donjon] Minotoror",
+  "level": 120,
+  "monster_ids": [
+   121,
+   4464
+  ],
+  "en_names": [
+   "Minotoror",
+   "Minotoror"
+  ]
+ },
+ {
+  "papycha_boss": "Skeunk",
+  "dungeon": "[Donjon] Repaire de Skeunk",
+  "level": 120,
+  "monster_ids": [
+   780
+  ],
+  "en_names": [
+   "Skeunk"
+  ]
+ },
+ {
+  "papycha_boss": "Tofu Royal",
+  "dungeon": "[Donjon] Tofulailler Royal",
+  "level": 120,
+  "monster_ids": [
+   382
+  ],
+  "en_names": [
+   "Royal Tofu"
+  ]
+ },
+ {
+  "papycha_boss": "Gardien Crakillian",
+  "dungeon": "[Donjon] Sanctuaire Minéroc",
+  "level": 130,
+  "monster_ids": [
+   3794
+  ],
+  "en_names": [
+   "Crakillian Guardian"
+  ]
+ },
+ {
+  "papycha_boss": "Chêne Mou",
+  "dungeon": "[Donjon] Chêne Mou",
+  "level": 140,
+  "monster_ids": [
+   257
+  ],
+  "en_names": [
+   "Soft Oak"
+  ]
+ },
+ {
+  "papycha_boss": "Mansot Royal",
+  "dungeon": "[Donjon] Excavation du Mansot Royal",
+  "level": 140,
+  "monster_ids": [
+   2848
+  ],
+  "en_names": [
+   "Royal Pingwin"
+  ]
+ },
+ {
+  "papycha_boss": "Tynrils",
+  "dungeon": "[Donjon] Laboratoire du Tynril",
+  "level": 140,
+  "monster_ids": [],
+  "en_names": []
+ },
+ {
+  "papycha_boss": "Kanigroula",
+  "dungeon": "[Donjon] Repaire de Kanigroula",
+  "level": 140,
+  "monster_ids": [
+   3774
+  ],
+  "en_names": [
+   "Kanigrula"
+  ]
+ },
+ {
+  "papycha_boss": "Hell Mina",
+  "dungeon": "[Donjon] Tertre du Long Sommeil",
+  "level": 140,
+  "monster_ids": [
+   4318,
+   4649
+  ],
+  "en_names": [
+   "Hell Mina",
+   "Hell Mina"
+  ]
+ },
+ {
+  "papycha_boss": "Ben le Ripate",
+  "dungeon": "[Donjon] L'Epave du Grolandais Violent",
+  "level": 150,
+  "monster_ids": [
+   2877,
+   3632
+  ],
+  "en_names": [
+   "Buck Anear",
+   "Buck Anear"
+  ]
+ },
+ {
+  "papycha_boss": "Sphincter Cell",
+  "dungeon": "[Donjon] Rats du Château d'Amakna",
+  "level": 150,
+  "monster_ids": [
+   943
+  ],
+  "en_names": [
+   "Sphincter Cell"
+  ]
+ },
+ {
+  "papycha_boss": "Kimbo",
+  "dungeon": "[Donjon] Canopée du Kimbo",
+  "level": 160,
+  "monster_ids": [
+   1045
+  ],
+  "en_names": [
+   "Kimbo"
+  ]
+ },
+ {
+  "papycha_boss": "Obsidiantre",
+  "dungeon": "[Donjon] L'Hypogée de l'obsidiantre",
+  "level": 160,
+  "monster_ids": [
+   2924
+  ],
+  "en_names": [
+   "Obsidemon"
+  ]
+ },
+ {
+  "papycha_boss": "Zombrute",
+  "dungeon": "[Donjon] La Chapelle inondée",
+  "level": 160,
+  "monster_ids": [
+   3772
+  ],
+  "en_names": [
+   "Zombrute"
+  ]
+ },
+ {
+  "papycha_boss": "Minotot",
+  "dungeon": "[Donjon] Minotot",
+  "level": 160,
+  "monster_ids": [
+   827
+  ],
+  "en_names": [
+   "Minotot"
+  ]
+ },
+ {
+  "papycha_boss": "Roi Skaille",
+  "dungeon": "[Donjon] Pyramide du Roi Skaille",
+  "level": 170,
+  "monster_ids": [
+   3671,
+   4343
+  ],
+  "en_names": [
+   "Scale King",
+   "Scale King"
+  ]
+ },
+ {
+  "papycha_boss": "Tengu Givrefoux",
+  "dungeon": "[Donjon] Tanière Givrefoux",
+  "level": 170,
+  "monster_ids": [
+   2967
+  ],
+  "en_names": [
+   "Tengu Snowfoux"
+  ]
+ },
+ {
+  "papycha_boss": "Nagate",
+  "dungeon": "[Donjon] Vallée de la Dame des Eaux",
+  "level": 170,
+  "monster_ids": [
+   3944
+  ],
+  "en_names": [
+   "Nagate"
+  ]
+ },
+ {
+  "papycha_boss": "Korriandre",
+  "dungeon": "[Donjon] Antre du Korriandre",
+  "level": 180,
+  "monster_ids": [
+   2968
+  ],
+  "en_names": [
+   "Korriander"
+  ]
+ },
+ {
+  "papycha_boss": "Kralamoure Géant",
+  "dungeon": "[Donjon] Antre du Kralamoure Géant",
+  "level": 180,
+  "monster_ids": [
+   423
+  ],
+  "en_names": [
+   "Giant Kralove"
+  ]
+ },
+ {
+  "papycha_boss": "Tanukouï San",
+  "dungeon": "[Donjon] Atelier du Tanukouï San",
+  "level": 180,
+  "monster_ids": [
+   3990
+  ],
+  "en_names": [
+   "Tanukouï San"
+  ]
+ },
+ {
+  "papycha_boss": "Bworker",
+  "dungeon": "[Donjon] Bworker",
+  "level": 180,
+  "monster_ids": [
+   478
+  ],
+  "en_names": [
+   "Bworker"
+  ]
+ },
+ {
+  "papycha_boss": "Ougah",
+  "dungeon": "[Donjon] Fungus",
+  "level": 180,
+  "monster_ids": [
+   1159
+  ],
+  "en_names": [
+   "Ougaa"
+  ]
+ },
+ {
+  "papycha_boss": "Père Fwetar",
+  "dungeon": "[Donjon] La maison du Papa Nowel",
+  "level": 180,
+  "monster_ids": [
+   1194,
+   4185
+  ],
+  "en_names": [
+   "Father Whupper",
+   "Father Whupper"
+  ]
+ },
+ {
+  "papycha_boss": "Kolosso",
+  "dungeon": "[Donjon] Cavernes du Kolosso",
+  "level": 190,
+  "monster_ids": [
+   2986
+  ],
+  "en_names": [
+   "Kolosso"
+  ]
+ },
+ {
+  "papycha_boss": "Fuji Givrefoux Nourricière",
+  "dungeon": "[Donjon] Cavernes Nourricières",
+  "level": 190,
+  "monster_ids": [
+   3234
+  ],
+  "en_names": [
+   "Foster Fuji Snowfoux"
+  ]
+ },
+ {
+  "papycha_boss": "Grasmera",
+  "dungeon": "[Donjon] Cratère Minus",
+  "level": 190,
+  "monster_ids": [
+   3143,
+   3628
+  ],
+  "en_names": [
+   "Grasmera",
+   "Grasmera"
+  ]
+ },
+ {
+  "papycha_boss": "Founoroshi",
+  "dungeon": "[Donjon] Fabrique de Foux d'artifice",
+  "level": 190,
+  "monster_ids": [
+   3954
+  ],
+  "en_names": [
+   "Founoroshi"
+  ]
+ },
+ {
+  "papycha_boss": "Grolloum",
+  "dungeon": "[Donjon] Mine de Sakaï",
+  "level": 190,
+  "monster_ids": [
+   2942
+  ],
+  "en_names": [
+   "Grohlum"
+  ]
+ },
+ {
+  "papycha_boss": "Glourséleste",
+  "dungeon": "[Donjon] Antichambre des Gloursons",
+  "level": 200,
+  "monster_ids": [
+   2864,
+   4347
+  ],
+  "en_names": [
+   "Celestial Bearbarian",
+   "Celestial Bearbarian"
+  ]
+ },
+ {
+  "papycha_boss": "Damadrya",
+  "dungeon": "[Donjon] Bambusaie de Damadrya",
+  "level": 200,
+  "monster_ids": [
+   3972
+  ],
+  "en_names": [
+   "Damadrya"
+  ]
+ },
+ {
+  "papycha_boss": "Âme en fusion",
+  "dungeon": "[Donjon] Cœur élémentaire de Pandala",
+  "level": 200,
+  "monster_ids": [],
+  "en_names": []
+ },
+ {
+  "papycha_boss": "Comte Harebourg",
+  "dungeon": "[Donjon] Comte Harebourg",
+  "level": 200,
+  "monster_ids": [
+   3416,
+   4468
+  ],
+  "en_names": [
+   "Count Harebourg",
+   "Count Harebourg"
+  ]
+ },
+ {
+  "papycha_boss": "Hanshi",
+  "dungeon": "[Donjon] Dojo du Vent",
+  "level": 200,
+  "monster_ids": [
+   3924
+  ],
+  "en_names": [
+   "Hanshi"
+  ]
+ },
+ {
+  "papycha_boss": "Missiz Frizz",
+  "dungeon": "[Donjon] Forgefroide de Missiz Frizz",
+  "level": 200,
+  "monster_ids": [
+   3391
+  ],
+  "en_names": [
+   "Missiz Freezz"
+  ]
+ },
+ {
+  "papycha_boss": "Délégoule du Personnel",
+  "dungeon": "[Donjon] Goulden Palace",
+  "level": 200,
+  "monster_ids": [
+   3557
+  ],
+  "en_names": [
+   "Staff Deleghoul"
+  ]
+ },
+ {
+  "papycha_boss": "Nileza",
+  "dungeon": "[Donjon] Laboratoire de Nileza",
+  "level": 200,
+  "monster_ids": [
+   3397
+  ],
+  "en_names": [
+   "Nileza"
+  ]
+ },
+ {
+  "papycha_boss": "Klime",
+  "dungeon": "[Donjon] Salons privés de Klime",
+  "level": 200,
+  "monster_ids": [
+   3384
+  ],
+  "en_names": [
+   "Klime"
+  ]
+ },
+ {
+  "papycha_boss": "Katamashii",
+  "dungeon": "[Donjon] Sanctuaire des âmes Égarées",
+  "level": 200,
+  "monster_ids": [
+   4411
+  ],
+  "en_names": [
+   "Katamashii"
+  ]
+ },
+ {
+  "papycha_boss": "Sylargh",
+  "dungeon": "[Donjon] Transporteur de Sylargh",
+  "level": 200,
+  "monster_ids": [
+   3409
+  ],
+  "en_names": [
+   "Sylargh"
+  ]
+ },
+ {
+  "papycha_boss": "Ul'Khan",
+  "dungeon": "[Donjon] Ul’khan",
+  "level": 200,
+  "monster_ids": [
+   3647
+  ],
+  "en_names": [
+   "Ul'Khan"
+  ]
+ }
+]

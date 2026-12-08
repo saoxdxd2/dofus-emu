@@ -1,0 +1,92 @@
+﻿id,level,level_display,level_bracket,type,zone,dungeon_name,boss_name,source_url
+1,12,Niv. 12,1-50,Donjon,Zone non renseignée,[Donjon] Château de Belladone,Belladone,https://papycha.fr/donjons/
+2,25,Niv. 25,1-50,Donjon,Zone non renseignée,[Donjon] Mucane,Mucane,https://papycha.fr/donjons/
+3,25,Niv. 25,1-50,Tanière,Faubourgs d'Astrub,[Tanière] Piou,Piou Céleste,https://papycha.fr/donjons/
+4,30,Niv. 30,1-50,Donjon,Champs d'Astrub,[Donjon] Donjon des Champs,Tournesol Affamé,https://papycha.fr/donjons/
+5,35,Niv. 35,1-50,Donjon,Calanques d'Astrub,[Donjon] Donjon Ensablé,Mob l'Éponge,https://papycha.fr/donjons/
+6,35,Niv. 35,1-50,Tanière,Calanques d'Astrub,[Tanière] Ploup,Ploup Azuré,https://papycha.fr/donjons/
+7,40,Niv. 40,1-50,Donjon,Campement des Bworks,[Donjon] Donjon des Bworks,Bworkette,https://papycha.fr/donjons/
+8,40,Niv. 40,1-50,Donjon,Plaine des Scarafeuilles,[Donjon] Donjon des Scarafeuilles,Scarabosse Doré,https://papycha.fr/donjons/
+9,40,Niv. 40,1-50,Donjon,Zone non renseignée,[Donjon] Donjon des Tofus,Batofu,https://papycha.fr/donjons/
+10,45,Niv. 45,1-50,Tanière,Coin Des Tofus,[Tanière] Tofu,Tofu Sombre,https://papycha.fr/donjons/
+11,50,Niv. 50,1-50,Donjon,Territoire des Bandits,[Donjon] Donjon des Forgerons,Coffre des Forgerons,https://papycha.fr/donjons/
+12,50,Niv. 50,1-50,Donjon,Zone non renseignée,[Donjon] Donjon des Larves,Shin Larve,https://papycha.fr/donjons/
+13,50,Niv. 50,1-50,Donjon,Zone non renseignée,[Donjon] Donjon des Squelettes,Chafer Rônin,https://papycha.fr/donjons/
+14,50,Niv. 50,1-50,Donjon,Plage de Corail,[Donjon] La Grotte Hesque,Corailleur Magistral,https://papycha.fr/donjons/
+15,50,Niv. 50,1-50,Donjon,Foire du Trool,[Donjon] Maison Fantôme,Boostache,https://papycha.fr/donjons/
+16,50,Niv. 50,1-50,Donjon,Zone non renseignée,[Donjon] Nid du Kwakwa,Kwakwa,https://papycha.fr/donjons/
+17,50,Niv. 50,1-50,Donjon,Zone non renseignée,[Donjon] Nowel,Sapik,https://papycha.fr/donjons/
+18,55,Niv. 55,51-100,Donjon,Zone non renseignée,[Donjon] Donjon des Bouftous,Bouftou Royal,https://papycha.fr/donjons/
+19,55,Niv. 55,51-100,Tanière,Tainéla,[Tanière] Bouftou,Bouftou Sombre,https://papycha.fr/donjons/
+20,60,Niv. 60,51-100,Donjon,Zone non renseignée,[Donjon] Blops,Blop Royal,https://papycha.fr/donjons/
+21,60,Niv. 60,51-100,Donjon,Îlot de la Couronne,[Donjon] Château du Wa Wabbit,Wa Wabbit,https://papycha.fr/donjons/
+22,60,Niv. 60,51-100,Donjon,Plages des Eaux Rifiques,[Donjon] Crique du Roc Ostique,Os Andeuk'Hou,https://papycha.fr/donjons/
+23,60,Niv. 60,51-100,Donjon,La péninsule des gelées,[Donjon] Gelaxième Dimension,Gelée Royale Citron,https://papycha.fr/donjons/
+24,60,Niv. 60,51-100,Donjon,Zone non renseignée,[Donjon] Kanniboul,Kanniboul Ebil,https://papycha.fr/donjons/
+25,60,Niv. 60,51-100,Temple,astrub · Îlot des Sates,Temple de Bakara,Zabelle,https://papycha.fr/donjons/
+26,65,Niv. 65,51-100,Tanière,Forêt de Cania,[Tanière] Sanglier,Sanglier Sombre,https://papycha.fr/donjons/
+27,70,Niv. 70,51-100,Donjon,Zone non renseignée,[Donjon] Arche d'Otomaï,Gourlo le Terrible,https://papycha.fr/donjons/
+28,70,Niv. 70,51-100,Donjon,La montagne des Craqueleurs,[Donjon] Donjon des Craqueleurs,Craqueleur Légendaire,https://papycha.fr/donjons/
+29,70,Niv. 70,51-100,Donjon,Zone non renseignée,[Donjon] Laboratoire de Brumen Tinctorias,Nelween,https://papycha.fr/donjons/
+30,75,Niv. 75,51-100,Tanière,Forêt des Abraknydes Sombres,[Tanière] Arakne,Arakne Sombre,https://papycha.fr/donjons/
+31,80,Niv. 80,51-100,Donjon,Zone non renseignée,[Donjon] Terrier du Wa Wabbit,Wa Wobot,https://papycha.fr/donjons/
+32,85,Niv. 85,51-100,Tanière,Bois de Litneg,[Tanière] Troolls de Litneg,Troollogram,https://papycha.fr/donjons/
+33,90,Niv. 90,51-100,Donjon,Forêt des Abraknydes Sombres,[Donjon] Abraknydes,Abraknyde Ancestral,https://papycha.fr/donjons/
+34,90,Niv. 90,51-100,Donjon,Mont Nésélite,[Donjon] Barrage Dure-Tête,Colonimb Selim Quartz,https://papycha.fr/donjons/
+35,94,Niv. 94,51-100,Donjon,Zone non renseignée,[Donjon] Le Chouque,Le Chouque,https://papycha.fr/donjons/
+36,95,Niv. 95,51-100,Tanière,Bois de Litneg,[Tanière] Troolls de la Chapelle,Troolligophrène,https://papycha.fr/donjons/
+37,100,Niv. 100,51-100,Donjon,Zone non renseignée,[Donjon] Antre de l'infortuné,Jorbak,https://papycha.fr/donjons/
+38,100,Niv. 100,51-100,Donjon,Territoire des Porcos,[Donjon] Antre du Dragon Cochon,Dragon Cochon,https://papycha.fr/donjons/
+39,100,Niv. 100,51-100,Donjon,Route de Brâkmar,[Donjon] Canidés,Meulou,https://papycha.fr/donjons/
+40,100,Niv. 100,51-100,Donjon,Canyon sauvage,[Donjon] Caverne du Koulosse,Koulosse,https://papycha.fr/donjons/
+41,100,Niv. 100,51-100,Donjon,Zone non renseignée,[Donjon] Moon,Moon,https://papycha.fr/donjons/
+42,100,Niv. 100,51-100,Donjon,Plaine des Scarafeuilles,[Donjon] Potager d'Halouine,Halouine,https://papycha.fr/donjons/
+43,110,Niv. 110,101-150,Donjon,Pénates du Corbac,[Donjon] Bibliothèque du Maître Corbac,Maître Corbac,https://papycha.fr/donjons/
+44,110,Niv. 110,101-150,Donjon,Zone non renseignée,[Donjon] La Caverne de Nowel,PAPA NOWEL,https://papycha.fr/donjons/
+45,110,Niv. 110,101-150,Donjon,Plaines herbeuses,[Donjon] Le Goulet du Rasboul,Silf le Rasboul Majeur,https://papycha.fr/donjons/
+46,110,Niv. 110,101-150,Donjon,Zone non renseignée,[Donjon] Rats de Bonta,Rat Blanc,https://papycha.fr/donjons/
+47,110,Niv. 110,101-150,Donjon,Zone non renseignée,[Donjon] Rats de Brakmar,Rat Noir,https://papycha.fr/donjons/
+48,120,Niv. 120,101-150,Donjon,Zone non renseignée,[Donjon] Antre du Blop Multicolore,Blop Multicolore Royal,https://papycha.fr/donjons/
+49,120,Niv. 120,101-150,Donjon,Zone non renseignée,[Donjon] Donjon des Dragoeufs,Crocabulia,https://papycha.fr/donjons/
+50,120,Niv. 120,101-150,Donjon,Zone non renseignée,[Donjon] La Serre du Royalmouth,Royalmouth,https://papycha.fr/donjons/
+51,120,Niv. 120,101-150,Donjon,Zone non renseignée,[Donjon] Minotoror,Minotoror,https://papycha.fr/donjons/
+52,120,Niv. 120,101-150,Donjon,Vallée de la Morh'Kitu,[Donjon] Repaire de Skeunk,Skeunk,https://papycha.fr/donjons/
+53,120,Niv. 120,101-150,Donjon,Le champ des Ingalsses,[Donjon] Tofulailler Royal,Tofu Royal,https://papycha.fr/donjons/
+54,130,Niv. 130,101-150,Donjon,Zone non renseignée,[Donjon] Sanctuaire Minéroc,Gardien Crakillian,https://papycha.fr/donjons/
+55,140,Niv. 140,101-150,Donjon,Zone non renseignée,[Donjon] Chêne Mou,Chêne Mou,https://papycha.fr/donjons/
+56,140,Niv. 140,101-150,Donjon,Zone non renseignée,[Donjon] Excavation du Mansot Royal,Mansot Royal,https://papycha.fr/donjons/
+57,140,Niv. 140,101-150,Donjon,Zone non renseignée,[Donjon] Laboratoire du Tynril,Tynrils,https://papycha.fr/donjons/
+58,140,Niv. 140,101-150,Donjon,Territoire des Kanigs,[Donjon] Repaire de Kanigroula,Kanigroula,https://papycha.fr/donjons/
+59,140,Niv. 140,101-150,Donjon,Zone non renseignée,[Donjon] Tertre du Long Sommeil,Hell Mina,https://papycha.fr/donjons/
+60,150,Niv. 150,101-150,Donjon,Les champs de glace,[Donjon] L'Epave du Grolandais Violent,Ben le Ripate,https://papycha.fr/donjons/
+61,150,Niv. 150,101-150,Donjon,Zone non renseignée,[Donjon] Rats du Château d'Amakna,Sphincter Cell,https://papycha.fr/donjons/
+62,160,Niv. 160,151-199,Donjon,Feuillage de l'arbre Hakam,[Donjon] Canopée du Kimbo,Kimbo,https://papycha.fr/donjons/
+63,160,Niv. 160,151-199,Donjon,Les larmes d'Ouronigride,[Donjon] L'Hypogée de l'obsidiantre,Obsidiantre,https://papycha.fr/donjons/
+64,160,Niv. 160,151-199,Donjon,Cimetière de Bonta,[Donjon] La Chapelle inondée,Zombrute,https://papycha.fr/donjons/
+65,160,Niv. 160,151-199,Donjon,Zone non renseignée,[Donjon] Minotot,Minotot,https://papycha.fr/donjons/
+66,170,Niv. 170,151-199,Donjon,Zone non renseignée,[Donjon] Pyramide du Roi Skaille,Roi Skaille,https://papycha.fr/donjons/
+67,170,Niv. 170,151-199,Donjon,La crevasse Perge,[Donjon] Tanière Givrefoux,Tengu Givrefoux,https://papycha.fr/donjons/
+68,170,Niv. 170,151-199,Donjon,Zone non renseignée,[Donjon] Vallée de la Dame des Eaux,Nagate,https://papycha.fr/donjons/
+69,180,Niv. 180,151-199,Donjon,La forêt pétrifiée,[Donjon] Antre du Korriandre,Korriandre,https://papycha.fr/donjons/
+70,180,Niv. 180,151-199,Donjon,Zone non renseignée,[Donjon] Antre du Kralamoure Géant,Kralamoure Géant,https://papycha.fr/donjons/
+71,180,Niv. 180,151-199,Donjon,Terrdala,[Donjon] Atelier du Tanukouï San,Tanukouï San,https://papycha.fr/donjons/
+72,180,Niv. 180,151-199,Donjon,Zone non renseignée,[Donjon] Bworker,Bworker,https://papycha.fr/donjons/
+73,180,Niv. 180,151-199,Donjon,Zone non renseignée,[Donjon] Fungus,Ougah,https://papycha.fr/donjons/
+74,180,Niv. 180,151-199,Donjon,Taïga de Nowel,[Donjon] La maison du Papa Nowel,Père Fwetar,https://papycha.fr/donjons/
+75,190,Niv. 190,151-199,Donjon,Les crocs de verre,[Donjon] Cavernes du Kolosso,Kolosso,https://papycha.fr/donjons/
+76,190,Niv. 190,151-199,Donjon,La crevasse Perge,[Donjon] Cavernes Nourricières,Fuji Givrefoux Nourricière,https://papycha.fr/donjons/
+77,190,Niv. 190,151-199,Donjon,Zone non renseignée,[Donjon] Cratère Minus,Grasmera,https://papycha.fr/donjons/
+78,190,Niv. 190,151-199,Donjon,Feudala,[Donjon] Fabrique de Foux d'artifice,Founoroshi,https://papycha.fr/donjons/
+79,190,Niv. 190,151-199,Donjon,Zone non renseignée,[Donjon] Mine de Sakaï,Grolloum,https://papycha.fr/donjons/
+80,200,Niv. 200,200,Donjon,Ruche des Gloursons,[Donjon] Antichambre des Gloursons,Glourséleste,https://papycha.fr/donjons/
+81,200,Niv. 200,200,Donjon,Plantala,[Donjon] Bambusaie de Damadrya,Damadrya,https://papycha.fr/donjons/
+82,200,Niv. 200,200,Donjon,Zone non renseignée,[Donjon] Cœur élémentaire de Pandala,Âme en fusion,https://papycha.fr/donjons/
+83,200,Niv. 200,200,Donjon,Zone non renseignée,[Donjon] Comte Harebourg,Comte Harebourg,https://papycha.fr/donjons/
+84,200,Niv. 200,200,Donjon,Aerdala,[Donjon] Dojo du Vent,Hanshi,https://papycha.fr/donjons/
+85,200,Niv. 200,200,Donjon,Zone non renseignée,[Donjon] Forgefroide de Missiz Frizz,Missiz Frizz,https://papycha.fr/donjons/
+86,200,Niv. 200,200,Donjon,Plateau Rifique,[Donjon] Goulden Palace,Délégoule du Personnel,https://papycha.fr/donjons/
+87,200,Niv. 200,200,Donjon,Zone non renseignée,[Donjon] Laboratoire de Nileza,Nileza,https://papycha.fr/donjons/
+88,200,Niv. 200,200,Donjon,Zone non renseignée,[Donjon] Salons privés de Klime,Klime,https://papycha.fr/donjons/
+89,200,Niv. 200,200,Donjon,L'île de Grobe - Plan Astral,[Donjon] Sanctuaire des âmes Égarées,Katamashii,https://papycha.fr/donjons/
+90,200,Niv. 200,200,Donjon,Zone non renseignée,[Donjon] Transporteur de Sylargh,Sylargh,https://papycha.fr/donjons/
+91,200,Niv. 200,200,Donjon,Zone non renseignée,[Donjon] Ul’khan,Ul'Khan,https://papycha.fr/boss-ulkhan/

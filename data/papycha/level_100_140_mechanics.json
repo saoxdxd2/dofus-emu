@@ -1,0 +1,199 @@
+[
+  {
+    "papycha_boss": "Mansot Royal", "level": 140,
+    "dungeon": "Excavation du Mansot Royal", "guide_url": "https://papycha.fr/excavation-du-mansot-royal/",
+    "hp": "4900-7200", "ap_mp": "15/4",
+    "res": {"neutre": 29, "terre": 25, "feu": 24, "eau": 34, "air": 22},
+    "states": ["Invulnérable (regains it automatically if re-summoned by a Mamansot)"],
+    "key_spells": [
+      {"name": "heal-punishment", "effect": "healing a character adjacent to an ally deals ~600-700 Water damage to them"},
+      {"name": "scaling", "effect": "+1000 HP, +1 MP, +50 Damage per Mansot eliminated; hits harder at low HP"},
+      {"name": "melee lifesteal swap", "effect": "steals life twice in melee while swapping positions with his target"}
+    ],
+    "invulnerability": "Heal an ALLY (not a summon) positioned in melee (CAC) range of Mansot Royal → vulnerable for 6 turns.",
+    "strategies": [
+      "Kill Mamansot first (prevents re-summons), then focus Mansot Royal before other Mansots buff him too much."
+    ]
+  },
+  {
+    "papycha_boss": "Tynrils", "level": 140,
+    "dungeon": "Laboratoire du Tynril", "guide_url": "https://papycha.fr/laboratoire-du-tynril/",
+    "hp": "unknown (page placeholder 0 PV)", "ap_mp": "unknown",
+    "res": {"note": "each of Ahuri, Consterné, Déconcerté, Perfide: 200% in all elements except one (different for each)"},
+    "states": ["per-Tynril single-element weakness at 200% res elsewhere"],
+    "key_spells": [
+      {"name": "resistance strip", "effect": "each Tynril reduces resistance by ~-1500% in its own element"},
+      {"name": "melee OS", "effect": "attacks only in melee, can one-shot"},
+      {"name": "teleport + full heal", "effect": "teleport between each other and heal an adjacent Tynril for 100% HP"}
+    ],
+    "invulnerability": "No single invulnerability: each Tynril takes full damage only in its own element (200% res in the other four).",
+    "strategies": [
+      "Bring all 4 elements; keep all 4 Tynrils >6 cells away using pushback and MP removal (Enutrof, Cra, Ecaflip), never let two Tynrils end adjacent."
+    ]
+  },
+  {
+    "papycha_boss": "Kanigroula", "level": 140,
+    "dungeon": "Repaire de Kanigroula", "guide_url": "https://papycha.fr/repaire-de-kanigroula/",
+    "hp": "6500-9200", "ap_mp": "12/6",
+    "res": {"neutre": 6, "terre": 12, "feu": 8, "eau": -6, "air": 20},
+    "states": ["Invulnérable", "Occupée", "Debordée", "Soumission (on summons)"],
+    "key_spells": [
+      {"name": "Chachyène dominante", "effect": "shields summons"},
+      {"name": "Garderie", "effect": "cast on a summon → Soumission: 1st summon = Occupée, 2nd summon = Debordée"}
+    ],
+    "invulnerability": "Starting her turn in Debordée removes Invulnérable for 4 turns and kills all summons (if Soumission summons die before her turn, restart).",
+    "strategies": [
+      "Bring summoners (Osamodas, Sadida, Steamer, Sram) to reliably feed two Garderie triggers."
+    ]
+  },
+  {
+    "papycha_boss": "Hell Mina", "level": 140,
+    "dungeon": "Tertre du Long Sommeil", "guide_url": "https://papycha.fr/donjon-tertre-du-long-sommeil/",
+    "hp": "6500-9200", "ap_mp": "12/5",
+    "res": {"neutre": 10, "terre": -4, "feu": 20, "eau": 5, "air": 15},
+    "states": ["Filature", "Pesanteur", "Maudit (vulnerable from turn 1)"],
+    "key_spells": [
+      {"name": "Ralliement", "effect": "Filature (30 dmg) on all allies, +3 AP and a shield per ally in Filature"},
+      {"name": "Bond d'Hell Mina", "effect": "0-5 PO 2-cell circle, 2-turn CD: teleport, Water AoE, Pesanteur, -10% damage"},
+      {"name": "Hey l'Minable !", "effect": "0-6 PO 4-cell line: Fire, pulls Hell Mina 5 cells, pushes targets 3 cells"},
+      {"name": "Lame maudite", "effect": "0-3 PO: Air lifesteal, -10 dodgable AP/MP, applies Maudit"},
+      {"name": "Colère d'Hell Mina", "effect": "1 PO: heavy Earth + Neutral melee scaling with missing HP"}
+    ],
+    "invulnerability": "Vulnerable from turn 1.",
+    "strategies": [
+      "Kill Gargantûl first (removes OS risk), clear remaining monsters before focusing Hell Mina so Ralliement grants minimal AP/shields."
+    ]
+  },
+  {
+    "papycha_boss": "Gardien Crakillian", "level": 130,
+    "dungeon": "Sanctuaire Minéroc", "guide_url": "https://papycha.fr/le-sanctuaire-mineroc/",
+    "hp": "5700-8200", "ap_mp": "12/5",
+    "res": {"neutre": 5, "terre": 13, "feu": 7, "eau": -8, "air": 23},
+    "states": ["damage -5000 flat", "invulnerable in melee", "600 shield on T1", "+200 Puissance per movement (infinite)"],
+    "key_spells": [
+      {"name": "Martoquade / Crakolère / Fluide", "effect": "listed, details not on page"}
+    ],
+    "invulnerability": "Invulnerable in melee; reduces all damage received by 5000. Each pushback damage instance lowers its resistances by 5% for 1 turn (stackable).",
+    "strategies": [
+      "Keep at range, remove MP to stop Puissance stacking, use pushback damage to strip resistances before bursting."
+    ]
+  },
+  {
+    "papycha_boss": "Royalmouth", "level": 120,
+    "dungeon": "La Serre du Royalmouth", "guide_url": "https://papycha.fr/la-serre-du-royalmouth/",
+    "hp": "4000-5800", "ap_mp": "15/5",
+    "res": {"neutre": 23, "terre": 33, "feu": 26, "eau": -11, "air": 48},
+    "states": ["Invulnérable (start)"],
+    "key_spells": [],
+    "invulnerability": "Push him onto a free cell WITHOUT collision → vulnerable 1 turn (until start of triggerer's next turn) and +4 PM. Warning: taking pushback damage (collision) instantly KILLS all enemies aligned with him.",
+    "strategies": [
+      "Watch line alignments (especially Sram traps) before pushing him; exploit the 1-turn window immediately."
+    ]
+  },
+  {
+    "papycha_boss": "Skeunk", "level": 120,
+    "dungeon": "Repaire de Skeunk", "guide_url": "https://papycha.fr/repaire-de-skeunk/",
+    "hp": "4700-6900", "ap_mp": "12/5",
+    "res": {"neutre": 28, "terre": 28, "feu": -5, "eau": -5, "air": 38},
+    "states": ["3-room dungeon: Rubise → Saphira → Skeunk"],
+    "key_spells": [
+      {"name": "Régénération / Stimulation / Jouvence / Immobilisation / Attaque", "effect": "listed, details not on page"}
+    ],
+    "invulnerability": "No invulnerability; room mechanics gate progress.",
+    "strategies": [
+      "Room 1 (Rubise): stay out of melee (transforms into totem, -AP/-MP, pushback); watch Totem Soignant/Motivant/Explosif.",
+      "Room 2 (Saphira): boost/feed Poupée Affamée (4 AP, 130% res, full-team heal) to 8 AP (+1 AP per summon swallowed, max 2/turn) to kill it, then finish Saphira.",
+      "Final room: kill Poupée Affamée first, then Émeraude (positioning) or Diamantine (summons melee-OS Poupées Mortelles) before Skeunk."
+    ]
+  },
+  {
+    "papycha_boss": "Maître Corbac", "level": 110,
+    "dungeon": "Bibliothèque du Maître Corbac", "guide_url": "https://papycha.fr/bibliotheque-du-maitre-corbac/",
+    "hp": "4500-6600", "ap_mp": "12/6",
+    "res": {"neutre": 26, "terre": 26, "feu": 46, "eau": 56, "air": 56},
+    "states": ["3-turn full damage reflection on T1"],
+    "key_spells": [
+      {"name": "T1 reflection", "effect": "3-turn effect: loses all AP/MP, reflects all damage, steals life via poison; afterward hits ~500x2 in melee"}
+    ],
+    "invulnerability": "Not invulnerable — reflects ALL damage for 3 turns (do not attack).",
+    "strategies": [
+      "Clear the room during his 3-turn reflection phase, then kite at range or tank in melee."
+    ]
+  },
+  {
+    "papycha_boss": "PAPA NOWEL", "level": 110,
+    "dungeon": "La Caverne de Nowel", "guide_url": "https://papycha.fr/la-caverne-de-nowel/",
+    "hp": "3900-5700", "ap_mp": "10/2",
+    "res": {"neutre": -2, "terre": -2, "feu": 40, "eau": 40, "air": 40},
+    "states": ["reconstitutes at low HP (summons Demi Papa Nowel)"],
+    "key_spells": [
+      {"name": "melee instant kill", "effect": "anyone reaching melee is killed instantly"},
+      {"name": "line pull + MP removal", "effect": "pulls 3 cells in a line, removes MP at range"}
+    ],
+    "invulnerability": "No invulnerability; reconstitutes at low HP.",
+    "strategies": [
+      "Clear Yiti then Craqueleur while keeping Papa Nowel away with MP removal and positioning."
+    ]
+  },
+  {
+    "papycha_boss": "Silf le Rasboul Majeur", "level": 110,
+    "dungeon": "Le Goulet du Rasboul", "guide_url": "https://papycha.fr/le-goulet-du-rasboul/",
+    "hp": "7000-10000", "ap_mp": "8/5",
+    "res": {"neutre": 200, "terre": 200, "feu": 200, "eau": 200, "air": 200},
+    "states": ["Hololole (2 turns when Silf reaches 14 AP)"],
+    "key_spells": [
+      {"name": "Hololole", "effect": "triggered for 2 turns at 14 AP (via AP buffs, AP removal attempts +1 AP each, or Kilibriss's Brice Deuniss +2 AP/spell); each hit in the same element removes 50% resistance in that element"},
+      {"name": "transpose + summons", "effect": "can transpose; summons Rasbouls Mineurs (full-heal him if they reach his melee)"}
+    ],
+    "invulnerability": "200% res all elements until Hololole; during Hololole each same-element hit strips 50% res in that element.",
+    "strategies": [
+      "Push Silf to 14 AP (AP removal attempts count), focus the entire team on ONE element during Hololole, keep Rasbouls Mineurs away from his melee."
+    ]
+  },
+  {
+    "papycha_boss": "Rat Blanc", "level": 110,
+    "dungeon": "Rats de Bonta", "guide_url": "https://papycha.fr/donjon-des-rats-de-bonta/",
+    "hp": "3500-5600", "ap_mp": "7/4",
+    "res": {"neutre": 0, "terre": 0, "feu": 0, "eau": 0, "air": 0},
+    "states": ["Rascasse (1 turn)", "Peste Blanche (on healed targets)"],
+    "key_spells": [
+      {"name": "Rascasse", "effect": "for 1 turn, each element hitting Rat Blanc grants +50% resistance in that element for 3 turns"},
+      {"name": "Peste Blanche", "effect": "completely unbewitches the target if healed"},
+      {"name": "Raclée / Ravage", "effect": "~200 damage / +50 Critical Hits"}
+    ],
+    "invulnerability": "No invulnerability; Rascasse punishes repeated same-element hits.",
+    "strategies": [
+      "Skip hitting during the 1-turn Rascasse buff (or mix elements); avoid healing allies with Peste Blanche (unbewitch first)."
+    ]
+  },
+  {
+    "papycha_boss": "Rat Noir", "level": 110,
+    "dungeon": "Rats de Brakmar", "guide_url": "https://papycha.fr/donjon-des-rats-de-brakmar/",
+    "hp": "3500-5600", "ap_mp": "7/4",
+    "res": {"neutre": "5-10", "terre": "50-55", "feu": "-20 to -10", "eau": "20-30", "air": "-20 to -10"},
+    "states": ["Peste Noire (on healed targets)", "Kackitu (lethal melee state)"],
+    "key_spells": [
+      {"name": "Peste Noire", "effect": "target takes heavy damage (scaling with Rat Noir's HP) if healed; unbewitchable"},
+      {"name": "Kackitu", "effect": "0-1 PO: applies a lethal state for a few turns if Rat Noir hits a bearer in melee"}
+    ],
+    "invulnerability": "No invulnerability; healing a Peste Noire bearer is punished hard.",
+    "strategies": [
+      "Unbewitch affected allies, keep distance to avoid Kackitu melee triggers, never heal Peste Noire targets before unbewitching."
+    ]
+  },
+  {
+    "papycha_boss": "Dragon Cochon", "level": 100,
+    "dungeon": "Antre du Dragon Cochon", "guide_url": "https://papycha.fr/antre-du-dragon-cochon/",
+    "hp": "2100-3100", "ap_mp": "10/5",
+    "res": {"neutre": 38, "terre": 38, "feu": 38, "eau": -5, "air": -5},
+    "states": ["Étourderie mortelle (T1, 1-turn, 5-turn CD, unbewitchable)"],
+    "key_spells": [
+      {"name": "Étourderie mortelle", "effect": "kills you if you spend any AP while affected"},
+      {"name": "melee burst + MP removal", "effect": "~600 damage (~2000 crit) and MP removal"}
+    ],
+    "invulnerability": "No invulnerability; Étourderie mortelle makes AP spending lethal for a turn.",
+    "strategies": [
+      "Do not spend AP while affected by Étourderie mortelle (pass turn or unbewitch); keep him out of melee with MP removal using Water/Air damage."
+    ]
+  }
+]

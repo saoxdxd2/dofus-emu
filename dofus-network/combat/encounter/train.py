@@ -331,7 +331,7 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
     return flat
 
 
-def make_loss(cfg: Config):
+def make_loss(cfg: Config, ent_coef: float = 0.01):
     def loss_fn(params, batch):
         logits = model.forward(params, batch["obs"], batch["glob"],
                                batch["amask"])
@@ -356,7 +356,7 @@ def make_loss(cfg: Config):
         vf = jnp.sum(jnp.where(
             batch["valid"], (logits["value"] - batch["ret"]) ** 2, 0.0)) / count
         entropy = jnp.sum(jnp.where(actor, ent, 0.0)) / actor_count
-        return pg + 0.5 * vf - 0.01 * entropy, {
+        return pg + 0.5 * vf - ent_coef * entropy, {
             "pg": pg, "vf": vf, "entropy": entropy,
             "adv": jnp.mean(jnp.where(batch["valid"], adv, 0.0)),
         }
@@ -452,7 +452,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     print(json.dumps({"devices": n_dev, "available": available,
                       "batch": batch_size}, sort_keys=True))
 
-    loss_fn = make_loss(cfg)
+    loss_fn = make_loss(cfg, ent_coef=getattr(args, "ent_coef", 0.01))
     rollout_fn, chunked_rollout = make_rollout(cfg, length, opponent=args.opponent, blind=blind)
     eval_random = make_eval_rollout(cfg, length, opponent="random", blind=blind)
     eval_heur = make_eval_rollout(cfg, length, opponent="heuristic", blind=blind)
@@ -534,6 +534,13 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     metrics = []
     best_eval: Optional[float] = None
     stale_evals = 0
+    # Best-checkpoint selection: the enutrof run regressed 87->81 mobs beaten
+    # between attempts because the LAST weights were kept. Keep the checkpoint
+    # with the most mobs beaten (tiebreak eval win rate) instead.
+    best_score: Optional[Tuple[int, float]] = None
+    best_payload: Optional[Dict[str, Any]] = None
+    best_per_mob: Dict[str, Any] = {}
+    best_iter = 0
     t_train_start = time.time()
     for it in range(1, args.iters + 1):
         key, k_roll = jax.random.split(key)
@@ -635,6 +642,13 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             last_per_mob = _per_mob_win_rates(monster_np, cfg.allies, w)
             row["mobs_total"] = len(last_per_mob)
             row["mobs_beaten"] = sum(1 for m in last_per_mob.values() if m["beaten"])
+            score = (row["mobs_beaten"], float(row["eval_heuristic_player_win"]))
+            if best_score is None or score > best_score:
+                best_score = score
+                best_payload = checkpoint()
+                best_per_mob = last_per_mob
+                best_iter = it
+            row["best_iter"] = best_iter
         metrics.append(row)
         print(json.dumps(row, sort_keys=True))
         # Conditioned stops (user rule): stop as soon as the tier's win gate
@@ -642,9 +656,10 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         # shows no eval progress; never exceed a wall-clock budget. The final
         # checkpoint and --report-json are still written after the break, so
         # the ladder's advancement gate reads the true state.
-        if (getattr(args, "stop_all_mobs_beaten", False) and last_per_mob
-                and all(m["beaten"] for m in last_per_mob.values())):
-            print(f"[stop] all {len(last_per_mob)} mobs beaten at iter {it}; conditioned stop")
+        all_beaten_now = bool(last_per_mob) and all(m["beaten"] for m in last_per_mob.values())
+        all_beaten_best = bool(best_per_mob) and all(m["beaten"] for m in best_per_mob.values())
+        if getattr(args, "stop_all_mobs_beaten", False) and (all_beaten_now or all_beaten_best):
+            print(f"[stop] all mobs beaten at iter {it}; conditioned stop")
             break
         if args.patience_evals > 0 and (it % args.eval_every == 0 or it == args.iters):
             ev = row.get("eval_heuristic_player_win")
@@ -665,20 +680,25 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             with out.open("wb") as fh:
                 pickle.dump(checkpoint(), fh)
             print(f"checkpoint {out} at {it}")
-    payload = checkpoint()
+    # Save the BEST-eval checkpoint, not the last: late-iteration regressions
+    # (enutrof 87->81 mobs) must not be what the ladder carries forward.
+    payload = best_payload if best_payload is not None else checkpoint()
+    report_per_mob = best_per_mob if best_per_mob else last_per_mob
     with out.open("wb") as fh:
         pickle.dump(payload, fh)
-    print(f"saved {out}")
+    print(f"saved {out} (best iter {best_iter or args.iters})")
     if getattr(args, "report_json", ""):
         report = {
             "data": str(args.data),
             "out": str(out),
             "iters": int(args.iters),
-            "mobs_total": len(last_per_mob),
-            "mobs_beaten": sum(1 for m in last_per_mob.values() if m["beaten"]),
-            "all_mobs_beaten": bool(last_per_mob) and all(
-                m["beaten"] for m in last_per_mob.values()),
-            "per_mob": last_per_mob,
+            "selection": "best_eval" if best_payload is not None else "last",
+            "best_iter": best_iter,
+            "mobs_total": len(report_per_mob),
+            "mobs_beaten": sum(1 for m in report_per_mob.values() if m["beaten"]),
+            "all_mobs_beaten": bool(report_per_mob) and all(
+                m["beaten"] for m in report_per_mob.values()),
+            "per_mob": report_per_mob,
             "rows": metrics,
         }
         rp = Path(args.report_json)
@@ -710,6 +730,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="conditioned stop: bail after N evals without >0.005 win-rate improvement")
     p.add_argument("--max-minutes", type=float, default=0,
                    help="conditioned stop: wall-clock budget for this training call")
+    p.add_argument("--ent-coef", type=float, default=0.01,
+                   help="entropy bonus weight; raise against cast-rate collapse")
     p.add_argument("--minibatch", type=int, default=0,
                    help="trajectory minibatch size for PPO update epochs "
                         "(0 = legacy full-batch epochs; single-device path only)")

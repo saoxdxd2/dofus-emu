@@ -246,7 +246,11 @@ def main() -> int:
                 argv = ["--data", str(data), "--out", str(out_path),
                         "--samples", "64" if smoke else "512",
                         "--iters", str(iters),
-                        "--epochs", "4", "--minibatch", "8192", "--eval-every", "10",
+                        # Damping: 4 epochs on ~7k valid rows swung the policy
+                        # +-15% win per iter (enutrof collapse at iter 6);
+                        # higher entropy weight counters cast-rate collapse.
+                        "--epochs", "2", "--ent-coef", "0.02",
+                        "--minibatch", "8192", "--eval-every", "10",
                         "--save-every", "20", "--opponent", "heuristic",
                         "--report-json", str(report_path),
                         # Conditioned stops: end a tier the moment every mob

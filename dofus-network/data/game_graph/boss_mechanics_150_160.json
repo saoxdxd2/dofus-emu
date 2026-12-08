@@ -1,0 +1,243 @@
+[
+ {
+  "papycha_boss": "Kimbo",
+  "level": 160,
+  "dungeon": "Canopée du Kimbo",
+  "guide_url": "https://papycha.fr/canopee-du-kimbo/",
+  "hp": "6900-10000",
+  "ap_mp": "10/7",
+  "res": {
+   "neutre": 400,
+   "terre": 400,
+   "feu": 400,
+   "eau": 400,
+   "air": 400
+  },
+  "states": [
+   "Invulnerable via 400% res in all elements"
+  ],
+  "key_spells": [
+   {
+    "name": "Disciple glyphs",
+    "effect": "odd checkerboard after Earth/Water hit, even after Fire/Air hit; starting your turn on a glyph = instant kill"
+   }
+  ],
+  "invulnerability": "Choose an element pair (Earth/Water or Fire/Air), hit Kimbo with that pair, and have Kimbo start its turn on a Disciple glyph. Earth/Water → odd checkerboard (allies stand on even tiles relative to Disciple); Fire/Air → even checkerboard (allies on odd tiles). Glyph start = OS.",
+  "strategies": [
+   "Phase 1: clear the room without hitting Kimbo or the Disciple (Disciple one-shots in melee).",
+   "Phase 2-3: control the Disciple's position, verify every tile before ending a turn, place Kimbo on a glyph, damage it with the chosen pair next turn."
+  ],
+  "monster_ids": [
+   1045
+  ],
+  "en_names": [
+   "Kimbo"
+  ]
+ },
+ {
+  "papycha_boss": "Obsidiantre",
+  "level": 160,
+  "dungeon": "L'Hypogée de l'obsidiantre",
+  "guide_url": "https://papycha.fr/lhypogee-de-lobsidiantre/",
+  "hp": "7000-10000",
+  "ap_mp": "16/6",
+  "res": {
+   "neutre": 25,
+   "terre": 23,
+   "feu": 27,
+   "eau": 21,
+   "air": 26
+  },
+  "states": [
+   "Invulnérable (start)"
+  ],
+  "key_spells": [
+   {
+    "name": "line attack",
+    "effect": "~400 damage twice, straight line only"
+   },
+   {
+    "name": "summon Pougnette",
+    "effect": "turn 2: does not move or attack, locks and explodes on its 5th turn (T6), killing any character >8 PO away — keep it close"
+   }
+  ],
+  "invulnerability": "Push a PLAYER CHARACTER against Obsidiantre to remove invulnerability (summons do not work).",
+  "strategies": [
+   "Keep distance, avoid staying aligned with Obsidiantre.",
+   "Keep Pougnette close to the team (>8 PO explosion kills).",
+   "Kill Mofette first, then Solfataré/Fumrirolle, debuff Obsidiantre, burst (Sacrieur placement, Eniripsa healing)."
+  ],
+  "monster_ids": [
+   2924
+  ],
+  "en_names": [
+   "Obsidemon"
+  ]
+ },
+ {
+  "papycha_boss": "Zombrute",
+  "level": 160,
+  "dungeon": "La Chapelle inondée",
+  "guide_url": "https://papycha.fr/la-chapelle-inondee/",
+  "hp": "8000-11000",
+  "ap_mp": "14/4",
+  "res": {
+   "neutre": 8,
+   "terre": -5,
+   "feu": 11,
+   "eau": 40,
+   "air": -12
+  },
+  "states": [
+   "Affaibli (Cloaque)",
+   "Répit Temporaire (initial monsters)",
+   "Os bénit (Macrab)"
+  ],
+  "key_spells": [
+   {
+    "name": "Cloaque",
+    "effect": "1-2 PO line: ~300 Water + Affaibli 1 turn"
+   },
+   {
+    "name": "Galvanisme",
+    "effect": "2-tile circle: ~2000 Fire around Zombrute"
+   },
+   {
+    "name": "Combat Rabord (water glyph)",
+    "effect": "damage taken ×150% for any entity standing in it + ~200 Water at turn end; killing a Répit Temporaire monster drains the glyph (resurrected monsters lack Répit)"
+   }
+  ],
+  "invulnerability": "No invulnerability; the water glyph amplifies damage taken ×150% — push Zombrute into it.",
+  "strategies": [
+   "Keep Zombrute at range, never group within 2 tiles (Galvanisme ~2000 Fire).",
+   "Zombrute gains +2 MP when Macrab dies (Os bénit). Kill monsters gradually, push Zombrute into the water glyph."
+  ],
+  "monster_ids": [
+   3772
+  ],
+  "en_names": [
+   "Zombrute"
+  ]
+ },
+ {
+  "papycha_boss": "Minotot",
+  "level": 160,
+  "dungeon": "Minotot",
+  "guide_url": "https://papycha.fr/donjon-du-minotot/",
+  "hp": "10000-15000",
+  "ap_mp": "10/5",
+  "res": {
+   "neutre": 35,
+   "terre": 35,
+   "feu": 35,
+   "eau": -5,
+   "air": -5
+  },
+  "states": [
+   "melee enemies can be transformed into a Tofu (0 AP, 0 MP for 3 turns, unbewitchable)"
+  ],
+  "key_spells": [
+   {
+    "name": "melee burst",
+    "effect": "up to 1000 damage twice, removes AP, pushes"
+   },
+   {
+    "name": "summons & buffs",
+    "effect": "summons Tofus, buffs/heals allies, increases own AP"
+   }
+  ],
+  "invulnerability": "Vulnerable from turn 1; weak to Water and Air (-5%).",
+  "strategies": [
+   "Single room vs Minotot, Minotoror, Déminoboule, Mominotor: keep Minotot at distance while clearing the others (watch Mominotor's line pull), focus Minotot last while controlling its movement."
+  ],
+  "monster_ids": [
+   827
+  ],
+  "en_names": [
+   "Minotot"
+  ]
+ },
+ {
+  "papycha_boss": "Ben le Ripate",
+  "level": 150,
+  "dungeon": "L'Epave du Grolandais Violent",
+  "guide_url": "https://papycha.fr/lepave-du-grolandais-violent/",
+  "hp": "6200-8900",
+  "ap_mp": "16/5",
+  "res": {
+   "neutre": 24,
+   "terre": 16,
+   "feu": 17,
+   "eau": 20,
+   "air": 26
+  },
+  "states": [
+   "Invulnérable + Lourd (cannot be picked up/thrown; can be pushed/transposed)"
+  ],
+  "key_spells": [
+   {
+    "name": "ranged attack",
+    "effect": "~400-500 at range"
+   },
+   {
+    "name": "summon Hamrack",
+    "effect": "Lv 160-172, 3800-4300 HP, 12 PA / 2 PM"
+   }
+  ],
+  "invulnerability": "REMOVE MP from the summoned Hamrack so it GAINS MP instead — it walks into melee with Ben and explodes → Ben vulnerable 5 turns. Any character within 2 PO of Ben when the Hamrack explodes is KILLED. You have 2 turns to trigger it; on its 3rd turn it explodes WITHOUT removing invulnerability.",
+  "strategies": [
+   "Debuff Ben quickly and burst him first during the 5-turn vulnerability window."
+  ],
+  "monster_ids": [
+   2877,
+   3632
+  ],
+  "en_names": [
+   "Buck Anear",
+   "Buck Anear"
+  ]
+ },
+ {
+  "papycha_boss": "Sphincter Cell",
+  "level": 150,
+  "dungeon": "Rats du Château d'Amakna",
+  "guide_url": "https://papycha.fr/donjon-des-rats-du-chateau-damakna/",
+  "hp": "6400-9300",
+  "ap_mp": "8/5",
+  "res": {
+   "neutre": 200,
+   "terre": 200,
+   "feu": 200,
+   "eau": 200,
+   "air": 200
+  },
+  "states": [
+   "protected by 200% res in all elements"
+  ],
+  "key_spells": [
+   {
+    "name": "heavy damage",
+    "effect": "800-1000 (up to 2000 crit)"
+   },
+   {
+    "name": "Raccourci",
+    "effect": "teleports Sphincter Cell every 2 turns"
+   },
+   {
+    "name": "turtle summons",
+    "effect": "Donatella (Air), Leonardawa (Feu), Michelangela (Terre), Raphaela (Eau): in melee with an enemy, the turtle casts -200% res in its element on the 4 adjacent cells for 2 turns"
+   }
+  ],
+  "invulnerability": "When an enemy is in melee with a summoned turtle, that turtle applies -200% resistance in its element on the 4 adjacent cells for 2 turns. Stand 2 PO from Sphincter Cell with the matching turtle adjacent to both you and Sphincter Cell to deal full damage.",
+  "strategies": [
+   "Kill Rat Noir first, clear the room, save Sphincter Cell for last.",
+   "Trap/corner him around the 2-turn Raccourci cooldown or apply Pesanteur while keeping a turtle adjacent (positioners recommended)."
+  ],
+  "monster_ids": [
+   943
+  ],
+  "en_names": [
+   "Sphincter Cell"
+  ]
+ }
+]

@@ -1,0 +1,189 @@
+[
+  {
+    "id": 1,
+    "level": 12,
+    "level_display": "Niv. 12",
+    "level_bracket": "1-50",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Château de Belladone",
+    "boss_name": "Belladone",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 2,
+    "level": 25,
+    "level_display": "Niv. 25",
+    "level_bracket": "1-50",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Mucane",
+    "boss_name": "Mucane",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 3,
+    "level": 25,
+    "level_display": "Niv. 25",
+    "level_bracket": "1-50",
+    "type": "Tanière",
+    "zone": "Faubourgs d'Astrub",
+    "dungeon_name": "[Tanière] Piou",
+    "boss_name": "Piou Céleste",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 4,
+    "level": 30,
+    "level_display": "Niv. 30",
+    "level_bracket": "1-50",
+    "type": "Donjon",
+    "zone": "Champs d'Astrub",
+    "dungeon_name": "[Donjon] Donjon des Champs",
+    "boss_name": "Tournesol Affamé",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 5,
+    "level": 35,
+    "level_display": "Niv. 35",
+    "level_bracket": "1-50",
+    "type": "Donjon",
+    "zone": "Calanques d'Astrub",
+    "dungeon_name": "[Donjon] Donjon Ensablé",
+    "boss_name": "Mob l'Éponge",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 6,
+    "level": 35,
+    "level_display": "Niv. 35",
+    "level_bracket": "1-50",
+    "type": "Tanière",
+    "zone": "Calanques d'Astrub",
+    "dungeon_name": "[Tanière] Ploup",
+    "boss_name": "Ploup Azuré",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 7,
+    "level": 40,
+    "level_display": "Niv. 40",
+    "level_bracket": "1-50",
+    "type": "Donjon",
+    "zone": "Campement des Bworks",
+    "dungeon_name": "[Donjon] Donjon des Bworks",
+    "boss_name": "Bworkette",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 8,
+    "level": 40,
+    "level_display": "Niv. 40",
+    "level_bracket": "1-50",
+    "type": "Donjon",
+    "zone": "Plaine des Scarafeuilles",
+    "dungeon_name": "[Donjon] Donjon des Scarafeuilles",
+    "boss_name": "Scarabosse Doré",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 9,
+    "level": 40,
+    "level_display": "Niv. 40",
+    "level_bracket": "1-50",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Donjon des Tofus",
+    "boss_name": "Batofu",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 10,
+    "level": 45,
+    "level_display": "Niv. 45",
+    "level_bracket": "1-50",
+    "type": "Tanière",
+    "zone": "Coin Des Tofus",
+    "dungeon_name": "[Tanière] Tofu",
+    "boss_name": "Tofu Sombre",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 11,
+    "level": 50,
+    "level_display": "Niv. 50",
+    "level_bracket": "1-50",
+    "type": "Donjon",
+    "zone": "Territoire des Bandits",
+    "dungeon_name": "[Donjon] Donjon des Forgerons",
+    "boss_name": "Coffre des Forgerons",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 12,
+    "level": 50,
+    "level_display": "Niv. 50",
+    "level_bracket": "1-50",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Donjon des Larves",
+    "boss_name": "Shin Larve",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 13,
+    "level": 50,
+    "level_display": "Niv. 50",
+    "level_bracket": "1-50",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Donjon des Squelettes",
+    "boss_name": "Chafer Rônin",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 14,
+    "level": 50,
+    "level_display": "Niv. 50",
+    "level_bracket": "1-50",
+    "type": "Donjon",
+    "zone": "Plage de Corail",
+    "dungeon_name": "[Donjon] La Grotte Hesque",
+    "boss_name": "Corailleur Magistral",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 15,
+    "level": 50,
+    "level_display": "Niv. 50",
+    "level_bracket": "1-50",
+    "type": "Donjon",
+    "zone": "Foire du Trool",
+    "dungeon_name": "[Donjon] Maison Fantôme",
+    "boss_name": "Boostache",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 16,
+    "level": 50,
+    "level_display": "Niv. 50",
+    "level_bracket": "1-50",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Nid du Kwakwa",
+    "boss_name": "Kwakwa",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 17,
+    "level": 50,
+    "level_display": "Niv. 50",
+    "level_bracket": "1-50",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Nowel",
+    "boss_name": "Sapik",
+    "source_url": "https://papycha.fr/donjons/"
+  }
+]

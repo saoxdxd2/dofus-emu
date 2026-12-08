@@ -2632,3 +2632,20 @@ invisibility. Caveat: ~1 board per boss in these sets -> focused per-boss
 packs are the next data step before per-boss verdicts. Kernel re-pushed and
 RUNNING at ~8s. Shared-metadata trunk (monster/spell/mechanic embeddings)
 deferred until autopsy proves which walls remain after focused packs.
+
+Addendum 102 (2026-12-08): live ladder log read (enutrof/feca) + two fixes.
+Enutrof attempt 1 ended 87/103 mobs; attempt 2 peaked 53.1% win at iter 4,
+collapsed to 38.3% at iter 6, ended 81/103 -> STUCK (regression baked into
+the saved LAST checkpoint). Feca oscillated 0.53-0.60 vs 0.598 baseline,
+90/103. Cast rate declines during training (0.19->0.158) = passivity drift.
+Timing healthy: ~27s/iter at 512 boards, ~5.4min/tier attempt, ~11min/class
+if stuck (~3h full run); GPU 95-100%, RSS 3.5/32GB. Group3 fights are the
+weakest (24-39% enutrof).
+Fixes: (1) best-checkpoint selection in train.py -- score=(mobs_beaten,
+eval_win), save best not last, report-json uses the best eval's per-mob,
+conditioned stop accepts best too; verified saved "(best iter 2)". (2)
+damping: entry epochs 4->2, new --ent-coef flag (default 0.01) set to 0.02
+in the ladder against cast-rate collapse. Current kernel left running: its
+per-class reports are the blocker list per class. Fixed kernel goes out
+after it completes (or on user request). Group-focused packs (--groups 2,3)
+are the data lever for the group3 weakness.

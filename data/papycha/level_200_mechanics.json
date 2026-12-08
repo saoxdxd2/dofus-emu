@@ -1,0 +1,240 @@
+[
+  {
+    "papycha_boss": "Glourséleste",
+    "dungeon": "Antichambre des Gloursons",
+    "guide_url": "https://papycha.fr/antichambre-des-gloursons/",
+    "hp": "11000-15000", "ap_mp": "20/8",
+    "res": {"neutre": 25, "terre": 21, "feu": 16, "eau": 24, "air": 23},
+    "states": ["Invulnérable (start)"],
+    "key_spells": [
+      {"name": "missing-HP scaling", "effect": "damage rises as its HP falls"},
+      {"name": "resurrection trigger", "effect": "resurrects allies on AP/MP/PO reduction or pull/push"},
+      {"name": "instant-kill dodge spell", "effect": "kills whoever fails to dodge; stay in melee if locked on"},
+      {"name": "coop swap", "effect": "swaps positions + damage"},
+      {"name": "melee lifesteal", "effect": "steals HP in close combat"},
+      {"name": "melee pushback reaction", "effect": "when hit in melee, pushes all in-line characters back 4 cells"}
+    ],
+    "invulnerability": "Becomes vulnerable only during the turn of a character who hits it in melee; every damage dealer must individually melee-hit to remove invuln for their own turn; the debuffing hit deals no damage (use cheapest-AP spell).",
+    "strategies": [
+      "Pushback is lethal in this room: being pushed into an obstacle instantly kills; verify landing cells before melee-hitting the boss (4-cell in-line push) or Glourmand (2-cell).",
+      "Never apply AP/MP/PO reduction, pulls or pushes to Glourséleste: that resurrects its allies."
+    ]
+  },
+  {
+    "papycha_boss": "Damadrya",
+    "dungeon": "Bambusaie de Damadrya",
+    "guide_url": "https://papycha.fr/donjon-de-damadrya/",
+    "hp": "12000-16000", "ap_mp": "20/— (+3 PM phase 2)",
+    "res": {"neutre": 20, "terre": 23, "feu": 17, "eau": 25, "air": 24},
+    "states": ["Invulnérable (P1)", "Folie (P2)", "Colère mêlée/distance", "Protection Phasique", "Envoûtement forestier", "État feuille"],
+    "key_spells": [
+      {"name": "Bénédiction végétale", "effect": "+2 PM and 20% heal to a monster (P1)"},
+      {"name": "Corruption végétale", "effect": "invulnerable to ranged for 1 turn, every turn (P1)"},
+      {"name": "Anéantissement Goroku", "effect": "pulls all entities 2 cells when an ally is in line/diagonal"},
+      {"name": "Drain d'Énergie", "effect": "-200 all elements + map-wide neutral damage without LoS"},
+      {"name": "Tremblement de terre", "effect": "neutral damage to allies scaling with missing HP"},
+      {"name": "Fossoiement", "effect": "melee kill, +2 PM (P2, up to 2 casts)"},
+      {"name": "Racine maléfique", "effect": "steals 3 MP + random-element damage (P2)"}
+    ],
+    "invulnerability": "Black glyph insta-kills allies; blue glyph grants Protection Phasique (melee-OS protection). Hit Damadrya 6 times (Envoûtement forestier 5→0): first 3 hits anywhere, last 3 from inside the blue glyph. After 6 hits: -1800 Vitality + black-glyph immunity (État feuille). Land the 7th hit in melee: everything without Protection Phasique dies, Damadrya vulnerable 4 turns, Phase 2 next turn.",
+    "strategies": [
+      "Hide behind Cawottes (untargeted, immovable: blocks her 1-cell pull reaction).",
+      "Whole team must carry Protection Phasique before the 7th melee hit; then burst during the 4-turn window.",
+      "Erosion reduces Tremblement de terre (missing-HP scaling)."
+    ]
+  },
+  {
+    "papycha_boss": "Âme en fusion",
+    "dungeon": "Cœur élémentaire de Pandala",
+    "guide_url": "https://papycha.fr/coeur-elementaire-de-pandala/",
+    "hp": "12000", "ap_mp": "18/5",
+    "res": {"neutre": 20, "terre": 20, "feu": -20, "eau": 20, "air": 60},
+    "states": ["Lourd", "Invulnérable (start)"],
+    "key_spells": [
+      {"name": "Force élémentaire", "effect": "12 PO 2-cell square: Pesanteur +1000 Vitality to monsters 3 turns + elemental damage"},
+      {"name": "Écrasement mystique", "effect": "2 PO: 10% erosion + Affaibli + elemental damage"},
+      {"name": "Impact élémentaire", "effect": "7 PO: steals 1 MP, 2 damage lines (one missing-HP scaled)"}
+    ],
+    "invulnerability": "4 elemental hearts swap on a fixed cycle (T4/12/20 Earth↔Air, T6/14/22 Fire↔Water, T8/16/24 Air↔Fire, T10/18/26 Water↔Earth). Boss must end its turn within 2 PO of the heart matching its element → vulnerable 2 turns. Hitting a heart with its own element pulls the boss 4 cells toward it.",
+    "strategies": [
+      "Never stand in line/diagonal with a heart (any hit = Alignement malheureux instant kill); ending within 2 cells of a heart = -10% res (-20% in its element).",
+      "Kill Roc d'abondance then Golem (keep Golem away; 2-PO OS at 15 AP).",
+      "Fight left side, lock the boss 1-2 PO from the debuffing heart with a diagonally-placed locker."
+    ]
+  },
+  {
+    "papycha_boss": "Comte Harebourg",
+    "dungeon": "Comte Harebourg",
+    "guide_url": "https://papycha.fr/donjon-du-comte-harebourg/",
+    "hp": "13000-20000", "ap_mp": "20/7",
+    "res": {"neutre": 14, "terre": 17, "feu": 16, "eau": 29, "air": 25},
+    "states": ["Invulnérable (default)"],
+    "key_spells": [
+      {"name": "Carillon", "effect": "3-cell cross glyph on starting cell: starting turn on it (except center) kills"},
+      {"name": "Gousset", "effect": "odd turns: attacker teleported symmetric around him; even turns: he teleports symmetric around attacker"},
+      {"name": "Fuseau", "effect": "odd turns: each damage line teleports attacker symmetrically (occupied cell = Fire damage to both)"},
+      {"name": "Air du temps", "effect": "Gousset landing in wall/hole/out-of-bounds kills the whole team"},
+      {"name": "Pandultimatum", "effect": "melee hit adds 1π/2 clockwise confusion per damage line (max 10/turn/monster)"},
+      {"name": "Contretemps", "effect": "~800 Earth + missing-HP Water line; when vulnerable teleports target back to previous turn start"},
+      {"name": "Jacquemart", "effect": "~600 Water + Pesanteur 1 turn, 0-4 PO no LoS"},
+      {"name": "Multicomte", "effect": "while vulnerable: 4 copies + up to 800 Fire ring around the real Count"}
+    ],
+    "invulnerability": "Attack on an EVEN turn: his symmetric teleport lands on an ally/monster → they swap and he becomes vulnerable 1 turn (both gain +100 Damage, stacks twice). Summon used for the debuff kills allies within 4 PO of its landing cell.",
+    "strategies": [
+      "Confusion (PI) pattern by HP%: 100-91 1π/2 CW, 90-75 CCW, 74-46 π, 45-31 CCW, 30-1 CW.",
+      "Burst on turn 4 (Iop/Zobal/Pandawa) or clear in order: Cycloïde → Nocturlabe → Granduk → Comte."
+    ]
+  },
+  {
+    "papycha_boss": "Hanshi",
+    "dungeon": "Dojo du Vent",
+    "guide_url": "https://papycha.fr/dojo-du-vent/",
+    "hp": "9900-12000 (Shihan 11000-14000)", "ap_mp": "18/5",
+    "res": {"neutre": 12, "terre": 23, "feu": 16, "eau": 28, "air": 19},
+    "states": ["Invulnérable/insaisissable (both)", "shared damage", "Wukang/Wukin gauges"],
+    "key_spells": [
+      {"name": "line fire + int steal", "effect": "every 3rd turn +100% melee damage on himself and an ally (+3 Wukang to that ally)"},
+      {"name": "Souffle du Wukang", "effect": "grows when Hanshi is hit; release: +400 Power +50 Lock 2 turns, unbewitchable"},
+      {"name": "Souffle du Wukin", "effect": "shrinks when Hanshi is hit; release: removes Shihan invulnerability 3 turns"}
+    ],
+    "invulnerability": "Hanshi Wukin 10 → Shihan vulnerable 3 turns; Shihan Wukang 10 → Hanshi vulnerable 3 turns. Neither can raise their own opposite gauge alone. If one dies while the other is invulnerable, the survivor's invuln can never be removed.",
+    "strategies": [
+      "Clear primates, then group Hanshi+Shihan (around an ally) so they share Wukin/Wukang stacks.",
+      "Heavy damage only when both are vulnerable: shared damage kills them together."
+    ]
+  },
+  {
+    "papycha_boss": "Missiz Frizz",
+    "dungeon": "Forgefroide de Missiz Frizz",
+    "guide_url": "https://papycha.fr/forgefroide-de-missiz-frizz/",
+    "hp": "13000-19000", "ap_mp": "20/6",
+    "res": {"neutre": 14, "terre": 27, "feu": 16, "eau": 21, "air": 25},
+    "states": ["Invulnérable (all monsters)", "Surgelé", "Intaclable", "Intacleur"],
+    "key_spells": [
+      {"name": "Glace de pic (passive)", "effect": "when attacked: all in line/diagonal within 6 PO pulled to melee, -2 dodgeable MP, Surgelé; monsters +100 Damage 1 turn when hit"},
+      {"name": "Sang froid", "effect": "~700 Fire 0-4 PO; if vulnerable and target Surgelé: +~700 Water lifesteal"},
+      {"name": "Glace trop physique", "effect": "0-8 PO: 20% erosion + Intaclable 1 turn; ~450 Fire + damage scaling with lost max HP"},
+      {"name": "Cristallisation", "effect": "3-turn CD from T2: MP-reduction attempts on monsters grant +3 MP and Intacleur 1 turn"}
+    ],
+    "invulnerability": "Chain push ('poussée en chaîne') removes invuln 1 turn. Congère glyphs (step = pushed 1 cell outward, stacking 2 = 2 pushes) let any push chain to entities in line/diagonal within 6 PO. Direct pushback damage instantly kills PLAYERS; direct pushes on monsters HEAL them ~20%.",
+    "strategies": [
+      "Debuff via congères/Liberation/Repelling Trap chain pushes, never direct pushes on monsters.",
+      "Watch 6-PO line/diagonal alignment with Missiz before hitting her (pulled into melee + Surgelé)."
+    ]
+  },
+  {
+    "papycha_boss": "Délégoule du Personnel",
+    "dungeon": "Goulden Palace",
+    "guide_url": "https://papycha.fr/goulden-palace/",
+    "hp": "18000", "ap_mp": "20/5",
+    "res": {"neutre": 130, "terre": 130, "feu": 130, "eau": 130, "air": 130},
+    "states": ["État Goule (up to 2 Groulme Serviss)", "Invulnérable 1 turn via Détournement de front"],
+    "key_spells": [
+      {"name": "Éventration", "effect": "1 PO up to 4/turn: ~400-500 Neutral"},
+      {"name": "Casse-goule", "effect": "1 PO: ~700 Neutral"},
+      {"name": "Convention Collective", "effect": "summons Groulme Serviss (max 2, 1/turn)"},
+      {"name": "Détournement de front", "effect": "swaps via a summon to gain Invulnérable 1 turn"}
+    ],
+    "invulnerability": "Prevent Détournement de front by keeping him in Pesanteur (or away from his summons). His 130% res are stripped by his own Groulme Serviss hitting him: Vol de Mort -70% res in 2-PO zone 1 turn, Sévices de chambre -35% res 1 turn.",
+    "strategies": [
+      "Marche des goules: at monster turn start, melee allies +2 MP +150 Power +~900 heal; hitting a monster pulls its allies 1 cell.",
+      "Kill Gouleton/Goulvernante first, keep Délégoule in Pesanteur with reduced MP, bait summons into hitting him, burst during -70%/-35% windows."
+    ]
+  },
+  {
+    "papycha_boss": "Nileza",
+    "dungeon": "Laboratoire de Nileza",
+    "guide_url": "https://papycha.fr/laboratoire-de-nileza/",
+    "hp": "13000-19000", "ap_mp": "20/7",
+    "res": {"neutre": 14, "terre": 15, "feu": 16, "eau": 32, "air": 25},
+    "states": ["Invulnérable (start)", "Insoignable from turn 9+"],
+    "key_spells": [
+      {"name": "Ovagodra", "effect": "ranged hits swap Nileza's position with the attacker"},
+      {"name": "Chifouchimie", "effect": "ending turn ≤3 PO in line of an ally kills them"},
+      {"name": "Alchide citrique", "effect": "ending turn >9 PO from any ally kills them"},
+      {"name": "Mollalité Illéplochable", "effect": "reflects ranged damage + 40% erosion (3-PO circle) after teleporting"},
+      {"name": "odd-turn range kills", "effect": "T3/T5 >9 PO = OS, T7 >7 PO = OS, T9+ odd >5 PO = OS + permanent Insoignable"},
+      {"name": "Fraction de molaire", "effect": "line 12 PO: Water+Earth missing-HP scaling + pushes 3 cells"},
+      {"name": "Place sèche", "effect": "2 PO: swaps with target + Fire AoE on arrival"},
+      {"name": "Liqueur de Fée Ling", "effect": "2-turn buff, 3-turn CD: melee hits heal Nileza 5% max HP and grant +300 Damage"}
+    ],
+    "invulnerability": "Inflict pushback damage on Nileza (without dealing ranged damage first, or Ovagodra swaps him before the pushback triggers).",
+    "strategies": [
+      "Debuff Liqueur de Fée Ling before melee; avoid ranged hits near allies (3-PO AoE/erosion).",
+      "Respect even-turn positioning before odd-turn range checks, or burst Nileza on turn 3."
+    ]
+  },
+  {
+    "papycha_boss": "Klime",
+    "dungeon": "Salons privés de Klime",
+    "guide_url": "https://papycha.fr/salons-prives-de-klime/",
+    "hp": "13000-19000", "ap_mp": "20/6",
+    "res": {"neutre": 14, "terre": 27, "feu": 16, "eau": 9, "air": 25},
+    "states": ["Invulnérable (start)", "Carcassetagne", "Peau Lisse / Galuchat"],
+    "key_spells": [
+      {"name": "Glyphe musical", "effect": "100 Lock + 300 Damage to Klime or an ally"},
+      {"name": "Cuir moustache", "effect": "line no-LoS stackable ~150 Fire poison 3 turns + pulls target to Klime"},
+      {"name": "Moustacheron", "effect": "1 PO: ~150 Fire + ~150 Air + neutral line scaling with missing HP"}
+    ],
+    "invulnerability": "Push an ALLY into Klime to make him vulnerable (pushing Klime into an ally does not work).",
+    "strategies": [
+      "Glyphs: monsters place 2-turn glyphs at turn start (mandatory from T3, Klime from T5). Ending turn on a glyph grants Galuchat and refreshes Peau Lisse; lacking Peau Lisse when your preceding monster starts its turn = instant death.",
+      "Kill order Grodruche → Empaillé → Cuirboule; alternate initiative between positioners and low-mobility classes, or burst Klime in one turn."
+    ]
+  },
+  {
+    "papycha_boss": "Katamashii",
+    "dungeon": "Sanctuaire des âmes Égarées",
+    "guide_url": "https://papycha.fr/donjon-sanctuaire-des-ames-egarees/",
+    "hp": "13000", "ap_mp": "20/6",
+    "res": {"neutre": 25, "terre": 17, "feu": 13, "eau": 21, "air": 26},
+    "states": ["Invulnérable (all monsters)", "Résonance", "Dissonance"],
+    "key_spells": [
+      {"name": "Pique brûlante", "effect": "line: 2 damage lines, second missing-HP scaled"},
+      {"name": "Barbecue entre copines", "effect": "Water lifesteal + -50 Dodge"},
+      {"name": "Potin comme cochon", "effect": "teleports onto a flame + 1100 Shield"},
+      {"name": "Messe basse", "effect": "circle: Power to Katamashii and allies within 1 cell when taking pushback damage"}
+    ],
+    "invulnerability": "Moving a monster applies Résonance or Dissonance in line/diagonal from its landing cell. Material plane (Kaeneko): line=Résonance, diagonal=Dissonance. Astral plane (Kaonashi, Onirakam): diagonal=Résonance, line=Dissonance. Katamashii: line=Résonance for both. Katamashii must receive Résonance from each monster (or replacement flame: 2 red flames diagonally + 1 blue flame in line same turn) without triggering Dissonance.",
+    "strategies": [
+      "Clear monsters first (start with Onirakam), watch Kaeneko teleports and Katamashii flame-swaps.",
+      "Use Pandawa/Sacrieur/Sram/Roublard for clean placement."
+    ]
+  },
+  {
+    "papycha_boss": "Sylargh",
+    "dungeon": "Transporteur de Sylargh",
+    "guide_url": "https://papycha.fr/transporteur-de-sylargh/",
+    "hp": "13000-19000", "ap_mp": "20/6",
+    "res": {"neutre": 14, "terre": 27, "feu": 16, "eau": 22, "air": 12},
+    "states": ["Invulnérable (start)", "Nécromignon", "Indéplaçable (zombie first turn)", "Zombidule (on zombie death)"],
+    "key_spells": [
+      {"name": "Poinçon", "effect": "3-cell line: Air+Fire scaling with remaining HP; -100 Dodge 2 turns (-200 crit)"},
+      {"name": "Mortier", "effect": "1-10 modifiable PO: ~800 Earth"},
+      {"name": "Dégage de qualité", "effect": "1 PO: melee allies +500 Damage +200 Lock (+600/+300 crit)"}
+    ],
+    "invulnerability": "Each monster resurrects the last killed monster at 20% HP 6 PO to the right (clockwise if occupied). Kill a resurrected summon between 5 and 10 PO from Sylargh → removes invuln until start of that player's next turn. Zombidule: killing a resurrected summon = 5-cell AoE, monsters +100 Damage, instantly kills any character above 89% HP.",
+    "strategies": [
+      "Keep all characters below 90% HP before killing resurrected summons.",
+      "Kill the first summon in the timeline (especially Mansordide) before its second turn, bring MP reduction, circle the central island to keep zombies at the bottom."
+    ]
+  },
+  {
+    "papycha_boss": "Ul'Khan",
+    "dungeon": "Ul'khan",
+    "guide_url": "https://papycha.fr/boss-ulkhan/",
+    "hp": "16000", "ap_mp": "12/6",
+    "res": {"neutre": 8, "terre": 14, "feu": -13, "eau": 11, "air": 35},
+    "states": ["Lourd", "Enraciné", "Invulnérable 4 turns after Shulshok"],
+    "key_spells": [
+      {"name": "Shufimi", "effect": "1-7 PO, 3/turn, 2/target: Air + random element; targets lowest Air resistance"},
+      {"name": "Shulshok", "effect": "map-wide, T4 then 10-turn CD (-1 per hit taken): resets all to starting positions, Ul'Khan invulnerable and -100 MP 4 turns, summons 3 elemental Shushbouls (Water, Fire, Earth)"},
+      {"name": "Shushubalba", "effect": "map-wide, 3-turn CD: Air damage = 8% of Ul'Khan's missing HP"}
+    ],
+    "invulnerability": "Ul'Khan pulls Shushbouls 1 cell closer each turn. A Shushboul starting in melee explodes, removes invuln and grants a permanent bonus (Earth +10% max HP, Water +10% all res, Fire +10% damage). Moving a Shushboul skips all allies' next turn. Melee-hit a Shushboul with its own element while Ul'Khan is vulnerable to take control (Manipulateur/Manipulé) and use Aspiration, Assimilation (kills Shushboul, +3 AP), Contournement (halves Ul'Khan max HP, +1 MP), Raidboul, Shushpukku.",
+    "strategies": [
+      "Adjust Air res with pets to control Shufimi targeting.",
+      "Options: T1-3/4 Mascarade burst, Iop Erosion + Épée du Destin, control Fire/Water Shushbouls, or isolate the Water Shushboul until the 6-summon cap blocks it."
+    ]
+  }
+]

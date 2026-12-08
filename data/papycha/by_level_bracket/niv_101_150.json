@@ -1,0 +1,211 @@
+[
+  {
+    "id": 43,
+    "level": 110,
+    "level_display": "Niv. 110",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Pénates du Corbac",
+    "dungeon_name": "[Donjon] Bibliothèque du Maître Corbac",
+    "boss_name": "Maître Corbac",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 44,
+    "level": 110,
+    "level_display": "Niv. 110",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] La Caverne de Nowel",
+    "boss_name": "PAPA NOWEL",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 45,
+    "level": 110,
+    "level_display": "Niv. 110",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Plaines herbeuses",
+    "dungeon_name": "[Donjon] Le Goulet du Rasboul",
+    "boss_name": "Silf le Rasboul Majeur",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 46,
+    "level": 110,
+    "level_display": "Niv. 110",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Rats de Bonta",
+    "boss_name": "Rat Blanc",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 47,
+    "level": 110,
+    "level_display": "Niv. 110",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Rats de Brakmar",
+    "boss_name": "Rat Noir",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 48,
+    "level": 120,
+    "level_display": "Niv. 120",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Antre du Blop Multicolore",
+    "boss_name": "Blop Multicolore Royal",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 49,
+    "level": 120,
+    "level_display": "Niv. 120",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Donjon des Dragoeufs",
+    "boss_name": "Crocabulia",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 50,
+    "level": 120,
+    "level_display": "Niv. 120",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] La Serre du Royalmouth",
+    "boss_name": "Royalmouth",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 51,
+    "level": 120,
+    "level_display": "Niv. 120",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Minotoror",
+    "boss_name": "Minotoror",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 52,
+    "level": 120,
+    "level_display": "Niv. 120",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Vallée de la Morh'Kitu",
+    "dungeon_name": "[Donjon] Repaire de Skeunk",
+    "boss_name": "Skeunk",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 53,
+    "level": 120,
+    "level_display": "Niv. 120",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Le champ des Ingalsses",
+    "dungeon_name": "[Donjon] Tofulailler Royal",
+    "boss_name": "Tofu Royal",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 54,
+    "level": 130,
+    "level_display": "Niv. 130",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Sanctuaire Minéroc",
+    "boss_name": "Gardien Crakillian",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 55,
+    "level": 140,
+    "level_display": "Niv. 140",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Chêne Mou",
+    "boss_name": "Chêne Mou",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 56,
+    "level": 140,
+    "level_display": "Niv. 140",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Excavation du Mansot Royal",
+    "boss_name": "Mansot Royal",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 57,
+    "level": 140,
+    "level_display": "Niv. 140",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Laboratoire du Tynril",
+    "boss_name": "Tynrils",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 58,
+    "level": 140,
+    "level_display": "Niv. 140",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Territoire des Kanigs",
+    "dungeon_name": "[Donjon] Repaire de Kanigroula",
+    "boss_name": "Kanigroula",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 59,
+    "level": 140,
+    "level_display": "Niv. 140",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Tertre du Long Sommeil",
+    "boss_name": "Hell Mina",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 60,
+    "level": 150,
+    "level_display": "Niv. 150",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Les champs de glace",
+    "dungeon_name": "[Donjon] L'Epave du Grolandais Violent",
+    "boss_name": "Ben le Ripate",
+    "source_url": "https://papycha.fr/donjons/"
+  },
+  {
+    "id": 61,
+    "level": 150,
+    "level_display": "Niv. 150",
+    "level_bracket": "101-150",
+    "type": "Donjon",
+    "zone": "Zone non renseignée",
+    "dungeon_name": "[Donjon] Rats du Château d'Amakna",
+    "boss_name": "Sphincter Cell",
+    "source_url": "https://papycha.fr/donjons/"
+  }
+]
