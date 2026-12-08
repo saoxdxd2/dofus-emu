@@ -328,7 +328,11 @@ def main() -> int:
                     "--minibatch", "8192", "--eval-every", "10",
                     "--save-every", "20", "--opponent", "heuristic",
                     "--report-json", str(report_path),
-                    "--stop-all-mobs-beaten", "--patience-evals", "3",
+                    # Conditioned stops. NOT `--stop-all-mobs-beaten`: that gate checks
+                    # every monster in the pack, including generated adds, and can never
+                    # fire on a boss pack. Boss quality is `boss_beaten` + per-rule
+                    # win rates; plateau + wall-clock bound the stage.
+                    "--patience-evals", "3",
                     "--max-minutes", os.environ.get("DOFUS_BOSS_MINUTES", "25"),
                     "--devices", "1", "--sequential", "--stochastic-damage"]
             if boss_init is not None:
@@ -344,6 +348,28 @@ def main() -> int:
                     report = {}
             rules = report.get("rules") or {}
             mt, avail = _meminfo()
+            # Boss-specific scoring. `_per_mob_win_rates` counts every monster in any
+            # board (bosses + generated adds); what matters here is which rule-bearing
+            # bosses were won. Rule kinds only ever land on rule-bearing monsters, but
+            # which slot carried the rule isn't in the report, so scope `boss_mids`
+            # from this run's corpus: enemy slots with a nonzero `rule_kind`. The mate
+            # adds in a boss board are `rule_kind == 0`, so they are excluded.
+            per_mob = report.get("per_mob") or {}
+            boss_mids = set()
+            try:
+                import numpy as _np
+                _corpus = _np.load(str(boss_data), allow_pickle=True)
+                _mid_rows = _corpus["monster_id"][:, 1:]
+                if "rule_kind" in _corpus.files:
+                    _kind_rows = _corpus["rule_kind"][:, 1:]
+                    for _r in range(len(_mid_rows)):
+                        for _c in range(_mid_rows.shape[1]):
+                            if int(_mid_rows[_r, _c]) > 0 and int(_kind_rows[_r, _c]) != 0:
+                                boss_mids.add(int(_mid_rows[_r, _c]))
+            except Exception as _e:
+                print(f"[boss] could not scope boss_mids: {_e!r}", flush=True)
+            boss_beaten = sum(1 for k, v in per_mob.items()
+                              if k.isdigit() and int(k) in boss_mids and v.get("beaten"))
             row = {"class": cls, "tier": "boss", "attempt": 1, "rc": int(rc or 0),
                    "exists": out_path.is_file(),
                    "bytes": out_path.stat().st_size if out_path.is_file() else 0,
@@ -355,8 +381,12 @@ def main() -> int:
                    "mobs_beaten": report.get("mobs_beaten"),
                    "mobs_total": report.get("mobs_total"),
                    "all_mobs_beaten": report.get("all_mobs_beaten"),
+                   "boss_total": len(boss_mids),
+                   "boss_beaten": boss_beaten,
+                   "undecided": sum(v.get("undecided", 0) for v in per_mob.values()),
+                   "losses": sum(v.get("losses", 0) for v in per_mob.values()),
                    "rules": {k: v.get("win_rate") for k, v in rules.items()},
-                   "obs_width": "67/13 (zero-pad warm start from 49/9)"}
+                   "obs_width": "widened + zero-pad warm start from 49/9"}
             resources.append(row)
             summary["jobs"].append(row)
             print(json.dumps(row), flush=True)
