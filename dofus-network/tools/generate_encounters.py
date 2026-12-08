@@ -189,15 +189,21 @@ def main() -> int:
         if boss_table:
             row = rng.choice(boss_table)
             mon = monsters[row["monster_id"]]
+            # No artificial level cap: real Dofus bosses carry grades at monster level
+            # 220, 440, 800+ (a papycha bracket names the recommended *player* level,
+            # not the grade's own). The boss enters at its real grade.
             grades = [g for g in (mon.get("grades") or [])
                       if (g.get("life_points") or 0) > 0
-                      and 1 <= int(g.get("level") or 0) <= 200]
+                      and 1 <= int(g.get("level") or 0)]
             if not grades:
                 continue
             # The boss enters at its real grade, not at the player's band and not
             # under the 1500 HP trash-mob cap: its HP and resists ARE the mechanic.
             grade = rng.choice(grades)
-            boss_level = int(grade.get("level") or args.player_level)
+            # The character side is capped at level 200; the boss's own grade can
+            # sit above it (a level-200 dungeon boss can carry monster level 220;
+            # some carry 440 or 800). Kit / player level clamp, boss stats don't.
+            boss_level = max(1, min(200, int(grade.get("level") or args.player_level)))
             player_spells = kit_for_level(boss_level)
             pcell = rng.randrange(560)
             fighters = [{"id": 4404438, "name": "Myai", "cell": pcell,
@@ -225,9 +231,9 @@ def main() -> int:
                 if len(fighters) > cfg.enemies:
                     break
                 mate = monsters.get(mate_id) or {}
+                mate_ref = int(grade.get("level") or boss_level)
                 mate_grades = [g for g in (mate.get("grades") or [])
-                               if abs(int(g.get("level") or 0) - boss_level) <= 20
-                               and int(g.get("level") or 0) <= 200]
+                               if abs(int(g.get("level") or 0) - mate_ref) <= 20]
                 if not mate_grades:
                     continue
                 mg = rng.choice(mate_grades)
