@@ -180,3 +180,27 @@ What's actually blocked for MECH_TABLES emission:
   summon_line needs Touch monster table shape; body-count convention unverified.
 Do NOT re-derive; start from above. Also mechanic.py header claims touch_source.slot drops
 spells with no damage/heal, but actual slot() has has_mechanic incl kill/push/ap/mp/summon.
+
+## 2026-12-08 — Phase 1 mech emission + retention EXPANDED (committed a7a7c2a + follow-ups)
+Corrections to my earlier claims:
+  effects vocabulary EXISTS: recon/static/raw/class_Effects.json (703, FR), works with
+    MechanicVocabulary. mechanic_columns needs raw-D2O keys; spells.jsonl uses snake_case
+    and roll MIN/MAX; my mechanic_columns_jsonl adapter handles it.
+  push magnitude RESOLVED (repo convention): amount = value + (dice_num + (dice_side or
+    dice_num))/2; verified push spell 63 -> push=2. pull negative.
+  NOT what I said earlier: retention measured accurately - paired, cond ids incl
+    kill/push/pull/summon + ap_gain/ap_loss/mp_gain/mp_loss + summon:
+      condition-carrying bosses 394; baseline lost 60 (15%); retention lost 38 (10%)
+Emitted (FightAdapter._rows_for_spell_ids -> generated corpora):
+  spell_kill verified 1.0 (kill 141 / spell 186); spell_push +-4 sampled; spell_ap_delta
+  incl -x; spell_mp_delta; spell_duration. Env physics already accepts all 5 MECH_TABLES.
+  Verified generated boss pack contains all columns, nonzero.
+STILL blocked: summon emission (sentinel kit ids; dice_side body count unverified; summon
+  HP/damage resolution needs TouchData shape + summoned kit); ap/mp amounts rest on
+  dice_num/dice_side min/max convention; pull included in push. Summon in retention ok.
+Full combat discover: 585 tests, only 5 pre-existing jax-less-host errors
+  (test_duel_value x2, test_grid_model, test_grid_train, test_mech_net); stashed baseline
+  reproduces. Encounter + routing + retention subset: 129 OK.
+Kaggle v2 STILL RUNNING (started before all Phase-1 changes; does NOT include retention,
+  mech emission, or regenerated packs). v3 re-push needs v2 to return + dataset re-version
+  + re-gen packs.
