@@ -167,3 +167,6 @@ accounts.txt
 /dofus-network/data/problem_rows.jsonl
 /dofus-network/data/kb/posteriors.json
 /dofus-network/data/kb/experience.jsonl
+
+# Orchestrator scratch: worktrees and the running state log never ship.
+.worktrees/
