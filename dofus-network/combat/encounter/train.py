@@ -26,15 +26,32 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-import jax
-import jax.numpy as jnp
 import numpy as np
+
+try:
+    import jax
+    import jax.numpy as jnp
+except ImportError:  # the installed interpreter has no jax (see combat/encounter/backend.py)
+    # Training itself needs jax (grad, pmap, lax.scan); the warm-start and report helpers are
+    # plain numpy and have to stay importable and testable on the fallback interpreter.
+    jax = None
+    jnp = np
 
 from combat.encounter import model
 from combat.encounter.env import (Config, action_masks, initial_state, observe,
                                   sample_actions, sample_random_actions, step,
                                   terminal_reward)
-from combat.encounter.heuristic import heuristic_actions
+
+
+def _heuristic_actions(state, tables, cfg):
+    """The scripted opponent, imported where it is used.
+
+    `heuristic.py` imports jax at module scope; importing it here keeps this module (and the
+    warm-start/report helpers in it) loadable on the numpy-only interpreter, without which the
+    pad contract cannot even be tested on the machine that ships it.
+    """
+    from combat.encounter.heuristic import heuristic_actions
+    return heuristic_actions(state, tables, cfg)
 
 
 def _tree_zeros(params) -> Any:
@@ -65,7 +82,10 @@ TABLE_KEYS = ("spell_ap", "spell_rmin", "spell_rmax", "spell_damage",
               "spell_heal", "spell_element", "spell_ally")
 SPEC_KEYS = ("hp", "max_hp", "ap_max", "mp_max", "power", "res", "dist",
              "initiative", "alive", "first_team", "level", "monster_id",
-             "boss", "group")
+             "boss", "group",
+             # Boss-rule columns (notes/boss_rules_contract.md). Optional: a corpus without
+             # them passes nothing through, exactly as before.
+             "rule_kind", "rule_p1", "rule_p2", "rule_p3")
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_OUT = REPO_ROOT / "models" / "encounter_selfplay.pkl"
 
@@ -131,6 +151,101 @@ def _per_mob_win_rates(monster_ids: np.ndarray, allies: int,
     return out
 
 
+def _per_rule_win_rates(rule_kind: Optional[np.ndarray], allies: int,
+                        winner: np.ndarray) -> Dict[str, Any]:
+    """Per-boss-rule win rates, keyed by rule kind name, for `--report-json`.
+
+    Same denominator rule as `_per_mob_win_rates`: a board counts once per distinct kind its
+    *enemy* slots carry, and several kinds on one board count toward each. The names come from
+    `env.RULE_KINDS` -- the code that writes the column owns the vocabulary, so a new kind is
+    one entry there and nothing here. A corpus without the column returns `{}` and the caller
+    omits the section, leaving every pre-boss report byte-identical.
+    """
+    out: Dict[str, Any] = {}
+    if rule_kind is None or rule_kind.size == 0:
+        return out
+    from combat.encounter.env import RULE_KINDS
+    enemy_kinds = np.asarray(rule_kind)[:, allies:]
+    for kind in np.unique(enemy_kinds):
+        k = int(kind)
+        if k < 0:
+            continue
+        if k >= len(RULE_KINDS):
+            raise ValueError(f"corpus carries rule_kind {k} but env.RULE_KINDS has "
+                             f"{len(RULE_KINDS)} entries; the corpus and the env were built "
+                             f"from different contract versions")
+        boards = np.any(enemy_kinds == k, axis=1)
+        n = int(boards.sum())
+        if not n:
+            continue
+        wins = int((winner[boards] == 0).sum())
+        out[RULE_KINDS[k]] = {"boards": n, "wins": wins, "win_rate": wins / n}
+    return out
+
+
+def _check_init_geometry(payload: Dict[str, Any], hidden: int, layers: int,
+                         head: int) -> Tuple[int, int, int]:
+    """Refuse a checkpoint whose *architecture* differs from the requested one.
+
+    Only the input widths may differ (that is the net2net pad); hidden width, trunk depth and
+    action-head width are the geometry of the weights themselves and have no zero-row answer.
+    """
+    params = payload["params"]
+    got = (int(payload.get("hidden", params["enc1"][0].shape[1])),
+           int(payload.get("layers", len(params["blocks"]))),
+           int(params["spell"][0].shape[1]))
+    if got != (int(hidden), int(layers), int(head)):
+        raise ValueError(
+            f"initial checkpoint geometry {got} does not match requested "
+            f"{(int(hidden), int(layers), int(head))} (hidden, layers, head width)")
+    return got
+
+
+def _pad_init_observation(payload: Dict[str, Any], feat_dim: int,
+                          global_dim: int) -> Dict[str, Any]:
+    """net2net warm start: widen the checkpoint's input rows with zeros.
+
+    A boss corpus appends 16 one-hot rule kinds, 2 rule numbers per actor and 4 globals
+    (`notes/boss_rules_contract.md`), so `env.observe` emits 67/13 where
+    `models/encounter_selfplay.pkl` was trained at 49/9. Refusing that checkpoint would block
+    every boss run from warm-starting; widening its first layer instead is exact -- the new
+    inputs are zero on every board the old model ever saw, so a zero row is identity on them,
+    and the rest of the network (hidden width, layers, heads) is what must still match.
+
+    Operates on the pickle payload before the caller converts to the training backend: the
+    arrays are numpy here (the checkpoint was written with `np.asarray`), so this works on the
+    numpy branch of `combat.encounter.backend` with no jax imported. Returns a new payload; the
+    input is not mutated.
+    """
+    params = payload["params"]
+    enc1_w, enc1_bias = params["enc1"]
+    glob_w, glob_bias = params["glob"]
+    enc1_w = np.asarray(enc1_w)
+    glob_w = np.asarray(glob_w)
+    old_feat = int(enc1_w.shape[0])
+    old_glob = int(glob_w.shape[0])
+    if old_feat > feat_dim or old_glob > global_dim:
+        raise ValueError(
+            f"initial checkpoint observation is {old_feat}/{old_glob} wide, the corpus is "
+            f"{feat_dim}/{global_dim}; a wider checkpoint cannot be narrowed by padding")
+    new_params = dict(params)
+    if old_feat < feat_dim:
+        rows = np.zeros((feat_dim - old_feat,) + enc1_w.shape[1:], dtype=enc1_w.dtype)
+        new_params["enc1"] = (np.concatenate([enc1_w, rows], axis=0),
+                              np.asarray(enc1_bias))
+    if old_glob < global_dim:
+        rows = np.zeros((global_dim - old_glob,) + glob_w.shape[1:], dtype=glob_w.dtype)
+        new_params["glob"] = (np.concatenate([glob_w, rows], axis=0),
+                              np.asarray(glob_bias))
+    new_payload = dict(payload)
+    new_payload["params"] = new_params
+    if "feat_dim" in new_payload:
+        new_payload["feat_dim"] = int(feat_dim)
+    if "global_dim" in new_payload:
+        new_payload["global_dim"] = int(global_dim)
+    return new_payload
+
+
 def _shard_inputs(tree, n_dev: int):
     """Split the leading batch axis into one chunk per pmap device."""
     return jax.tree_util.tree_map(
@@ -149,7 +264,7 @@ def _opponent_actions(state, tables, cfg, opponent: str,
     if opponent == "self":
         return None, jnp.ones_like(state["done"])
     if opponent == "heuristic":
-        return heuristic_actions(state, tables, cfg), state["acting_team"] == 0
+        return _heuristic_actions(state, tables, cfg), state["acting_team"] == 0
     return sample_random_actions(key, action_masks(state, tables, cfg), cfg), \
         state["acting_team"] == 0
 
@@ -258,7 +373,7 @@ def make_eval_rollout(cfg: Config, length: int, opponent: str = "random",
             if opponent == "random":
                 other = sample_random_actions(k2, masks, cfg)
             elif opponent == "heuristic":
-                other = heuristic_actions(state, tables, cfg)
+                other = _heuristic_actions(state, tables, cfg)
             else:
                 other = None
             if other is not None:
@@ -278,7 +393,7 @@ def make_baseline_rollout(cfg: Config, length: int):
     """Both sides on the scripted opponent: the environment's fair-fight rate."""
     def rollout(state0, tables):
         def body(state, _):
-            return step(state, heuristic_actions(state, tables, cfg),
+            return step(state, _heuristic_actions(state, tables, cfg),
                         tables, cfg), None
         state, _ = jax.lax.scan(body, state0, None, length=length)
         return state
@@ -432,15 +547,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         with Path(args.init).open("rb") as fh:
             init_payload = pickle.load(fh)
         init_params = init_payload["params"]
-        want = (args.hidden, args.layers, cfg.n_spells, int(obs0.shape[-1]))
-        got = (int(init_payload.get("hidden", init_params["enc1"][0].shape[1])),
-               int(init_payload.get("layers", len(init_params["blocks"]))),
-               int(init_params["spell"][0].shape[1]),
-               int(init_params["enc1"][0].shape[0]))
-        if want != got:
-            raise ValueError(f"initial checkpoint geometry {got} does not match requested {want} "
-                             f"(hidden, layers, head width, observation width)")
-        params = jax.tree_util.tree_map(jnp.asarray, init_params)
+        want_feat, want_glob = int(obs0.shape[-1]), int(glob0.shape[-1])
+        _check_init_geometry(init_payload, args.hidden, args.layers, cfg.n_spells)
+        got_feat = int(init_params["enc1"][0].shape[0])
+        got_glob = int(init_params["glob"][0].shape[0])
+        # A wider corpus is a net2net warm start, not an error: the boss rule block appends
+        # columns, and refusing would mean no boss run can resume from the shipped 49-wide
+        # checkpoint. A narrower corpus cannot recover the rows the checkpoint already reads.
+        if (got_feat, got_glob) != (want_feat, want_glob):
+            init_payload = _pad_init_observation(init_payload, want_feat, want_glob)
+            print(f"[init] padded observation {got_feat}->{want_feat} (enc1), "
+                  f"{got_glob}->{want_glob} (glob)")
+        params = jax.tree_util.tree_map(jnp.asarray, init_payload["params"])
         print(f"initialised from {args.init}")
     opt = adam_init(params)
 
@@ -488,7 +606,9 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     first_np = np.asarray(state0["acting_team"])
     monster_np = (np.asarray(spec["monster_id"]) if "monster_id" in spec
                   else np.zeros(initial_alive.shape, dtype=np.int64))
+    rule_kind_np = (np.asarray(spec["rule_kind"]) if "rule_kind" in spec else None)
     last_per_mob: Dict[str, Any] = {}
+    last_per_rule: Dict[str, Any] = {}
     for group_size in range(1, cfg.enemies + 1):
         baseline_row[f"baseline_heuristic_player_win_group{group_size}"] = \
             _win_rate(group_np == group_size, bw)
@@ -540,6 +660,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     best_score: Optional[Tuple[int, float]] = None
     best_payload: Optional[Dict[str, Any]] = None
     best_per_mob: Dict[str, Any] = {}
+    best_per_rule: Dict[str, Any] = {}
     best_iter = 0
     t_train_start = time.time()
     for it in range(1, args.iters + 1):
@@ -640,6 +761,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 row[f"eval_heuristic_player_win_group{group_size}"] = _win_rate(
                     group_np == group_size, w)
             last_per_mob = _per_mob_win_rates(monster_np, cfg.allies, w)
+            last_per_rule = _per_rule_win_rates(rule_kind_np, cfg.allies, w)
             row["mobs_total"] = len(last_per_mob)
             row["mobs_beaten"] = sum(1 for m in last_per_mob.values() if m["beaten"])
             score = (row["mobs_beaten"], float(row["eval_heuristic_player_win"]))
@@ -647,6 +769,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 best_score = score
                 best_payload = checkpoint()
                 best_per_mob = last_per_mob
+                best_per_rule = last_per_rule
                 best_iter = it
             row["best_iter"] = best_iter
         metrics.append(row)
@@ -684,6 +807,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     # (enutrof 87->81 mobs) must not be what the ladder carries forward.
     payload = best_payload if best_payload is not None else checkpoint()
     report_per_mob = best_per_mob if best_per_mob else last_per_mob
+    report_per_rule = best_per_rule if best_per_rule else last_per_rule
     with out.open("wb") as fh:
         pickle.dump(payload, fh)
     print(f"saved {out} (best iter {best_iter or args.iters})")
@@ -701,6 +825,9 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             "per_mob": report_per_mob,
             "rows": metrics,
         }
+        # Only a boss corpus has the column; a pre-boss report keeps its exact shape.
+        if report_per_rule:
+            report["rules"] = report_per_rule
         rp = Path(args.report_json)
         rp.parent.mkdir(parents=True, exist_ok=True)
         rp.write_text(json.dumps(report, indent=2), encoding="utf-8")
