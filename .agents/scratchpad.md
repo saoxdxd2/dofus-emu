@@ -99,3 +99,43 @@ Dirty worktree: yes (pre-existing uncommitted cleanup from this session) — do 
   summon-counter state machine, reflection window, AP-spend=death toggle,
   AP-threshold res gate, push-without-collision, melee-invuln+pushback-strip,
   heal-punishment pair, feed-the-summon inversion. Playbook updated.
+
+## 2026-12-08 — boss mechanics -> training wiring (active)
+Goal (user): "update the training based on the new boss data". Contract:
+notes/boss_rules_contract.md. Rule data: data/game_graph/boss_env_rules.json
+(55 monster ids across 4 brackets, 50 supported / 5 unsupported with reasons).
+Start SHA: ccf582b (boss library 100-200 committed; ladder kernel COMPLETE, outputs stale).
+Waves:
+  w1-env-rules   env.py: RULE_KINDS/TRIGGERS, rule tables in spec/state, physics, obs block, tests
+  w3-train-warm  train.py: SPEC_KEYS rule cols, zero-pad --init warm start, per-rule report
+  w0-boss-rules  boss_rules.py loader + tools/compile_boss_rules.py + coverage CLI + tests (after w1)
+  w2-boss-packs  generate_encounters --boss-pack + rule cols; kaggle tier "boss"; autopsy by rule
+Open: live path stays 49-wide (observe gated on rule_kind presence); boss-tier model is 67-wide.
+
+## 2026-12-08 — ladder kernel harvest (COMPLETE, old bundle)
+32 jobs, all classes reached max tier, none cleared: 75-97/103 mobs beaten
+(best: masqueraider 97, ecaflip 92, bellaphone 89; worst: cra 75, enutrof 81).
+~320-346s/attempt, peak RSS 3.4-3.6 GiB, GPU0 ~11.3 GiB. No tier advance.
+5 mobs never beaten by ANY class (structural draws): 296 Militiaman,
+372 Warrior, 388 Kirevam, 655 Brown Spimush, 2637 Pebble Pusher -- all have
+2 damage-less-ish kits (heals/summons), so the env cannot end the fight and
+`winner=2` is never a win -> `all_mobs_beaten` can never be true. Follow-up:
+generation must guarantee >=1 damaging spell on the enemy side, or the gate
+needs a draw-with-no-damage rule. Not fixed yet.
+
+## 2026-12-08 — why 5 mobs are never beaten (root cause, measured)
+Not draws. On `enc_sram_max.npz` with the trained sram specialist (greedy, 24 rounds):
+winner counts = {-1: 578, 0: 446} -- 0 losses, 578 *undecided at the round cap*.
+296 Militiaman: 167 boards, 0 wins, mean enemy HP fraction left 0.09 (it dies to a sliver,
+just not within 24 rounds). 372: 164 boards, 0.086. 655: 2 boards, 0.67.
+Board economics: max tier = level-20 player (hp 205*1.5=307.5, power 150, res 30) vs enemy
+grades up to level 35 / 1100 HP, `Config.max_rounds=24`. The wall is the cap + the reach
+tax (rmax<=5 vs spawn distance 2..10, 3 moves/turn), not the kit.
+Fixes to pick from (w2 territory, not applied):
+  (a) `--max-rounds` in the corpus/spec so a wall board gets the turns it needs (cheapest,
+      honest: same physics, longer horizon);
+  (b) level-match the player to the enemy band (a level-20 char vs a level-35 mob is a
+      different fight, and the ladder calls it "max stats" anyway);
+  (c) keep the cap and report `undecided` separately from `beaten` in `--report-json` so the
+      gate stops reading a stall as a loss and the blocker map stops lying.
+(c) is required regardless: the gate must distinguish "policy cannot win" from "fight did not end".
