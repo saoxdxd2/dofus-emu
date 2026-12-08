@@ -266,3 +266,38 @@ LFS INCIDENT: repo uses git-lfs. `git add -A` sweeps had committed probe stubs o
   original pointer+object from ccf582b (oid 2126fdf9..., size 815119), reverted my stub
   commit. Scanned HEAD: no remaining small LFS objects. SCRATCHPAD `git add -A` sweeps
   dangerous; stage explicitly.
+
+## 2026-12-08 — KAGGLE V2 COMPLETE; per-class policy rebuilt from v2 paired results
+V2 ladder full outputs harvested + `tools/harvest_ladder.py`. 
+max tier best: masqueraider 98 cra 97 sadida 93 feca 92 ecaflip 92 rogue 92 sram 92
+sacrier 91 xelor 91 iop 91 pandawa 91 eniripsa 92 osamodas 87 bellaphone 87
+foggernaut 89 enutrof 84 (/103; NO class cleared any tier; v1-vs-v2 not valid paired compare;
+note `max` printed was attempt-1 line; ladder saved best_eval checkpoint).
+Persistent trash blockers incl 296,372,2637,388,655,654,653 + others. 
+CORRECTION: my v1 "5 unbeatable mobs" inference was premature; v2 per-mob losses/undecided
+shows real splits; can't conclude stalls vs losses without per-mob breakdown (available!).
+BOSS stage v2 per-kind = win_rate only; per-rule conditions NOT learned at 12 iters except
+  phase_damage 0.26; reflect cra 0.72; melee_death partial; revive partial. 
+CONDITION ABLATION (sram v2 boss checkpoint, real sram boss pack, per kind, filtered):
+  baseline 0.0234; removing phase_damage on phase_damage boards 0.279->0.186 (-9.3pp,
+  i.e. condition helps, not a learned counter); every other kind no change at current win=0.
+   => per-kind win rate alone can't separate condition-learned vs boss-easy; ablation can.
+CLASS POLICY rebuilt from v2 paired held-out (`tools/compare_policies.py`, fresh-seed
+eval, 512/class, both policies as player vs heuristic, greedy, sequential det-damage;
+`tools/build_class_model_policy.py`, veto rule ci_hi<0 or gap<-0.05):
+  9 serve / 7 vetoed; mean gap -1.35pp.   [was v1: 10/6, -3.9pp; verdicts FLIP per run!]
+  SIGNIFICANTLY BETTER v2: feca +3.5, iop +2.1, masqueraider +1.6
+  CI-positive-borderline: xelor +1.2 sadida +1.2 ; parity: bellaphone cra ecaflip sacrier
+  VETOED v2: enutrof -12.9 eniripsa -2.7 foggernaut -2.9 osamodas -3.5 pandawa -3.3
+             rogue -2.5 sram -1.6
+  CORRECTED v1->v2: cra veto->parity; bellaphone +2.3->parity; osamodas +2.1->regression;
+     enutrof still vetoed; sram vetoed; masqueraider parity->+1.6.
+LIVE ACCEPTANCE spot-check (real recorded payload + synthetic per-class payloads):
+  sram recorded fight -> class sram, measured_veto -> generalist, legal action emitted,
+    contract actionable, emitted spell in kit.
+  feca kit -> class feca, served_by specialist, checkpoint encounter_policy_feca.pkl,
+    kit-overlap 10/10. 
+Conservative alt policy rule (not applied): serve only when ci95_lower>0 => sram... only
+   feca iop masqueraider +borderline. Whether serve=no_measured_regression vs proven-
+   positive is a user call.
+Automation `kaggle-v2-complete-harvest` harvested v2 at COMPLETE.

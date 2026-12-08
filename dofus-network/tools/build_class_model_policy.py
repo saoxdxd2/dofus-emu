@@ -57,7 +57,7 @@ def main():
     classes = {}
     for path in sorted(glob.glob(args.reports)):
         report = json.loads(Path(path).read_text())
-        slug = Path(path).stem.replace("compare_", "")
+        slug = Path(path).stem.replace("v2compare_", "").replace("compare_", "")
         classes[slug] = decision(report)
         classes[slug]["boards"] = report.get("boards_path")
     payload = {"version": 1, "metric": "paired win-rate gap vs generalist, fresh-seed boards",
