@@ -143,9 +143,85 @@ _SUMMON_IDS = {181, 1011}
 _CONDITION_IDS = _KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS
 
 
-def _spell_conditions(level_row: dict) -> bool:
+_CONDITION_KINDS = {"kill", "push", "pull", "summon", "ap_gain", "ap_loss",
+                     "mp_gain", "mp_loss"}
+
+
+def _spell_conditions(level_row: dict, vocab=None) -> bool:
     ids = {int(e.get("effect_id") or -1) for e in (level_row.get("effects") or [])}
-    return bool(ids & _CONDITION_IDS)
+    if ids & _CONDITION_IDS:
+        return True
+    kinds = getattr(vocab if vocab is not None else _mechanic_vocab(), "kind", {}) or {}
+    return any(kinds.get(eid) in _CONDITION_KINDS for eid in ids)
+
+
+# ------------------------------------------------------------------ mech tables
+# `mechanic_columns` reads raw-D2O `spelllevels` (camelCase keys, `diceNum`=N /
+# `diceSide`=d, `value`+NdS `roll_expectation`, a `MechanicVocabulary` from
+# `effects_fr`). `data/game_graph/spells.jsonl` carries the *same* effects in
+# repo convention: snake_case keys and `dice_num`/`dice_side` = roll MIN/MAX,
+# one shared vocabulary lives at `recon/static/raw/class_Effects.json`. Reading
+# it needs a small adapter, NOT a second classifier: kinds come from
+# `MechanicVocabulary`, and a roll's expectation on a min/max spell is
+# `value + (min + max)/2` (`dice_side == 0` means `max == min`, per
+# `spell_row_from_level`).
+_AP_LOSS, _AP_GAIN = {"ap_loss"}, {"ap_gain"}
+_MP_LOSS, _MP_GAIN = {"mp_loss"}, {"mp_gain"}
+
+
+def _roll_mean(effect: dict) -> float:
+    lo = float(effect.get("dice_num") or 0.0)
+    hi_raw = float(effect.get("dice_side") or 0.0)
+    hi = hi_raw if hi_raw > 0 else lo
+    return float(effect.get("value") or 0.0) + (lo + hi) / 2.0
+
+
+def _mechanic_vocab():
+    """`MechanicVocabulary` from the repo's synced `class_Effects` table."""
+    import json as _json
+    from combat.encounter.mechanics import MechanicVocabulary
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    root = repo_root.parent / "recon" / "static" / "raw" / "class_Effects.json"
+    if not root.is_file():
+        return MechanicVocabulary({})
+    raw = _json.loads(root.read_text(encoding="utf-8"))
+    rows = list(raw.values()) if isinstance(raw, dict) else raw
+    keyed = {str(r.get("id") or k): r for k, r in
+             (raw.items() if isinstance(raw, dict) else enumerate(rows))}
+    return MechanicVocabulary(keyed)
+
+
+def mechanic_columns_jsonl(level_row: dict, vocab=None) -> Dict[str, float]:
+    """kill/push/ap_delta/mp_delta/duration for one `spells.jsonl` level.
+
+    Same five physics columns `mechanic_columns` produces for raw D2O; only the
+    key convention and roll expectation differ. Unknown effect ids are `other`.
+    """
+    vocab = vocab if vocab is not None else _mechanic_vocab()
+    kinds = getattr(vocab, "kind", {}) or {}
+    out = {"kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0}
+    for effect in (level_row.get("effects") or []):
+        eid = int(effect.get("effect_id") or -1)
+        kind = kinds.get(eid) or "other"
+        duration = int(effect.get("duration") or 0)
+        if duration:
+            out["duration"] = max(out["duration"], float(duration))
+        amount = _roll_mean(effect)
+        if eid in _KILL_IDS or kind == "kill":
+            out["kill"] = 1.0
+        elif eid in _PUSH_IDS or kind == "push":
+            out["push"] += amount
+        elif eid in _PULL_IDS or kind == "pull":
+            out["push"] -= amount
+        elif kind in _AP_LOSS:
+            out["ap_delta"] -= amount
+        elif kind in _AP_GAIN:
+            out["ap_delta"] += amount
+        elif kind in _MP_LOSS:
+            out["mp_delta"] -= amount
+        elif kind in _MP_GAIN:
+            out["mp_delta"] += amount
+    return out
 
 
 def grade_for_hp(grades: List[dict], hp: int) -> dict:
@@ -176,13 +252,19 @@ class FightAdapter:
     def _rows_for_spell_ids(self, spell_ids: List[int], ref_level: int) -> List[dict]:
         rows = []
         picked = []   # (row, has_condition)
+        vocab = _mechanic_vocab()
         for sid in spell_ids:
             cands = [lv for lv in self.levels.values() if lv["spell_id"] == sid]
             if not cands:
                 continue
             elig = [lv for lv in cands if (lv.get("min_player_level") or 0) <= ref_level]
             lv = max(elig, key=lambda x: x.get("min_player_level") or 0) if elig else cands[0]
-            picked.append((spell_row_from_level(lv), _spell_conditions(lv)))
+            row = spell_row_from_level(lv)
+            mech = mechanic_columns_jsonl(lv, vocab)
+            row.update({"kill": mech["kill"], "push": mech["push"],
+                        "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                        "duration": mech["duration"]})
+            picked.append((row, _spell_conditions(lv)))
         picked.sort(key=lambda rc: (-rc[0]["damage"], -rc[0]["heal"], -rc[1]))
         return [r for r, _cond in picked]
 
@@ -259,6 +341,15 @@ class FightAdapter:
         }
         tables["spell_dmg_min"] = table("dmg_min", lambda r: r.get("dmg_min", 0.0))
         tables["spell_dmg_max"] = table("dmg_max", lambda r: r.get("dmg_max", 0.0))
+        # Condition physics the env applies when present (MECH_TABLES); absent = old
+        # fight bit for bit. Only `_rows_for_spell_ids` fills these, i.e. monster kits;
+        # a player kit carries no mechanic columns, matching every corpus that predates.
+        if any("kill" in r for rows in slots.values() for r in rows):
+            tables["spell_kill"] = table("kill", lambda r: r.get("kill", 0.0))
+            tables["spell_push"] = table("push", lambda r: r.get("push", 0.0))
+            tables["spell_ap_delta"] = table("ap_delta", lambda r: r.get("ap_delta", 0.0))
+            tables["spell_mp_delta"] = table("mp_delta", lambda r: r.get("mp_delta", 0.0))
+            tables["spell_duration"] = table("duration", lambda r: r.get("duration", 0.0))
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
         for _ai, _rows in slots.items():
             for _si, _r in enumerate(_rows):
