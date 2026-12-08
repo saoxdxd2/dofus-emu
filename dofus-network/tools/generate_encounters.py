@@ -159,7 +159,8 @@ def main() -> int:
 
     rows = {k: [] for k in ("spell_ap", "spell_damage", "spell_heal", "spell_rmin", "spell_rmax",
                             "spell_element", "spell_ally", "spell_dmg_min", "spell_dmg_max",
-                            "spell_ids", "hp", "max_hp", "ap_max", "mp_max",
+                            "spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
+                            "spell_duration", "spell_ids", "hp", "max_hp", "ap_max", "mp_max",
                             "power", "res", "dist", "initiative", "alive")}
     meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [], "first_team": []}
     band_lo, band_hi = args.player_level - 5, args.player_level + 15
