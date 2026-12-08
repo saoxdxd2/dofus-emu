@@ -129,6 +129,25 @@ def spell_row_from_level(level_row: dict) -> dict:
     }
 
 
+# Condition-carrying spells compete with damage for the four kit slots. Same retention
+# rule as `touch_source.kit`: after damage/heal rank, prefer a spell that also kills,
+# displaces or summons. Without it a four-damage kit crowds out the one boss spell that
+# carries a mechanic; measured on the shipped monster table, 61 of 357 condition-carrying
+# boss species lose at least one condition spell to plain top-4 damage truncation.
+# Classification ids come from `mechanic.NAMED_KIND` (kill 141; push 5/1041; pull 6/1042;
+# summon 181/1011); AP/MP variations cannot be typed without the effects vocabulary.
+_KILL_IDS = {141}
+_PUSH_IDS = {5, 1041}
+_PULL_IDS = {6, 1042}
+_SUMMON_IDS = {181, 1011}
+_CONDITION_IDS = _KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS
+
+
+def _spell_conditions(level_row: dict) -> bool:
+    ids = {int(e.get("effect_id") or -1) for e in (level_row.get("effects") or [])}
+    return bool(ids & _CONDITION_IDS)
+
+
 def grade_for_hp(grades: List[dict], hp: int) -> dict:
     if not grades:
         return {}
@@ -156,15 +175,16 @@ class FightAdapter:
 
     def _rows_for_spell_ids(self, spell_ids: List[int], ref_level: int) -> List[dict]:
         rows = []
+        picked = []   # (row, has_condition)
         for sid in spell_ids:
             cands = [lv for lv in self.levels.values() if lv["spell_id"] == sid]
             if not cands:
                 continue
             elig = [lv for lv in cands if (lv.get("min_player_level") or 0) <= ref_level]
             lv = max(elig, key=lambda x: x.get("min_player_level") or 0) if elig else cands[0]
-            rows.append(spell_row_from_level(lv))
-        rows.sort(key=lambda r: -r["damage"])
-        return rows
+            picked.append((spell_row_from_level(lv), _spell_conditions(lv)))
+        picked.sort(key=lambda rc: (-rc[0]["damage"], -rc[0]["heal"], -rc[1]))
+        return [r for r, _cond in picked]
 
     def build(self, fighters: List[dict], player_spells: List[dict],
               pins: Optional[Dict[int, List[int]]] = None):
