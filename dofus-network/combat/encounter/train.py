@@ -146,7 +146,14 @@ def _per_mob_win_rates(monster_ids: np.ndarray, allies: int,
         if not n:
             continue
         wins = int((winner[boards] == 0).sum())
-        out[str(int(mid))] = {"boards": n, "wins": wins,
+        losses = int((winner[boards] == 1).sum())
+        # A stall is not a loss. On the max-tier corpus 56% of boards hit the round cap with
+        # the boss at 9% HP, and reporting those as "not beaten" hid the difference between a
+        # policy that cannot win and a fight that cannot end. The gate still requires a win;
+        # these two numbers say *why* a mob is unbeaten.
+        undecided = n - wins - losses
+        out[str(int(mid))] = {"boards": n, "wins": wins, "losses": losses,
+                              "undecided": undecided,
                               "win_rate": wins / n, "beaten": wins > 0}
     return out
 

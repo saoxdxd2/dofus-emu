@@ -220,6 +220,7 @@ def main() -> int:
     _init = _find_init()
     ladder = _find_ladder_npzs()
     class_sets = dict(_find_class_npzs())
+    boss_packs = {name[:-5]: p for name, p in _find_class_npzs() if name.endswith("_boss")}
     classes = sorted({c for c, _t in ladder}) if ladder else sorted(class_sets)
     if not classes:
         classes = ["gen"]
@@ -307,6 +308,58 @@ def main() -> int:
             if gated and not beaten:
                 print(f"[ladder] {cls}: STUCK at tier {tier} after {attempts_max} attempts; not advancing", flush=True)
                 break
+        # Boss stage: the papycha rule table, at each boss's real grade. This runs
+        # whether or not the trash ladder cleared -- a stuck tier says the class
+        # cannot beat a level-35 HP wall at level-20 stats, which is a different
+        # question from whether it can learn an invulnerability window. Warm start
+        # is the class's own ladder checkpoint (49/9); the boss corpus is 67/13 and
+        # the trainer zero-pads enc1/glob, so the ladder's skill is not thrown away.
+        # The boss checkpoint is written to its own file and never becomes the live
+        # model: the live binding is still 49/9 and refuses it.
+        boss_data = boss_packs.get(cls)
+        if boss_data is not None and os.environ.get("DOFUS_BOSS", "on") != "off":
+            out_path = out_dir / f"encounter_policy_{cls}_boss.pkl"
+            report_path = out_dir / f"report_{cls}_boss.json"
+            boss_init = last_ckpt or _init
+            argv = ["--data", str(boss_data), "--out", str(out_path),
+                    "--samples", "64" if smoke else "512",
+                    "--iters", "2" if smoke else os.environ.get("DOFUS_BOSS_ITERS", "12"),
+                    "--epochs", "2", "--ent-coef", "0.02",
+                    "--minibatch", "8192", "--eval-every", "10",
+                    "--save-every", "20", "--opponent", "heuristic",
+                    "--report-json", str(report_path),
+                    "--stop-all-mobs-beaten", "--patience-evals", "3",
+                    "--max-minutes", os.environ.get("DOFUS_BOSS_MINUTES", "25"),
+                    "--devices", "1", "--sequential", "--stochastic-damage"]
+            if boss_init is not None:
+                argv += ["--init", str(boss_init)]
+            print(f"== class {cls} BOSS: data={boss_data} init={boss_init}", flush=True)
+            t0 = time.time()
+            rc = train_main(argv)
+            report = {}
+            if report_path.is_file():
+                try:
+                    report = json.loads(report_path.read_text(encoding="utf-8"))
+                except Exception:
+                    report = {}
+            rules = report.get("rules") or {}
+            mt, avail = _meminfo()
+            row = {"class": cls, "tier": "boss", "attempt": 1, "rc": int(rc or 0),
+                   "exists": out_path.is_file(),
+                   "bytes": out_path.stat().st_size if out_path.is_file() else 0,
+                   "seconds": round(time.time() - t0, 1),
+                   "io_read_mb": 0.0, "io_write_mb": 0.0,
+                   "host_used_mib": round(mt - avail, 1), "host_total_mib": round(mt, 1),
+                   "peak_rss_mib": round(_peak_rss_mib(), 1),
+                   "gpu": _gpu_stats(),
+                   "mobs_beaten": report.get("mobs_beaten"),
+                   "mobs_total": report.get("mobs_total"),
+                   "all_mobs_beaten": report.get("all_mobs_beaten"),
+                   "rules": {k: v.get("win_rate") for k, v in rules.items()},
+                   "obs_width": "67/13 (zero-pad warm start from 49/9)"}
+            resources.append(row)
+            summary["jobs"].append(row)
+            print(json.dumps(row), flush=True)
         if last_ckpt is not None:
             final = out_dir / f"encounter_policy_{cls}.pkl"
             try:

@@ -51,6 +51,20 @@ def main() -> int:
                     choices=["", "max", "high", "mid", "low", "real"],
                     help="fixed player-stat tier for the win-gated curriculum "
                          "(max->high->mid->low->real). Empty = random per-encounter sampling.")
+    ap.add_argument("--boss-pack", action="store_true",
+                    help="every board carries a boss from the papycha rule table at its own "
+                         "real grade, with its mechanic in the rule columns")
+    ap.add_argument("--boss-supported-only", action="store_true",
+                    help="restrict --boss-pack to bosses whose condition the env simulates")
+    ap.add_argument("--boss-player-ap", type=int, default=12,
+                    help="PLACEHOLDER AP for boss-pack characters (a level-100+ build, not the "
+                         "harvested level-20 sheet's 6 AP)")
+    ap.add_argument("--boss-player-mp", type=int, default=5,
+                    help="PLACEHOLDER MP for boss-pack characters")
+    ap.add_argument("--hp-per-level", type=float, default=0.08,
+                    help="PLACEHOLDER player HP curve above the harvested level-20 sheet: "
+                         "hp = base * (1 + this * (level-20)). Real level-200 stats have not "
+                         "been captured; the value is recorded in the npz metadata.")
     args = ap.parse_args()
     rng = random.Random(args.seed)
     adapter = FightAdapter(Config())
@@ -83,6 +97,30 @@ def main() -> int:
     first = json.loads(sorted((GG / "live_fights").glob("fight_*.json"))[0].read_text(encoding="utf-8"))
     player_spells = first.get("spells") or []
     class_spell_ids = None
+    kit_cache = {}
+
+    def kit_for_level(level):
+        """The class kit at a level, cached: boss packs span levels 100..200."""
+        if not class_spell_ids:
+            return player_spells
+        if level not in kit_cache:
+            rows = []
+            for sid in class_spell_ids:
+                sp = by_spell.get(sid)
+                if not sp or not sp.get("levels"):
+                    continue
+                elig = [lv for lv in sp["levels"]
+                        if (lv.get("min_player_level") or 0) <= level]
+                lv = (max(elig, key=lambda x: x.get("min_player_level") or 0) if elig
+                      else sp["levels"][0])
+                rows.append({"id": sid, "name": f"spell{sid}", "level": 1,
+                             "spell_level_id": lv["level_id"],
+                             "ap_cost": lv.get("ap_cost"),
+                             "min_range": lv.get("min_range"),
+                             "range": lv.get("range")})
+            kit_cache[level] = rows
+        return kit_cache[level]
+
     if args.class_name:
         breeds = [json.loads(l) for l in
                   (GG / "breeds.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -101,20 +139,12 @@ def main() -> int:
             sp = json.loads(line)
             if sp["spell_id"] in class_spell_ids:
                 by_spell[sp["spell_id"]] = sp
-        player_spells = []
-        for sid in class_spell_ids:
-            sp = by_spell.get(sid)
-            if not sp or not sp.get("levels"):
-                continue
-            elig = [lv for lv in sp["levels"]
-                    if (lv.get("min_player_level") or 0) <= args.player_level]
-            lv = max(elig, key=lambda x: x.get("min_player_level") or 0) if elig else sp["levels"][0]
-            player_spells.append({"id": sid, "name": f"spell{sid}", "level": 1,
-                                  "spell_level_id": lv["level_id"],
-                                  "ap_cost": lv.get("ap_cost"),
-                                  "min_range": lv.get("min_range"),
-                                  "range": lv.get("range")})
+        player_spells = kit_for_level(args.player_level)
         print(f"class kit {args.class_name}: {len(player_spells)} spells at level {args.player_level}")
+    if args.boss_pack and not class_spell_ids:
+        raise SystemExit("--boss-pack needs --class-name: a boss board is played at the boss's "
+                         "own level, so the kit must come from the breed table, not from the "
+                         "harvested level-20 character")
     p0 = next((p for p in (first.get("polls") or []) if p.get("fighters")), {})
     me = next((f for f in p0.get("fighters") or [] if f.get("is_me")), {})
     player_hp, player_ap, player_mp = me.get("hp") or 200, me.get("ap") or 6, me.get("mp") or 3
@@ -134,9 +164,116 @@ def main() -> int:
     meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [], "first_team": []}
     band_lo, band_hi = args.player_level - 5, args.player_level + 15
 
+    boss_table = []
+    mates_by_subarea = {}
+    if args.boss_pack:
+        from combat.encounter import boss_rules
+        rows.update({k: [] for k in boss_rules.RULE_COLUMNS})
+        boss_table = [r for r in boss_rules.load_rules()
+                      if r["monster_id"] in monsters
+                      and (not args.boss_supported_only
+                           or (r.get("supported", True) and r.get("primitive") != "none"))]
+        if not boss_table:
+            raise SystemExit("no boss rows resolve in the monster table")
+        for mon in monsters.values():
+            for sub in mon.get("subareas") or []:
+                mates_by_subarea.setdefault(sub, []).append(mon["monster_id"])
+        print(f"boss pack: {len(boss_table)} boss rows, "
+              f"supported only={args.boss_supported_only}, "
+              f"player HP curve=base*(1+{args.hp_per_level}*(level-20)) [PLACEHOLDER]")
+
     _attempts = 0
     while len(meta["group"]) < args.samples and _attempts < args.samples * 4:
         _attempts += 1
+        if boss_table:
+            row = rng.choice(boss_table)
+            mon = monsters[row["monster_id"]]
+            grades = [g for g in (mon.get("grades") or [])
+                      if (g.get("life_points") or 0) > 0
+                      and 1 <= int(g.get("level") or 0) <= 200]
+            if not grades:
+                continue
+            # The boss enters at its real grade, not at the player's band and not
+            # under the 1500 HP trash-mob cap: its HP and resists ARE the mechanic.
+            grade = rng.choice(grades)
+            boss_level = int(grade.get("level") or args.player_level)
+            player_spells = kit_for_level(boss_level)
+            pcell = rng.randrange(560)
+            fighters = [{"id": 4404438, "name": "Myai", "cell": pcell,
+                         "hp": player_hp * (1.0 + args.hp_per_level * max(0, boss_level - 20)),
+                         "ap": args.boss_player_ap, "mp": args.boss_player_mp, "is_me": True}]
+            ecell = pcell
+            for _try in range(50):
+                cand = rng.randrange(560)
+                if 2 <= manhattan(pcell, cand) <= 10:
+                    ecell = cand
+                    break
+            fighters.append({"id": -1, "name": mon.get("name_id"), "cell": ecell,
+                             "hp": grade.get("life_points") or 100,
+                             "ap": grade.get("action_points") or 6,
+                             "mp": grade.get("movement_points") or 3, "is_me": False})
+            levels = [boss_level, int(grade.get("level") or 0)]
+            mids = [0, int(row["monster_id"])]
+            bosses = [False, True]
+            # Adds come from the boss's own subarea at the boss's own level, so the
+            # fight is the dungeon's fight rather than a boss next to level-20 trash.
+            mate_pool = [m for s in (mon.get("subareas") or [])
+                         for m in mates_by_subarea.get(s, []) if m != row["monster_id"]]
+            rng.shuffle(mate_pool)
+            for mate_id in mate_pool:
+                if len(fighters) > cfg.enemies:
+                    break
+                mate = monsters.get(mate_id) or {}
+                mate_grades = [g for g in (mate.get("grades") or [])
+                               if abs(int(g.get("level") or 0) - boss_level) <= 20
+                               and int(g.get("level") or 0) <= 200]
+                if not mate_grades:
+                    continue
+                mg = rng.choice(mate_grades)
+                mcell = pcell
+                for _try in range(50):
+                    cand = rng.randrange(560)
+                    if 2 <= manhattan(pcell, cand) <= 10:
+                        mcell = cand
+                        break
+                fighters.append({"id": -len(fighters), "name": mate.get("name_id"),
+                                 "cell": mcell, "hp": mg.get("life_points") or 100,
+                                 "ap": mg.get("action_points") or 6,
+                                 "mp": mg.get("movement_points") or 3, "is_me": False})
+                levels.append(int(mg.get("level") or 0))
+                mids.append(int(mate_id))
+                bosses.append(bool(mate.get("is_boss") or mate.get("is_mini_boss")))
+            spec, tables, _slots, _grades = adapter.build(fighters, player_spells, pins={})
+            if args.stats_preset and args.stats_preset != "real":
+                _pw, _rs, _hp_mult = {
+                    "max": (150, 30.0, 1.5), "high": (60, 20.0, 1.2),
+                    "mid": (20, 10.0, 1.0), "low": (0, 5.0, 1.0),
+                }[args.stats_preset]
+            else:
+                _pw, _rs, _hp_mult = (20, 10.0, 1.0)
+            spec["power"][0, 0] = _pw
+            spec["res"][0, 0, :] = _rs
+            spec["hp"][0, 0] *= _hp_mult
+            spec["max_hp"][0, 0] *= _hp_mult
+            for k in rows:
+                if k in boss_rules.RULE_COLUMNS:
+                    continue
+                src = tables[k] if k in tables else spec[k]
+                rows[k].append(np.asarray(src)[0])
+            rule_cols = boss_rules.columns_for(mids + [0] * (cfg.n_actors - len(mids)),
+                                               cfg.n_actors)
+            for k, v in rule_cols.items():
+                rows[k].append(v)
+            levels += [0] * (cfg.n_actors - len(levels))
+            mids += [0] * (cfg.n_actors - len(mids))
+            bosses += [False] * (cfg.n_actors - len(bosses))
+            meta["level"].append(levels[: cfg.n_actors])
+            meta["monster_id"].append(mids[: cfg.n_actors])
+            meta["boss"].append(bosses[: cfg.n_actors])
+            meta["group"].append(len(fighters) - 1)
+            meta["_classes"].append(args.class_name or "Sram")
+            meta["first_team"].append(0)
+            continue
         pool = rng.choice(pools)
         n_en = min(rng.choices(size_choices, weights=size_weights)[0], len(pool["monster_ids"]), cfg.enemies)
         eligible = pool["monster_ids"] if args.include_bosses else [
@@ -228,6 +365,13 @@ def main() -> int:
     out["group"] = np.asarray(meta["group"], dtype=np.int32)
     out["_classes"] = np.asarray(meta["_classes"])
     out["first_team"] = np.asarray(meta["first_team"], dtype=np.int32)
+    # Provenance, not training input: a boss corpus must carry the fact that its player
+    # stats above level 20 come from a placeholder curve, or a later win rate gets read
+    # as a measurement of a real level-200 character.
+    out["boss_pack"] = np.asarray(bool(args.boss_pack))
+    out["player_hp_per_level"] = np.asarray(float(args.hp_per_level))
+    out["player_stats_source"] = np.asarray(
+        "harvested_level20_plus_placeholder_hp_curve" if args.boss_pack else "harvested_level20")
     np.savez(args.out, **out)
     print(f"wrote {args.out}: {len(meta['group'])} encounters, group sizes {Counter(meta['group'])}")
     return 0

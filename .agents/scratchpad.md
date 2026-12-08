@@ -139,3 +139,24 @@ Fixes to pick from (w2 territory, not applied):
   (c) keep the cap and report `undecided` separately from `beaten` in `--report-json` so the
       gate stops reading a stall as a loss and the blocker map stops lying.
 (c) is required regardless: the gate must distinguish "policy cannot win" from "fight did not end".
+
+## 2026-12-08 — class routing + measured verdicts; boss packs staged
+Merged: w1 env rules (caf2987) + w3 warm start (a113e91) -> main 8961737, 126 tests OK.
+Live: combat/encounter/class_registry.py + LivePolicy._route (per character_id, kit-based
+class detection, sticky per instance, width guard, DOFUS_CLASS_MODELS=off kill switch).
+16 specialist pkls copied to models/ (gitignored artifacts).
+MEASUREMENT (corrected harness tools/compare_policies.py: fresh seed 991 boards, paired,
+both policies as player vs same heuristic, win/loss/undecided split, bootstrap+McNemar):
+10 specialists serve, 6 vetoed (cra -21.3pp, enutrof -15.4, sram -13.9, eniripsa -12.7,
+rogue -4.9, pandawa -2.0). Real gains only xelor +5.1, bellaphone +2.3, osamodas +2.1.
+Mean gap over 16 classes = -3.9pp: the specialist run as trained was net-negative.
+Serve table: models/class_model_policy.json (builder tools/build_class_model_policy.py).
+Earlier /tmp/opencode/specialist_vs_generalist.py numbers were INVALID (training boards,
+seat-confounded h2h, undecided folded into losses); superseded.
+Boss side: boss_rules.py loader + compile_boss_rules.py (55 rows, 0 problems);
+generate_encounters --boss-pack (boss at real grade, own subarea adds, rule columns,
+12AP/5MP + hp-per-level 0.08 PLACEHOLDER, levels 100-200 only); 16x512 boss packs in
+kaggle/encounter_training/dataset/enc_<class>_boss.npz; ladder boss stage warm-starts
+from the class's furthest tier checkpoint via zero-pad 49->67 (probe-verified argv chain).
+Open: push dataset+kernel; 24-round cap leaves 2-12% boards undecided (now reported per mob
+as losses vs undecided); no real level-200 player stats (placeholder curve).

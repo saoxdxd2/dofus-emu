@@ -66,6 +66,12 @@ class RoutingTests(unittest.TestCase):
         cls.policy = LivePolicy()
 
     def setUp(self):
+        # Pin the veto table: these tests are about identity and geometry, and they
+        # must not flip when a new measurement vetoes a class the fixtures happen to
+        # use. The veto itself has its own test with its own table.
+        patcher = mock.patch.object(class_registry, "serving_policy", return_value={})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.policy._by_character.clear()
         self.policy._activate(None)
 
