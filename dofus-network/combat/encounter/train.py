@@ -186,7 +186,10 @@ def _per_rule_win_rates(rule_kind: Optional[np.ndarray], allies: int,
         if not n:
             continue
         wins = int((winner[boards] == 0).sum())
-        out[RULE_KINDS[k]] = {"boards": n, "wins": wins, "win_rate": wins / n}
+        losses = int((winner[boards] == 1).sum())
+        undecided = n - wins - losses
+        out[RULE_KINDS[k]] = {"boards": n, "wins": wins, "losses": losses,
+                              "undecided": undecided, "win_rate": wins / n}
     return out
 
 

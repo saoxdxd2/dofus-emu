@@ -386,6 +386,7 @@ def main() -> int:
                    "undecided": sum(v.get("undecided", 0) for v in per_mob.values()),
                    "losses": sum(v.get("losses", 0) for v in per_mob.values()),
                    "rules": {k: v.get("win_rate") for k, v in rules.items()},
+                   "rules_detail": rules,
                    "obs_width": "widened + zero-pad warm start from 49/9"}
             resources.append(row)
             summary["jobs"].append(row)

@@ -128,15 +128,18 @@ class PerRuleReportTest(unittest.TestCase):
 
         rules = train._per_rule_win_rates(rule_kind, allies=1, winner=winner)
 
-        # none: b0, b2 and b3 carry a kind-0 enemy slot; wins on b0 and b2.
+        # none: b0, b2 and b3 carry a kind-0 enemy slot; wins on b0 and b2; b3 draws.
         self.assertEqual(rules["none"],
-                         {"boards": 3, "wins": 2, "win_rate": 2 / 3})
+                         {"boards": 3, "wins": 2, "losses": 0, "undecided": 1,
+                          "win_rate": 2 / 3})
         # invuln_trigger: b0 (player win) and b1 (enemy win).
         self.assertEqual(rules["invuln_trigger"],
-                         {"boards": 2, "wins": 1, "win_rate": 0.5})
+                         {"boards": 2, "wins": 1, "losses": 1, "undecided": 0,
+                          "win_rate": 0.5})
         # flat_reduction: b1 and b3 only -- not b2, whose kind 2 sits on the player slot.
         self.assertEqual(rules["flat_reduction"],
-                         {"boards": 2, "wins": 0, "win_rate": 0.0})
+                         {"boards": 2, "wins": 0, "losses": 1, "undecided": 1,
+                          "win_rate": 0.0})
         self.assertEqual(set(rules), {"none", "invuln_trigger", "flat_reduction"})
 
     def test_absent_column_reports_nothing(self):
