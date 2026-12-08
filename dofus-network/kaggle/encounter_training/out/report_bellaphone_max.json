@@ -1,0 +1,331 @@
+{
+  "data": "/home/sao/Documents/dofus-emu/dofus-network/kaggle/encounter_training/dataset/enc_bellaphone_max.npz",
+  "out": "/home/sao/Documents/dofus-emu/dofus-network/kaggle/encounter_training/out/encounter_policy_bellaphone_max.pkl",
+  "iters": 2,
+  "mobs_total": 42,
+  "mobs_beaten": 30,
+  "all_mobs_beaten": false,
+  "per_mob": {
+    "31": {
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "beaten": false
+    },
+    "34": {
+      "boards": 2,
+      "wins": 2,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "46": {
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "beaten": false
+    },
+    "48": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "54": {
+      "boards": 2,
+      "wins": 2,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "59": {
+      "boards": 2,
+      "wins": 2,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "62": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "63": {
+      "boards": 4,
+      "wins": 3,
+      "win_rate": 0.75,
+      "beaten": true
+    },
+    "78": {
+      "boards": 2,
+      "wins": 2,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "104": {
+      "boards": 2,
+      "wins": 2,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "112": {
+      "boards": 3,
+      "wins": 3,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "178": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "240": {
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "beaten": false
+    },
+    "241": {
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "beaten": false
+    },
+    "255": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "277": {
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "beaten": false
+    },
+    "281": {
+      "boards": 3,
+      "wins": 3,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "296": {
+      "boards": 14,
+      "wins": 0,
+      "win_rate": 0.0,
+      "beaten": false
+    },
+    "365": {
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "beaten": false
+    },
+    "372": {
+      "boards": 8,
+      "wins": 0,
+      "win_rate": 0.0,
+      "beaten": false
+    },
+    "386": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "387": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "391": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "393": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "456": {
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "beaten": false
+    },
+    "465": {
+      "boards": 2,
+      "wins": 2,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "474": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "652": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "798": {
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "beaten": false
+    },
+    "921": {
+      "boards": 2,
+      "wins": 2,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "1060": {
+      "boards": 2,
+      "wins": 2,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "1061": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "1063": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "1064": {
+      "boards": 2,
+      "wins": 2,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "1065": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "1231": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "2637": {
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "beaten": false
+    },
+    "2641": {
+      "boards": 2,
+      "wins": 1,
+      "win_rate": 0.5,
+      "beaten": true
+    },
+    "2788": {
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "beaten": false
+    },
+    "3144": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "3343": {
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "beaten": true
+    },
+    "4511": {
+      "boards": 5,
+      "wins": 4,
+      "win_rate": 0.8,
+      "beaten": true
+    }
+  },
+  "rows": [
+    {
+      "iter": 1,
+      "loss": 0.12543778121471405,
+      "pg": -0.03728777542710304,
+      "vf": 0.3311818838119507,
+      "entropy": 0.2865384817123413,
+      "batch_steps": 30720,
+      "valid_steps": 518,
+      "learned_steps": 17567,
+      "done_steps": 28539,
+      "adv": 0.0,
+      "player_win": 0.59375,
+      "enemy_win": 0.375,
+      "draw": 0.0,
+      "cast_rate": 0.12303523035230353,
+      "rounds": 6.6875,
+      "player_hp_left": 0.4345528483390808,
+      "enemy_hp_left": 0.24539437890052795,
+      "player_win_group1": 0.5416666666666666,
+      "player_win_group2": 0.7272727272727273,
+      "player_win_group3": 0.8,
+      "player_win_group4": null,
+      "player_win_boss": null,
+      "player_win_non_boss": 0.59375,
+      "player_win_first": 0.59375,
+      "player_win_second": null
+    },
+    {
+      "iter": 2,
+      "loss": 0.0004378138401079923,
+      "pg": -0.007251089904457331,
+      "vf": 0.0224403515458107,
+      "entropy": 0.35312721133232117,
+      "batch_steps": 30720,
+      "valid_steps": 515,
+      "learned_steps": 17167,
+      "done_steps": 28531,
+      "adv": -6.208817349140361e-10,
+      "player_win": 0.578125,
+      "enemy_win": 0.390625,
+      "draw": 0.0,
+      "cast_rate": 0.12113711371137113,
+      "rounds": 6.640625,
+      "player_hp_left": 0.4285314977169037,
+      "enemy_hp_left": 0.24514290690422058,
+      "player_win_group1": 0.5416666666666666,
+      "player_win_group2": 0.7272727272727273,
+      "player_win_group3": 0.6,
+      "player_win_group4": null,
+      "player_win_boss": null,
+      "player_win_non_boss": 0.578125,
+      "player_win_first": 0.578125,
+      "player_win_second": null,
+      "eval_random_player_win": 0.953125,
+      "eval_random_draw": 0.0,
+      "eval_heuristic_player_win": 0.5625,
+      "eval_heuristic_draw": 0.0,
+      "eval_heuristic_player_win_boss": null,
+      "eval_heuristic_player_win_first": 0.5625,
+      "eval_heuristic_player_win_second": null,
+      "eval_heuristic_player_win_group1": 0.5416666666666666,
+      "eval_heuristic_player_win_group2": 0.7272727272727273,
+      "eval_heuristic_player_win_group3": 0.4,
+      "eval_heuristic_player_win_group4": null,
+      "mobs_total": 42,
+      "mobs_beaten": 30
+    }
+  ]
+}

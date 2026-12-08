@@ -47,6 +47,10 @@ def main() -> int:
                     help="fix player power/resist/hp at harvested-real values (held-out sets)")
     ap.add_argument("--class-name", default="",
                     help="breed name: build the player kit from that class's spells at --player-level")
+    ap.add_argument("--stats-preset", default="",
+                    choices=["", "max", "high", "mid", "low", "real"],
+                    help="fixed player-stat tier for the win-gated curriculum "
+                         "(max->high->mid->low->real). Empty = random per-encounter sampling.")
     args = ap.parse_args()
     rng = random.Random(args.seed)
     adapter = FightAdapter(Config())
@@ -179,10 +183,21 @@ def main() -> int:
         # encounter (max-stats regimes down to harvested-real values), so the
         # policy learns mechanics across regimes instead of only at the
         # nerfed defaults (power=0/resist=0) the adapter defaults to.
-        if args.real_stats:
+        if args.real_stats or args.stats_preset == "real":
             spec["power"][0, 0] = 20
             spec["res"][0, 0, :] = 10.0
             _hp_mult = 1.0
+        elif args.stats_preset:
+            # Fixed tiers of the win-gated ladder: start at max stats, nerf
+            # only after the policy beats every mob at the current tier.
+            _pw, _rs, _hp_mult = {
+                "max": (150, 30.0, 1.5),
+                "high": (60, 20.0, 1.2),
+                "mid": (20, 10.0, 1.0),
+                "low": (0, 5.0, 1.0),
+            }[args.stats_preset]
+            spec["power"][0, 0] = _pw
+            spec["res"][0, 0, :] = _rs
         else:
             spec["power"][0, 0] = rng.choices([0, 20, 60, 150], weights=[3, 3, 2, 1])[0]
             spec["res"][0, 0, :] = rng.uniform(0, 30)

@@ -1,0 +1,4487 @@
+{
+  "checkpoint": "models/encounter_selfplay.pkl",
+  "data": "kaggle/encounter_training/dataset/enc_sram_real.npz",
+  "arm": "policy",
+  "boards": 1024,
+  "win_rate": 0.3525390625,
+  "draw_rate": 0.052734375,
+  "avg_rounds": 6.7421875,
+  "mobs_seen": 187,
+  "mobs_never_beaten": 68,
+  "bosses_never_beaten": 46,
+  "never_beaten": [
+    {
+      "monster_id": 2348,
+      "name": "Dandel the Boy",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 1,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.31333333253860474,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "-#1{~1~2 to }#2 MP Parry": 2
+      }
+    },
+    {
+      "monster_id": 2539,
+      "name": "Nebuchadnezzar the Conqueror",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8735043207804362,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 6,
+        "-#1{~1~2 to }#2 AP": 6,
+        "#1{~1~2 to }#2 (Water steal)": 12,
+        "#3 state": 6,
+        "Change appearance": 6,
+        "#1{~1~2 to }#2 Power": 6,
+        "Reduces damage by #1{~1~2 to }#2": 6
+      }
+    },
+    {
+      "monster_id": 2349,
+      "name": "Prestreet the Fighter",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.5785185496012369,
+      "avg_rounds": 4.0,
+      "mechanics": {
+        "-#1{~1~2 to }#2 AP": 10,
+        "#1{~1~2 to }#2 (Fire damage)": 12,
+        "-#1{~1~2 to }#2 AP Parry": 12,
+        "Makes the character invisible": 5,
+        "No additional effects": 12,
+        "+#1{~1~2 to }#2 AP": 12,
+        "Reflects #1{~1~2 to }#2 damage": 12
+      }
+    },
+    {
+      "monster_id": 391,
+      "name": "Nipul",
+      "is_boss": false,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.0625,
+      "avg_rounds": 7.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12,
+        "Pushes back #1 cell(s)": 12,
+        "#1{~1~2 to }#2 (Air damage)": 12,
+        "Creates a double of the caster": 6,
+        "#1": 6,
+        "Makes the character invisible": 6,
+        "#1{~1~2 to }#2 MP": 6
+      }
+    },
+    {
+      "monster_id": 2433,
+      "name": "Codemonic the Mean",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8208333651224772,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 duration of effects": 6,
+        "#1{~1~2 to }#2 HP restored (Fire)": 12,
+        "#1{~1~2 to }#2 (Air damage)": 12,
+        "#1": 12,
+        "#1{~1~2 to }#2% Erosion": 12,
+        "#1{~1~2 to }#2 AP": 12,
+        "#1{~1~2 to }#2 (Water damage)": 12,
+        "#1{~1~2 to }#2% of HP to shield": 12
+      }
+    },
+    {
+      "monster_id": 2272,
+      "name": "Snappy the Fishfrier",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.421875,
+      "avg_rounds": 7.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "Pushes back #1 cell(s)": 8,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "Steals #1{~1~2 to -}#2 Strength": 2,
+        "Increases the range of the spell #1 by #3": 1
+      }
+    },
+    {
+      "monster_id": 2424,
+      "name": "Spimushty the Smelly",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8428571224212646,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "-#1{~1~2 to }#2% HP": 2,
+        "Attracts #1 cell(s)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 4
+      }
+    },
+    {
+      "monster_id": 2282,
+      "name": "Scarabreef the Short",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.2080645114183426,
+      "avg_rounds": 12.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 1,
+        "#1{~1~2 to }#2 (Water damage)": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 1,
+        "#1{~1~2 to }#2 (Air damage)": 1,
+        "#1{~1~2 to }#2 (Neutral damage)": 6,
+        "Summons #1": 8,
+        "#1{~1~2 to }#2 Vitality": 2,
+        "#1{~1~2 to }#2% Critical Hits": 2,
+        "#1{~1~2 to }#2 MP": 2,
+        "#1{~1~2 to }#2 Range": 2,
+        "#1{~1~2 to }#2 Damage": 2
+      }
+    },
+    {
+      "monster_id": 2384,
+      "name": "Abounteous the Generous",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8638461828231812,
+      "avg_rounds": 5.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 MP": 12,
+        "#1{~1~2 to }#2 (Fire damage)": 24,
+        "#1{~1~2 to }#2 (Fire steal)": 12
+      }
+    },
+    {
+      "monster_id": 463,
+      "name": "Akornaddikt the Squirrel",
+      "is_boss": false,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8014264106750488,
+      "avg_rounds": 5.0,
+      "mechanics": {
+        "#1{~1~2 to }#2% of the target's HP (Neutral damage)": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 1,
+        "Makes the character invisible": 6,
+        "#1{~1~2 to }#2 MP": 6
+      }
+    },
+    {
+      "monster_id": 2426,
+      "name": "Spimushuaia the Traveller",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 1,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 1.0,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 2,
+        "#1{~1~2 to }#2 (Fire steal)": 2
+      }
+    },
+    {
+      "monster_id": 3532,
+      "name": "Crimson Plop",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.7032257914543152,
+      "avg_rounds": 4.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 8,
+        "Steals #1{~1~2 to -}#2 Chance": 4,
+        "#1{~1~2 to }#2 (Water steal)": 2,
+        "Steals #1{~1~2 to }#2 range": 4
+      }
+    },
+    {
+      "monster_id": 849,
+      "name": "Pricky",
+      "is_boss": false,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.778124988079071,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 10,
+        "-#1{~1~2 to }#2% Critical Hits": 10,
+        "#1{~1~2 to }#2 (Air damage)": 10
+      }
+    },
+    {
+      "monster_id": 2356,
+      "name": "Tofull the Optimist",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.7151514689127604,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "+#1{~1~2 to }#2 MP": 2,
+        "#1{~1~2 to }#2 Dodge": 1
+      }
+    },
+    {
+      "monster_id": 2508,
+      "name": "Kirevampiro the Wrestler",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.9463541706403096,
+      "avg_rounds": 1.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 24,
+        "#1{~1~2 to }#2 HP restored (Fire)": 36,
+        "#1{~1~2 to }#2% Vitality": 24,
+        "#1{~1~2 to }#2 (Water damage)": 12,
+        "#1{~1~2 to }#2 (Fire damage)": 12
+      }
+    },
+    {
+      "monster_id": 277,
+      "name": "Indigo Biblop",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 2,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 1.0,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 Agility": 5,
+        "#1{~1~2 to }#2 AP": 5,
+        "#1{~1~2 to }#2 (Air damage)": 4,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2
+      }
+    },
+    {
+      "monster_id": 3539,
+      "name": "Dark Piwi",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6866666475931803,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "#1{~1~2 to }#2% Water Resistance": 1,
+        "-#1{~1~2 to }#2% Fire Resistance": 3,
+        "-#1{~1~2 to }#2% Earth Resistance": 3,
+        "-#1{~1~2 to }#2% Air Resistance": 3,
+        "#1{~1~2 to }#2% Fire Resistance": 1,
+        "-#1{~1~2 to }#2% Water Resistance": 3,
+        "#1{~1~2 to }#2% Air Resistance": 1,
+        "#1{~1~2 to }#2% Earth Resistance": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 10
+      }
+    },
+    {
+      "monster_id": 2289,
+      "name": "Suzessman the Enthusiastic",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8686752518018086,
+      "avg_rounds": 4.0,
+      "mechanics": {
+        "Pushes back #1 cell(s)": 6,
+        "#1{~1~2 to }#2 (Air damage)": 12,
+        "#1{~1~2 to }#2% Vitality": 24,
+        "#1{~1~2 to }#2 (Earth damage)": 12,
+        "#1": 12,
+        "#1{~1~2 to }#2% Erosion": 12
+      }
+    },
+    {
+      "monster_id": 393,
+      "name": "Susej",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8009259303410847,
+      "avg_rounds": 5.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12,
+        "#1": 12,
+        "#1{~1~2 to }#2% Erosion": 12,
+        "Pushes back #1 cell(s)": 6,
+        "#1{~1~2 to }#2 (Air damage)": 12,
+        "#1{~1~2 to }#2% Vitality": 24
+      }
+    },
+    {
+      "monster_id": 2391,
+      "name": "Amlullabeye the Dreamer",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.7268233597278595,
+      "avg_rounds": 5.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 24,
+        "Steals #1{~1~2 to -}#2 Chance": 12,
+        "-#1{~1~2 to -}#2 Range": 12,
+        "#1{~1~2 to }#2 Range": 12,
+        "Reduces damage by #1{~1~2 to }#2": 18,
+        "#1": 6,
+        "Removes the effects of #3": 6,
+        "#3 state": 6
+      }
+    },
+    {
+      "monster_id": 2585,
+      "name": "Osurcus the Tamer",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.7252200742562611,
+      "avg_rounds": 5.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 24,
+        "-#1{~1~2 to }#2 MP Parry": 12,
+        "No additional effects": 6,
+        "Summons #1": 6,
+        "#1{~1~2 to }#2 Wisdom": 12
+      }
+    },
+    {
+      "monster_id": 2342,
+      "name": "Piwicker the Manly",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.5353152950604756,
+      "avg_rounds": 7.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "#1{~1~2 to }#2% Earth Resistance": 1
+      }
+    },
+    {
+      "monster_id": 3540,
+      "name": "Celestial Piwi",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8100881973902385,
+      "avg_rounds": 4.5,
+      "mechanics": {
+        "#1{~1~2 to }#2% Air Resistance": 1,
+        "-#1{~1~2 to }#2% Water Resistance": 3,
+        "-#1{~1~2 to }#2% Fire Resistance": 3,
+        "-#1{~1~2 to }#2% Earth Resistance": 3,
+        "#1{~1~2 to }#2% Fire Resistance": 1,
+        "-#1{~1~2 to }#2% Air Resistance": 3,
+        "#1{~1~2 to }#2% Earth Resistance": 1,
+        "#1{~1~2 to }#2% Water Resistance": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 10
+      }
+    },
+    {
+      "monster_id": 2343,
+      "name": "Piwi the Ermine",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.735486110051473,
+      "avg_rounds": 4.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2% Air Resistance": 1,
+        "#1{~1~2 to }#2% Fire Resistance": 1
+      }
+    },
+    {
+      "monster_id": 2427,
+      "name": "Spimushtache the Hairy",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 2,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.40684521198272705,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "Teleports to the targeted cell": 10,
+        "#1{~1~2 to }#2% of attacker's HP (Air damage)": 10,
+        "#2 HP (Air) lost for every #1 MP used": 2
+      }
+    },
+    {
+      "monster_id": 280,
+      "name": "Pippin Biblop",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 2,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.75,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 Agility": 5,
+        "#1{~1~2 to }#2 AP": 5,
+        "#1{~1~2 to }#2 (Air damage)": 4,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2
+      }
+    },
+    {
+      "monster_id": 2401,
+      "name": "Bibloponey the Entertainer",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 2,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 1.0,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 Agility": 5,
+        "#1{~1~2 to }#2 AP": 5,
+        "#1{~1~2 to }#2 (Air damage)": 4,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2
+      }
+    },
+    {
+      "monster_id": 798,
+      "name": "Immature Scaraleaf",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 1,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6478494803110759,
+      "avg_rounds": 13.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 5,
+        "#1": 6,
+        "#1{~1~2 to }#2 HP restored (Fire)": 6,
+        "#1{~1~2 to }#2 MP": 5
+      }
+    },
+    {
+      "monster_id": 654,
+      "name": "Blue Spimush",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.610184798638026,
+      "avg_rounds": 2.5,
+      "mechanics": {
+        "-#1{~1~2 to }#2% HP": 2,
+        "Attracts #1 cell(s)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 4
+      }
+    },
+    {
+      "monster_id": 2296,
+      "name": "Turtrenalds the Tragic",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 1,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.17184066027402878,
+      "avg_rounds": 21.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 2344,
+      "name": "Piwilde the Bossie",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6196296413739523,
+      "avg_rounds": 4.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2% Fire Resistance": 1
+      }
+    },
+    {
+      "monster_id": 924,
+      "name": "Kloon Snapper",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8104390568203397,
+      "avg_rounds": 4.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "Pushes back #1 cell(s)": 10,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 14,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "-#1{~1~2 to -}#2 Strength": 4,
+        "-#1{~1~2 to -}#2 Agility": 2,
+        "-#1{~1~2 to -}#2 Chance": 2,
+        "-#1{~1~2 to -}#2 Intelligence": 2
+      }
+    },
+    {
+      "monster_id": 2352,
+      "name": "Roseanne the Yanker",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.5454895132117801,
+      "avg_rounds": 12.333333333333334,
+      "mechanics": {
+        "#3 state": 1,
+        "#1{~1~2 to }#2 (Air damage)": 1,
+        "#1{~1~2 to }#2 (Water damage)": 4,
+        "-#1{~1~2 to -}#2 MP": 4
+      }
+    },
+    {
+      "monster_id": 2421,
+      "name": "Chafred the Fish",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6561437977684869,
+      "avg_rounds": 11.333333333333334,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 388,
+      "name": "Kirevam",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.9362654288609823,
+      "avg_rounds": 1.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 24,
+        "#1{~1~2 to }#2 HP restored (Fire)": 36,
+        "#1{~1~2 to }#2 (Water damage)": 12,
+        "#1{~1~2 to }#2% Vitality": 24,
+        "#1{~1~2 to }#2 (Fire damage)": 12
+      }
+    },
+    {
+      "monster_id": 392,
+      "name": "Osurc",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.35370370124777156,
+      "avg_rounds": 5.666666666666667,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 24,
+        "-#1{~1~2 to }#2 MP Parry": 12,
+        "No additional effects": 6,
+        "Summons #1": 6,
+        "#1{~1~2 to }#2 Wisdom": 12
+      }
+    },
+    {
+      "monster_id": 2339,
+      "name": "Snappster the Sued",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.7109188172552322,
+      "avg_rounds": 6.666666666666667,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "Pushes back #1 cell(s)": 10,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 14,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "-#1{~1~2 to -}#2 Strength": 4,
+        "-#1{~1~2 to -}#2 Agility": 2,
+        "-#1{~1~2 to -}#2 Chance": 2,
+        "-#1{~1~2 to -}#2 Intelligence": 2
+      }
+    },
+    {
+      "monster_id": 2400,
+      "name": "Biblokajin the Bald",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 3,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6543209950129191,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 4,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 Agility": 5,
+        "#1{~1~2 to }#2 AP": 5
+      }
+    },
+    {
+      "monster_id": 2332,
+      "name": "Larvadelaide the Ozie",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.855478737089369,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "-#1{~1~2 to -}#2 Range": 2,
+        "Reduces damage by #1{~1~2 to }#2": 2,
+        "Reflects a spell of level #2 maximum": 10
+      }
+    },
+    {
+      "monster_id": 2425,
+      "name": "Speedmush the Racer",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 2,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6659561925464207,
+      "avg_rounds": 16.333333333333332,
+      "mechanics": {
+        "-#1{~1~2 to }#2 AP": 2,
+        "-#1{~1~2 to -}#2 MP": 2,
+        "#2 HP (Neutral) lost for every #1 AP used": 2,
+        "Reduces damage by #1{~1~2 to }#2": 2,
+        "#1{~1~2 to }#2 Power": 2
+      }
+    }
+  ],
+  "mechanic_loss_correlation": [
+    {
+      "mechanic": "#1{~1~2 to }#2 (Air damage)",
+      "boards": 587,
+      "win_with": 0.13798977853492334,
+      "win_without": 0.6407322654462243,
+      "lift": 0.502742486911301
+    },
+    {
+      "mechanic": "Pushes back #1 cell(s)",
+      "boards": 494,
+      "win_with": 0.12550607287449392,
+      "win_without": 0.5641509433962264,
+      "lift": 0.4386448705217325
+    },
+    {
+      "mechanic": "#1{~1~2 to }#2 (Earth damage)",
+      "boards": 878,
+      "win_with": 0.2984054669703872,
+      "win_without": 0.678082191780822,
+      "lift": 0.37967672481043474
+    },
+    {
+      "mechanic": "#1{~1~2 to }#2 Agility",
+      "boards": 21,
+      "win_with": 0.047619047619047616,
+      "win_without": 0.3589232303090728,
+      "lift": 0.3113041826900252
+    },
+    {
+      "mechanic": "Teleports to the targeted cell",
+      "boards": 18,
+      "win_with": 0.1111111111111111,
+      "win_without": 0.35685884691848907,
+      "lift": 0.24574773580737796
+    },
+    {
+      "mechanic": "-#1{~1~2 to -}#2 Agility",
+      "boards": 14,
+      "win_with": 0.14285714285714285,
+      "win_without": 0.35544554455445543,
+      "lift": 0.21258840169731258
+    },
+    {
+      "mechanic": "-#1{~1~2 to -}#2 Chance",
+      "boards": 14,
+      "win_with": 0.14285714285714285,
+      "win_without": 0.35544554455445543,
+      "lift": 0.21258840169731258
+    },
+    {
+      "mechanic": "-#1{~1~2 to -}#2 Intelligence",
+      "boards": 14,
+      "win_with": 0.14285714285714285,
+      "win_without": 0.35544554455445543,
+      "lift": 0.21258840169731258
+    },
+    {
+      "mechanic": "-#1{~1~2 to -}#2 Strength",
+      "boards": 14,
+      "win_with": 0.14285714285714285,
+      "win_without": 0.35544554455445543,
+      "lift": 0.21258840169731258
+    },
+    {
+      "mechanic": "Reduces damage by #1{~1~2 to }#2",
+      "boards": 46,
+      "win_with": 0.15217391304347827,
+      "win_without": 0.3619631901840491,
+      "lift": 0.20978927714057083
+    },
+    {
+      "mechanic": "-#1{~1~2 to -}#2 Range",
+      "boards": 38,
+      "win_with": 0.18421052631578946,
+      "win_without": 0.359026369168357,
+      "lift": 0.17481584285256754
+    },
+    {
+      "mechanic": "Reflects a spell of level #2 maximum",
+      "boards": 38,
+      "win_with": 0.18421052631578946,
+      "win_without": 0.359026369168357,
+      "lift": 0.17481584285256754
+    },
+    {
+      "mechanic": "-#1{~1~2 to }#2 Dodge",
+      "boards": 32,
+      "win_with": 0.1875,
+      "win_without": 0.35786290322580644,
+      "lift": 0.17036290322580644
+    },
+    {
+      "mechanic": "Steals #1{~1~2 to -}#2 Intelligence",
+      "boards": 54,
+      "win_with": 0.2037037037037037,
+      "win_without": 0.36082474226804123,
+      "lift": 0.15712103856433754
+    },
+    {
+      "mechanic": "Reflects #1{~1~2 to }#2 damage",
+      "boards": 19,
+      "win_with": 0.21052631578947367,
+      "win_without": 0.35522388059701493,
+      "lift": 0.14469756480754126
+    },
+    {
+      "mechanic": "#1",
+      "boards": 21,
+      "win_with": 0.23809523809523808,
+      "win_without": 0.35493519441674976,
+      "lift": 0.11683995632151167
+    },
+    {
+      "mechanic": "#1{~1~2 to }#2 AP",
+      "boards": 41,
+      "win_with": 0.24390243902439024,
+      "win_without": 0.3570701932858596,
+      "lift": 0.11316775426146936
+    },
+    {
+      "mechanic": "Steals #1{~1~2 to -}#2 Strength",
+      "boards": 53,
+      "win_with": 0.24528301886792453,
+      "win_without": 0.3583934088568486,
+      "lift": 0.11311038998892409
+    },
+    {
+      "mechanic": "-#1{~1~2 to }#2 MP Parry",
+      "boards": 30,
+      "win_with": 0.26666666666666666,
+      "win_without": 0.3551307847082495,
+      "lift": 0.08846411804158283
+    },
+    {
+      "mechanic": "Steals #1{~1~2 to -}#2 Chance",
+      "boards": 63,
+      "win_with": 0.2698412698412698,
+      "win_without": 0.35796045785639957,
+      "lift": 0.08811918801512975
+    },
+    {
+      "mechanic": "Steals #1{~1~2 to }#2 AP",
+      "boards": 15,
+      "win_with": 0.26666666666666666,
+      "win_without": 0.3538156590683845,
+      "lift": 0.08714899240171786
+    },
+    {
+      "mechanic": "Summons #1",
+      "boards": 51,
+      "win_with": 0.27450980392156865,
+      "win_without": 0.3566289825282631,
+      "lift": 0.08211917860669443
+    },
+    {
+      "mechanic": "Steals #1{~1~2 to -}#2 Agility",
+      "boards": 14,
+      "win_with": 0.2857142857142857,
+      "win_without": 0.35346534653465345,
+      "lift": 0.06775106082036775
+    },
+    {
+      "mechanic": "Makes the character invisible",
+      "boards": 17,
+      "win_with": 0.29411764705882354,
+      "win_without": 0.3535253227408143,
+      "lift": 0.059407675681990735
+    },
+    {
+      "mechanic": "Attracts #1 cell(s)",
+      "boards": 10,
+      "win_with": 0.3,
+      "win_without": 0.3530571992110454,
+      "lift": 0.0530571992110454
+    },
+    {
+      "mechanic": "Removes the effects of #3",
+      "boards": 10,
+      "win_with": 0.3,
+      "win_without": 0.3530571992110454,
+      "lift": 0.0530571992110454
+    },
+    {
+      "mechanic": "#1{~1~2 to }#2 (Earth steal)",
+      "boards": 51,
+      "win_with": 0.3137254901960784,
+      "win_without": 0.3545734840698869,
+      "lift": 0.0408479938738085
+    },
+    {
+      "mechanic": "-#1{~1~2 to }#2 AP",
+      "boards": 70,
+      "win_with": 0.32857142857142857,
+      "win_without": 0.35429769392033544,
+      "lift": 0.025726265348906874
+    },
+    {
+      "mechanic": "#1{~1~2 to }#2 (Fire damage)",
+      "boards": 233,
+      "win_with": 0.33476394849785407,
+      "win_without": 0.3577749683944374,
+      "lift": 0.02301101989658333
+    },
+    {
+      "mechanic": "#1{~1~2 to }#2 Lock",
+      "boards": 15,
+      "win_with": 0.3333333333333333,
+      "win_without": 0.3528245787908821,
+      "lift": 0.019491245457548767
+    }
+  ],
+  "per_mob": [
+    {
+      "monster_id": 2348,
+      "name": "Dandel the Boy",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 1,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.31333333253860474,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "-#1{~1~2 to }#2 MP Parry": 2
+      }
+    },
+    {
+      "monster_id": 2539,
+      "name": "Nebuchadnezzar the Conqueror",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8735043207804362,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 6,
+        "-#1{~1~2 to }#2 AP": 6,
+        "#1{~1~2 to }#2 (Water steal)": 12,
+        "#3 state": 6,
+        "Change appearance": 6,
+        "#1{~1~2 to }#2 Power": 6,
+        "Reduces damage by #1{~1~2 to }#2": 6
+      }
+    },
+    {
+      "monster_id": 2349,
+      "name": "Prestreet the Fighter",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.5785185496012369,
+      "avg_rounds": 4.0,
+      "mechanics": {
+        "-#1{~1~2 to }#2 AP": 10,
+        "#1{~1~2 to }#2 (Fire damage)": 12,
+        "-#1{~1~2 to }#2 AP Parry": 12,
+        "Makes the character invisible": 5,
+        "No additional effects": 12,
+        "+#1{~1~2 to }#2 AP": 12,
+        "Reflects #1{~1~2 to }#2 damage": 12
+      }
+    },
+    {
+      "monster_id": 391,
+      "name": "Nipul",
+      "is_boss": false,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.0625,
+      "avg_rounds": 7.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12,
+        "Pushes back #1 cell(s)": 12,
+        "#1{~1~2 to }#2 (Air damage)": 12,
+        "Creates a double of the caster": 6,
+        "#1": 6,
+        "Makes the character invisible": 6,
+        "#1{~1~2 to }#2 MP": 6
+      }
+    },
+    {
+      "monster_id": 2433,
+      "name": "Codemonic the Mean",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8208333651224772,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 duration of effects": 6,
+        "#1{~1~2 to }#2 HP restored (Fire)": 12,
+        "#1{~1~2 to }#2 (Air damage)": 12,
+        "#1": 12,
+        "#1{~1~2 to }#2% Erosion": 12,
+        "#1{~1~2 to }#2 AP": 12,
+        "#1{~1~2 to }#2 (Water damage)": 12,
+        "#1{~1~2 to }#2% of HP to shield": 12
+      }
+    },
+    {
+      "monster_id": 2272,
+      "name": "Snappy the Fishfrier",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.421875,
+      "avg_rounds": 7.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "Pushes back #1 cell(s)": 8,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "Steals #1{~1~2 to -}#2 Strength": 2,
+        "Increases the range of the spell #1 by #3": 1
+      }
+    },
+    {
+      "monster_id": 2424,
+      "name": "Spimushty the Smelly",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8428571224212646,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "-#1{~1~2 to }#2% HP": 2,
+        "Attracts #1 cell(s)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 4
+      }
+    },
+    {
+      "monster_id": 2282,
+      "name": "Scarabreef the Short",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.2080645114183426,
+      "avg_rounds": 12.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 1,
+        "#1{~1~2 to }#2 (Water damage)": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 1,
+        "#1{~1~2 to }#2 (Air damage)": 1,
+        "#1{~1~2 to }#2 (Neutral damage)": 6,
+        "Summons #1": 8,
+        "#1{~1~2 to }#2 Vitality": 2,
+        "#1{~1~2 to }#2% Critical Hits": 2,
+        "#1{~1~2 to }#2 MP": 2,
+        "#1{~1~2 to }#2 Range": 2,
+        "#1{~1~2 to }#2 Damage": 2
+      }
+    },
+    {
+      "monster_id": 2384,
+      "name": "Abounteous the Generous",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8638461828231812,
+      "avg_rounds": 5.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 MP": 12,
+        "#1{~1~2 to }#2 (Fire damage)": 24,
+        "#1{~1~2 to }#2 (Fire steal)": 12
+      }
+    },
+    {
+      "monster_id": 463,
+      "name": "Akornaddikt the Squirrel",
+      "is_boss": false,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8014264106750488,
+      "avg_rounds": 5.0,
+      "mechanics": {
+        "#1{~1~2 to }#2% of the target's HP (Neutral damage)": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 1,
+        "Makes the character invisible": 6,
+        "#1{~1~2 to }#2 MP": 6
+      }
+    },
+    {
+      "monster_id": 2426,
+      "name": "Spimushuaia the Traveller",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 1,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 1.0,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 2,
+        "#1{~1~2 to }#2 (Fire steal)": 2
+      }
+    },
+    {
+      "monster_id": 3532,
+      "name": "Crimson Plop",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.7032257914543152,
+      "avg_rounds": 4.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 8,
+        "Steals #1{~1~2 to -}#2 Chance": 4,
+        "#1{~1~2 to }#2 (Water steal)": 2,
+        "Steals #1{~1~2 to }#2 range": 4
+      }
+    },
+    {
+      "monster_id": 849,
+      "name": "Pricky",
+      "is_boss": false,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.778124988079071,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 10,
+        "-#1{~1~2 to }#2% Critical Hits": 10,
+        "#1{~1~2 to }#2 (Air damage)": 10
+      }
+    },
+    {
+      "monster_id": 2356,
+      "name": "Tofull the Optimist",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.7151514689127604,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "+#1{~1~2 to }#2 MP": 2,
+        "#1{~1~2 to }#2 Dodge": 1
+      }
+    },
+    {
+      "monster_id": 2508,
+      "name": "Kirevampiro the Wrestler",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.9463541706403096,
+      "avg_rounds": 1.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 24,
+        "#1{~1~2 to }#2 HP restored (Fire)": 36,
+        "#1{~1~2 to }#2% Vitality": 24,
+        "#1{~1~2 to }#2 (Water damage)": 12,
+        "#1{~1~2 to }#2 (Fire damage)": 12
+      }
+    },
+    {
+      "monster_id": 277,
+      "name": "Indigo Biblop",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 2,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 1.0,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 Agility": 5,
+        "#1{~1~2 to }#2 AP": 5,
+        "#1{~1~2 to }#2 (Air damage)": 4,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2
+      }
+    },
+    {
+      "monster_id": 3539,
+      "name": "Dark Piwi",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6866666475931803,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "#1{~1~2 to }#2% Water Resistance": 1,
+        "-#1{~1~2 to }#2% Fire Resistance": 3,
+        "-#1{~1~2 to }#2% Earth Resistance": 3,
+        "-#1{~1~2 to }#2% Air Resistance": 3,
+        "#1{~1~2 to }#2% Fire Resistance": 1,
+        "-#1{~1~2 to }#2% Water Resistance": 3,
+        "#1{~1~2 to }#2% Air Resistance": 1,
+        "#1{~1~2 to }#2% Earth Resistance": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 10
+      }
+    },
+    {
+      "monster_id": 2289,
+      "name": "Suzessman the Enthusiastic",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8686752518018086,
+      "avg_rounds": 4.0,
+      "mechanics": {
+        "Pushes back #1 cell(s)": 6,
+        "#1{~1~2 to }#2 (Air damage)": 12,
+        "#1{~1~2 to }#2% Vitality": 24,
+        "#1{~1~2 to }#2 (Earth damage)": 12,
+        "#1": 12,
+        "#1{~1~2 to }#2% Erosion": 12
+      }
+    },
+    {
+      "monster_id": 393,
+      "name": "Susej",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8009259303410847,
+      "avg_rounds": 5.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12,
+        "#1": 12,
+        "#1{~1~2 to }#2% Erosion": 12,
+        "Pushes back #1 cell(s)": 6,
+        "#1{~1~2 to }#2 (Air damage)": 12,
+        "#1{~1~2 to }#2% Vitality": 24
+      }
+    },
+    {
+      "monster_id": 2391,
+      "name": "Amlullabeye the Dreamer",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.7268233597278595,
+      "avg_rounds": 5.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 24,
+        "Steals #1{~1~2 to -}#2 Chance": 12,
+        "-#1{~1~2 to -}#2 Range": 12,
+        "#1{~1~2 to }#2 Range": 12,
+        "Reduces damage by #1{~1~2 to }#2": 18,
+        "#1": 6,
+        "Removes the effects of #3": 6,
+        "#3 state": 6
+      }
+    },
+    {
+      "monster_id": 2585,
+      "name": "Osurcus the Tamer",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.7252200742562611,
+      "avg_rounds": 5.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 24,
+        "-#1{~1~2 to }#2 MP Parry": 12,
+        "No additional effects": 6,
+        "Summons #1": 6,
+        "#1{~1~2 to }#2 Wisdom": 12
+      }
+    },
+    {
+      "monster_id": 2342,
+      "name": "Piwicker the Manly",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.5353152950604756,
+      "avg_rounds": 7.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "#1{~1~2 to }#2% Earth Resistance": 1
+      }
+    },
+    {
+      "monster_id": 3540,
+      "name": "Celestial Piwi",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8100881973902385,
+      "avg_rounds": 4.5,
+      "mechanics": {
+        "#1{~1~2 to }#2% Air Resistance": 1,
+        "-#1{~1~2 to }#2% Water Resistance": 3,
+        "-#1{~1~2 to }#2% Fire Resistance": 3,
+        "-#1{~1~2 to }#2% Earth Resistance": 3,
+        "#1{~1~2 to }#2% Fire Resistance": 1,
+        "-#1{~1~2 to }#2% Air Resistance": 3,
+        "#1{~1~2 to }#2% Earth Resistance": 1,
+        "#1{~1~2 to }#2% Water Resistance": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 10
+      }
+    },
+    {
+      "monster_id": 2343,
+      "name": "Piwi the Ermine",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.735486110051473,
+      "avg_rounds": 4.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2% Air Resistance": 1,
+        "#1{~1~2 to }#2% Fire Resistance": 1
+      }
+    },
+    {
+      "monster_id": 2427,
+      "name": "Spimushtache the Hairy",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 2,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.40684521198272705,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "Teleports to the targeted cell": 10,
+        "#1{~1~2 to }#2% of attacker's HP (Air damage)": 10,
+        "#2 HP (Air) lost for every #1 MP used": 2
+      }
+    },
+    {
+      "monster_id": 280,
+      "name": "Pippin Biblop",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 2,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.75,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 Agility": 5,
+        "#1{~1~2 to }#2 AP": 5,
+        "#1{~1~2 to }#2 (Air damage)": 4,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2
+      }
+    },
+    {
+      "monster_id": 2401,
+      "name": "Bibloponey the Entertainer",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 2,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 1.0,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 Agility": 5,
+        "#1{~1~2 to }#2 AP": 5,
+        "#1{~1~2 to }#2 (Air damage)": 4,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2
+      }
+    },
+    {
+      "monster_id": 798,
+      "name": "Immature Scaraleaf",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 1,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6478494803110759,
+      "avg_rounds": 13.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 5,
+        "#1": 6,
+        "#1{~1~2 to }#2 HP restored (Fire)": 6,
+        "#1{~1~2 to }#2 MP": 5
+      }
+    },
+    {
+      "monster_id": 654,
+      "name": "Blue Spimush",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.610184798638026,
+      "avg_rounds": 2.5,
+      "mechanics": {
+        "-#1{~1~2 to }#2% HP": 2,
+        "Attracts #1 cell(s)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 4
+      }
+    },
+    {
+      "monster_id": 2296,
+      "name": "Turtrenalds the Tragic",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 1,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.17184066027402878,
+      "avg_rounds": 21.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 2344,
+      "name": "Piwilde the Bossie",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6196296413739523,
+      "avg_rounds": 4.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2% Fire Resistance": 1
+      }
+    },
+    {
+      "monster_id": 924,
+      "name": "Kloon Snapper",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8104390568203397,
+      "avg_rounds": 4.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "Pushes back #1 cell(s)": 10,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 14,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "-#1{~1~2 to -}#2 Strength": 4,
+        "-#1{~1~2 to -}#2 Agility": 2,
+        "-#1{~1~2 to -}#2 Chance": 2,
+        "-#1{~1~2 to -}#2 Intelligence": 2
+      }
+    },
+    {
+      "monster_id": 2352,
+      "name": "Roseanne the Yanker",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.5454895132117801,
+      "avg_rounds": 12.333333333333334,
+      "mechanics": {
+        "#3 state": 1,
+        "#1{~1~2 to }#2 (Air damage)": 1,
+        "#1{~1~2 to }#2 (Water damage)": 4,
+        "-#1{~1~2 to -}#2 MP": 4
+      }
+    },
+    {
+      "monster_id": 2421,
+      "name": "Chafred the Fish",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6561437977684869,
+      "avg_rounds": 11.333333333333334,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 388,
+      "name": "Kirevam",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.9362654288609823,
+      "avg_rounds": 1.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 24,
+        "#1{~1~2 to }#2 HP restored (Fire)": 36,
+        "#1{~1~2 to }#2 (Water damage)": 12,
+        "#1{~1~2 to }#2% Vitality": 24,
+        "#1{~1~2 to }#2 (Fire damage)": 12
+      }
+    },
+    {
+      "monster_id": 392,
+      "name": "Osurc",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.35370370124777156,
+      "avg_rounds": 5.666666666666667,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 24,
+        "-#1{~1~2 to }#2 MP Parry": 12,
+        "No additional effects": 6,
+        "Summons #1": 6,
+        "#1{~1~2 to }#2 Wisdom": 12
+      }
+    },
+    {
+      "monster_id": 2339,
+      "name": "Snappster the Sued",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.7109188172552322,
+      "avg_rounds": 6.666666666666667,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "Pushes back #1 cell(s)": 10,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 14,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "-#1{~1~2 to -}#2 Strength": 4,
+        "-#1{~1~2 to -}#2 Agility": 2,
+        "-#1{~1~2 to -}#2 Chance": 2,
+        "-#1{~1~2 to -}#2 Intelligence": 2
+      }
+    },
+    {
+      "monster_id": 2400,
+      "name": "Biblokajin the Bald",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 3,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6543209950129191,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 4,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 Agility": 5,
+        "#1{~1~2 to }#2 AP": 5
+      }
+    },
+    {
+      "monster_id": 2332,
+      "name": "Larvadelaide the Ozie",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.855478737089369,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "-#1{~1~2 to -}#2 Range": 2,
+        "Reduces damage by #1{~1~2 to }#2": 2,
+        "Reflects a spell of level #2 maximum": 10
+      }
+    },
+    {
+      "monster_id": 2425,
+      "name": "Speedmush the Racer",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 2,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6659561925464207,
+      "avg_rounds": 16.333333333333332,
+      "mechanics": {
+        "-#1{~1~2 to }#2 AP": 2,
+        "-#1{~1~2 to -}#2 MP": 2,
+        "#2 HP (Neutral) lost for every #1 AP used": 2,
+        "Reduces damage by #1{~1~2 to }#2": 2,
+        "#1{~1~2 to }#2 Power": 2
+      }
+    },
+    {
+      "monster_id": 2493,
+      "name": "Ginsync the Hyperactive",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6200000047683716,
+      "avg_rounds": 7.333333333333333,
+      "mechanics": {
+        "Summons #1": 6,
+        "#1": 48,
+        "#1{~1~2 to }#2 (Water damage)": 12,
+        "#1{~1~2 to }#2 (Water steal)": 12
+      }
+    },
+    {
+      "monster_id": 2277,
+      "name": "Zorrose the Messican",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 2,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.30401744114028084,
+      "avg_rounds": 20.333333333333332,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 5,
+        "#1{~1~2 to }#2 (Neutral damage)": 5,
+        "-#1{~1~2 to }#2 AP": 5,
+        "-#1{~1~2 to -}#2 MP": 5
+      }
+    },
+    {
+      "monster_id": 241,
+      "name": "White Scaraleaf",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 1,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.417921159002516,
+      "avg_rounds": 11.333333333333334,
+      "mechanics": {
+        "Summons #1": 16,
+        "#1{~1~2 to }#2 (Neutral damage)": 6,
+        "#1{~1~2 to }#2 Vitality": 2,
+        "#1{~1~2 to }#2% Critical Hits": 2,
+        "#1{~1~2 to }#2 MP": 2,
+        "#1{~1~2 to }#2 Range": 2,
+        "#1{~1~2 to }#2 Damage": 2,
+        "#1{~1~2 to }#2 (Fire damage)": 1,
+        "#1{~1~2 to }#2 (Water damage)": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 1,
+        "#1{~1~2 to }#2 (Air damage)": 1
+      }
+    },
+    {
+      "monster_id": 3144,
+      "name": "Raw Juvenile Sauroshell",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 2,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.36679873036013716,
+      "avg_rounds": 17.0,
+      "mechanics": {
+        "-#1{~1~2 to }#2 Dodge": 8,
+        "Steals #1{~1~2 to }#2 AP": 8,
+        "#1{~1~2 to }#2 AP": 10,
+        "Dispels magic effects": 5,
+        "#1{~1~2 to }#2 (Neutral damage)": 5,
+        "Kills the target": 5,
+        "#3 state": 1
+      }
+    },
+    {
+      "monster_id": 2333,
+      "name": "Milivanilli the Mime",
+      "is_boss": true,
+      "boards": 4,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.5485952248175939,
+      "avg_rounds": 4.75,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 10,
+        "#1{~1~2 to }#2 Damage": 5,
+        "-#1{~1~2 to }#2 AP": 10,
+        "#1{~1~2 to }#2 AP": 10,
+        "-#1{~1~2 to }#2 MP": 10,
+        "#1{~1~2 to }#2 MP": 10
+      }
+    },
+    {
+      "monster_id": 2285,
+      "name": "Scorbison the Lonely",
+      "is_boss": true,
+      "boards": 4,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6290819048881531,
+      "avg_rounds": 11.0,
+      "mechanics": {
+        "-#1{~1~2 to -}#2 Strength": 5,
+        "-#1{~1~2 to -}#2 Agility": 5,
+        "-#1{~1~2 to -}#2 Chance": 5,
+        "-#1{~1~2 to -}#2 Intelligence": 5,
+        "#1{~1~2 to }#2 (Fire damage)": 15,
+        "#1{~1~2 to }#2 (Neutral damage)": 10
+      }
+    },
+    {
+      "monster_id": 3178,
+      "name": "Blubasaur the Weepy",
+      "is_boss": true,
+      "boards": 4,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 4,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.4839334711432457,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 6,
+        "#1{~1~2 to }#2 Lock": 4,
+        "-#1{~1~2 to }#2 Dodge": 4,
+        "#1{~1~2 to }#2 Damage": 2,
+        "Teleports to the targeted cell": 2
+      }
+    },
+    {
+      "monster_id": 2350,
+      "name": "Ratatouille the Stirrer",
+      "is_boss": true,
+      "boards": 4,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.654727910955747,
+      "avg_rounds": 5.75,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "#1{~1~2 to }#2 (Neutral damage)": 2
+      }
+    },
+    {
+      "monster_id": 2338,
+      "name": "Snappu the Shopkeep",
+      "is_boss": true,
+      "boards": 4,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6520161206523578,
+      "avg_rounds": 4.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "Pushes back #1 cell(s)": 8,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 4,
+        "-#1{~1~2 to -}#2 MP": 2,
+        "Steals #1{~1~2 to -}#2 Chance": 2
+      }
+    },
+    {
+      "monster_id": 2323,
+      "name": "Matmushmush the Flasher",
+      "is_boss": true,
+      "boards": 4,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.5446794927120209,
+      "avg_rounds": 7.25,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#3 state": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 1
+      }
+    },
+    {
+      "monster_id": 2637,
+      "name": "Pebble Pusher",
+      "is_boss": false,
+      "boards": 4,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.782379686832428,
+      "avg_rounds": 7.75,
+      "mechanics": {
+        "Reflects a spell of level #2 maximum": 10,
+        "#1{~1~2 to }#2 (Earth damage)": 10,
+        "Pushes back #1 cell(s)": 10
+      }
+    },
+    {
+      "monster_id": 868,
+      "name": "Snowy Tofu",
+      "is_boss": false,
+      "boards": 5,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.5181250095367431,
+      "avg_rounds": 4.6,
+      "mechanics": {
+        "Teleports to the targeted cell": 12,
+        "#1{~1~2 to }#2 (Earth damage)": 12,
+        "#3 state": 5,
+        "#1{~1~2 to }#2 (Water damage)": 10,
+        "-#1{~1~2 to -}#2 Range": 10,
+        "Changes appearance": 5,
+        "-#1{~1~2 to }#2 AP": 5
+      }
+    },
+    {
+      "monster_id": 2788,
+      "name": "Extremely Evil Tofu",
+      "is_boss": false,
+      "boards": 5,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 5,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.9145158886909485,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air steal)": 10,
+        "#1{~1~2 to }#2 (Water steal)": 10,
+        "#1{~1~2 to }#2 (Fire steal)": 10,
+        "#1{~1~2 to }#2 (Earth steal)": 10,
+        "#1{~1~2 to }#2 (Neutral steal)": 10,
+        "#1{~1~2 to }#2% Resistance": 5,
+        "#1{~1~2 to }#2 HP restored (Fire)": 5
+      }
+    },
+    {
+      "monster_id": 2340,
+      "name": "Snapp the Dragon",
+      "is_boss": true,
+      "boards": 5,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.5332083682219187,
+      "avg_rounds": 5.4,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "Pushes back #1 cell(s)": 10,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Fire damage)": 3,
+        "Steals #1{~1~2 to -}#2 Intelligence": 2
+      }
+    },
+    {
+      "monster_id": 2574,
+      "name": "Larvalaska the Cold",
+      "is_boss": true,
+      "boards": 6,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6704047520955404,
+      "avg_rounds": 5.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "-#1{~1~2 to -}#2 Range": 2,
+        "Steals #1{~1~2 to -}#2 Strength": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "Steals #1{~1~2 to -}#2 Chance": 2,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "Steals #1{~1~2 to -}#2 Intelligence": 2,
+        "#1{~1~2 to }#2% of HP to shield": 2
+      }
+    },
+    {
+      "monster_id": 2276,
+      "name": "Rib the Torn",
+      "is_boss": true,
+      "boards": 6,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 1,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6146877110004425,
+      "avg_rounds": 11.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 12,
+        "Pushes back #1 cell(s)": 12,
+        "Reflects a spell of level #2 maximum": 5
+      }
+    },
+    {
+      "monster_id": 279,
+      "name": "Morello Cherry Biblop",
+      "is_boss": false,
+      "boards": 6,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 6,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8809964756170908,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 4,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 Agility": 5,
+        "#1{~1~2 to }#2 AP": 5
+      }
+    },
+    {
+      "monster_id": 2346,
+      "name": "Snapple the Wise",
+      "is_boss": true,
+      "boards": 6,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.7156329717901019,
+      "avg_rounds": 3.8333333333333335,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "Pushes back #1 cell(s)": 8,
+        "#1{~1~2 to }#2 (Air damage)": 4,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "-#1{~1~2 to }#2 MP Parry": 2,
+        "Steals #1{~1~2 to -}#2 Agility": 2
+      }
+    },
+    {
+      "monster_id": 2331,
+      "name": "Larvalencia the Orange",
+      "is_boss": true,
+      "boards": 6,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6547522991895676,
+      "avg_rounds": 5.333333333333333,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 4,
+        "-#1{~1~2 to }#2 Dodge": 2,
+        "Reflects #1{~1~2 to }#2 damage": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "Steals #1{~1~2 to -}#2 Strength": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "Steals #1{~1~2 to -}#2 Chance": 2,
+        "Steals #1{~1~2 to -}#2 Intelligence": 2
+      }
+    },
+    {
+      "monster_id": 2321,
+      "name": "Chafaldrag the Charming",
+      "is_boss": true,
+      "boards": 7,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.664871762196223,
+      "avg_rounds": 5.714285714285714,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 48,
+        "Makes the character invisible": 5
+      }
+    },
+    {
+      "monster_id": 278,
+      "name": "Coco Biblop",
+      "is_boss": false,
+      "boards": 8,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 8,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.5256322696805,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 Agility": 5,
+        "#1{~1~2 to }#2 AP": 5,
+        "#1{~1~2 to }#2 (Air damage)": 4,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2
+      }
+    },
+    {
+      "monster_id": 799,
+      "name": "Famished Sunflower",
+      "is_boss": true,
+      "boards": 9,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 3,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.6709950030953796,
+      "avg_rounds": 9.88888888888889,
+      "mechanics": {
+        "Summons #1": 3,
+        "#1{~1~2 to }#2 (Water steal)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 Damage": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 2
+      }
+    },
+    {
+      "monster_id": 2437,
+      "name": "Crowmanion the Primitive",
+      "is_boss": true,
+      "boards": 9,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8118352658218808,
+      "avg_rounds": 2.3333333333333335,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 10,
+        "#1{~1~2 to }#2 duration of effects": 10,
+        "#1{~1~2 to }#2 (Earth damage)": 7,
+        "#1{~1~2 to }#2 (Earth steal)": 5
+      }
+    },
+    {
+      "monster_id": 2318,
+      "name": "Bakeraider the Tomb",
+      "is_boss": true,
+      "boards": 10,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.5275654390454292,
+      "avg_rounds": 7.8,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 10,
+        "-#1{~1~2 to -}#2 MP": 10,
+        "#1{~1~2 to }#2 (Neutral damage)": 10
+      }
+    },
+    {
+      "monster_id": 34,
+      "name": "Green Larva",
+      "is_boss": false,
+      "boards": 14,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.5278763403406455,
+      "avg_rounds": 4.285714285714286,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "Steals #1{~1~2 to -}#2 Strength": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "Steals #1{~1~2 to -}#2 Chance": 2,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "Steals #1{~1~2 to -}#2 Intelligence": 2,
+        "Reduces damage by #1{~1~2 to }#2": 2,
+        "-#1{~1~2 to -}#2 Range": 2
+      }
+    },
+    {
+      "monster_id": 456,
+      "name": "Golden Larva",
+      "is_boss": false,
+      "boards": 14,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.5169574257784656,
+      "avg_rounds": 4.071428571428571,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12,
+        "#1{~1~2 to }#2 (Water damage)": 10,
+        "-#1{~1~2 to }#2 AP": 10,
+        "Reflects a spell of level #2 maximum": 10,
+        "Reduces damage by #1{~1~2 to }#2": 10
+      }
+    },
+    {
+      "monster_id": 296,
+      "name": "Militiaman",
+      "is_boss": false,
+      "boards": 166,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8396740437272083,
+      "avg_rounds": 2.4578313253012047,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12,
+        "#1{~1~2 to }#2 (Air damage)": 10,
+        "Pushes back #1 cell(s)": 10
+      }
+    },
+    {
+      "monster_id": 372,
+      "name": "Warrior",
+      "is_boss": false,
+      "boards": 188,
+      "wins": 0,
+      "win_rate": 0.0,
+      "draws": 0,
+      "never_beaten": true,
+      "avg_enemy_hp_left": 0.8360395761246376,
+      "avg_rounds": 2.526595744680851,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12,
+        "#1{~1~2 to }#2 (Air damage)": 10,
+        "Pushes back #1 cell(s)": 10
+      }
+    },
+    {
+      "monster_id": 1063,
+      "name": "Mojeeto Craboral",
+      "is_boss": false,
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 19.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 2,
+        "#1{~1~2 to }#2 Damage": 10,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "#1{~1~2 to }#2% Neutral Resistance": 2,
+        "#1{~1~2 to }#2% Air Resistance": 2,
+        "#1{~1~2 to }#2% Water Resistance": 2,
+        "#1{~1~2 to }#2% Fire Resistance": 2,
+        "#1{~1~2 to }#2% Earth Resistance": 2
+      }
+    },
+    {
+      "monster_id": 2582,
+      "name": "Palmpilot the Yuppie",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 19.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral steal)": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 (Air steal)": 2,
+        "#1{~1~2 to }#2 (Water steal)": 2,
+        "#1{~1~2 to }#2 (Fire steal)": 2,
+        "#1{~1~2 to }#2 (Earth steal)": 2,
+        "-#1{~1~2 to -}#2% Resistance": 10
+      }
+    },
+    {
+      "monster_id": 3343,
+      "name": "Creakrock",
+      "is_boss": false,
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 6.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 10,
+        "-#1{~1~2 to }#2 AP": 1,
+        "#1{~1~2 to }#2 Damage": 5,
+        "-#1{~1~2 to -}#2 Range": 9
+      }
+    },
+    {
+      "monster_id": 4540,
+      "name": "Jorbak Chafer Foot Soldier",
+      "is_boss": false,
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 8.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 2525,
+      "name": "Lert Macraken the Used Emo",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 22.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12,
+        "-#1{~1~2 to }#2 Damage": 12,
+        "#1{~1~2 to }#2 (Neutral damage)": 12,
+        "#1{~1~2 to }#2 (Fire damage)": 12,
+        "-#1{~1~2 to }#2 AP": 12,
+        "#1{~1~2 to }#2 Damage": 12
+      }
+    },
+    {
+      "monster_id": 473,
+      "name": "Sick Tofu",
+      "is_boss": false,
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 3.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "+#1{~1~2 to }#2 MP": 2,
+        "#1{~1~2 to }#2 Dodge": 1
+      }
+    },
+    {
+      "monster_id": 2583,
+      "name": "Palmoleaf the Greasy",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 23.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral steal)": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 (Air steal)": 2,
+        "#1{~1~2 to }#2 (Water steal)": 2,
+        "#1{~1~2 to }#2 (Fire steal)": 2,
+        "#1{~1~2 to }#2 (Earth steal)": 2,
+        "-#1{~1~2 to -}#2% Resistance": 10
+      }
+    },
+    {
+      "monster_id": 2295,
+      "name": "Turtan'ernie the Streetwise",
+      "is_boss": true,
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 16.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 842,
+      "name": "Unruly Goblimp",
+      "is_boss": false,
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 12.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 10,
+        "Pushes back #1 cell(s)": 5,
+        "#3 state": 6,
+        "#1{~1~2 to }#2 (Air damage)": 10,
+        "-#1{~1~2 to }#2 AP": 5,
+        "Removes the #3 state": 5,
+        "-#1{~1~2 to -}#2 MP": 5
+      }
+    },
+    {
+      "monster_id": 222,
+      "name": "Green Turtle",
+      "is_boss": false,
+      "boards": 1,
+      "wins": 1,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 18.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 1066,
+      "name": "Passaoh Palmflower",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 1,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.16666666666666666,
+      "avg_rounds": 7.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral steal)": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 (Air steal)": 2,
+        "#1{~1~2 to }#2 (Water steal)": 2,
+        "#1{~1~2 to }#2 (Fire steal)": 2,
+        "#1{~1~2 to }#2 (Earth steal)": 2,
+        "-#1{~1~2 to -}#2% Resistance": 10
+      }
+    },
+    {
+      "monster_id": 2358,
+      "name": "Hunflower the Sinful",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 1,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.42149999737739563,
+      "avg_rounds": 9.0,
+      "mechanics": {
+        "#3 state": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 4
+      }
+    },
+    {
+      "monster_id": 3182,
+      "name": "Dynasaur the Scaly",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 1,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.2981981833775838,
+      "avg_rounds": 14.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 10,
+        "-#1{~1~2 to }#2 Damage": 4,
+        "#1{~1~2 to }#2 Damage": 4,
+        "#1{~1~2 to }#2 Dodge": 2,
+        "Pushes back #1 cell(s)": 4,
+        "#1{~1~2 to }#2 Collision Damage": 4
+      }
+    },
+    {
+      "monster_id": 492,
+      "name": "Pink Piwi",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 1,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.3333333333333333,
+      "avg_rounds": 7.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2% Air Resistance": 1,
+        "#1{~1~2 to }#2% Fire Resistance": 1
+      }
+    },
+    {
+      "monster_id": 3531,
+      "name": "Azure Plop",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 1,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.3824999928474426,
+      "avg_rounds": 6.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 8,
+        "Steals #1{~1~2 to }#2 range": 4,
+        "Steals #1{~1~2 to -}#2 Chance": 4,
+        "#1{~1~2 to }#2 (Water steal)": 2
+      }
+    },
+    {
+      "monster_id": 3181,
+      "name": "Segasaur the Megadriven",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 1,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.2981981833775838,
+      "avg_rounds": 10.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 4,
+        "#1{~1~2 to }#2 Power": 2,
+        "#1{~1~2 to }#2 Lock": 2,
+        "#1{~1~2 to }#2 Heals": 2,
+        "#1{~1~2 to }#2 AP Reduction": 2,
+        "#1{~1~2 to }#2 Dodge": 2,
+        "#1{~1~2 to }#2 duration of effects": 1
+      }
+    },
+    {
+      "monster_id": 2399,
+      "name": "Biblopopo the Organiser",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 1,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.4300000071525574,
+      "avg_rounds": 15.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 Agility": 5,
+        "#1{~1~2 to }#2 AP": 5,
+        "#1{~1~2 to }#2 (Air damage)": 4,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2
+      }
+    },
+    {
+      "monster_id": 2440,
+      "name": "Lupisnockio the Woodwolf",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 1,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.4552631378173828,
+      "avg_rounds": 9.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 5,
+        "-#1{~1~2 to }#2 AP": 5,
+        "#1{~1~2 to }#2 duration of effects": 5,
+        "#1{~1~2 to }#2 (Neutral steal)": 2
+      }
+    },
+    {
+      "monster_id": 223,
+      "name": "Yellow Turtle",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 2,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 17.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 2280,
+      "name": "Scaratheef the Pincher",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 1,
+      "win_rate": 0.5,
+      "draws": 1,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.020430107911427815,
+      "avg_rounds": 16.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 1,
+        "#1{~1~2 to }#2 (Water damage)": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 1,
+        "#1{~1~2 to }#2 (Air damage)": 1,
+        "#1{~1~2 to }#2 (Neutral damage)": 6,
+        "Summons #1": 8,
+        "#1{~1~2 to }#2 Vitality": 2,
+        "#1{~1~2 to }#2% Critical Hits": 2,
+        "#1{~1~2 to }#2 MP": 2,
+        "#1{~1~2 to }#2 Range": 2,
+        "#1{~1~2 to }#2 Damage": 2
+      }
+    },
+    {
+      "monster_id": 2302,
+      "name": "Vamp the Impalest",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 2,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 21.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 Damage": 12,
+        "#1{~1~2 to }#2 (Water steal)": 10
+      }
+    },
+    {
+      "monster_id": 397,
+      "name": "Furious Whitish Fang",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 1,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.4676923155784607,
+      "avg_rounds": 5.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 5,
+        "-#1{~1~2 to }#2 AP": 5,
+        "#1{~1~2 to }#2 duration of effects": 5,
+        "#1{~1~2 to }#2 (Neutral steal)": 2
+      }
+    },
+    {
+      "monster_id": 493,
+      "name": "Yellow Piwi",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 1,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.32124999165534973,
+      "avg_rounds": 5.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "#1{~1~2 to }#2% Earth Resistance": 1
+      }
+    },
+    {
+      "monster_id": 154,
+      "name": "Kwoan",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 2,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 9.0,
+      "mechanics": {
+        "-#1{~1~2 to -}#2 Range": 10,
+        "#1{~1~2 to }#2 (Neutral damage)": 5
+      }
+    },
+    {
+      "monster_id": 2557,
+      "name": "Crabartanian the Allforone",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 2,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 21.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 2,
+        "#1{~1~2 to }#2 Damage": 10,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "#1{~1~2 to }#2% Neutral Resistance": 2,
+        "#1{~1~2 to }#2% Air Resistance": 2,
+        "#1{~1~2 to }#2% Water Resistance": 2,
+        "#1{~1~2 to }#2% Fire Resistance": 2,
+        "#1{~1~2 to }#2% Earth Resistance": 2
+      }
+    },
+    {
+      "monster_id": 2396,
+      "name": "Billbiblop the Great",
+      "is_boss": true,
+      "boards": 2,
+      "wins": 1,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.4300000071525574,
+      "avg_rounds": 18.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 4,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "Summons #1": 4
+      }
+    },
+    {
+      "monster_id": 1067,
+      "name": "Mojeeto Palmflower",
+      "is_boss": false,
+      "boards": 2,
+      "wins": 2,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 13.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral steal)": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 (Air steal)": 2,
+        "#1{~1~2 to }#2 (Water steal)": 2,
+        "#1{~1~2 to }#2 (Fire steal)": 2,
+        "#1{~1~2 to }#2 (Earth steal)": 2,
+        "-#1{~1~2 to -}#2% Resistance": 10
+      }
+    },
+    {
+      "monster_id": 474,
+      "name": "Sick Arachnee",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 3,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 10.666666666666666,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "-#1{~1~2 to }#2 Power": 2,
+        "Places a grade #2 Glyph": 1,
+        "#1{~1~2 to }#2 Power": 1
+      }
+    },
+    {
+      "monster_id": 2357,
+      "name": "Tofulsom the Jailer",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 3,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 15.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 10
+      }
+    },
+    {
+      "monster_id": 3179,
+      "name": "Ikthyosaur the Fishy",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 1,
+      "win_rate": 0.3333333333333333,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.20690689732631048,
+      "avg_rounds": 16.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 4,
+        "Steals #1{~1~2 to }#2 AP": 4,
+        "-#1{~1~2 to }#2 AP Parry": 2,
+        "Sets a grade #2 glyph": 1
+      }
+    },
+    {
+      "monster_id": 384,
+      "name": "Aboub",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 1,
+      "win_rate": 0.3333333333333333,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.598842594358656,
+      "avg_rounds": 3.3333333333333335,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 24,
+        "#1{~1~2 to }#2 (Fire steal)": 12,
+        "#1{~1~2 to }#2 MP": 12
+      }
+    },
+    {
+      "monster_id": 489,
+      "name": "Red Piwi",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 1,
+      "win_rate": 0.3333333333333333,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.4179012378056844,
+      "avg_rounds": 4.333333333333333,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2% Fire Resistance": 1
+      }
+    },
+    {
+      "monster_id": 3180,
+      "name": "Prontosaur the Punctual",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 3,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 11.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 4,
+        "-#1{~1~2 to }#2 Heals": 4,
+        "Heals if an attack is suffered": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 2
+      }
+    },
+    {
+      "monster_id": 221,
+      "name": "Blue Turtle",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 3,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 4.333333333333333,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 2378,
+      "name": "Snowhitisha the Pure",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 1,
+      "win_rate": 0.3333333333333333,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.5625146230061849,
+      "avg_rounds": 9.333333333333334,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 5,
+        "-#1{~1~2 to }#2 AP": 5,
+        "#1{~1~2 to }#2 duration of effects": 5,
+        "#1{~1~2 to }#2 (Neutral steal)": 2
+      }
+    },
+    {
+      "monster_id": 389,
+      "name": "Let Emoliug",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 1,
+      "win_rate": 0.3333333333333333,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.5583475960625542,
+      "avg_rounds": 6.333333333333333,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12,
+        "-#1{~1~2 to }#2 Damage": 12,
+        "#1{~1~2 to }#2 (Neutral damage)": 12,
+        "#1{~1~2 to }#2 (Fire damage)": 12,
+        "-#1{~1~2 to }#2 AP": 12,
+        "#1{~1~2 to }#2 Damage": 12
+      }
+    },
+    {
+      "monster_id": 2522,
+      "name": "Kwoanium the Smart",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 2,
+      "win_rate": 0.6666666666666666,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.3005464341905382,
+      "avg_rounds": 14.333333333333334,
+      "mechanics": {
+        "-#1{~1~2 to -}#2 Range": 10,
+        "#1{~1~2 to }#2 (Neutral damage)": 5
+      }
+    },
+    {
+      "monster_id": 159,
+      "name": "Snoowolf",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 2,
+      "win_rate": 0.6666666666666666,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.17333332697550455,
+      "avg_rounds": 6.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 10,
+        "-#1{~1~2 to }#2 AP": 10,
+        "#1{~1~2 to }#2 AP": 10,
+        "-#1{~1~2 to }#2 MP": 10,
+        "#1{~1~2 to }#2 MP": 10,
+        "#1{~1~2 to }#2 Damage": 5
+      }
+    },
+    {
+      "monster_id": 2347,
+      "name": "Piwinston the Churlish",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 1,
+      "win_rate": 0.3333333333333333,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.38846345742543537,
+      "avg_rounds": 9.666666666666666,
+      "mechanics": {
+        "#1{~1~2 to }#2% Water Resistance": 1,
+        "#1{~1~2 to }#2% Earth Resistance": 1,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2
+      }
+    },
+    {
+      "monster_id": 2622,
+      "name": "Kwismas Whitish Fang",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 3,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 9.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 5,
+        "-#1{~1~2 to }#2 AP": 5,
+        "#1{~1~2 to }#2 duration of effects": 5,
+        "#1{~1~2 to }#2 (Neutral steal)": 2
+      }
+    },
+    {
+      "monster_id": 2298,
+      "name": "Turture the Hooded",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 3,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 12.666666666666666,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 2345,
+      "name": "Piwiliam the Brave",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 2,
+      "win_rate": 0.6666666666666666,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.2141666611035665,
+      "avg_rounds": 5.666666666666667,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2% Air Resistance": 1
+      }
+    },
+    {
+      "monster_id": 1078,
+      "name": "Flib's Cursed Chest",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 3,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 3.3333333333333335,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 5,
+        "-#1{~1~2 to -}#2 MP": 5,
+        "#2 HP (Neutral) lost for every #1 AP used": 5,
+        "Reflects a spell of level #2 maximum": 5
+      }
+    },
+    {
+      "monster_id": 220,
+      "name": "Red Turtle",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 2,
+      "win_rate": 0.6666666666666666,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0621794859568278,
+      "avg_rounds": 11.333333333333334,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 1060,
+      "name": "Kurasso Craboral",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 3,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 13.333333333333334,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 2,
+        "#1{~1~2 to }#2 Damage": 10,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "#1{~1~2 to }#2% Neutral Resistance": 2,
+        "#1{~1~2 to }#2% Air Resistance": 2,
+        "#1{~1~2 to }#2% Water Resistance": 2,
+        "#1{~1~2 to }#2% Fire Resistance": 2,
+        "#1{~1~2 to }#2% Earth Resistance": 2
+      }
+    },
+    {
+      "monster_id": 2558,
+      "name": "Craborthos the All",
+      "is_boss": true,
+      "boards": 3,
+      "wins": 1,
+      "win_rate": 0.3333333333333333,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.17939068045881057,
+      "avg_rounds": 16.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 2,
+        "#1{~1~2 to }#2 Damage": 10,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "#1{~1~2 to }#2% Neutral Resistance": 2,
+        "#1{~1~2 to }#2% Air Resistance": 2,
+        "#1{~1~2 to }#2% Water Resistance": 2,
+        "#1{~1~2 to }#2% Fire Resistance": 2,
+        "#1{~1~2 to }#2% Earth Resistance": 2
+      }
+    },
+    {
+      "monster_id": 490,
+      "name": "Green Piwi",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 1,
+      "win_rate": 0.3333333333333333,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.33098766538831925,
+      "avg_rounds": 4.666666666666667,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2% Air Resistance": 1
+      }
+    },
+    {
+      "monster_id": 3149,
+      "name": "Dry Juvenile Sauroshell",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 1,
+      "win_rate": 0.3333333333333333,
+      "draws": 2,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.17189963658650717,
+      "avg_rounds": 16.666666666666668,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 10,
+        "-#1{~1~2 to }#2 Damage": 4,
+        "#1{~1~2 to }#2 Damage": 4,
+        "#1{~1~2 to }#2 Dodge": 2,
+        "Pushes back #1 cell(s)": 4,
+        "#1{~1~2 to }#2 Collision Damage": 4
+      }
+    },
+    {
+      "monster_id": 103,
+      "name": "Prespic",
+      "is_boss": false,
+      "boards": 3,
+      "wins": 2,
+      "win_rate": 0.6666666666666666,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.032051281796561346,
+      "avg_rounds": 8.0,
+      "mechanics": {
+        "-#1{~1~2 to }#2 AP": 10,
+        "#1{~1~2 to }#2 (Fire damage)": 12,
+        "-#1{~1~2 to }#2 AP Parry": 12,
+        "Makes the character invisible": 5,
+        "No additional effects": 12,
+        "+#1{~1~2 to }#2 AP": 12,
+        "Reflects #1{~1~2 to }#2 damage": 12
+      }
+    },
+    {
+      "monster_id": 387,
+      "name": "Gink",
+      "is_boss": false,
+      "boards": 4,
+      "wins": 1,
+      "win_rate": 0.25,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.5210937609275181,
+      "avg_rounds": 6.0,
+      "mechanics": {
+        "Summons #1": 6,
+        "#1": 60,
+        "#1{~1~2 to }#2 (Water steal)": 12,
+        "#1{~1~2 to }#2 (Water damage)": 24,
+        "Increases #1's basic damage by #3": 12,
+        "Removes the effects of #3": 12
+      }
+    },
+    {
+      "monster_id": 390,
+      "name": "Nebgib",
+      "is_boss": false,
+      "boards": 4,
+      "wins": 1,
+      "win_rate": 0.25,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.5347842375437418,
+      "avg_rounds": 5.25,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 6,
+        "-#1{~1~2 to }#2 AP": 6,
+        "#1{~1~2 to }#2 (Water steal)": 12,
+        "#3 state": 6,
+        "Change appearance": 6,
+        "#1{~1~2 to }#2 Power": 6,
+        "Reduces damage by #1{~1~2 to }#2": 6
+      }
+    },
+    {
+      "monster_id": 104,
+      "name": "Boar",
+      "is_boss": false,
+      "boards": 4,
+      "wins": 1,
+      "win_rate": 0.25,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.3478721370920539,
+      "avg_rounds": 7.25,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 12,
+        "Pushes back #1 cell(s)": 12
+      }
+    },
+    {
+      "monster_id": 386,
+      "name": "Codem",
+      "is_boss": false,
+      "boards": 4,
+      "wins": 3,
+      "win_rate": 0.75,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.23671875397364298,
+      "avg_rounds": 8.25,
+      "mechanics": {
+        "#1{~1~2 to }#2% Erosion": 12,
+        "#1{~1~2 to }#2 AP": 12,
+        "#1{~1~2 to }#2 (Water damage)": 12,
+        "#1{~1~2 to }#2% of HP to shield": 12,
+        "#1{~1~2 to }#2 HP restored (Fire)": 12,
+        "#1{~1~2 to }#2 (Air damage)": 12,
+        "#1": 12,
+        "#1{~1~2 to }#2 duration of effects": 6
+      }
+    },
+    {
+      "monster_id": 475,
+      "name": "Ratworm Apprentice",
+      "is_boss": false,
+      "boards": 4,
+      "wins": 2,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.3302083412806193,
+      "avg_rounds": 9.25,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 1,
+        "-#1{~1~2 to }#2% Critical Hits": 1,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "Pushes back #1 cell(s)": 2
+      }
+    },
+    {
+      "monster_id": 2319,
+      "name": "Chaferanho the Essential",
+      "is_boss": true,
+      "boards": 4,
+      "wins": 1,
+      "win_rate": 0.25,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.6092814207077026,
+      "avg_rounds": 7.25,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 466,
+      "name": "One-Armed Bandit",
+      "is_boss": false,
+      "boards": 4,
+      "wins": 2,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.3395833273728689,
+      "avg_rounds": 7.25,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "#1{~1~2 to }#2 (Neutral damage)": 2
+      }
+    },
+    {
+      "monster_id": 2353,
+      "name": "Boarnigen the Damasker",
+      "is_boss": true,
+      "boards": 4,
+      "wins": 2,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.20695512245098752,
+      "avg_rounds": 12.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 12,
+        "Pushes back #1 cell(s)": 12
+      }
+    },
+    {
+      "monster_id": 652,
+      "name": "Green Spimush",
+      "is_boss": false,
+      "boards": 4,
+      "wins": 1,
+      "win_rate": 0.25,
+      "draws": 1,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.453984022140503,
+      "avg_rounds": 8.5,
+      "mechanics": {
+        "Teleports to the targeted cell": 10,
+        "#1{~1~2 to }#2% of attacker's HP (Air damage)": 10,
+        "#2 HP (Air) lost for every #1 MP used": 2
+      }
+    },
+    {
+      "monster_id": 1065,
+      "name": "Mahlibuh Palmflower",
+      "is_boss": false,
+      "boards": 4,
+      "wins": 4,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 6.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral steal)": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 (Air steal)": 2,
+        "#1{~1~2 to }#2 (Water steal)": 2,
+        "#1{~1~2 to }#2 (Fire steal)": 2,
+        "#1{~1~2 to }#2 (Earth steal)": 2,
+        "-#1{~1~2 to -}#2% Resistance": 10
+      }
+    },
+    {
+      "monster_id": 841,
+      "name": "Frozen Tofu",
+      "is_boss": false,
+      "boards": 4,
+      "wins": 4,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 4.75,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 10,
+        "#1{~1~2 to }#2 (Water damage)": 10,
+        "Sets a grade #2 trap": 5
+      }
+    },
+    {
+      "monster_id": 655,
+      "name": "Brown Spimush",
+      "is_boss": false,
+      "boards": 4,
+      "wins": 1,
+      "win_rate": 0.25,
+      "draws": 2,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.48146119713783264,
+      "avg_rounds": 17.25,
+      "mechanics": {
+        "-#1{~1~2 to }#2 AP": 2,
+        "-#1{~1~2 to -}#2 MP": 2,
+        "#2 HP (Neutral) lost for every #1 AP used": 2,
+        "Reduces damage by #1{~1~2 to }#2": 2,
+        "#1{~1~2 to }#2 Power": 2
+      }
+    },
+    {
+      "monster_id": 467,
+      "name": "Dark Rose",
+      "is_boss": false,
+      "boards": 4,
+      "wins": 2,
+      "win_rate": 0.5,
+      "draws": 1,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.11572823425134024,
+      "avg_rounds": 15.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 5,
+        "#1{~1~2 to }#2 (Neutral damage)": 5,
+        "-#1{~1~2 to }#2 AP": 5,
+        "-#1{~1~2 to -}#2 MP": 5
+      }
+    },
+    {
+      "monster_id": 2494,
+      "name": "Goblimp the Bis Kit",
+      "is_boss": true,
+      "boards": 4,
+      "wins": 1,
+      "win_rate": 0.25,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.40694677333037055,
+      "avg_rounds": 6.75,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 10,
+        "#1{~1~2 to }#2 (Earth damage)": 12,
+        "Pushes back #1 cell(s)": 12
+      }
+    },
+    {
+      "monster_id": 3146,
+      "name": "Muddy Juvenile Sauroshell",
+      "is_boss": false,
+      "boards": 4,
+      "wins": 1,
+      "win_rate": 0.25,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.6067476471265157,
+      "avg_rounds": 5.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 6,
+        "#1{~1~2 to }#2 Lock": 4,
+        "-#1{~1~2 to }#2 Dodge": 4,
+        "#1{~1~2 to }#2 Damage": 2,
+        "Teleports to the targeted cell": 2
+      }
+    },
+    {
+      "monster_id": 385,
+      "name": "Amlub",
+      "is_boss": false,
+      "boards": 4,
+      "wins": 2,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.3878906319538752,
+      "avg_rounds": 7.75,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 24,
+        "Steals #1{~1~2 to -}#2 Chance": 12,
+        "-#1{~1~2 to -}#2 Range": 12,
+        "#1{~1~2 to }#2 Range": 12,
+        "Reduces damage by #1{~1~2 to }#2": 18,
+        "#1": 6,
+        "Removes the effects of #3": 6,
+        "#3 state": 6
+      }
+    },
+    {
+      "monster_id": 2520,
+      "name": "Koleraspootin the Anesthesialogist",
+      "is_boss": true,
+      "boards": 5,
+      "wins": 4,
+      "win_rate": 0.8,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.15973684787750245,
+      "avg_rounds": 13.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 1,
+        "#3 state": 1,
+        "#1{~1~2 to }#2% of the target's HP (Fire damage)": 10
+      }
+    },
+    {
+      "monster_id": 111,
+      "name": "Evil Tofu",
+      "is_boss": false,
+      "boards": 5,
+      "wins": 2,
+      "win_rate": 0.4,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.3306465228398641,
+      "avg_rounds": 8.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 10
+      }
+    },
+    {
+      "monster_id": 491,
+      "name": "Blue Piwi",
+      "is_boss": false,
+      "boards": 5,
+      "wins": 2,
+      "win_rate": 0.4,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.318126114209493,
+      "avg_rounds": 5.8,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2% Water Resistance": 1
+      }
+    },
+    {
+      "monster_id": 110,
+      "name": "Invisible Chafer",
+      "is_boss": false,
+      "boards": 5,
+      "wins": 3,
+      "win_rate": 0.6,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.29410492579142256,
+      "avg_rounds": 8.2,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 48,
+        "Makes the character invisible": 5
+      }
+    },
+    {
+      "monster_id": 2312,
+      "name": "Arachnangel the Hopeful",
+      "is_boss": true,
+      "boards": 5,
+      "wins": 2,
+      "win_rate": 0.4,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.4196156620979309,
+      "avg_rounds": 5.6,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "-#1{~1~2 to }#2 Power": 2,
+        "Places a grade #2 Glyph": 1,
+        "#1{~1~2 to }#2 Power": 1
+      }
+    },
+    {
+      "monster_id": 1064,
+      "name": "Kurasso Palmflower",
+      "is_boss": false,
+      "boards": 5,
+      "wins": 4,
+      "win_rate": 0.8,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.06666666666666667,
+      "avg_rounds": 10.6,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral steal)": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 10,
+        "#1{~1~2 to }#2 (Air steal)": 2,
+        "#1{~1~2 to }#2 (Water steal)": 2,
+        "#1{~1~2 to }#2 (Fire steal)": 2,
+        "#1{~1~2 to }#2 (Earth steal)": 2,
+        "-#1{~1~2 to -}#2% Resistance": 10
+      }
+    },
+    {
+      "monster_id": 804,
+      "name": "Tofoone",
+      "is_boss": false,
+      "boards": 5,
+      "wins": 4,
+      "win_rate": 0.8,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.017499999701976778,
+      "avg_rounds": 7.2,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 2,
+        "#1{~1~2 to }#2 AP": 2,
+        "#2 HP (Neutral) lost for every #1 AP used": 1,
+        "#1{~1~2 to }#2 (Neutral damage)": 2,
+        "Pushes back #1 cell(s)": 2
+      }
+    },
+    {
+      "monster_id": 3240,
+      "name": "Primitive Chafer",
+      "is_boss": false,
+      "boards": 6,
+      "wins": 3,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.2840092264943653,
+      "avg_rounds": 10.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 4,
+        "Advances #1 cell(s)": 2,
+        "-#1{~1~2 to }#2 Dodge": 2,
+        "-#1{~1~2 to }#2 Water Resistance": 2,
+        "Reduces damage by #1{~1~2 to }#2": 2
+      }
+    },
+    {
+      "monster_id": 2334,
+      "name": "Chef Ratatouille",
+      "is_boss": true,
+      "boards": 6,
+      "wins": 6,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 12.333333333333334,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 1,
+        "-#1{~1~2 to }#2% Critical Hits": 1,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "Pushes back #1 cell(s)": 2
+      }
+    },
+    {
+      "monster_id": 298,
+      "name": "Scurvion",
+      "is_boss": false,
+      "boards": 6,
+      "wins": 2,
+      "win_rate": 0.3333333333333333,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.5116875900162591,
+      "avg_rounds": 5.833333333333333,
+      "mechanics": {
+        "-#1{~1~2 to -}#2 Strength": 5,
+        "-#1{~1~2 to -}#2 Agility": 5,
+        "-#1{~1~2 to -}#2 Chance": 5,
+        "-#1{~1~2 to -}#2 Intelligence": 5,
+        "#1{~1~2 to }#2 (Fire damage)": 15,
+        "#1{~1~2 to }#2 (Neutral damage)": 10
+      }
+    },
+    {
+      "monster_id": 2313,
+      "name": "Bandirty the Messy",
+      "is_boss": true,
+      "boards": 6,
+      "wins": 3,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.30892687373691136,
+      "avg_rounds": 8.833333333333334,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2
+      }
+    },
+    {
+      "monster_id": 127,
+      "name": "Vampire",
+      "is_boss": false,
+      "boards": 6,
+      "wins": 6,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 9.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 Damage": 12,
+        "#1{~1~2 to }#2 (Water steal)": 10
+      }
+    },
+    {
+      "monster_id": 920,
+      "name": "Orange Snapper",
+      "is_boss": false,
+      "boards": 6,
+      "wins": 2,
+      "win_rate": 0.3333333333333333,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.5056853459941016,
+      "avg_rounds": 4.333333333333333,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "Pushes back #1 cell(s)": 10,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Fire damage)": 3,
+        "Steals #1{~1~2 to -}#2 Intelligence": 2
+      }
+    },
+    {
+      "monster_id": 3147,
+      "name": "Incandescent Juvenile Sauroshell",
+      "is_boss": false,
+      "boards": 6,
+      "wins": 2,
+      "win_rate": 0.3333333333333333,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.369590643586384,
+      "avg_rounds": 9.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 4,
+        "-#1{~1~2 to }#2 Heals": 4,
+        "Heals if an attack is suffered": 2,
+        "#1{~1~2 to }#2 HP restored (Fire)": 2
+      }
+    },
+    {
+      "monster_id": 3145,
+      "name": "Insipid Juvenile Sauroshell",
+      "is_boss": false,
+      "boards": 6,
+      "wins": 3,
+      "win_rate": 0.5,
+      "draws": 1,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.14263096079230309,
+      "avg_rounds": 10.333333333333334,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 4,
+        "#1{~1~2 to }#2 Power": 2,
+        "#1{~1~2 to }#2 Lock": 2,
+        "#1{~1~2 to }#2 Heals": 2,
+        "#1{~1~2 to }#2 AP Reduction": 2,
+        "#1{~1~2 to }#2 Dodge": 2,
+        "#1{~1~2 to }#2 duration of effects": 1
+      }
+    },
+    {
+      "monster_id": 236,
+      "name": "Purple Piwi",
+      "is_boss": false,
+      "boards": 7,
+      "wins": 5,
+      "win_rate": 0.7142857142857143,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.1665079423359462,
+      "avg_rounds": 6.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "#1{~1~2 to }#2% Water Resistance": 1,
+        "#1{~1~2 to }#2% Earth Resistance": 1
+      }
+    },
+    {
+      "monster_id": 570,
+      "name": "Yadrutas",
+      "is_boss": false,
+      "boards": 7,
+      "wins": 3,
+      "win_rate": 0.42857142857142855,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.43111182394481834,
+      "avg_rounds": 7.142857142857143,
+      "mechanics": {
+        "Parry #1% of hits by stepping back #2 cell(s)": 6,
+        "#1{~1~2 to }#2 (Fire steal)": 12,
+        "Switches positions": 6,
+        "#3 state": 6,
+        "Summons #1": 6,
+        "Attracts #1 cell(s)": 6,
+        "#1{~1~2 to }#2 (Air damage)": 12,
+        "#1{~1~2 to }#2% of attacker's HP (Neutral damage)": 12
+      }
+    },
+    {
+      "monster_id": 365,
+      "name": "Lost Crobak",
+      "is_boss": false,
+      "boards": 7,
+      "wins": 2,
+      "win_rate": 0.2857142857142857,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.6471070562090192,
+      "avg_rounds": 3.5714285714285716,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 10,
+        "#1{~1~2 to }#2 duration of effects": 10,
+        "#1{~1~2 to }#2 (Earth damage)": 15,
+        "#1{~1~2 to }#2 (Earth steal)": 5
+      }
+    },
+    {
+      "monster_id": 198,
+      "name": "Blue Scaraleaf",
+      "is_boss": false,
+      "boards": 7,
+      "wins": 3,
+      "win_rate": 0.42857142857142855,
+      "draws": 1,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.4152073803402129,
+      "avg_rounds": 9.714285714285714,
+      "mechanics": {
+        "Summons #1": 16,
+        "#1{~1~2 to }#2 (Neutral damage)": 6,
+        "#1{~1~2 to }#2 Vitality": 2,
+        "#1{~1~2 to }#2% Critical Hits": 2,
+        "#1{~1~2 to }#2 MP": 2,
+        "#1{~1~2 to }#2 Range": 2,
+        "#1{~1~2 to }#2 Damage": 2,
+        "#1{~1~2 to }#2 (Fire damage)": 1,
+        "#1{~1~2 to }#2 (Water damage)": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 1,
+        "#1{~1~2 to }#2 (Air damage)": 1
+      }
+    },
+    {
+      "monster_id": 178,
+      "name": "Goblin",
+      "is_boss": false,
+      "boards": 8,
+      "wins": 5,
+      "win_rate": 0.625,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.19901158412297565,
+      "avg_rounds": 6.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 10,
+        "#1{~1~2 to }#2 (Earth damage)": 12,
+        "Pushes back #1 cell(s)": 12
+      }
+    },
+    {
+      "monster_id": 921,
+      "name": "Blue Snapper",
+      "is_boss": false,
+      "boards": 9,
+      "wins": 5,
+      "win_rate": 0.5555555555555556,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.32443249225616455,
+      "avg_rounds": 6.111111111111111,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "Pushes back #1 cell(s)": 8,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 4,
+        "-#1{~1~2 to -}#2 MP": 2,
+        "Steals #1{~1~2 to -}#2 Chance": 2
+      }
+    },
+    {
+      "monster_id": 1230,
+      "name": "Beginner Cannon Dorf",
+      "is_boss": false,
+      "boards": 9,
+      "wins": 1,
+      "win_rate": 0.1111111111111111,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.538710242068326,
+      "avg_rounds": 4.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 5
+      }
+    },
+    {
+      "monster_id": 240,
+      "name": "Green Scaraleaf",
+      "is_boss": false,
+      "boards": 9,
+      "wins": 2,
+      "win_rate": 0.2222222222222222,
+      "draws": 6,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.7037037081188626,
+      "avg_rounds": 20.666666666666668,
+      "mechanics": {
+        "Summons #1": 16,
+        "#1{~1~2 to }#2 (Neutral damage)": 6,
+        "#1{~1~2 to }#2 Vitality": 2,
+        "#1{~1~2 to }#2% Critical Hits": 2,
+        "#1{~1~2 to }#2 MP": 2,
+        "#1{~1~2 to }#2 Range": 2,
+        "#1{~1~2 to }#2 Damage": 2,
+        "#1{~1~2 to }#2 (Fire damage)": 1,
+        "#1{~1~2 to }#2 (Water damage)": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 1,
+        "#1{~1~2 to }#2 (Air damage)": 1
+      }
+    },
+    {
+      "monster_id": 923,
+      "name": "Green Snapper",
+      "is_boss": false,
+      "boards": 9,
+      "wins": 4,
+      "win_rate": 0.4444444444444444,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.4153249749430904,
+      "avg_rounds": 9.444444444444445,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "Pushes back #1 cell(s)": 8,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "Steals #1{~1~2 to -}#2 Strength": 2,
+        "Increases the range of the spell #1 by #3": 1
+      }
+    },
+    {
+      "monster_id": 1229,
+      "name": "Drunken Boomba",
+      "is_boss": false,
+      "boards": 9,
+      "wins": 2,
+      "win_rate": 0.2222222222222222,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.449589291104564,
+      "avg_rounds": 3.7777777777777777,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 6,
+        "#1{~1~2 to }#2 (Fire damage)": 12,
+        "-#1{~1~2 to -}#2 MP": 12
+      }
+    },
+    {
+      "monster_id": 79,
+      "name": "Evil Dandelion",
+      "is_boss": false,
+      "boards": 10,
+      "wins": 4,
+      "win_rate": 0.4,
+      "draws": 1,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.43358507106701527,
+      "avg_rounds": 9.2,
+      "mechanics": {
+        "#1{~1~2 to }#2 HP restored (Fire)": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "-#1{~1~2 to }#2 MP Parry": 2
+      }
+    },
+    {
+      "monster_id": 922,
+      "name": "White Snapper",
+      "is_boss": false,
+      "boards": 10,
+      "wins": 4,
+      "win_rate": 0.4,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.4960869113604228,
+      "avg_rounds": 4.2,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 4,
+        "-#1{~1~2 to }#2 MP Parry": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 4,
+        "Pushes back #1 cell(s)": 8,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "Steals #1{~1~2 to -}#2 Agility": 2
+      }
+    },
+    {
+      "monster_id": 108,
+      "name": "Rib",
+      "is_boss": false,
+      "boards": 10,
+      "wins": 4,
+      "win_rate": 0.4,
+      "draws": 2,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.3951564013957978,
+      "avg_rounds": 14.3,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 12,
+        "Pushes back #1 cell(s)": 12,
+        "Reflects a spell of level #2 maximum": 5
+      }
+    },
+    {
+      "monster_id": 3148,
+      "name": "Moist Juvenile Sauroshell",
+      "is_boss": false,
+      "boards": 10,
+      "wins": 3,
+      "win_rate": 0.3,
+      "draws": 2,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.2984308132280906,
+      "avg_rounds": 11.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 4,
+        "Steals #1{~1~2 to }#2 AP": 4,
+        "-#1{~1~2 to }#2 AP Parry": 2,
+        "Sets a grade #2 glyph": 1
+      }
+    },
+    {
+      "monster_id": 2430,
+      "name": "Karnyona the Rider",
+      "is_boss": true,
+      "boards": 10,
+      "wins": 4,
+      "win_rate": 0.4,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.4225456813971201,
+      "avg_rounds": 9.7,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 24,
+        "Pushes back #1 cell(s)": 12
+      }
+    },
+    {
+      "monster_id": 2641,
+      "name": "Robo Mace",
+      "is_boss": false,
+      "boards": 10,
+      "wins": 7,
+      "win_rate": 0.7,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.2365882396697998,
+      "avg_rounds": 17.5,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Fire damage)": 20,
+        "Turn cancelled": 10,
+        "#1{~1~2 to }#2 (Earth damage)": 5
+      }
+    },
+    {
+      "monster_id": 299,
+      "name": "Whitish Fang",
+      "is_boss": false,
+      "boards": 11,
+      "wins": 6,
+      "win_rate": 0.5454545454545454,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.33717431444110296,
+      "avg_rounds": 7.090909090909091,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 5,
+        "-#1{~1~2 to }#2 AP": 5,
+        "#1{~1~2 to }#2 duration of effects": 5,
+        "#1{~1~2 to }#2 (Neutral steal)": 2
+      }
+    },
+    {
+      "monster_id": 46,
+      "name": "Orange Larva",
+      "is_boss": false,
+      "boards": 11,
+      "wins": 2,
+      "win_rate": 0.18181818181818182,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.5591378546122349,
+      "avg_rounds": 4.909090909090909,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "Steals #1{~1~2 to -}#2 Strength": 2,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "Steals #1{~1~2 to -}#2 Chance": 2,
+        "#1{~1~2 to }#2 (Fire damage)": 4,
+        "Steals #1{~1~2 to -}#2 Intelligence": 2,
+        "-#1{~1~2 to }#2 Dodge": 2,
+        "Reflects #1{~1~2 to }#2 damage": 2
+      }
+    },
+    {
+      "monster_id": 927,
+      "name": "Starfish Trooper",
+      "is_boss": false,
+      "boards": 11,
+      "wins": 1,
+      "win_rate": 0.09090909090909091,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.480752984682719,
+      "avg_rounds": 6.7272727272727275,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 10,
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "Pushes back #1 cell(s)": 2
+      }
+    },
+    {
+      "monster_id": 2393,
+      "name": "Arachnekros the Aggressive",
+      "is_boss": true,
+      "boards": 11,
+      "wins": 8,
+      "win_rate": 0.7272727272727273,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.14903311262076552,
+      "avg_rounds": 5.7272727272727275,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 78,
+      "name": "Demonic Rose",
+      "is_boss": false,
+      "boards": 12,
+      "wins": 2,
+      "win_rate": 0.16666666666666666,
+      "draws": 1,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.5169792671998342,
+      "avg_rounds": 7.583333333333333,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 4,
+        "-#1{~1~2 to -}#2 MP": 4,
+        "#3 state": 1,
+        "#1{~1~2 to }#2 (Air damage)": 1
+      }
+    },
+    {
+      "monster_id": 1231,
+      "name": "Lonely Hazwonarm",
+      "is_boss": false,
+      "boards": 12,
+      "wins": 5,
+      "win_rate": 0.4166666666666667,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.36633644666936666,
+      "avg_rounds": 3.4166666666666665,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 1,
+        "#1{~1~2 to }#2 (Fire damage)": 1,
+        "#1{~1~2 to }#2 Damage": 12,
+        "#1{~1~2 to }#2 (Neutral damage)": 12,
+        "Pushes back #1 cell(s)": 12
+      }
+    },
+    {
+      "monster_id": 396,
+      "name": "Chafer Foot Soldier",
+      "is_boss": false,
+      "boards": 12,
+      "wins": 5,
+      "win_rate": 0.4166666666666667,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.22714056819677353,
+      "avg_rounds": 10.25,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 255,
+      "name": "Aggressive Arachnee",
+      "is_boss": false,
+      "boards": 13,
+      "wins": 10,
+      "win_rate": 0.7692307692307693,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.11071225313039924,
+      "avg_rounds": 7.461538461538462,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 194,
+      "name": "Red Scaraleaf",
+      "is_boss": false,
+      "boards": 13,
+      "wins": 6,
+      "win_rate": 0.46153846153846156,
+      "draws": 4,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.32770885871006894,
+      "avg_rounds": 14.384615384615385,
+      "mechanics": {
+        "Summons #1": 16,
+        "#1{~1~2 to }#2 (Neutral damage)": 6,
+        "#1{~1~2 to }#2 Vitality": 2,
+        "#1{~1~2 to }#2% Critical Hits": 2,
+        "#1{~1~2 to }#2 MP": 2,
+        "#1{~1~2 to }#2 Range": 2,
+        "#1{~1~2 to }#2 Damage": 2,
+        "#1{~1~2 to }#2 (Fire damage)": 1,
+        "#1{~1~2 to }#2 (Water damage)": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 1,
+        "#1{~1~2 to }#2 (Air damage)": 1
+      }
+    },
+    {
+      "monster_id": 465,
+      "name": "Sick Grossewer Rat",
+      "is_boss": false,
+      "boards": 15,
+      "wins": 14,
+      "win_rate": 0.9333333333333333,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.034722222222222224,
+      "avg_rounds": 8.866666666666667,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Neutral damage)": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2
+      }
+    },
+    {
+      "monster_id": 59,
+      "name": "Mush Mush",
+      "is_boss": false,
+      "boards": 16,
+      "wins": 3,
+      "win_rate": 0.1875,
+      "draws": 2,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.5052257416148981,
+      "avg_rounds": 6.8125,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 2,
+        "#1{~1~2 to }#2 (Air damage)": 2,
+        "#3 state": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 1
+      }
+    },
+    {
+      "monster_id": 62,
+      "name": "Karne Rider",
+      "is_boss": false,
+      "boards": 16,
+      "wins": 11,
+      "win_rate": 0.6875,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.21388147771358487,
+      "avg_rounds": 7.375,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 24,
+        "Pushes back #1 cell(s)": 12
+      }
+    },
+    {
+      "monster_id": 300,
+      "name": "Kolerat",
+      "is_boss": false,
+      "boards": 18,
+      "wins": 15,
+      "win_rate": 0.8333333333333334,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.11919020613034566,
+      "avg_rounds": 8.61111111111111,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 1,
+        "#3 state": 1,
+        "#1{~1~2 to }#2% of the target's HP (Fire damage)": 10
+      }
+    },
+    {
+      "monster_id": 281,
+      "name": "Crobak",
+      "is_boss": false,
+      "boards": 18,
+      "wins": 3,
+      "win_rate": 0.16666666666666666,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.30233259837108634,
+      "avg_rounds": 2.9444444444444446,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 7,
+        "#1{~1~2 to }#2 (Earth steal)": 5,
+        "#1{~1~2 to }#2 (Air damage)": 10,
+        "#1{~1~2 to }#2 duration of effects": 10
+      }
+    },
+    {
+      "monster_id": 48,
+      "name": "Wild Sunflower",
+      "is_boss": false,
+      "boards": 19,
+      "wins": 7,
+      "win_rate": 0.3684210526315789,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.4875549193014179,
+      "avg_rounds": 5.368421052631579,
+      "mechanics": {
+        "#3 state": 1,
+        "#1{~1~2 to }#2 (Earth damage)": 4
+      }
+    },
+    {
+      "monster_id": 954,
+      "name": "Mumussel",
+      "is_boss": false,
+      "boards": 19,
+      "wins": 5,
+      "win_rate": 0.2631578947368421,
+      "draws": 4,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.43642574548721325,
+      "avg_rounds": 15.210526315789474,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 10
+      }
+    },
+    {
+      "monster_id": 31,
+      "name": "Blue Larva",
+      "is_boss": false,
+      "boards": 19,
+      "wins": 7,
+      "win_rate": 0.3684210526315789,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.4109999030959187,
+      "avg_rounds": 4.894736842105263,
+      "mechanics": {
+        "#1{~1~2 to }#2% of HP to shield": 2,
+        "#1{~1~2 to }#2 (Water damage)": 4,
+        "-#1{~1~2 to -}#2 AP": 2,
+        "#1{~1~2 to }#2 (Earth damage)": 2,
+        "Steals #1{~1~2 to -}#2 Strength": 2,
+        "Steals #1{~1~2 to -}#2 Chance": 2,
+        "#1{~1~2 to }#2 (Fire damage)": 2,
+        "Steals #1{~1~2 to -}#2 Intelligence": 2
+      }
+    },
+    {
+      "monster_id": 112,
+      "name": "Mushd",
+      "is_boss": false,
+      "boards": 20,
+      "wins": 20,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 9.75,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 5,
+        "#1{~1~2 to }#2 (Earth damage)": 15,
+        "-#1{~1~2 to -}#2 MP": 10
+      }
+    },
+    {
+      "monster_id": 2549,
+      "name": "Mushdrill the Piercer",
+      "is_boss": true,
+      "boards": 22,
+      "wins": 22,
+      "win_rate": 1.0,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.0,
+      "avg_rounds": 14.409090909090908,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Water damage)": 5,
+        "#1{~1~2 to }#2 (Earth damage)": 15,
+        "-#1{~1~2 to -}#2 MP": 10
+      }
+    },
+    {
+      "monster_id": 54,
+      "name": "Chafer",
+      "is_boss": false,
+      "boards": 23,
+      "wins": 18,
+      "win_rate": 0.782608695652174,
+      "draws": 1,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.05158299207687378,
+      "avg_rounds": 9.0,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 12
+      }
+    },
+    {
+      "monster_id": 63,
+      "name": "Crab",
+      "is_boss": false,
+      "boards": 36,
+      "wins": 18,
+      "win_rate": 0.5,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.17345811600831376,
+      "avg_rounds": 7.777777777777778,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 10
+      }
+    },
+    {
+      "monster_id": 2327,
+      "name": "Krabaoly the Patient",
+      "is_boss": true,
+      "boards": 36,
+      "wins": 14,
+      "win_rate": 0.3888888888888889,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.2908334552689834,
+      "avg_rounds": 8.13888888888889,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Earth damage)": 10
+      }
+    },
+    {
+      "monster_id": 4511,
+      "name": "Tiny Birthday Gift",
+      "is_boss": false,
+      "boards": 43,
+      "wins": 16,
+      "win_rate": 0.37209302325581395,
+      "draws": 0,
+      "never_beaten": false,
+      "avg_enemy_hp_left": 0.35361231166089685,
+      "avg_rounds": 6.604651162790698,
+      "mechanics": {
+        "#1{~1~2 to }#2 (Air damage)": 5,
+        "#1{~1~2 to }#2 (Fire damage)": 5,
+        "#1{~1~2 to }#2 (Water damage)": 5,
+        "#1{~1~2 to }#2 (Earth damage)": 5,
+        "Heal: #1{~1~2 to }#2% of max HP": 5,
+        "#1{~1~2 to }#2% of level to shield": 5
+      }
+    }
+  ]
+}

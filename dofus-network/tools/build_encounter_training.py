@@ -196,6 +196,19 @@ def _find_class_npzs() -> list:
     return out
 
 
+TIERS = ("max", "high", "mid", "low", "real")
+
+
+def _find_ladder_npzs() -> dict:
+    """{(class, tier): path} for enc_<class>_<tier>.npz curriculum files."""
+    out = {}
+    for name, p in _find_class_npzs():
+        base, _, tier = name.rpartition("_")
+        if base and tier in TIERS:
+            out[(base, tier)] = p
+    return out
+
+
 def main() -> int:
     _load_modules()
     from combat.encounter.train import main as train_main
@@ -205,48 +218,98 @@ def main() -> int:
     _env_report()
     _res("start")
     _init = _find_init()
-    class_sets = _find_class_npzs()
-    jobs = class_sets or [("gen", _find_npz())]
+    ladder = _find_ladder_npzs()
+    class_sets = dict(_find_class_npzs())
+    classes = sorted({c for c, _t in ladder}) if ladder else sorted(class_sets)
+    if not classes:
+        classes = ["gen"]
     only = os.environ.get("DOFUS_CLASS")
     if only:
-        jobs = [j for j in jobs if j[0] == only.lower()]
-    summary = {"jobs": [], "smoke": smoke}
+        classes = [c for c in classes if c == only.lower()]
+    iters = 2 if smoke else int(os.environ.get("DOFUS_TIER_ITERS", "12"))
+    attempts_max = 1 if smoke else int(os.environ.get("DOFUS_TIER_ATTEMPTS", "2"))
+    summary = {"jobs": [], "smoke": smoke, "mode": "ladder" if ladder else "flat"}
     resources = []
-    for name, data in jobs:
-        out_path = out_dir / f"encounter_policy_{name}.pkl"
-        argv = ["--data", str(data), "--out", str(out_path),
-                "--samples", "64" if smoke else "1024",
-                "--iters", "2" if smoke else "120",
-                "--epochs", "4", "--minibatch", "8192", "--eval-every", "10",
-                "--save-every", "20", "--opponent", "heuristic",
-                # Single device: the minibatch path only exists there, and it
-                # is what keeps the loss memory flat (the pmap full-batch path
-                # OOM'd at 24.5GiB on the sequential scan).
-                "--devices", "1",
-                "--sequential", "--stochastic-damage"]
-        if _init is not None:
-            argv += ["--init", str(_init)]
-        print(f"== class {name}: data={data} out={out_path}", flush=True)
-        _res(f"{name}.pre")
-        io0 = _io_counters()
-        t0 = time.time()
-        rc = train_main(argv)
-        dt = time.time() - t0
-        io1 = _io_counters()
-        _res(f"{name}.post")
-        mt, avail = _meminfo()
-        gpus = _gpu_stats()
-        row = {"class": name, "rc": int(rc or 0), "exists": out_path.is_file(),
-               "bytes": out_path.stat().st_size if out_path.is_file() else 0,
-               "seconds": round(dt, 1),
-               "io_read_mb": round((io1[0] - io0[0]) / 1e6, 1),
-               "io_write_mb": round((io1[1] - io0[1]) / 1e6, 1),
-               "host_used_mib": round(mt - avail, 1), "host_total_mib": round(mt, 1),
-               "peak_rss_mib": round(_peak_rss_mib(), 1),
-               "gpu": gpus}
-        resources.append(row)
-        summary["jobs"].append(row)
-        print(json.dumps(row), flush=True)
+    for cls in classes:
+        if ladder:
+            tiers = [(t, ladder[(cls, t)]) for t in TIERS if (cls, t) in ladder]
+        else:
+            tiers = [("flat", class_sets.get(cls) or _find_npz())]
+        current_init = _init
+        last_ckpt = None
+        for tier, data in tiers:
+            gated = bool(ladder)
+            beaten = not gated
+            for attempt in range(1, attempts_max + 1):
+                out_path = out_dir / f"encounter_policy_{cls}_{tier}.pkl"
+                report_path = out_dir / f"report_{cls}_{tier}.json"
+                argv = ["--data", str(data), "--out", str(out_path),
+                        "--samples", "64" if smoke else "512",
+                        "--iters", str(iters),
+                        "--epochs", "4", "--minibatch", "8192", "--eval-every", "10",
+                        "--save-every", "20", "--opponent", "heuristic",
+                        "--report-json", str(report_path),
+                        # Conditioned stops: end a tier the moment every mob
+                        # is beaten, bail on tiers with no eval progress, cap
+                        # wall-clock per attempt.
+                        "--stop-all-mobs-beaten", "--patience-evals", "3",
+                        "--max-minutes", "25",
+                        # Single device: the minibatch path only exists there,
+                        # and it keeps the loss memory flat (the pmap full-batch
+                        # path OOM'd at 24.5GiB on the sequential scan).
+                        "--devices", "1",
+                        "--sequential", "--stochastic-damage"]
+                if current_init is not None:
+                    argv += ["--init", str(current_init)]
+                print(f"== class {cls} tier {tier} attempt {attempt}: data={data} init={current_init}", flush=True)
+                _res(f"{cls}.{tier}.pre")
+                io0 = _io_counters()
+                t0 = time.time()
+                rc = train_main(argv)
+                dt = time.time() - t0
+                io1 = _io_counters()
+                _res(f"{cls}.{tier}.post")
+                mt, avail = _meminfo()
+                gpus = _gpu_stats()
+                report = {}
+                if report_path.is_file():
+                    try:
+                        report = json.loads(report_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        report = {}
+                row = {"class": cls, "tier": tier, "attempt": attempt,
+                       "rc": int(rc or 0), "exists": out_path.is_file(),
+                       "bytes": out_path.stat().st_size if out_path.is_file() else 0,
+                       "seconds": round(dt, 1),
+                       "io_read_mb": round((io1[0] - io0[0]) / 1e6, 1),
+                       "io_write_mb": round((io1[1] - io0[1]) / 1e6, 1),
+                       "host_used_mib": round(mt - avail, 1), "host_total_mib": round(mt, 1),
+                       "peak_rss_mib": round(_peak_rss_mib(), 1),
+                       "gpu": gpus,
+                       "mobs_beaten": report.get("mobs_beaten"),
+                       "mobs_total": report.get("mobs_total"),
+                       "all_mobs_beaten": report.get("all_mobs_beaten")}
+                resources.append(row)
+                summary["jobs"].append(row)
+                print(json.dumps(row), flush=True)
+                if out_path.is_file():
+                    current_init = out_path
+                    last_ckpt = out_path
+                beaten = bool(report.get("all_mobs_beaten"))
+                if beaten or not gated:
+                    break
+                print(f"[ladder] {cls} tier {tier}: {row['mobs_beaten']}/{row['mobs_total']} mobs beaten; "
+                      + ("retrying same tier" if attempt < attempts_max else "attempts exhausted"), flush=True)
+            if gated and not beaten:
+                print(f"[ladder] {cls}: STUCK at tier {tier} after {attempts_max} attempts; not advancing", flush=True)
+                break
+        if last_ckpt is not None:
+            final = out_dir / f"encounter_policy_{cls}.pkl"
+            try:
+                final.write_bytes(last_ckpt.read_bytes())
+                print(f"[ladder] {cls}: final checkpoint {final} (from {last_ckpt.name})", flush=True)
+            except Exception as e:
+                print(f"[ladder] {cls}: could not copy final checkpoint: {e!r}", flush=True)
     _res("final")
     # Resource summary must never fail the run: the class checkpoints are
     # already on disk by this point.

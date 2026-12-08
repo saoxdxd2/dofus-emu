@@ -2562,3 +2562,55 @@ sequence, exit 0, peak RSS 1.85GiB over ~98s/class on this host (CPU only,
 pmap full-batch loss gather (devices=2 path bypasses minibatching); the fix
 (--devices 1, minibatch 8192) keeps host RSS ~1.9GiB; GPU telemetry will show
 whether the T4s are the binding constraint via [res] used/total lines.
+
+Addendum 100 (2026-12-08): Kaggle v2 log read + the flat-learning root cause,
+and the user's win-gated stat ladder implemented.
+
+Resource verdict from the live log (t=14.8s): 4 cpus, 32099MiB RAM (30016
+avail), 2x Tesla T4 15360MiB; GPU0 11297MiB (jax ~75% prealloc), GPU1 107MiB
+(idle: --devices 1 by design). Host RSS ~1.5-2GiB. NOT RAM, NOT I/O bound;
+compute-bound on a single T4. Pace ~47s/iter at 1024 samples -> 94min/class
+-> ~25h for 16 classes sequential: cannot fit a Kaggle session, kernel deleted.
+
+Learning verdict: FLAT. player_win 0.363 (iter 1) -> 0.372 (iter 31) vs
+heuristic baseline 0.3926; eval_heuristic 0.369/0.355/0.371 at iters 10/20/30.
+NOTE eval_random_player_win (~0.56) is the policy vs RANDOM OPPONENT, not a
+random policy -- an earlier reading of it as "random beats trained" was wrong.
+
+Root cause measured with new per-iter counters (train.py now logs batch_steps,
+valid_steps, learned_steps, done_steps, adv): on an 8-board overfit probe,
+valid=142/3840 rows (3.7%); done_before=3211/3840 (84% of the scan is
+post-fight padding); learned=579. vf ~0.000x, entropy collapses to 0.000 by
+~iter 10 at small data -> the update dies. At max-stat tier the same probe
+shows 93% padding. So most GPU time simulates finished fights and only ~4% of
+each batch teaches anything. PPO is starved, not incapable.
+
+User's method was NOT implemented before: stats were randomly sampled per
+encounter (power {0,20,60,150}, res U(0,30), hp x{1.0,1.2,1.5}), no win gate,
+no per-mob coverage, bosses excluded (baseline_boards_boss=0).
+
+Now implemented (user's exact ladder, per class):
+- tools/generate_encounters.py --stats-preset max|high|mid|low|real
+  (max: power 150/res 30/hp x1.5; high 60/20/1.2; mid 20/10/1.0; low 0/5/1.0;
+  real = harvested-real). Same seed across tiers => SAME boards, only stats
+  nerfed. real tier generated with --include-bosses.
+- train.py --report-json PATH: writes all metric rows + per-mob win gate
+  (_per_mob_win_rates: a mob is beaten when the policy won >=1 board
+  containing it; boards with several mobs count toward each).
+- Kaggle entry ladder mode: per class, tiers max->high->mid->low->real;
+  advance ONLY when report.all_mobs_beaten (user rule: win against every mob,
+  then nerf); else retry same tier (DOFUS_TIER_ATTEMPTS, default 2), warm-
+  starting from the tier checkpoint; if attempts exhaust, class stops as
+  STUCK (no silent advance). Final checkpoint copied to
+  encounter_policy_<class>.pkl. Defaults 12 iters/tier, 512 samples.
+- 80 tier sets (16 classes x 5 tiers, 1024 rows, seed 83) generated clean.
+- Smoke-verified locally: bellaphone max tier, 2 iters -> 30/42 mobs beaten
+  -> gate HELD (STUCK at max, no advance) = correct behavior; max-tier eval
+  0.5625 vs 0.37 at mixed stats confirms the easy-start gradient exists.
+
+Not yet done (next): (1) early-exit the rollout scan when all boards are done
+(84-93% padding is the single biggest speedup, 3-5x); (2) shared-mechanics
+metadata channel (monster_id/spell_id embeddings + boss flags on a shared
+trunk, per-class heads) -- changes the obs contract, so the 49x96 warm-start
+does NOT transfer to that model; decide before building; (3) two-GPU class
+sharding if the ladder still exceeds the session.

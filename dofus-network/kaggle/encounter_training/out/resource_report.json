@@ -9,22 +9,27 @@
   "host": {
     "cpus": 8,
     "ram_total_mib": 7714.3,
-    "ram_avail_mib": 2903.2,
+    "ram_avail_mib": 2806.3,
     "gpu": null
   },
   "classes": [
     {
       "class": "bellaphone",
+      "tier": "max",
+      "attempt": 1,
       "rc": 0,
       "exists": true,
-      "bytes": 815125,
-      "seconds": 98.2,
-      "io_read_mb": 37.8,
+      "bytes": 815290,
+      "seconds": 98.3,
+      "io_read_mb": 171.3,
       "io_write_mb": 0.8,
-      "host_used_mib": 4811.1,
+      "host_used_mib": 4907.4,
       "host_total_mib": 7714.3,
-      "peak_rss_mib": 1845.1,
-      "gpu": null
+      "peak_rss_mib": 1837.9,
+      "gpu": null,
+      "mobs_beaten": 30,
+      "mobs_total": 42,
+      "all_mobs_beaten": false
     }
   ]
 }

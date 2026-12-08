@@ -1,72 +1,66 @@
-# next.md — ranked next steps
+# Replan — 2026-12-08 (supersedes the flat-PPO encounter plan)
 
-## Why nothing scored
+User constraints, locked: per-class training is fine; ALWAYS warm-start from the
+current production model (`models/encounter_selfplay.pkl` → `init_params.pkl`);
+conditioned stops, not fixed iteration counts; per-fight autopsies to find where
+the policy never wins; boss mechanics need counters, not more iterations.
 
-STEP 0b failed: this repo has no Dofus-protocol server emulator. The only live
-peer is production Ankama, which is out of scope. T1–T6 are UNSUPPORTED, not
-FAIL. Full evidence in `coverage.md`. No production testing was performed.
+## Measured basis (why the old plan was replaced)
 
-## Ranked next steps
+- Flat PPO: 36.3% → 37.2% over 31 iters vs 39.3% heuristic baseline; ~47 s/iter,
+  ~94 min/class → ~25 h for 16 classes (unrunnable in one Kaggle session).
+- Batch diagnostics: only ~4% of collected steps are valid learning rows;
+  84–93% of every rollout is post-fight padding; entropy collapses on small data.
+- First autopsy (production model, sram_real, 1024 boards incl. bosses):
+  win 35.3%, draw 5.3%; **68/187 mobs never beaten, 46 of them bosses**.
+  Failure shapes: (a) timeout with enemy HP ~1.0 = sustain wall
+  (e.g. Spimushuaia the Traveller, 23 rounds, Fire heal+steal);
+  (b) dead in 3–5 rounds = burst (Nebuchadnezzar, AP-drain states);
+  (c) enemy HP ~0.06–0.3 = nearly winning (Nipul 0.06) = play-quality, not mechanics.
+  Loss-correlated mechanics: pushback (0.13 vs 0.56), teleports (0.11),
+  damage reduction (0.15), spell reflect (0.18), summons, invisibility.
+  Caveat: most bosses appear on ~1 board in these sets → per-boss verdicts
+  need focused packs, not single boards.
 
-1. **Finish the local server (gates first; nothing scored yet).** A loopback
-   scaffold now exists in `server/` (Node 26 `node:sqlite`, no deps):
-   verifiable `GET /__identity`, `POST /__policy`, `GET /__dump`, SQLite
-   `entity`+`applied_msg`, single `commit(entity,fn,policy,msgid)`,
-   `NAIVE`/`ORDERED`/`MUTEX`, self-signed `CN=localhost` + local CA
-   (`server/tls/gen-cert.sh`), minimal accept-anything HAAPI stub. **M3 proven**
-   (`node server/smoke.mjs` SMOKE-OK); **M0 partial** (`harness.js
-   assert-identity` ok). `msgids.json` rewritten authoritative (843,
-   **wire-name ids, NO numeric ids**, sha256 `bba04558…`). NOT done: M1/M2
-   wire-compatible 1.75 handshake + map (real client → local session), raw
-   `wire/` byte capture to verify Primus/Dofus framing, M4 paths, M5. Bolgrot
-   seed is Dofus 2.X protocol 1594 + netcoreapp3.1, not a 1.75 base;
-   only .NET Core 3.1 runtime + new `primus`/`primus-client` runtime; treat as
-   scaffolding only. Order: M0→M1→M2→M3→M4→M5, report each gate.
-   `DOFUS_LOGIN_HOST` / `network.ini login_host=` → `127.0.0.1`. TLS: trust
-   `server/tls/ca.crt` in WebKitGTK or use app TLS bypass + record which.
-   `harness.js` needs updated `scripts/mobile-disguise.js` loaded + reload so
-   `debug.raw_send`/`debug.allow_raw_send`/`debug.connection_info` exist.
-2. **Rebuild + reload on the emulator.** `dotnet build
-   desktop/DofusFarm.Desktop.csproj -c Release`, start the local server, start
-   the client, `node harness.js selftest`, then validate send with one harmless
-   `BasicPingMessage` → expect `BasicPongMessage`. Only then run T1–T6 in order.
-3. **Wire armed-send safely.** On the emulator only:
-   `HARNESS_ALLOW_RAW_SEND=1 node harness.js allow-send --allow`, then
-   `node harness.js send <Name> '<json>' --yes`. `armSend` independently re-checks
-   that `debug.connection_info` proves a verifiable local/private emulator peer and
-   refuses production. Keep `confirm===name`. ≤5 msg/sec unless a test needs a
-   burst; stop on rate-limit/kick.
-4. **Persistence truth.** On the emulator, read the world store directly
-   (SQLite/Postgres/in-memory dump) before/after; else reconnect and compare.
-   A dupe that vanishes on reconnect is a client illusion — record it.
-5. **Use `decoded/` as the baseline.** Compare emulator runs against the
-   recorded production `send`/`recv` ordering in `decoded/<topic>.jsonl` to
-   isolate ordering differences (relevant to T1/T6).
-6. **Optional read-only production confirmation — only if explicitly
-   authorized.** Only after steps 1–4 are green, and only read-only. Do NOT
-   send `ExchangeAccept`/`ExchangeLeave`/`AchievementRewardRequestMessage`/etc.
-   to a production account. Duping on a live service is unauthorized and real
-   economic fraud; not a valid research step here.
-7. **T5 caveat.** Shop/goultine IAP involves a third-party receipt validator.
-   If the emulator stubs it, score UNSUPPORTED and say so; do not simulate a
-   receipt validator.
+## The plan
 
-## Harness hygiene notes
+Phase 0 — done: live 1.75.0-live static snapshot (Bellaphone id 21, 7,811 spells);
+80 tier sets (16 classes × 5 tiers, same boards across tiers, bosses at real);
+ladder entry (advance only when every mob on the tier is beaten, 2 attempts,
+then STUCK); per-mob win gates via `--report-json`; conditioned stops
+(`--stop-all-mobs-beaten`, `--patience-evals 3`, `--max-minutes 25`);
+resource instrumentation ([env]/[res]/[compare]); `tools/fight_autopsy.py`.
 
-- This host has no Chromium/CDP. Use the `8893` bridge; `dofus-net-proxy:8880`
-  is a relay, not a frame logger. `proto/decode.py` needs a `wire/` capture
-  that this host does not produce; `tools/extract_decoded.py` decodes the
-  existing PLAY_LOG trajectories instead.
-- `msgids.json` is not required for send/recv on this build; messages are named.
-- Confirm the in-page handlers load: check `dofus.connectionManager.__agentInWrapped`
-  / `__agentOutWrapped` and that `window.__agentDirective('debug.raw_send',…)`
-  returns "raw send disabled" (not "no client handler") before trusting the gate.
+Phase 1 — run the ladder, autopsy-driven:
+1. Early-exit the rollout scan when all boards are done (kills the 84–93%
+   padding; the difference between fitting a session and not).
+2. Push dataset (already `ready`) + kernel; per-class ladder from production
+   warm-start; conditioned stops end tiers early on gate pass.
+3. After every class/tier: `fight_autopsy.py` on the tier set → the exact mobs
+   blocking advancement and their failure shape (sustain / burst / near-win).
+4. Focused boss packs for the blockers: K boards per never-beaten boss
+   (varied group compositions) instead of ~1 board per boss, so the per-mob
+   gate is meaningful and the mechanic is seen repeatedly.
 
-## Promising but untested
+Phase 2 — mechanics, only where autopsy proves a wall:
+1. Env fidelity for the top wall mechanics (sustain already modelled via
+   `spell_heal`; states/invulnerability/reflect/summons/pushback need the
+   mechanic columns verified against live fights before trusting sim wins).
+   A boss whose invulnerability condition is not modelled cannot be beaten
+   in sim no matter the training — and sim wins would not transfer live.
+2. Counter-mechanic behaviour emerges from focused packs + correct env;
+   if a boss needs a literal condition (vulnerability window, kill-order,
+   positioning), add the mechanic flag to observations so the condition is
+   representable. That is the shared-metadata trunk: monster/spell/mechanic
+   embeddings + per-class heads. It changes the obs contract, so production
+   warm-start transfers only where shapes allow — decided at that point,
+   not before.
+3. Live validation stays the final gate: shadow eval ≥ heuristic, then
+   matched live A/B; user fights remain reference data for mechanics.
 
-- The `__agentBattleRing` already reconstructs fight ordering for T6; verify
-  against an emulator sequencer.
-- `SequenceNumberRequest`/`SequenceNumber` gaps in `decoded/fight.jsonl` as a T6
-  signal template.
-- `ExchangeLeave`/`ExchangeAccept` ordering in `decoded/exchange.jsonl` (only
-  production HDV-buy `Exchange*` were recorded, not player-to-player trade).
+## Push state
+
+Dataset `tajdinenizar/dofusfarm-encounters-gen` = 80 tier sets + init (ready).
+Kernel deleted after >5 s queue (user rule). Relaunch:
+`cd dofus-network && kaggle kernels push -p kaggle/encounter_training`.
+Local reference host: 8 cpu / 7,714 MiB / no GPU → training stays on Kaggle.

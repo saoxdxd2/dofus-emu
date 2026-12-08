@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import pickle
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -105,6 +106,31 @@ def _win_rate(mask: np.ndarray, winner: np.ndarray) -> Optional[float]:
     return float((winner[mask] == 0).mean()) if bool(mask.any()) else None
 
 
+def _per_mob_win_rates(monster_ids: np.ndarray, allies: int,
+                       winner: np.ndarray) -> Dict[str, Any]:
+    """Per-monster win gate for the stat-ladder curriculum.
+
+    A mob counts as beaten when the policy won at least one board containing
+    it ("win one match against every mob, then nerf"). Boards containing
+    several mobs count toward each of them.
+    """
+    out: Dict[str, Any] = {}
+    if monster_ids.size == 0:
+        return out
+    enemy_ids = monster_ids[:, allies:]
+    for mid in np.unique(enemy_ids):
+        if int(mid) <= 0:
+            continue
+        boards = np.any(enemy_ids == mid, axis=1)
+        n = int(boards.sum())
+        if not n:
+            continue
+        wins = int((winner[boards] == 0).sum())
+        out[str(int(mid))] = {"boards": n, "wins": wins,
+                              "win_rate": wins / n, "beaten": wins > 0}
+    return out
+
+
 def _shard_inputs(tree, n_dev: int):
     """Split the leading batch axis into one chunk per pmap device."""
     return jax.tree_util.tree_map(
@@ -129,7 +155,7 @@ def _opponent_actions(state, tables, cfg, opponent: str,
 
 
 def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple = ()):
-    def rollout(params, state0, tables, key):
+    def body_fn(params, tables):
         def body(carry, _):
             state, key = carry
             k1, k2 = jax.random.split(key)
@@ -156,13 +182,62 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             }
             state = step(state, acts, tables, cfg, key=k2)
             return (state, k2), out
-        (state, _), out = jax.lax.scan(body, (state0, key), None, length=length)
+        return body
+
+    def rollout(params, state0, tables, key):
+        (state, _), out = jax.lax.scan(body_fn(params, tables), (state0, key),
+                                       None, length=length)
         out["winner"] = state["winner"]
         out["final_hp"] = state["hp"]
         out["final_max_hp"] = state["max_hp"]
         out["final_round"] = state["round"]
         return out
-    return rollout
+
+    def _scan_chunk(n, params, state, tables, key):
+        (state, key), out = jax.lax.scan(body_fn(params, tables), (state, key),
+                                         None, length=n)
+        return state, key, out
+
+    # Static-length scan, jitted once per chunk size (full chunk + remainder).
+    scan_jit = jax.jit(_scan_chunk, static_argnums=0)
+
+    def chunked(params, state0, tables, key, chunk: int = 40):
+        """Single-device rollout that stops once every board is done.
+
+        Measured 84-93% of the fixed-length scan is post-fight padding. The
+        chunk loop ends early when all boards are done; the trajectory is
+        zero-padded back to `length` with done_before=1 rows, which the loss
+        masks out (valid = ~done_before & learned), so training semantics are
+        unchanged. One host sync per chunk (40 steps) is the only cost.
+        """
+        state = state0
+        outs = []
+        t = 0
+        while t < length:
+            n = min(chunk, length - t)
+            state, key, out = scan_jit(n, params, state, tables, key)
+            outs.append(out)
+            t += n
+            if bool(np.all(np.asarray(state["done"]))):
+                break
+        out = {k: np.concatenate([np.asarray(o[k]) for o in outs], axis=0)
+               for k in outs[0]}
+        sim_steps = t
+        if sim_steps < length:
+            pad = length - sim_steps
+            for k, v in list(out.items()):
+                zeros = np.zeros((pad,) + v.shape[1:], dtype=v.dtype)
+                if k == "done_before":
+                    zeros[...] = True
+                out[k] = np.concatenate([v, zeros], axis=0)
+        out["winner"] = np.asarray(state["winner"])
+        out["final_hp"] = np.asarray(state["hp"])
+        out["final_max_hp"] = np.asarray(state["max_hp"])
+        out["final_round"] = np.asarray(state["round"])
+        out["sim_steps"] = np.asarray(sim_steps, dtype=np.int32)
+        return out
+
+    return rollout, chunked
 
 
 def make_eval_rollout(cfg: Config, length: int, opponent: str = "random",
@@ -378,7 +453,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                       "batch": batch_size}, sort_keys=True))
 
     loss_fn = make_loss(cfg)
-    rollout_fn = make_rollout(cfg, length, opponent=args.opponent, blind=blind)
+    rollout_fn, chunked_rollout = make_rollout(cfg, length, opponent=args.opponent, blind=blind)
     eval_random = make_eval_rollout(cfg, length, opponent="random", blind=blind)
     eval_heur = make_eval_rollout(cfg, length, opponent="heuristic", blind=blind)
     eval_random_jit = jax.jit(eval_random)
@@ -392,7 +467,9 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         grad = jax.pmap(make_grad_step(loss_fn), axis_name="data",
                         in_axes=(None, 0))
     else:
-        rollout = jax.jit(rollout_fn)
+        # Chunked early-exit rollout: skips the post-fight padding that made
+        # up 84-93% of the fixed scan (see make_rollout.chunked).
+        rollout = chunked_rollout
         grad = jax.jit(jax.value_and_grad(loss_fn, has_aux=True))
 
     baseline = make_baseline_rollout(cfg, length)(state0, tables)
@@ -409,6 +486,9 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     boss_np = (np.any(np.asarray(spec["boss"]), axis=1) if "boss" in spec
                else np.zeros(initial_alive.shape[0], dtype=bool))
     first_np = np.asarray(state0["acting_team"])
+    monster_np = (np.asarray(spec["monster_id"]) if "monster_id" in spec
+                  else np.zeros(initial_alive.shape, dtype=np.int64))
+    last_per_mob: Dict[str, Any] = {}
     for group_size in range(1, cfg.enemies + 1):
         baseline_row[f"baseline_heuristic_player_win_group{group_size}"] = \
             _win_rate(group_np == group_size, bw)
@@ -452,6 +532,9 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
 
     key = jax.random.PRNGKey(args.seed)
     metrics = []
+    best_eval: Optional[float] = None
+    stale_evals = 0
+    t_train_start = time.time()
     for it in range(1, args.iters + 1):
         key, k_roll = jax.random.split(key)
         if n_dev > 1:
@@ -502,6 +585,16 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             "pg": losses[-1][1]["pg"],
             "vf": losses[-1][1]["vf"],
             "entropy": losses[-1][1]["entropy"],
+            # Learning-signal diagnostics: a PPO update with zero valid steps
+            # is a silent no-op (pg=vf=entropy=0), which is indistinguishable
+            # from "the NN cannot learn" without these counters.
+            "batch_steps": int(np.asarray(batch["valid"]).size),
+            "valid_steps": int(np.asarray(batch["valid"]).sum()),
+            "learned_steps": int(np.asarray(traj["learned"]).sum()),
+            "done_steps": int(np.asarray(traj["done_before"]).sum()),
+            "sim_steps": (int(np.asarray(traj["sim_steps"])) if "sim_steps" in traj
+                          else int(length)),
+            "adv": losses[-1][1].get("adv"),
             "player_win": float((win == 0).mean()),
             "enemy_win": float((win == 1).mean()),
             "draw": float((win == 2).mean()),
@@ -539,8 +632,35 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             for group_size in range(1, cfg.enemies + 1):
                 row[f"eval_heuristic_player_win_group{group_size}"] = _win_rate(
                     group_np == group_size, w)
+            last_per_mob = _per_mob_win_rates(monster_np, cfg.allies, w)
+            row["mobs_total"] = len(last_per_mob)
+            row["mobs_beaten"] = sum(1 for m in last_per_mob.values() if m["beaten"])
         metrics.append(row)
         print(json.dumps(row, sort_keys=True))
+        # Conditioned stops (user rule): stop as soon as the tier's win gate
+        # passes instead of burning fixed iterations; bail out of a tier that
+        # shows no eval progress; never exceed a wall-clock budget. The final
+        # checkpoint and --report-json are still written after the break, so
+        # the ladder's advancement gate reads the true state.
+        if (getattr(args, "stop_all_mobs_beaten", False) and last_per_mob
+                and all(m["beaten"] for m in last_per_mob.values())):
+            print(f"[stop] all {len(last_per_mob)} mobs beaten at iter {it}; conditioned stop")
+            break
+        if args.patience_evals > 0 and (it % args.eval_every == 0 or it == args.iters):
+            ev = row.get("eval_heuristic_player_win")
+            if ev is not None:
+                if best_eval is None or ev > best_eval + 0.005:
+                    best_eval = ev
+                    stale_evals = 0
+                else:
+                    stale_evals += 1
+                if stale_evals >= args.patience_evals:
+                    print(f"[stop] no eval improvement for {stale_evals} evals "
+                          f"(best {best_eval:.4f}); conditioned stop at iter {it}")
+                    break
+        if args.max_minutes > 0 and (time.time() - t_train_start) > args.max_minutes * 60:
+            print(f"[stop] wall-clock budget {args.max_minutes}min reached at iter {it}")
+            break
         if args.save_every and it % args.save_every == 0:
             with out.open("wb") as fh:
                 pickle.dump(checkpoint(), fh)
@@ -549,6 +669,22 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     with out.open("wb") as fh:
         pickle.dump(payload, fh)
     print(f"saved {out}")
+    if getattr(args, "report_json", ""):
+        report = {
+            "data": str(args.data),
+            "out": str(out),
+            "iters": int(args.iters),
+            "mobs_total": len(last_per_mob),
+            "mobs_beaten": sum(1 for m in last_per_mob.values() if m["beaten"]),
+            "all_mobs_beaten": bool(last_per_mob) and all(
+                m["beaten"] for m in last_per_mob.values()),
+            "per_mob": last_per_mob,
+            "rows": metrics,
+        }
+        rp = Path(args.report_json)
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        rp.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"report {rp} mobs_beaten={report['mobs_beaten']}/{report['mobs_total']}")
     return payload
 
 
@@ -566,6 +702,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="use at most this many encounters (CPU smoke uses 64)")
     p.add_argument("--iters", type=int, default=100)
     p.add_argument("--epochs", type=int, default=2)
+    p.add_argument("--report-json", default="",
+                   help="write all metric rows plus the per-mob win gate to this JSON path")
+    p.add_argument("--stop-all-mobs-beaten", action="store_true",
+                   help="conditioned stop: end training as soon as every mob on the set is beaten")
+    p.add_argument("--patience-evals", type=int, default=0,
+                   help="conditioned stop: bail after N evals without >0.005 win-rate improvement")
+    p.add_argument("--max-minutes", type=float, default=0,
+                   help="conditioned stop: wall-clock budget for this training call")
     p.add_argument("--minibatch", type=int, default=0,
                    help="trajectory minibatch size for PPO update epochs "
                         "(0 = legacy full-batch epochs; single-device path only)")
