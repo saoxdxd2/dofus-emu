@@ -30,6 +30,7 @@ import numpy as np
 from combat.battle_solver import (BattleSolver, Board, Fighter, LiveSpell,
                                   TurnPlan)
 from combat.encounter import model
+from combat.encounter import class_registry
 from combat.encounter.checkpoint import load_params_config
 from combat.encounter.env import action_masks, initial_state, observe
 from combat.observation import live_view
@@ -99,6 +100,17 @@ class LivePolicy:
                  beam_width: int = 8, max_actions: int = 4) -> None:
         self.checkpoint = Path(checkpoint or DEFAULT_CHECKPOINT)
         self.params, self.cfg = load_params_config(self.checkpoint)
+        # Per-instance class routing. The generalist stays loaded as the fallback for
+        # every payload whose class is unknown, unserved or geometrically incompatible;
+        # a specialist only ever *replaces* the params of the request it was resolved for.
+        self._generalist = (self.params, self.cfg, self.checkpoint)
+        self._generalist_width = class_registry.observation_width(self.params)
+        self._models: Dict[str, Tuple[Dict[str, Any], Any, Path]] = {}
+        self._by_character: Dict[Any, str] = {}
+        self.model_class: Optional[str] = None
+        self.model_source = "generalist"
+        self.model_detail: Dict[str, Any] = {}
+        self.model_switches = 0
         # The learned per-monster table, passed as a callable rather than a value so
         # the solver sees the rows this fight has just taught it. `battle_solver`
         # defaults to the level prior, which is what keeps every benchmark and test
@@ -122,6 +134,71 @@ class LivePolicy:
         self._select = jit(self._select_impl)
 
     # -- binding -------------------------------------------------------------
+
+    def _activate(self, slug: Optional[str]) -> None:
+        """Point this request at the class's checkpoint, or at the generalist."""
+        if slug == (self.model_class or ""):
+            return
+        if not slug:
+            self.params, self.cfg, self.checkpoint = self._generalist
+            self.model_class, self.model_source = None, "generalist"
+            return
+        cached = self._models.get(slug)
+        if cached is None:
+            serve, evidence = class_registry.serving_decision(slug)
+            if serve != "specialist":
+                self.model_detail = {"class": slug, "reason": "measured_veto",
+                                     "served_by": "generalist", "evidence": evidence}
+                self.params, self.cfg, self.checkpoint = self._generalist
+                self.model_class, self.model_source = None, "generalist"
+                return
+            path = class_registry.checkpoint_for(slug)
+            if path is None:
+                self.model_detail = {"class": slug, "reason": "no_checkpoint",
+                                     "served_by": "generalist"}
+                self.params, self.cfg, self.checkpoint = self._generalist
+                self.model_class, self.model_source = None, "generalist"
+                return
+            params, cfg = load_params_config(path)
+            width = class_registry.observation_width(params)
+            if width != self._generalist_width:
+                # A wider/narrower observation is a different input contract, not a
+                # better model. Refusing here is what keeps a boss-tier (67/13)
+                # checkpoint out of the 49/9 live binding.
+                self.model_detail = {"class": slug, "reason": "width_mismatch",
+                                     "width": width, "expected": self._generalist_width,
+                                     "served_by": "generalist"}
+                self.params, self.cfg, self.checkpoint = self._generalist
+                self.model_class, self.model_source = None, "generalist"
+                return
+            cached = (params, cfg, path)
+            self._models[slug] = cached
+        self.params, self.cfg, self.checkpoint = cached
+        self.model_class, self.model_source = slug, "specialist"
+        self.model_switches += 1
+
+    def _route(self, payload: Dict[str, Any]) -> None:
+        """Resolve this instance's current class and activate its model.
+
+        Detection runs per request: a brain serving several characters must not let
+        one character's class leak into another's turn, and one character changing
+        class must not keep the old checkpoint. When a payload does not identify the
+        class, the character's own last known class sticks -- never another
+        character's, and never a guess.
+        """
+        if not class_registry.enabled():
+            self._activate(None)
+            return
+        character = payload.get("character_id", payload.get("my_id"))
+        slug, detail = class_registry.detect_class(payload)
+        if slug is None and character is not None:
+            slug = self._by_character.get(character)
+            if slug is not None:
+                detail = {**detail, "source": "sticky", "character_id": character}
+        if slug is not None and character is not None:
+            self._by_character[character] = slug
+        self.model_detail = detail
+        self._activate(slug)
 
     def _current_plan(self, board: Board) -> TurnPlan:
         final_hp = {fighter.id: int(fighter.hp) for fighter in board.fighters}
@@ -1134,6 +1211,7 @@ class LivePolicy:
 
     def decide(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         started = time.perf_counter()
+        self._route(payload)
         try:
             board = Board.from_fight_state(payload)
             observation, contract = live_view(board)
@@ -1154,6 +1232,10 @@ class LivePolicy:
             }
         base: Dict[str, Any] = {
             "checkpoint": str(self.checkpoint),
+            "model": {"class": self.model_class or "generalist",
+                      "served_by": self.model_source,
+                      "checkpoint": str(self.checkpoint),
+                      "detail": self.model_detail},
             "observation": observation,
             "contract": contract,
             "slots": slots,
