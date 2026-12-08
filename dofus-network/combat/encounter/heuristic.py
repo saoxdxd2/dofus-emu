@@ -16,8 +16,11 @@ from __future__ import annotations
 
 from typing import Dict
 
-import jax
-import jax.numpy as jnp
+# Same rule as env.py and model.py: the array library comes from the backend shim, so the scripted
+# opponent runs on an installed copy (numpy, no jax) instead of only on the training box. Importing
+# `jax` here directly kept `train.py`'s baseline unreachable on every jax-less host, and it was
+# invisible because the training box always has jax.
+from combat.encounter.backend import XP as jnp, at, jax
 
 from combat.encounter.env import Config, action_masks
 
@@ -61,7 +64,7 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
                                    * removable[:, :, None, :])
     legal = masks["target"]
     value = jnp.full(legal.shape, -1.0e9, dtype=real_value.dtype)
-    value = value.at[:, :, :cfg.spells, :].set(real_value)
+    value = at(value)[:, :, :cfg.spells, :].set(real_value)
     value = jnp.where(legal, value, -1.0e9)
     if attention is not None:
         # no truth test on `weight`: inside a scan it can be a traced scalar, and `weight=0` must
@@ -122,4 +125,4 @@ def heuristic_actions(state: Dict[str, jax.Array],
 def jax_one_hot(values: jax.Array, depth: int) -> jax.Array:
     """One-hot that tolerates the -1 padding element."""
     clipped = jnp.clip(values.astype(jnp.int32), 0, depth - 1)
-    return jax.nn.one_hot(clipped, depth)
+    return jnp.eye(depth, dtype=jnp.float32)[clipped]
