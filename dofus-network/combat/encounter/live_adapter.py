@@ -234,8 +234,9 @@ def grade_for_hp(grades: List[dict], hp: int) -> dict:
 
 
 class FightAdapter:
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, mech_tables: bool = False):
         self.cfg = cfg
+        self.mech_tables = bool(mech_tables)
         self.levels, self.monsters, self.name_to_id = load_graph()
         self.assumptions: List[str] = []
         # Learned enemy kits (observed live casts union static lists): static
@@ -342,9 +343,11 @@ class FightAdapter:
         tables["spell_dmg_min"] = table("dmg_min", lambda r: r.get("dmg_min", 0.0))
         tables["spell_dmg_max"] = table("dmg_max", lambda r: r.get("dmg_max", 0.0))
         # Condition physics the env applies when present (MECH_TABLES); absent = old
-        # fight bit for bit. Only `_rows_for_spell_ids` fills these, i.e. monster kits;
-        # a player kit carries no mechanic columns, matching every corpus that predates.
-        if any("kill" in r for rows in slots.values() for r in rows):
+        # fight bit for bit. Opt-in per adapter, because `observe` widens its output
+        # when these keys are present, and a 49-wide checkpoint would refuse to read
+        # it. Only `_rows_for_spell_ids` fills these, i.e. monster kits; a player
+        # kit carries no mechanic columns, matching every corpus that predates.
+        if self.mech_tables:
             tables["spell_kill"] = table("kill", lambda r: r.get("kill", 0.0))
             tables["spell_push"] = table("push", lambda r: r.get("push", 0.0))
             tables["spell_ap_delta"] = table("ap_delta", lambda r: r.get("ap_delta", 0.0))

@@ -51,6 +51,10 @@ def main() -> int:
                     choices=["", "max", "high", "mid", "low", "real"],
                     help="fixed player-stat tier for the win-gated curriculum "
                          "(max->high->mid->low->real). Empty = random per-encounter sampling.")
+    ap.add_argument("--mech-tables", action="store_true",
+                    help="emit spell_kill/push/ap_delta/mp_delta/duration so observe() "
+                         "widens; matching checkpoints must have the wider observation "
+                         "(train.py zero-pads on --init)")
     ap.add_argument("--boss-pack", action="store_true",
                     help="every board carries a boss from the papycha rule table at its own "
                          "real grade, with its mechanic in the rule columns")
@@ -67,7 +71,7 @@ def main() -> int:
                          "been captured; the value is recorded in the npz metadata.")
     args = ap.parse_args()
     rng = random.Random(args.seed)
-    adapter = FightAdapter(Config())
+    adapter = FightAdapter(Config(), mech_tables=bool(getattr(args, "mech_tables", False)))
     cfg = adapter.cfg
 
     pools = [json.loads(l) for l in (GG / "spawn_pools.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -159,9 +163,12 @@ def main() -> int:
 
     rows = {k: [] for k in ("spell_ap", "spell_damage", "spell_heal", "spell_rmin", "spell_rmax",
                             "spell_element", "spell_ally", "spell_dmg_min", "spell_dmg_max",
-                            "spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
-                            "spell_duration", "spell_ids", "hp", "max_hp", "ap_max", "mp_max",
+                            "spell_ids", "hp", "max_hp", "ap_max", "mp_max",
                             "power", "res", "dist", "initiative", "alive")}
+    if args.mech_tables:
+        for _mk in ("spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
+                    "spell_duration"):
+            rows[_mk] = []
     meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [], "first_team": []}
     band_lo, band_hi = args.player_level - 5, args.player_level + 15
 
