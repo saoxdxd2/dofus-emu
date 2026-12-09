@@ -680,7 +680,7 @@ namespace DofusFarm.Engine
         private static readonly object _proxyPoolLock = new object();
         private static readonly Random _proxyRng = new Random();
 
-        private static T[] EnsureFilePool<T>(string fileName, ref T[] cache, ref DateTime cacheUtc, Func<string, T> parse, Predicate<T> valid, Action onMissing = null) {
+        internal static T[] EnsureFilePool<T>(string fileName, ref T[] cache, ref DateTime cacheUtc, Func<string, T> parse, Predicate<T> valid, Action onMissing = null) {
             if (cache == null || (DateTime.UtcNow - cacheUtc).TotalSeconds > 10) {
                 // The installed Linux binary lives outside the repo, so the two
                 // historical locations are not enough: without the repo root,
@@ -1035,29 +1035,25 @@ namespace DofusFarm.Engine
             } catch (Exception ex) { return "failed: " + ex.Message; }
         }
 
-        private static KeyValuePair<string, string>[] _cachedAccountPool;
-        private static DateTime _cachedAccountPoolUtc = DateTime.MinValue;
-        private static readonly object _accountPoolLock = new object();
-
         public static KeyValuePair<string, string>? GetAccountForSlot(int slot) {
-            try {
-                lock (_accountPoolLock) {
-                    // Credentials are explicit, per-user settings. Never search the checkout,
-                    // the install directory, or a parent for another person's account file.
-                    string accountFile = Path.GetFullPath(Path.Combine(PlatformPaths.AppDataRoot, "accounts.txt"));
-                    var pool = EnsureFilePool(accountFile, ref _cachedAccountPool, ref _cachedAccountPoolUtc, l => {
-                        int cIdx = l.IndexOf(':');
-                        return (cIdx > 0 && cIdx < l.Length - 1)
-                            ? new KeyValuePair<string, string>(l.Substring(0, cIdx).Trim(), l.Substring(cIdx + 1).Trim())
-                            : default(KeyValuePair<string, string>);
-                    }, kv => !string.IsNullOrEmpty(kv.Key) && !string.IsNullOrEmpty(kv.Value));
-                    return (pool != null && Math.Abs(slot) < pool.Length) ? (KeyValuePair<string, string>?)pool[Math.Abs(slot)] : null;
-                }
-            } catch { return null; }
+            return AccountPool.GetAccountForSlot(slot);
         }
 
         public static int GetAccountPoolCount() {
-            try { lock (_accountPoolLock) { GetAccountForSlot(0); return _cachedAccountPool != null ? _cachedAccountPool.Length : 0; } } catch { return 0; }
+            return AccountPool.GetAccountPoolCount();
+        }
+
+        /// <summary>The instance already live on this login, or null when it is free.</summary>
+        public static string AccountActiveElsewhere(string login, string selfInstanceId) {
+            return AccountPool.AccountActiveElsewhere(login, selfInstanceId);
+        }
+
+        public static string ClaimAccount(string instanceId, string login) {
+            return AccountPool.ClaimAccount(instanceId, login);
+        }
+
+        public static void ReleaseAccount(string instanceId) {
+            AccountPool.ReleaseAccount(instanceId);
         }
 
         /// <summary>The pool index a slot name maps to: `dofus-02` -> 1, `dofus-01` -> 0.
@@ -1071,40 +1067,6 @@ namespace DofusFarm.Engine
             int n;
             if (!m.Success || !int.TryParse(m.Groups[1].Value, out n) || n <= 0) return -1;
             return n - 1;
-        }
-
-        private static readonly ConcurrentDictionary<string, string> _activeAccountClaims = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-        /// <summary>The instance already live on this login, or null when it is free.</summary>
-        public static string AccountActiveElsewhere(string login, string selfInstanceId) {
-            try {
-                if (string.IsNullOrEmpty(login)) return null;
-                string norm = login.Trim();
-                foreach (var kv in _activeAccountClaims)
-                    if (!string.Equals(kv.Key, selfInstanceId, StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(kv.Value, norm, StringComparison.OrdinalIgnoreCase))
-                        return kv.Key;
-            } catch (Exception ex) {
-                Trace.WriteLine("[FarmEngine] AccountActiveElsewhere error: " + ex.Message);
-            }
-            return null;
-        }
-
-        public static string ClaimAccount(string instanceId, string login) {
-            try {
-                if (string.IsNullOrEmpty(instanceId) || string.IsNullOrEmpty(login)) return null;
-                string conflict = AccountActiveElsewhere(login, instanceId);
-                if (conflict != null) return conflict;
-                _activeAccountClaims[instanceId] = login.Trim();
-            } catch (Exception ex) {
-                Trace.WriteLine("[FarmEngine] ClaimAccount error: " + ex.Message);
-            }
-            return null;
-        }
-
-        public static void ReleaseAccount(string instanceId) {
-            string removed;
-            if (!string.IsNullOrEmpty(instanceId)) _activeAccountClaims.TryRemove(instanceId, out removed);
         }
 
         public static bool IsIdentityOwnedByOtherProfile(string login, string selfInstanceId) {

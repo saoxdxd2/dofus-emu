@@ -2888,6 +2888,33 @@ class BattleSolver:
                 break
             candidates.sort(key=lambda n: (-n.score, n.ap, -n.mp, len(n.actions)))
             frontier = candidates[:self.beam_width]
+            if len(candidates) > len(frontier):
+                # The trim is score-only, so it can delete every node of a
+                # bucket `_stratify` promises a slot to -- a trap placement
+                # priced at its traffic value (14 on the test board) against
+                # a full menu of 29-37 damage casts never reaches the
+                # stratifier, and the `setup` bucket comes back empty however
+                # the final list is diversified. Keep the best node of each
+                # non-damage bucket the trim removed, in the lowest slots.
+                kept = {id(node) for node in frontier}
+                replace_at = len(frontier) - 1
+                for bucket in ("setup", "displacement", "boss"):
+                    if replace_at <= 0:
+                        break
+                    if any(self._classify_plan(self._to_plan(node, notes), board)
+                           == bucket for node in frontier):
+                        continue
+                    spare = next(
+                        (node for node in candidates
+                         if id(node) not in kept
+                         and self._classify_plan(self._to_plan(node, notes), board)
+                         == bucket),
+                        None)
+                    if spare is None:
+                        continue
+                    frontier[replace_at] = spare
+                    kept.add(id(spare))
+                    replace_at -= 1
             if timed_out:
                 break
 

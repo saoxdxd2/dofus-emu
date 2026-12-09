@@ -27,6 +27,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="AccountPool.cs" />
     <Compile Include="BackendBase.cs" />
     <Compile Include="Linux/StartupProcess.cs" />
     <Compile Include="SharedTypes.cs" />
