@@ -1035,13 +1035,12 @@ def mechanic_columns(level: Dict[str, Any],
     vocab = vocab or MechanicVocabulary({})
     out = {"kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
            "shield_points": shield_points_for_effects(
-               level.get("effects") or [], caster_level, caster_max_hp)}
-    for effect in _expanded_effects(level, level_resolver):
+               level.get("effects") or [], caster_level, caster_max_hp),
            "duration_cut": 0.0, "dispel_spell": 0.0, "dispel_all": 0.0,
            "roll_clamp": 0.0, "roll_clamp_duration": 0.0,
            "immunity_spell": 0.0, "immunity_duration": 0.0,
            "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0, "cooldown_set": -1.0}
-    for effect in (level.get("effects") or []):
+    for effect in _expanded_effects(level, level_resolver):
         eid = int(effect.get("effectId") or -1)
         kind = vocab.kind.get(eid) or classify_effect(
             {"id": eid, "descriptionId": "", "category": 0, "bonusType": 0,

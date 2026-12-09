@@ -449,7 +449,6 @@ class TouchData:
         # a pure poison instants at 0 and a state-only cast carries no damage
         # line, so without this both vanish from the kit (952 is in neither
         # map, so the notification row retains nothing, as live).
-        has_mechanic = (any(columns[k] for k in ("kill", "push", "ap_delta", "mp_delta"))
         has_mechanic = (any(columns[k] for k in ("kill", "push", "ap_delta", "mp_delta",
                                                   "duration_cut", "dispel_spell",
                                                   "dispel_all", "roll_clamp",

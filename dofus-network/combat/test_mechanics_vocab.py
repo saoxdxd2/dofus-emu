@@ -20,10 +20,7 @@ from combat.encounter.mechanics import (DAMAGE_REDUCTION_EFFECTS, EXECUTE_SPELL_
                                         lumped_damage, lumped_damage_by_elem,
                                         mechanic_columns, partition_damage,
                                         partition_damage_by_elem,
-                                        resolve_executed_effects,
                                         shield_points_for_effects)
-                                        resolve_executed_effects,
-
 def _defn(eid, description):
     return {"id": eid, "descriptionId": description, "category": 2,
             "characteristic": 0, "bonusType": 0}
