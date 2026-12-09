@@ -32,6 +32,125 @@ from combat.encounter.live_adapter import FightAdapter, manhattan  # noqa: E402
 GG = ROOT / "data/game_graph"
 OUT = GG / "encounters_gen.npz"
 
+# Per-class element sets (env element order indices: earth 1, fire 2, water 3,
+# air 4; neutral 0 is never a build element -- neutral damage scales with the
+# strength stat, so in `%power` terms it reads the earth slot). Every breed
+# carries exactly three of {earth, fire, water, air} plus neutral. Keyed by
+# the distinctive breed-name token (breeds.jsonl names are codename forms,
+# e.g. "Bellaphone Aura"), matched longest-first so e.g. "sacrier" wins over
+# the "cra" substring inside it.
+ELEMENT_INDEX = {"neutral": 0, "earth": 1, "fire": 2, "water": 3, "air": 4}
+CLASS_ELEMENTS = {
+    "feca": ("earth", "fire", "water"),
+    "osamodas": ("air", "fire", "water"),
+    "osa": ("air", "fire", "water"),
+    "enutrof": ("earth", "fire", "water"),
+    "enu": ("earth", "fire", "water"),
+    "sram": ("air", "earth", "fire"),
+    "xelor": ("air", "fire", "water"),
+    "ecaflip": ("air", "earth", "water"),
+    "eca": ("air", "earth", "water"),
+    "eniripsa": ("air", "fire", "water"),
+    "eni": ("air", "fire", "water"),
+    "iop": ("air", "earth", "fire"),
+    "cra": ("air", "earth", "fire"),
+    "sadida": ("earth", "fire", "water"),
+    "sacrier": ("air", "earth", "water"),
+    "pandawa": ("air", "earth", "water"),
+    "panda": ("air", "earth", "water"),
+    "rogue": ("air", "fire", "water"),
+    "roublard": ("air", "fire", "water"),
+    "masqueraider": ("air", "earth", "water"),
+    "masqueraid": ("air", "earth", "water"),
+    "masq": ("air", "earth", "water"),
+    "foggernaut": ("earth", "fire", "water"),
+    "foggernauts": ("earth", "fire", "water"),
+    "fog": ("earth", "fire", "water"),
+    "bellaphone": ("air", "earth", "water"),
+    "bella": ("air", "earth", "water"),
+}
+
+
+def _class_elements(class_name: str):
+    """The class's three build elements, env order (earth, fire, water, air)."""
+    key = str(class_name).lower()
+    for token in sorted(CLASS_ELEMENTS, key=len, reverse=True):
+        if token in key:
+            return tuple(sorted(CLASS_ELEMENTS[token],
+                                  key=ELEMENT_INDEX.__getitem__))
+    raise ValueError(
+        f"no known element set for class {class_name!r} "
+        f"(known: {sorted(set(CLASS_ELEMENTS) - {'osa', 'enu', 'eca', 'eni', 'panda', 'masq', 'fog', 'bella'})})")
+
+
+def build_shares(build: str, class_name: str, build_element: str = ""):
+    """`(chosen_elements, shares[5])` for a `--build` archetype.
+
+    Budget-split table (shares of the tier budget B, env order
+    neutral/earth/fire/water/air, neutral slot always 0 -- neutral reads the
+    earth slot in the env):
+      mono    [(earth|fire|water|air chosen)]            B in one element
+      hybrid  [first two class elements, or named pair]   B/2 + B/2
+      omni    [all three class elements]                  B/3 x 3
+    Defaults are deterministic: mono = first class element in env order,
+    hybrid = first two. `--build-element` overrides (one name for mono,
+    `earth,fire` for hybrid); an element outside the class set refuses --
+    a build cannot invest in an element the class does not carry.
+    """
+    elems = _class_elements(class_name)
+    want = str(build_element or "").strip().lower()
+    if build == "omni":
+        if want:
+            raise ValueError("--build-element does not apply to --build omni "
+                             "(omni invests in all three class elements)")
+        chosen = elems
+    elif build == "mono":
+        if not want:
+            chosen = elems[:1]
+        else:
+            if "," in want or want not in ELEMENT_INDEX:
+                raise ValueError(f"--build mono takes one element name, got {build_element!r}")
+            if want not in elems:
+                raise ValueError(
+                    f"{want!r} is not a {class_name} build element (class set: "
+                    f"{', '.join(elems)}); mono cannot invest outside the class set")
+            chosen = (want,)
+    elif build == "hybrid":
+        if not want:
+            chosen = elems[:2]
+        else:
+            pair = tuple(p.strip().lower() for p in want.split(","))
+            if len(pair) != 2 or len(set(pair)) != 2 or any(
+                    p not in ELEMENT_INDEX for p in pair):
+                raise ValueError(
+                    f"--build hybrid takes a pair like 'earth,fire', got {build_element!r}")
+            outside = [p for p in pair if p not in elems]
+            if outside:
+                raise ValueError(
+                    f"{', '.join(outside)} not in the {class_name} element set "
+                    f"({', '.join(elems)}); hybrid cannot invest outside the class set")
+            chosen = pair
+    else:
+        raise ValueError(f"unknown --build {build!r} (expected omni, mono or hybrid)")
+    shares = np.zeros(5, dtype=np.float64)
+    for name in chosen:
+        shares[ELEMENT_INDEX[name]] = 1.0 / len(chosen)
+    return chosen, shares
+
+
+def _write_player_power(spec, budget, shares) -> None:
+    """Write the player slot's power. `shares is None` is the legacy scalar
+    write, byte-identical to before. With build shares the pack's power
+    becomes [B, N, 5]: every actor's scalar broadcasts (monsters have no
+    per-element stats), then the player row is replaced by budget*shares."""
+    if shares is None:
+        spec["power"][0, 0] = budget
+        return
+    if spec["power"].ndim == 2:
+        spec["power"] = np.repeat(
+            np.asarray(spec["power"])[..., None], 5, axis=2).astype(np.float32)
+    spec["power"][0, 0] = (float(budget) * shares).astype(np.float32)
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -47,6 +166,15 @@ def main() -> int:
                     help="fix player power/resist/hp at harvested-real values (held-out sets)")
     ap.add_argument("--class-name", default="",
                     help="breed name: build the player kit from that class's spells at --player-level")
+    ap.add_argument("--build", default="", choices=["", "omni", "mono", "hybrid"],
+                    help="player power archetype: split the tier budget B across the "
+                         "class's elements (mono B in one, hybrid B/2+B/2, omni B/3 in "
+                         "each of the class's three) and emit per-element power "
+                         "[B,N,5]. Empty = legacy scalar power (unchanged packs).")
+    ap.add_argument("--build-element", default="",
+                    help="mono: the one element; hybrid: a pair like 'earth,fire'. "
+                         "Defaults: mono = first class element in earth/fire/water/air "
+                         "order, hybrid = first two. Must be in the class element set.")
     ap.add_argument("--stats-preset", default="",
                     choices=["", "max", "high", "mid", "low", "real"],
                     help="fixed player-stat tier for the win-gated curriculum "
@@ -153,6 +281,22 @@ def main() -> int:
                          "harvested level-20 character")
     p0 = next((p for p in (first.get("polls") or []) if p.get("fighters")), {})
     me = next((f for f in p0.get("fighters") or [] if f.get("is_me")), {})
+    # Build archetype resolved once, before any sampling: no RNG is consumed
+    # here, and without --build `build_shares_arr` stays None so every power
+    # write below is the legacy scalar assignment and packs are unchanged.
+    build_shares_arr = None
+    build_chosen = ()
+    if args.build:
+        if not args.class_name:
+            raise SystemExit("--build needs --class-name: the element set a build "
+                             "invests in is per-class")
+        try:
+            build_chosen, build_shares_arr = build_shares(
+                args.build, args.class_name, args.build_element)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        print(f"build {args.build}: budget split over {', '.join(build_chosen)} "
+              f"(tier budget B as the total across those elements)")
     player_hp, player_ap, player_mp = me.get("hp") or 200, me.get("ap") or 6, me.get("mp") or 3
 
     def grade_in_band(mon, lo, hi):
@@ -278,7 +422,7 @@ def main() -> int:
                 }[args.stats_preset]
             else:
                 _pw, _rs, _hp_mult = (20, 10.0, 1.0)
-            spec["power"][0, 0] = _pw
+            _write_player_power(spec, _pw, build_shares_arr)
             spec["res"][0, 0, :] = _rs
             spec["hp"][0, 0] *= _hp_mult
             spec["max_hp"][0, 0] *= _hp_mult
@@ -349,7 +493,7 @@ def main() -> int:
         # policy learns mechanics across regimes instead of only at the
         # nerfed defaults (power=0/resist=0) the adapter defaults to.
         if args.real_stats or args.stats_preset == "real":
-            spec["power"][0, 0] = 20
+            _write_player_power(spec, 20, build_shares_arr)
             spec["res"][0, 0, :] = 10.0
             _hp_mult = 1.0
         elif args.stats_preset:
@@ -361,10 +505,11 @@ def main() -> int:
                 "mid": (20, 10.0, 1.0),
                 "low": (0, 5.0, 1.0),
             }[args.stats_preset]
-            spec["power"][0, 0] = _pw
+            _write_player_power(spec, _pw, build_shares_arr)
             spec["res"][0, 0, :] = _rs
         else:
-            spec["power"][0, 0] = rng.choices([0, 20, 60, 150], weights=[3, 3, 2, 1])[0]
+            _pw = rng.choices([0, 20, 60, 150], weights=[3, 3, 2, 1])[0]
+            _write_player_power(spec, _pw, build_shares_arr)
             spec["res"][0, 0, :] = rng.uniform(0, 30)
             _hp_mult = rng.choices([1.0, 1.2, 1.5], weights=[4, 3, 2])[0]
         spec["hp"][0, 0] *= _hp_mult
@@ -401,6 +546,11 @@ def main() -> int:
     out["player_hp_per_level"] = np.asarray(float(args.hp_per_level))
     out["player_stats_source"] = np.asarray(
         "harvested_level20_plus_placeholder_hp_curve" if args.boss_pack else "harvested_level20")
+    # Provenance for a build pack only: written solely under --build, so a
+    # no-flag pack keeps its exact legacy key set and values.
+    if build_shares_arr is not None:
+        out["power_build"] = np.asarray(args.build)
+        out["power_build_elements"] = np.asarray(",".join(build_chosen))
     np.savez(args.out, **out)
     print(f"wrote {args.out}: {len(meta['group'])} encounters, group sizes {Counter(meta['group'])}")
     return 0

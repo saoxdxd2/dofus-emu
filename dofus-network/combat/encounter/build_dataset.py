@@ -273,6 +273,11 @@ def _fill_ally(b: int, a: int, level: int,
     spec["max_hp"][b, a] = player_hp
     spec["ap_max"][b, a] = pstats["ap_max"]
     spec["mp_max"][b, a] = pstats["mp_max"]
+    # Scalar on purpose, including on the Touch path: `pick_loadout` already
+    # folded the build's per-element stats into spell damage (`_boosted`), so
+    # a per-element spec vector here would scale the focused spells twice.
+    # The env's scalar picker applies this one number to every element, heal
+    # and tick slot alike, which is exactly the pre-vector arithmetic.
     spec["power"][b, a] = pstats["power"]
     spec["res"][b, a] = rng.integers(0, 20, size=5)
     spec["dist"][b, a] = rng.integers(1, 9)

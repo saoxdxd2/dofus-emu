@@ -122,7 +122,10 @@ def initial_state(spec: Dict[str, jax.Array],
     Required spec keys (all with a leading batch axis unless noted):
     ``hp, max_hp, ap_max, mp_max, power, res, dist, initiative, alive,
     first_team``. ``alive`` is a boolean/int mask; dead slots must still carry
-    finite values so gathers never touch a sentinel.
+    finite values so gathers never touch a sentinel. ``power`` is either
+    [B, N] scalar (%) -- applied to every element, heals and ticks alike --
+    or [B, N, 5] per-element (%) in env element order (neutral slot 0 is
+    ignored: neutral reads the earth slot; heals read the fire slot).
     """
     team = team_of(cfg)
     alive = spec["alive"].astype(bool)
@@ -259,6 +262,45 @@ def _element_resist(res: jax.Array, target: jax.Array,
     return picked[:, 0]
 
 
+# Element order is the corpus-wide one (`build_dataset.ELEMENTS`, the `res`
+# columns, `spell_element`): neutral 0, earth 1, fire 2, water 3, air 4.
+# Character stats map onto elements as strength -> earth (and neutral),
+# intelligence -> fire (and heals), chance -> water, agility -> air, so a
+# per-element power vector is read through exactly that mapping.
+_HEAL_POWER_INDEX = 2  # fire/intelligence slot: heals scale on intelligence
+
+
+def _power_row_pick(power_row: jax.Array, element: jax.Array) -> jax.Array:
+    """One actor's power (%) for a spell element: ``power_row`` is [B] (scalar
+    power, broadcast to every element) or [B, 5] (per-element power). Neutral
+    (element 0) reads the earth slot (1), because neutral damage scales with
+    strength; the neutral slot (0) of a vector is therefore never read."""
+    if power_row.ndim == 1:
+        return power_row
+    idx = jnp.clip(element.astype(jnp.int32), 0, power_row.shape[1] - 1)
+    idx = jnp.where(idx == 0, 1, idx)
+    return jnp.take_along_axis(power_row, idx[:, None], axis=1)[:, 0]
+
+
+def _power_for(power: jax.Array, i: int, element: jax.Array) -> jax.Array:
+    """Actor ``i``'s power (%) for ``element`` ([B] per row). ``power`` is
+    [B, N] scalar (the legacy shape: one number, applied to every element,
+    bit-identical to the pre-vector arithmetic) or [B, N, 5] per-element in
+    env element order. Scalar stays [B, N] in the state on purpose: the
+    broadcast is logical (this picker), so the `power.ndim == 3` gates in
+    `observe`/`train` still tell a legacy board from a vector board."""
+    return _power_row_pick(power[:, i], element)
+
+
+def _heal_power(power: jax.Array, i: int) -> jax.Array:
+    """Actor ``i``'s healing power (%): the fire/intelligence slot of a
+    per-element vector, the scalar itself on a legacy board."""
+    row = power[:, i]
+    if row.ndim == 1:
+        return row
+    return row[:, _HEAL_POWER_INDEX]
+
+
 def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
                rule_kind, rule_p1, rule_p2, rule_p3, rule_window, res_strip,
                strip_rounds, boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
@@ -294,7 +336,13 @@ def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
     resist = jnp.where(vulnerable, 0.0, resist)
 
     # Flat reduction applies to the power-scaled damage before resistance.
-    raw = f["damage"] * (100.0 + power_i) / 100.0
+    # `power_i` is the caster's [B] scalar row or [B, 5] per-element row:
+    # damage reads the spell element's slot (neutral -> earth), heals the
+    # fire/intelligence slot, exactly like the non-rule cast sites.
+    dmg_power = _power_row_pick(power_i, f["element"])
+    heal_power = (power_i if power_i.ndim == 1
+                  else power_i[:, _HEAL_POWER_INDEX])
+    raw = f["damage"] * (100.0 + dmg_power) / 100.0
     raw = jnp.where(kind_t == _R_FLAT, jnp.maximum(raw - p1t, 0.0), raw)
     damage = jnp.floor(raw * (100.0 - resist) / 100.0)
 
@@ -304,7 +352,7 @@ def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
     phase = (kind_c == _R_PHASE) & (ratio_c < rule_p1[:, caster])
     damage = jnp.where(phase, damage * rule_p2[:, caster], damage)
 
-    heal = jnp.floor(f["heal"] * (100.0 + power_i) / 100.0)
+    heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
     hit = jnp.where(landed & ~invuln, jnp.maximum(damage, 0.0), 0.0)
     mend = jnp.where(legal & f["ally"], heal, 0.0)
 
@@ -647,9 +695,14 @@ def step(state: Dict[str, jax.Array],
         # amount is computed once; only legality and the target's life are
         # re-read on each repetition.
         resist = _element_resist(res, tgt, f["element"])
-        damage = jnp.floor(f["damage"] * (100.0 + power[:, i]) / 100.0
+        # Per-element power: damage/ticks read this spell element's slot
+        # (neutral -> earth), heals the fire/intelligence slot. On a scalar
+        # board both pickers return the legacy scalar, unchanged.
+        spell_power = _power_for(power, i, f["element"])
+        heal_power = _heal_power(power, i)
+        damage = jnp.floor(f["damage"] * (100.0 + spell_power) / 100.0
                            * (100.0 - resist) / 100.0)
-        heal = jnp.floor(f["heal"] * (100.0 + power[:, i]) / 100.0)
+        heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
 
         for _ in range(cfg.casts_per_turn):
             tgt_alive = _gather_target(alive, tgt)
@@ -702,7 +755,7 @@ def step(state: Dict[str, jax.Array],
                 # than stacking. Each tick is the shipped dice expectation scaled
                 # once by caster power and target resistance, like the instant hit.
                 tick = jnp.floor(f["triggered_start_of_turn"]
-                                 * (100.0 + power[:, i]) / 100.0
+                                 * (100.0 + spell_power) / 100.0
                                  * (100.0 - resist) / 100.0)
                 armed = landed & (f["triggered_start_of_turn"] > 0.0) & (f["duration"] > 0.0)
                 dot_rounds = at(dot_rounds)[rows, tgt].set(
@@ -715,7 +768,7 @@ def step(state: Dict[str, jax.Array],
                 # TB. It pays nothing now -- `spell_damage` is already zeroed
                 # for pure-TE rows -- and ticks at the victim's turn end.
                 tick_eot = jnp.floor(f["triggered_end_of_turn"]
-                                     * (100.0 + power[:, i]) / 100.0
+                                     * (100.0 + spell_power) / 100.0
                                      * (100.0 - resist) / 100.0)
                 armed_eot = landed & (f["triggered_end_of_turn"] > 0.0) & (f["duration"] > 0.0)
                 dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(
@@ -1062,6 +1115,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         in_range = (dist[:, i] >= f["rmin"]) & (dist[:, i] <= f["rmax"])
         range_ok = jnp.where(f["ally"], jnp.ones_like(in_range), in_range)
         resist = _element_resist(res, tgt, f["element"])
+        # Same per-element picks as the legacy body: spell element for
+        # damage/ticks (neutral -> earth), fire slot for heals.
+        spell_power = _power_for(power, i, f["element"])
+        heal_power = _heal_power(power, i)
         if getattr(cfg, "stochastic_damage", False) and key is not None \
                 and "spell_dmg_min" in tables and jax is not None:
             _idx = jnp.minimum(s, tables["spell_dmg_min"].shape[2] - 1)
@@ -1071,12 +1128,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             _roll = jnp.minimum(
                 jnp.floor(_dmin + jax.random.uniform(k_dmg, (batch,)) * (_dmax - _dmin + 1.0)),
                 _dmax)
-            damage = jnp.floor(_roll * (100.0 + power[:, i]) / 100.0
+            damage = jnp.floor(_roll * (100.0 + spell_power) / 100.0
                                * (100.0 - resist) / 100.0)
         else:
-            damage = jnp.floor(f["damage"] * (100.0 + power[:, i]) / 100.0
+            damage = jnp.floor(f["damage"] * (100.0 + spell_power) / 100.0
                                * (100.0 - resist) / 100.0)
-        heal = jnp.floor(f["heal"] * (100.0 + power[:, i]) / 100.0)
+        heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
         tgt_alive = _gather_target(alive, tgt)
         legal = act & ~is_pass & (ap[:, i] >= f["ap"]) & tgt_alive & team_ok & range_ok
         landed = legal & ~f["ally"]
@@ -1108,7 +1165,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 hp = at(hp)[rows, tgt].add(mend - hit)
         if has_dot:
             tick = jnp.floor(f["triggered_start_of_turn"]
-                             * (100.0 + power[:, i]) / 100.0
+                             * (100.0 + spell_power) / 100.0
                              * (100.0 - resist) / 100.0)
             armed = landed & (f["triggered_start_of_turn"] > 0.0) & (f["duration"] > 0.0)
             dot_rounds = at(dot_rounds)[rows, tgt].set(
@@ -1117,7 +1174,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.where(armed, tick, dot_damage[rows, tgt]))
         if has_dot_eot:
             tick_eot = jnp.floor(f["triggered_end_of_turn"]
-                                 * (100.0 + power[:, i]) / 100.0
+                                 * (100.0 + spell_power) / 100.0
                                  * (100.0 - resist) / 100.0)
             armed_eot = landed & (f["triggered_end_of_turn"] > 0.0) & (f["duration"] > 0.0)
             dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(
@@ -1367,7 +1424,13 @@ def observe(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
     ap_ratio = state["ap"] / jnp.maximum(state["ap_max"], 1.0)
     mp_ratio = state["mp"] / jnp.maximum(state["mp_max"], 1.0)
 
-    base = jnp.stack([
+    # Power sits at offset 7 of the actor block. Scalar power emits the one
+    # legacy feature there (width 13, bit-identical for every shipped
+    # checkpoint); a per-element vector [B, N, 5] expands that one slot into
+    # five -- one per element, env order -- for width 17, gated batch-uniform
+    # on `power.ndim == 3` exactly like the summon/rule presence gates. The
+    # five resist numbers after it shift by +4 on a vector board.
+    actor_head = [
         same.astype(jnp.float32),
         alive.astype(jnp.float32),
         hp_ratio,
@@ -1375,8 +1438,15 @@ def observe(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         mp_ratio,
         state["dist"] / float(cfg.max_dist),
         jnp.clip(state["initiative"] / 100.0, 0.0, 1.0),
-        jnp.clip(state["power"] / 200.0, 0.0, 1.0),
-    ] + [state["res"][..., k] / 100.0 for k in range(5)], axis=-1)
+    ]
+    if state["power"].ndim == 3:
+        power_feats = [jnp.clip(state["power"][..., k] / 200.0, 0.0, 1.0)
+                       for k in range(state["power"].shape[2])]
+    else:
+        power_feats = [jnp.clip(state["power"] / 200.0, 0.0, 1.0)]
+    base = jnp.stack(
+        actor_head + power_feats
+        + [state["res"][..., k] / 100.0 for k in range(5)], axis=-1)
 
     # The boss-rule block is presence-gated exactly like the mech/summon columns: a corpus
     # without `rule_kind` keeps its old observation width, so every shipped checkpoint still

@@ -1167,6 +1167,9 @@ class FightAdapter:
             dist[0, idx] = base_dist if idx > 0 else base_dist
         spec = {
             "hp": hp, "max_hp": max_hp, "ap_max": ap_max, "mp_max": mp_max,
+            # Scalar power alloc: the adapter carries no per-element stats
+            # (monsters have none; the player's are a documented default), so
+            # the env's scalar picker broadcasts this zero to every element.
             "power": np.zeros((1, n), dtype=np.float32), "res": res, "dist": dist,
             "initiative": initiative, "alive": alive,
             "first_team": np.zeros((1,), dtype=np.int32),

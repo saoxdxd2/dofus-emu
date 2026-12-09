@@ -215,9 +215,14 @@ def _check_init_geometry(payload: Dict[str, Any], hidden: int, layers: int,
 # `env.observe` layout arithmetic, mirrored here because the warm-start padder has to place
 # zero rows where the wider observation puts its new blocks (env.py observe: base actor block,
 # optional boss-rule block, then per-spell blocks; globals: base, optional pool, optional rules).
-# Segment widths: actor base 13 = 8 status + 5 resists; boss rules 16 one-hot + window +
-# progress per actor; per spell 9 base, then 5 mech, then 3 summon numbers.
+# Segment widths: actor base 13 = 7 status + 1 power + 5 resists (17 with per-element
+# power: the power slot at offset 7 becomes 5 slots, one per element, resists shift +4);
+# boss rules 16 one-hot + window + progress per actor; per spell 9 base, then 5 mech, then
+# 3 summon numbers.
 _ACTOR_BASE_FEAT = 13
+_ACTOR_PRE_FEAT = 7
+_POWER_FEAT = 1
+_POWER_VEC_FEAT = 5
 _SPELL_BASE_FEAT = 9
 _MECH_FEAT = 5
 _SUMMON_FEAT = 3
@@ -226,17 +231,19 @@ _GLOB_BASE = 9
 _POOL_GLOB = 4
 _RULE_GLOB = 4
 
-# An observation layout is `(has_rules, has_mech, has_summons)`. At the default 4 spells the
-# widths are: legacy 49/9, mech 69/9, boss 67/13, summon 61/13, boss+mech 87/13,
-# boss+summon 79/17, mech+summon 81/13, boss+mech+summon 99/17. The pool globals sit BEFORE
-# the rule globals in `observe`'s glob list, so widening boss -> boss+summon must move the old
-# rule rows from 9..12 to 13..16, not append after them.
+# An observation layout is `(has_rules, has_mech, has_summons, has_powervec)`. At the default
+# 4 spells the widths are: legacy 49/9, mech 69/9, boss 67/13, summon 61/13, boss+mech 87/13,
+# boss+summon 79/17, mech+summon 81/13, boss+mech+summon 99/17, powervec 53/9 (every other
+# layout likewise +4 feat with powervec, globals unchanged). The pool globals sit BEFORE the
+# rule globals in `observe`'s glob list, so widening boss -> boss+summon must move the old
+# rule rows from 9..12 to 13..16, not append after them. A 3-tuple reads as powervec=False.
 _ALL_LAYOUTS = tuple(
-    (rules, mech, summons)
-    for rules in (False, True) for mech in (False, True) for summons in (False, True))
+    (rules, mech, summons, powervec)
+    for rules in (False, True) for mech in (False, True)
+    for summons in (False, True) for powervec in (False, True))
 
 
-def _normalize_layout(layout) -> Tuple[bool, bool, bool]:
+def _normalize_layout(layout) -> Tuple[bool, bool, bool, bool]:
     if isinstance(layout, dict):
         def pick(*names):
             for name in names:
@@ -249,18 +256,25 @@ def _normalize_layout(layout) -> Tuple[bool, bool, bool]:
         if any(v is None for v in got):
             raise ValueError(
                 f"observation layout dict needs rules/mech/summons keys, got {layout!r}")
-        return got
+        powervec = pick("powervec", "power_vec", "power")
+        return got + (False if powervec is None else powervec,)
     try:
-        rules, mech, summons = layout
-    except (TypeError, ValueError):
+        items = tuple(layout)
+    except TypeError:
         raise ValueError(
-            "observation layout must be (has_rules, has_mech, has_summons), "
+            "observation layout must be (has_rules, has_mech, has_summons[, has_powervec]), "
             f"got {layout!r}") from None
-    return (bool(rules), bool(mech), bool(summons))
+    if len(items) == 3:
+        items = items + (False,)
+    if len(items) != 4:
+        raise ValueError(
+            "observation layout must be (has_rules, has_mech, has_summons[, has_powervec]), "
+            f"got {layout!r}")
+    return tuple(bool(v) for v in items)
 
 
-def _layout_name(layout: Tuple[bool, bool, bool]) -> str:
-    rules, mech, summons = layout
+def _layout_name(layout: Tuple[bool, bool, bool, bool]) -> str:
+    rules, mech, summons, powervec = _normalize_layout(layout)
     parts = []
     if rules:
         parts.append("boss-rules")
@@ -268,25 +282,33 @@ def _layout_name(layout: Tuple[bool, bool, bool]) -> str:
         parts.append("mech")
     if summons:
         parts.append("summon")
+    if powervec:
+        parts.append("powervec")
     return "+".join(parts) if parts else "legacy"
 
 
-def _layout_dims(layout: Tuple[bool, bool, bool],
+def _layout_dims(layout: Tuple[bool, bool, bool, bool],
                  spells: int) -> Tuple[int, int]:
-    rules, mech, summons = _normalize_layout(layout)
+    rules, mech, summons, powervec = _normalize_layout(layout)
     per_spell = (_SPELL_BASE_FEAT + (_MECH_FEAT if mech else 0)
                  + (_SUMMON_FEAT if summons else 0))
-    feat = (_ACTOR_BASE_FEAT + spells * per_spell
+    actor = _ACTOR_BASE_FEAT + ((_POWER_VEC_FEAT - _POWER_FEAT) if powervec else 0)
+    feat = (actor + spells * per_spell
             + (_RULE_FEAT if rules else 0))
     glob = _GLOB_BASE + (_POOL_GLOB if summons else 0) + (_RULE_GLOB if rules else 0)
     return feat, glob
 
 
-def _feat_segments(layout: Tuple[bool, bool, bool],
+def _feat_segments(layout: Tuple[bool, bool, bool, bool],
                    spells: int) -> Tuple[Tuple[Any, int], ...]:
     """`(key, width)` actor-feature blocks in `env.observe` order for one layout."""
-    rules, mech, summons = _normalize_layout(layout)
-    segments = [(("base",), _ACTOR_BASE_FEAT)]
+    rules, mech, summons, powervec = _normalize_layout(layout)
+    # The base block is split at the power slot (offset 7) so widening it to
+    # five per-element slots scatters the resists +4 and leaves the four new
+    # power rows zero instead of shifting every later block by hand.
+    segments = [(("actor_pre",), _ACTOR_PRE_FEAT),
+                (("power",), _POWER_VEC_FEAT if powervec else _POWER_FEAT),
+                (("actor_res",), _ACTOR_BASE_FEAT - _ACTOR_PRE_FEAT - _POWER_FEAT)]
     if rules:
         segments.append((("rules",), _RULE_FEAT))
     for s in range(int(spells)):
@@ -298,9 +320,9 @@ def _feat_segments(layout: Tuple[bool, bool, bool],
     return tuple(segments)
 
 
-def _glob_segments(layout: Tuple[bool, bool, bool]) -> Tuple[Tuple[Any, int], ...]:
+def _glob_segments(layout: Tuple[bool, bool, bool, bool]) -> Tuple[Tuple[Any, int], ...]:
     """`(key, width)` global blocks in `env.observe` order: base, pool, then rules."""
-    rules, mech, summons = _normalize_layout(layout)
+    rules, mech, summons, _powervec = _normalize_layout(layout)
     segments = [(("glob_base",), _GLOB_BASE)]
     if summons:
         segments.append((("glob_pool",), _POOL_GLOB))
@@ -309,16 +331,18 @@ def _glob_segments(layout: Tuple[bool, bool, bool]) -> Tuple[Tuple[Any, int], ..
     return tuple(segments)
 
 
-def _observe_layout(tables, state) -> Tuple[bool, bool, bool]:
-    """The layout `env.observe` emits for this corpus/state: `(rules, mech, summons)`.
+def _observe_layout(tables, state) -> Tuple[bool, bool, bool, bool]:
+    """The layout `env.observe` emits for this corpus/state.
 
     Mirrors observe's own presence gates: rules come from `"rule_kind" in state`, the mech and
-    summon spell blocks from complete table groups (a partial group emits nothing), and the
-    pool globals ride on the summon tables via `initial_state`'s `pool_hp`.
+    summon spell blocks from complete table groups (a partial group emits nothing), the
+    pool globals ride on the summon tables via `initial_state`'s `pool_hp`, and per-element
+    power from a 3-D `state["power"]`.
     """
     return ("rule_kind" in state,
             all(k in tables for k in MECH_TABLES),
-            all(k in tables for k in SUMMON_TABLES))
+            all(k in tables for k in SUMMON_TABLES),
+            getattr(state.get("power"), "ndim", 2) == 3)
 
 
 def _scatter_rows(old_w: np.ndarray, source_segments, target_segments,
@@ -338,7 +362,15 @@ def _scatter_rows(old_w: np.ndarray, source_segments, target_segments,
                 f"observation block {key} is absent from the target layout; "
                 "padding can only add blocks, never drop one the checkpoint reads")
         c, d = tgt[key]
-        new_w[c:d] = old_w[a:b]
+        # Only the power block ever changes width (1 scalar slot -> 5
+        # per-element slots). Copy anchored at the first slot and leave the
+        # rest zero: on an embedded legacy observation (the scalar value in
+        # all five slots) the padded pre-activation is then exactly the
+        # original -- replicating the row into all five would count it 5x.
+        # The reverse (5 -> 1) never reaches here: layout candidates are
+        # supersets only, so powervec -> scalar is refused upstream.
+        n = min(b - a, d - c)
+        new_w[c:c + n] = old_w[a:a + n]
     return new_w
 
 
@@ -359,7 +391,10 @@ def _pad_init_observation(payload: Dict[str, Any], feat_dim: int,
     rules), so the old 9->13 appends stay appends and boss -> boss+summon moves the rule
     rows past the new pool block.
 
-    The layouts are `(has_rules, has_mech, has_summons)` triples. `target_layout` should be
+    The layouts are `(has_rules, has_mech, has_summons, has_powervec)` (3-tuples read as
+    powervec=False; widening to powervec turns the actor block's single power slot at
+    offset 7 into five per-element slots and shifts the resists after it by +4).
+    `target_layout` should be
     passed by callers that know the corpus (`_observe_layout`); `source_layout`/`spells` are
     inferred from the checkpoint widths and its spell head when omitted. Inference refuses
     when the widths match no layout, when the target drops a block the source reads, or when

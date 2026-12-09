@@ -1589,5 +1589,195 @@ class StateParityTests(unittest.TestCase):
                              13 + CFG.spells * 9)
 
 
+# -- Per-element power -------------------------------------------------------
+# Element order (env/build_dataset): neutral 0, earth 1, fire 2, water 3,
+# air 4. The vector board below invests earth 100 / fire 50, everything else
+# 0, so each site's slot is distinguishable by its multiplier alone: earth
+# and neutral x2.0, fire (heals) x1.5, water/air x1.0. A picker reading the
+# wrong slot (e.g. neutral slot 0 for a neutral spell) moves the number.
+PE_CFG = Config(allies=1, enemies=1, spells=4, max_rounds=8, max_dist=12,
+                casts_per_turn=4)
+PE_VEC = [0.0, 100.0, 50.0, 0.0, 0.0]  # neutral slot 0 intentionally zero
+
+
+def pe_board(power, element=1, damage=10.0, heal=0.0, ally=False,
+             player_hp=200.0, res=None, rules=False, tick_column=None,
+             tick_value=10.0, tick_duration=2.0, cfg=PE_CFG):
+    """A 1v1 board whose player slot 0 is one 12-AP spell (one cast a turn)."""
+    n_spells = cfg.spells
+    spec = {
+        "hp": XP.asarray([[player_hp, 200.0]]),
+        "max_hp": XP.asarray([[200.0, 200.0]]),
+        "ap_max": XP.asarray([[12.0, 6.0]]),
+        "mp_max": XP.asarray([[6.0, 3.0]]),
+        "power": XP.asarray(power),
+        "res": XP.asarray(res if res is not None else np.zeros((1, 2, 5))),
+        "dist": XP.asarray([[3.0, 3.0]]),
+        "initiative": XP.asarray([[0.0, 1.0]]),
+        "alive": XP.asarray([[True, True]]),
+        "first_team": XP.asarray([0], dtype="int32"),
+    }
+    if rules:
+        spec["rule_kind"] = XP.zeros((1, 2), dtype="int32")
+        for key in ("rule_p1", "rule_p2", "rule_p3"):
+            spec[key] = XP.zeros((1, 2))
+    def grid(value, dtype=np.float32):
+        return np.full((1, 2, n_spells), value, dtype)
+    tables = {}
+    for key, value, dtype in (
+            ("spell_ap", 0.0, np.float32), ("spell_rmin", 1.0, np.float32),
+            ("spell_rmax", 6.0, np.float32), ("spell_damage", 0.0, np.float32),
+            ("spell_heal", 0.0, np.float32), ("spell_element", 0, np.int32),
+            ("spell_ally", False, bool)):
+        arr = grid(value, dtype)
+        tables[key] = arr
+    tables["spell_ap"][0, 0, 0] = 12.0
+    tables["spell_damage"][0, 0, 0] = damage
+    tables["spell_heal"][0, 0, 0] = heal
+    tables["spell_element"][0, 0, 0] = element
+    tables["spell_ally"][0, 0, 0] = ally
+    if tick_column is not None:
+        tick = grid(0.0); tick[0, 0, 0] = tick_value
+        tables[tick_column] = XP.asarray(tick)
+        dur = grid(0.0); dur[0, 0, 0] = tick_duration
+        tables["spell_duration"] = XP.asarray(dur)
+    tables = {k: XP.asarray(v) for k, v in tables.items()}
+    return spec, tables
+
+
+def pe_act(spell=0, target=1, cfg=PE_CFG):
+    return {"move": XP.asarray([[1, 1]], dtype="int32"),
+            "spell": XP.asarray([[spell, cfg.spells]], dtype="int32"),
+            "target": XP.asarray([[target, 0]], dtype="int32")}
+
+
+def pe_vec(power_row=PE_VEC):
+    return [[power_row, [0.0] * 5]]
+
+
+class PerElementPowerTests(unittest.TestCase):
+    def test_earth_spell_scales_by_the_earth_slot(self):
+        spec, tables = pe_board(pe_vec(), element=1)
+        state = step(initial_state(spec, tables, PE_CFG), pe_act(),
+                     tables, PE_CFG)
+        # floor(10 * (100+100)/100) = 20, not the fire slot's 15.
+        self.assertEqual(180.0, float(np.asarray(state["hp"])[0, 1]))
+
+    def test_air_spell_on_the_same_board_is_unscaled(self):
+        spec, tables = pe_board(pe_vec(), element=4)
+        state = step(initial_state(spec, tables, PE_CFG), pe_act(),
+                     tables, PE_CFG)
+        self.assertEqual(190.0, float(np.asarray(state["hp"])[0, 1]))
+
+    def test_neutral_spell_reads_the_earth_slot_not_slot_zero(self):
+        # Neutral scales with strength; slot 0 of the vector is 0 here, so a
+        # neutral->slot-0 picker would deal 10 where the mapping deals 20.
+        spec, tables = pe_board(pe_vec(), element=0)
+        state = step(initial_state(spec, tables, PE_CFG), pe_act(),
+                     tables, PE_CFG)
+        self.assertEqual(180.0, float(np.asarray(state["hp"])[0, 1]))
+
+    def test_heal_reads_the_fire_slot_regardless_of_spell_element(self):
+        # A water-element heal row: element-reading would use slot 3 (x1.0 ->
+        # 110); heals scale on intelligence, the fire slot (x1.5 -> 115).
+        spec, tables = pe_board(pe_vec(), element=3, damage=0.0, heal=10.0,
+                                ally=True, player_hp=100.0)
+        state = step(initial_state(spec, tables, PE_CFG),
+                     pe_act(spell=0, target=0), tables, PE_CFG)
+        self.assertEqual(115.0, float(np.asarray(state["hp"])[0, 0]))
+
+    def test_ticks_scale_by_the_tick_rows_element(self):
+        for column, rounds_key, damage_key, rounds_after_cast in (
+                ("spell_triggered_start_of_turn", "dot_rounds", "dot_damage", 1.0),
+                ("spell_triggered_end_of_turn", "dot_eot_rounds",
+                 "dot_eot_damage", 2.0)):
+            with self.subTest(column=column):
+                spec, tables = pe_board(pe_vec(), element=1, damage=0.0,
+                                        tick_column=column)
+                state = initial_state(spec, tables, PE_CFG)
+                state = step(state, pe_act(), tables, PE_CFG)
+                # Armed tick: floor(10 * (100+100)/100) = 20 (earth slot). The
+                # TB timer also ticks at the flip ending the cast step, so
+                # one of its two rounds is already spent; TE ticks later.
+                self.assertEqual(20.0, float(np.asarray(state[damage_key])[0, 1]))
+                self.assertEqual(rounds_after_cast,
+                                 float(np.asarray(state[rounds_key])[0, 1]))
+                for _ in range(5):
+                    state = step(state, pe_act(spell=PE_CFG.spells), tables, PE_CFG)
+                self.assertEqual(160.0, float(np.asarray(state["hp"])[0, 1]),
+                                 "two earth-scaled ticks of 20 must land")
+
+    def test_rule_path_picks_the_same_slots(self):
+        spec, tables = pe_board(pe_vec(), element=1, rules=True)
+        state = step(initial_state(spec, tables, PE_CFG), pe_act(),
+                     tables, PE_CFG)
+        self.assertEqual(180.0, float(np.asarray(state["hp"])[0, 1]))
+        spec, tables = pe_board(pe_vec(), element=1, damage=0.0, heal=10.0,
+                                ally=True, player_hp=100.0, rules=True)
+        state = step(initial_state(spec, tables, PE_CFG),
+                     pe_act(spell=0, target=0), tables, PE_CFG)
+        self.assertEqual(115.0, float(np.asarray(state["hp"])[0, 0]))
+
+    def test_sequential_step_picks_the_same_slots(self):
+        cfg = replace(PE_CFG, sequential_casts=True)
+        spec, tables = pe_board(pe_vec(), element=1, cfg=cfg)
+        state = step(initial_state(spec, tables, cfg), pe_act(cfg=cfg),
+                     tables, cfg)
+        self.assertEqual(180.0, float(np.asarray(state["hp"])[0, 1]))
+        spec, tables = pe_board(pe_vec(), element=4, cfg=cfg)
+        state = step(initial_state(spec, tables, cfg), pe_act(cfg=cfg),
+                     tables, cfg)
+        self.assertEqual(190.0, float(np.asarray(state["hp"])[0, 1]))
+
+    def test_scalar_board_trajectory_is_the_pre_change_one(self):
+        # Captured on the pre-change env (2-spell board, power 40, 3-AP
+        # 10-damage earth spells: 4 casts of 14 per player turn). The scalar
+        # picker must reproduce it step for step.
+        spec, tables = board(spell_damage=10.0, spell_ap=3.0, spell_rmax=4.0,
+                             player_mp=3.0)
+        spec["power"] = XP.asarray([[40.0, 0.0]])
+        spec["first_team"] = XP.asarray([0], dtype="int32")
+        element = np.asarray(tables["spell_element"]).copy()
+        element[0, :, 0] = 1
+        tables["spell_element"] = XP.asarray(element)
+        state = initial_state(spec, tables, CFG)
+        self.assertEqual(2, state["power"].ndim)  # scalar stays scalar in state
+        want = [[200.0, 144.0], [200.0, 144.0], [200.0, 88.0], [200.0, 88.0]]
+        for k, expected in enumerate(want):
+            player_casts = k % 2 == 0
+            acts = {"move": XP.asarray([[1, 1]], dtype="int32"),
+                    "spell": XP.asarray(
+                        [[0, CFG.spells]] if player_casts else [[CFG.spells, 0]],
+                        dtype="int32"),
+                    "target": XP.asarray(
+                        [[1, 0]] if player_casts else [[0, 1]], dtype="int32")}
+            state = step(state, acts, tables, CFG)
+            got = [float(np.asarray(state["hp"])[0, j]) for j in range(2)]
+            self.assertEqual(expected, got, "step %d moved" % k)
+
+    def test_observe_width_and_power_slot_offsets(self):
+        res = np.zeros((1, 2, 5), np.float32)
+        res[0, 0] = [10.0, 20.0, 30.0, 40.0, 50.0]
+        scalar_spec, scalar_tables = pe_board([[40.0, 0.0]], res=res)
+        scalar_state = initial_state(scalar_spec, scalar_tables, PE_CFG)
+        obs, _g, _m = observe(scalar_state, scalar_tables, PE_CFG)
+        obs = np.asarray(obs)
+        scalar_width = 13 + PE_CFG.spells * 9
+        self.assertEqual(scalar_width, obs.shape[-1])
+        self.assertAlmostEqual(0.2, float(obs[0, 0, 7]))   # clip(40/200)
+        np.testing.assert_allclose(obs[0, 0, 8:13], [0.1, 0.2, 0.3, 0.4, 0.5])
+
+        vec_spec, vec_tables = pe_board(pe_vec(), res=res)
+        vec_state = initial_state(vec_spec, vec_tables, PE_CFG)
+        self.assertEqual(3, vec_state["power"].ndim)
+        obs, _g, _m = observe(vec_state, vec_tables, PE_CFG)
+        obs = np.asarray(obs)
+        self.assertEqual(scalar_width + 4, obs.shape[-1])  # +4 per actor token
+        # Five power slots at offset 7 (clip(p/200) of [0,100,50,0,0]), then
+        # the resists shifted +4 to offset 12.
+        np.testing.assert_allclose(obs[0, 0, 7:12], [0.0, 0.5, 0.25, 0.0, 0.0])
+        np.testing.assert_allclose(obs[0, 0, 12:17], [0.1, 0.2, 0.3, 0.4, 0.5])
+
+
 if __name__ == "__main__":
     unittest.main()
