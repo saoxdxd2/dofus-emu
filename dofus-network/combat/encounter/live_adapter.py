@@ -303,7 +303,13 @@ class FightAdapter:
                 for sp in player_spells:
                     lv = self.levels.get(sp.get("spell_level_id"))
                     if lv:
-                        rows.append(spell_row_from_level(lv))
+                        row = spell_row_from_level(lv)
+                        if self.mech_tables:
+                            mech = mechanic_columns_jsonl(lv, _mechanic_vocab())
+                            row.update({"kill": mech["kill"], "push": mech["push"],
+                                        "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                                        "duration": mech["duration"]})
+                        rows.append(row)
                     else:
                         rows.append({"spell_id": sp.get("id"), "ap": float(sp.get("ap_cost") or 0),
                                      "rmin": float(sp.get("min_range") or 0),
@@ -345,8 +351,8 @@ class FightAdapter:
         # Condition physics the env applies when present (MECH_TABLES); absent = old
         # fight bit for bit. Opt-in per adapter, because `observe` widens its output
         # when these keys are present, and a 49-wide checkpoint would refuse to read
-        # it. Only `_rows_for_spell_ids` fills these, i.e. monster kits; a player
-        # kit carries no mechanic columns, matching every corpus that predates.
+        # it. Player kits + `_rows_for_spell_ids` supply mechanic fields when
+        # `mech_tables`; `.get` defaults remain zero. Kit membership/selection is unchanged.
         if self.mech_tables:
             tables["spell_kill"] = table("kill", lambda r: r.get("kill", 0.0))
             tables["spell_push"] = table("push", lambda r: r.get("push", 0.0))
