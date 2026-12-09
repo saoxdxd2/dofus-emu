@@ -33,6 +33,8 @@ sys.path.insert(0, str(ROOT))
 
 from combat.encounter import env as enc_env  # noqa: E402
 from combat.encounter.env import Config  # noqa: E402
+from combat.encounter.mechanics import (EXECUTE_SPELL_EFFECTS,  # noqa: E402
+                                        resolve_executed_effects)
 
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 # effect_id -> element index, per combat/duel.py EFFECT_BY_ELEMENT order
@@ -116,6 +118,77 @@ def _raw_level_triggers() -> Dict[int, List[Optional[str]]]:
 
 def _raw_level_crit_triggers() -> Dict[int, List[Optional[str]]]:
     return _raw_level_trigger_tables()[1]
+
+
+# --- execute-spell expansion (792/1160) ------------------------------------
+# Client-proven semantics live in `mechanics.resolve_executed_effects`:
+# dice_num = executed spell id, dice_side = 1-based rank into that spell's
+# levels in `spells.jsonl` stored order (= client `class_Spells.spellLevels`
+# order for every shipped spell; NOT min_player_level order -- spells
+# 2429/2519/2532 prove stored order is the client order). Row-build inlines
+# the executed levels' NORMAL effects into a shallow copy of the parent
+# level so the existing pricers (expected/lumped damage, TB/TE partition,
+# mechanic/state columns, summon ids, condition retention) handle them
+# unchanged. Parent ap/range/cooldown are the parent level's either way.
+# Crit lists are NOT expanded: shipped crit execs point at crit-variant
+# spells (e.g. spell 46 level 226 crit 1160 -> 12503, whose levels carry
+# only crit effects mirroring the parent crit tier 99 dice 25-28), so the
+# parent's own crit rows already price that tier; expanding crit execs
+# into exec NORMAL effects would price a crit tier the client never
+# writes. Residual: a crit exec whose crit-variant tier beat the parent
+# crit tier would be missed -- no shipped witness found in the audit for
+# the dominant tier (46/12503 ties it).
+def _levels_by_spell(levels: Dict[int, dict]) -> Dict[int, List[dict]]:
+    """Graph levels grouped by spell_id, preserving `load_graph` insertion
+    (= `spells.jsonl` stored = client rank) order within each spell."""
+    by_spell: Dict[int, List[dict]] = {}
+    for lv in (levels or {}).values():
+        try:
+            sid = int(lv.get("spell_id"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        by_spell.setdefault(sid, []).append(lv)
+    return by_spell
+
+
+def _level_resolver_for(levels: Dict[int, dict]):
+    """`mechanics.resolve_executed_effects` resolver over a levels table."""
+    by_spell = _levels_by_spell(levels)
+    return lambda spell_id: by_spell.get(int(spell_id)) or []
+
+
+def _has_execute_effect(effects) -> bool:
+    return any(isinstance(e, dict)
+               and int(e.get("effect_id") or e.get("effectId") or -1)
+               in EXECUTE_SPELL_EFFECTS for e in (effects or []))
+
+
+def _expanded_level_row(level_row: dict, level_resolver) -> dict:
+    """Parent level with 792/1160 riders inlined, or the row itself when it
+    carries no rider (identity: non-parent rows stay bit-identical and no
+    copy is paid). Skipped-branch counts are not threaded into rows; the
+    helper's return carries them for tests/callers that ask."""
+    if level_resolver is None or not isinstance(level_row, dict):
+        return level_row
+    effects = level_row.get("effects") or []
+    if not _has_execute_effect(effects):
+        return level_row
+    expanded, _skipped = resolve_executed_effects(
+        effects, level_resolver,
+        parent_spell_id=level_row.get("spell_id"),
+        parent_level_id=level_row.get("level_id"))
+    return {**level_row, "effects": expanded}
+
+
+def _expand_effects(level_row: dict, effects, level_resolver):
+    """`_expanded_level_row` for pricers handed a bare effect list."""
+    if level_resolver is None:
+        return list(effects or [])
+    expanded, _skipped = resolve_executed_effects(
+        list(effects or []), level_resolver,
+        parent_spell_id=(level_row or {}).get("spell_id"),
+        parent_level_id=(level_row or {}).get("level_id"))
+    return expanded
 
 
 def cellpoint(cell: int) -> Tuple[int, int]:
@@ -409,7 +482,8 @@ def _crit_damage_effects(level_row: dict) -> List[dict]:
     return _damage_effects_from(_critical_effects(level_row))
 
 
-def expected_damage(level_row: dict, caster_ctx=None) -> Tuple[float, int, float, float, float]:
+def expected_damage(level_row: dict, caster_ctx=None,
+                    level_resolver=None) -> Tuple[float, int, float, float, float]:
     """(damage, element_idx, heal, dmg_min, dmg_max) — dominant-element
     expected value with its roll bounds, mirroring
     combat/encounter/build_dataset._spell_row semantics, plus the crit
@@ -417,9 +491,12 @@ def expected_damage(level_row: dict, caster_ctx=None) -> Tuple[float, int, float
     for `p`, `_blended_by_elem` for bounds/heal). Heal stays the normal
     line's EV: the blend prices damage only. With `p == 0`, no crit damage
     effects, or no crit list, the returned tuple is bit-identical to the
-    pre-blend normal-only price.
+    pre-blend normal-only price. With `level_resolver`, 792/1160 riders
+    inline into the normal effects first (see `_expanded_level_row`);
+    without one this prices the parent level alone, exactly as before.
     """
-    by_elem, heal = _price_effects(level_row.get("effects") or [])
+    by_elem, heal = _price_effects(
+        _expand_effects(level_row, level_row.get("effects") or [], level_resolver))
     p = _crit_probability(level_row, caster_ctx)
     if p > 0:
         crit_by, _crit_heal = _price_effects(_critical_effects(level_row))
@@ -433,8 +510,8 @@ def expected_damage(level_row: dict, caster_ctx=None) -> Tuple[float, int, float
     return 0.0, 0, heal, 0.0, 0.0
 
 
-def spell_row_from_level(level_row: dict, caster_ctx=None) -> dict:
-    dmg, elem, heal, dmin, dmax = expected_damage(level_row, caster_ctx)
+def spell_row_from_level(level_row: dict, caster_ctx=None, level_resolver=None) -> dict:
+    dmg, elem, heal, dmin, dmax = expected_damage(level_row, caster_ctx, level_resolver)
     return {
         "spell_id": level_row["spell_id"],
         "ap": float(level_row.get("ap_cost") or 0),
@@ -484,7 +561,8 @@ def _damage_effects(level_row: dict) -> List[dict]:
     return _damage_effects_from(level_row.get("effects") or [])
 
 
-def _partition_damage(level_row: dict, caster_ctx=None) -> Optional[Tuple[Tuple[float, int, float, float],
+def _partition_damage(level_row: dict, caster_ctx=None,
+                      level_resolver=None) -> Optional[Tuple[Tuple[float, int, float, float],
                                                          Optional[Tuple[float, int, int]],
                                                          Optional[Tuple[float, int, int]]]]:
     """Split a level's damage effects by `triggers` in {I, TB, TE}.
@@ -521,8 +599,13 @@ def _partition_damage(level_row: dict, caster_ctx=None) -> Optional[Tuple[Tuple[
     shipped path). A level carrying both TB and TE partitions at different
     durations also falls back: the one `spell_duration` column cannot arm two
     timers at two durations (no shipped level carries TB and TE together).
+
+    With `level_resolver`, 792/1160 riders inline into the NORMAL damage
+    effects before partitioning, so an executed TB/TE tick creates and
+    prices its partition here; crit riders are not expanded (above).
     """
-    effects = _damage_effects(level_row)
+    effects = _damage_effects_from(_expand_effects(
+        level_row, level_row.get("effects") or [], level_resolver))
     if not effects:
         return None
     if any(str(eff.get("triggers") or "") not in ("I", "TB", "TE")
@@ -575,7 +658,8 @@ def _partition_damage(level_row: dict, caster_ctx=None) -> Optional[Tuple[Tuple[
     return instant, tb, te
 
 
-def _triggered_damage(level_row: dict, trigger: str, caster_ctx=None) -> Optional[Tuple[float, int, int]]:
+def _triggered_damage(level_row: dict, trigger: str, caster_ctx=None,
+                      level_resolver=None) -> Optional[Tuple[float, int, int]]:
     """`(per_tick_expected_damage, element_idx, duration)` for one partition.
 
     The level is partitioned by trigger (see `_partition_damage`): the `TB`
@@ -585,7 +669,7 @@ def _triggered_damage(level_row: dict, trigger: str, caster_ctx=None) -> Optiona
     Pure levels give the same tuple the pure-only detector gave: the partition
     is then every damage effect, priced by `expected_damage`'s tier rule.
     """
-    split = _partition_damage(level_row, caster_ctx)
+    split = _partition_damage(level_row, caster_ctx, level_resolver)
     if split is None:
         return None
     if trigger == "TB":
@@ -595,7 +679,8 @@ def _triggered_damage(level_row: dict, trigger: str, caster_ctx=None) -> Optiona
     return None
 
 
-def triggered_start_of_turn(level_row: dict, caster_ctx=None) -> Optional[Tuple[float, int, int]]:
+def triggered_start_of_turn(level_row: dict, caster_ctx=None,
+                            level_resolver=None) -> Optional[Tuple[float, int, int]]:
     """`(per_tick_expected_damage, element_idx, duration)` for the TB partition.
 
     A mixed I+TB level (spell 469 level 2343: effect 99 `I` dice 11-25
@@ -604,10 +689,11 @@ def triggered_start_of_turn(level_row: dict, caster_ctx=None) -> Optional[Tuple[
     the row builder. Fallback levels (see `_partition_damage`) return `None`
     and stay lumped on the immediate path.
     """
-    return _triggered_damage(level_row, "TB", caster_ctx)
+    return _triggered_damage(level_row, "TB", caster_ctx, level_resolver)
 
 
-def triggered_end_of_turn(level_row: dict, caster_ctx=None) -> Optional[Tuple[float, int, int]]:
+def triggered_end_of_turn(level_row: dict, caster_ctx=None,
+                          level_resolver=None) -> Optional[Tuple[float, int, int]]:
     """`(per_tick_expected_damage, element_idx, duration)` for the TE partition.
 
     End-of-turn twin of `triggered_start_of_turn`. Spell 282 level 1406
@@ -615,10 +701,11 @@ def triggered_end_of_turn(level_row: dict, caster_ctx=None) -> Optional[Tuple[fl
     shipped witness; spell 1014 level 5536 (effect 97 `I` 26-35 plus effect
     97 `TE` 11-35 duration 2) is the mixed one.
     """
-    return _triggered_damage(level_row, "TE", caster_ctx)
+    return _triggered_damage(level_row, "TE", caster_ctx, level_resolver)
 
 
-def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None) -> dict:
+def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None,
+                           level_resolver=None) -> dict:
     """Set the mech-table tick columns and the I-only instant on `row` in place.
 
     Callers gate this on `mech_tables=True` only: with `mech_tables=False` the
@@ -631,7 +718,7 @@ def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None) -> dict:
     as the pure channels already did. `heal`/`ally` are left as
     `spell_row_from_level` set them.
     """
-    split = _partition_damage(level_row, caster_ctx)
+    split = _partition_damage(level_row, caster_ctx, level_resolver)
     tb = split[1] if split is not None else None
     te = split[2] if split is not None else None
     row["triggered_start_of_turn"] = tb[0] if tb else 0.0
@@ -702,8 +789,10 @@ _CONDITION_KINDS = {"kill", "push", "pull", "summon", "ap_gain", "ap_loss",
                      "mp_gain", "mp_loss", "glyph", "teleport", "swap"}
 
 
-def _spell_conditions(level_row: dict, vocab=None) -> bool:
-    ids = {int(e.get("effect_id") or -1) for e in (level_row.get("effects") or [])}
+def _spell_conditions(level_row: dict, vocab=None, level_resolver=None) -> bool:
+    ids = {int(e.get("effect_id") or e.get("effectId") or -1)
+           for e in _expand_effects(level_row, level_row.get("effects") or [],
+                                    level_resolver)}
     if ids & _CONDITION_IDS:
         return True
     kinds = getattr(vocab if vocab is not None else _mechanic_vocab(), "kind", {}) or {}
@@ -746,7 +835,8 @@ def _mechanic_vocab():
     return MechanicVocabulary(keyed)
 
 
-def mechanic_columns_jsonl(level_row: dict, vocab=None) -> Dict[str, float]:
+def mechanic_columns_jsonl(level_row: dict, vocab=None,
+                           level_resolver=None) -> Dict[str, float]:
     """kill/push/ap_delta/mp_delta/duration for one `spells.jsonl` level.
 
     Same five physics columns `mechanic_columns` produces for raw D2O; only the
@@ -759,12 +849,18 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None) -> Dict[str, float]:
     overwriting its one slot the same way). `state_add_duration` is the 950
     row's own duration verbatim, -1 included, never the mechanic-max above.
     Carrying a state gives no damage rank: `_rank_damage` is untouched.
+    With `level_resolver`, 792/1160 riders inline first, so an executed
+    level's kill/push/ap/mp/state columns price on the parent row. State
+    attribution is lumped (see `_expanded_level_row`): a 792 exec-caster
+    self-state lands on the parent target's columns, the only channel the
+    row shape has.
     """
     vocab = vocab if vocab is not None else _mechanic_vocab()
     kinds = getattr(vocab, "kind", {}) or {}
     out = {"kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
            "state_add_id": 0.0, "state_add_duration": 0.0, "state_remove_id": 0.0}
-    for effect in (level_row.get("effects") or []):
+    for effect in _expand_effects(level_row, level_row.get("effects") or [],
+                                  level_resolver):
         eid = int(effect.get("effect_id") or -1)
         kind = kinds.get(eid) or "other"
         duration = int(effect.get("duration") or 0)
@@ -821,13 +917,17 @@ def _pick_level(levels: Dict[int, dict], spell_id: int, ref_level: int) -> Optio
     return max(elig, key=lambda x: x.get("min_player_level") or 0) if elig else cands[0]
 
 
-def _summon_ids(level_row: dict) -> List[int]:
+def _summon_ids(level_row: dict, level_resolver=None) -> List[int]:
     """Species ids a level summons: `dice_num` of every 181/1011/1008 row, in
     shipped effect order, duplicates kept (one row per body is the touch
-    reading this mirrors -- see `_summon_line`)."""
-    return [int(eff.get("dice_num") or 0)
-            for eff in (level_row.get("effects") or [])
-            if int(eff.get("effect_id") or -1) in _SUMMON_IDS]
+    reading this mirrors -- see `_summon_line`). With `level_resolver`,
+    summons carried by executed spells (792/1160) inline too -- lumped to
+    the parent caster's row/env pool regardless of exec caster (see
+    `_expanded_level_row` for the 792 residual)."""
+    return [int(eff.get("dice_num") or eff.get("diceNum") or 0)
+            for eff in _expand_effects(level_row, level_row.get("effects") or [],
+                                       level_resolver)
+            if int(eff.get("effect_id") or eff.get("effectId") or -1) in _SUMMON_IDS]
 
 
 def _summon_line(level_row: dict, summoner_level: int, monsters: Dict[int, dict],
@@ -864,7 +964,11 @@ def _summon_line(level_row: dict, summoner_level: int, monsters: Dict[int, dict]
     retention sort, TB/TE split and vocabulary reload are all irrelevant to a
     damage maximum. A kit summon row therefore contributes only its plain
     damage (usually 0) and its own summons are never priced: depth is 1 by
-    construction, no cap flag needed. A species with no resolvable kit --
+    construction, no cap flag needed. Execute-spell riders are likewise not
+    expanded in this kit-damage max (plain rows only, as above) -- a kit
+    spell whose damage arrives only via 792/1160 still prices 0 here; the
+    PARENT row's own summon columns do inline exec-carried summons via
+    `_expanded_level_row` at row-build. A species with no resolvable kit --
     monster 237 "Living Bag", whose only spell id is the sentinel
     4294967297 -- prices damage 0 with HP intact, as touch records it.
     """
@@ -945,24 +1049,33 @@ class FightAdapter:
         rows = []
         picked = []   # (row, has_condition)
         vocab = _mechanic_vocab()
+        # Execute-spell riders (792/1160) inline at row-build (see
+        # `_expanded_level_row`): built from the CURRENT levels table so
+        # synthetic levels inserted by tests resolve too. Damage/mech
+        # columns price from the expanded level in both mech modes -- the
+        # executed spell's damage is ordinary cast damage, like the crit
+        # blend -- while the split/state/summon KEYS stay mech-gated.
+        level_resolver = _level_resolver_for(self.levels)
         for sid in spell_ids:
             lv = _pick_level(self.levels, sid, ref_level)
             if lv is None:
                 continue
-            row = spell_row_from_level(lv, caster_ctx)
-            mech = mechanic_columns_jsonl(lv, vocab)
+            lvx = _expanded_level_row(lv, level_resolver)
+            row = spell_row_from_level(lvx, caster_ctx)
+            mech = mechanic_columns_jsonl(lvx, vocab)
             row.update({"kill": mech["kill"], "push": mech["push"],
                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
                         "duration": mech["duration"]})
             if self.mech_tables:
                 # Split by trigger (I instant / TB tick / TE tick); only here --
-                # mech_tables=False above keeps the lumped row bit-identical.
-                _apply_triggered_split(row, lv, caster_ctx)
+                # mech_tables=False above keeps the lumped row, exec riders
+                # included, without tick/state/summon keys.
+                _apply_triggered_split(row, lvx, caster_ctx)
                 _apply_state_columns(row, mech)
                 # Summoner level on this path is the `ref_level` the caller
                 # passed: for enemies, the selected grade's level.
-                _apply_summon_columns(row, lv, ref_level, self.monsters, self.levels)
-            picked.append((row, _spell_conditions(lv)))
+                _apply_summon_columns(row, lvx, ref_level, self.monsters, self.levels)
+            picked.append((row, _spell_conditions(lvx)))
         picked.sort(key=lambda rc: (-_rank_damage(rc[0]), -rc[0]["heal"], -rc[1]))
         return [r for r, _cond in picked]
 
@@ -1002,18 +1115,21 @@ class FightAdapter:
                 # captures carry no such field / constant 0, so shipped
                 # pricing is the cp-only clamp. See `_crit_ctx_from_actor`.
                 crit_ctx = _crit_ctx_from_actor(actor)
+                level_resolver = _level_resolver_for(self.levels)
                 for sp in player_spells:
                     lv = self.levels.get(sp.get("spell_level_id"))
                     if lv:
-                        row = spell_row_from_level(lv, crit_ctx)
+                        # Execute-spell riders inline (see `_rows_for_spell_ids`).
+                        lvx = _expanded_level_row(lv, level_resolver)
+                        row = spell_row_from_level(lvx, crit_ctx)
                         if self.mech_tables:
-                            mech = mechanic_columns_jsonl(lv, _mechanic_vocab())
+                            mech = mechanic_columns_jsonl(lvx, _mechanic_vocab())
                             row.update({"kill": mech["kill"], "push": mech["push"],
                                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
                                         "duration": mech["duration"]})
                             # Split by trigger (I instant / TB tick / TE tick);
                             # only under mech_tables -- off keeps the lumped row.
-                            _apply_triggered_split(row, lv, crit_ctx)
+                            _apply_triggered_split(row, lvx, crit_ctx)
                             _apply_state_columns(row, mech)
                             # The player path has no grade and no `ref_level`.
                             # Capture/live fighters do NOT carry `level`
@@ -1030,7 +1146,7 @@ class FightAdapter:
                             # Enemy rows instead price at their grade level
                             # via `_rows_for_spell_ids`' `ref_level`.
                             _apply_summon_columns(
-                                row, lv,
+                                row, lvx,
                                 int(actor.get("level")
                                     or lv.get("min_player_level") or 1),
                                 self.monsters, self.levels)

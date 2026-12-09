@@ -19,7 +19,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from combat.battle_solver import ELEMENT_BY_EFFECT, HEAL_EFFECT_IDS
-from combat.encounter.mechanics import NAMED_KIND, MechanicVocabulary, mechanic_columns
+from combat.encounter.mechanics import (EXECUTE_SPELL_EFFECTS, NAMED_KIND,
+                                        MechanicVocabulary, mechanic_columns,
+                                        resolve_executed_effects)
 
 SUMMON_EFFECTS = frozenset(eid for eid, kind in NAMED_KIND.items() if kind == "summon")
 
@@ -120,6 +122,19 @@ class TouchData:
             self.by_spell.setdefault(int(row["spellId"]), []).append(row)
         for rows in self.by_spell.values():
             rows.sort(key=lambda r: int(r.get("id") or 0))
+        # Rank order for execute-spell expansion (792/1160, mechanics.
+        # resolve_executed_effects): this id sort IS the rank order used
+        # below. Proven on the shipped raw tables: id order equals the
+        # client's `class_Spells.spellLevels` order for every spell except
+        # 2322/2323, and neither is an executed-spell target (0 of 1,377
+        # shipped targets differ), so diceSide indexing is rank-correct
+        # for every shipped exec. Sorting by `minPlayerLevel` instead
+        # would be WRONG: client order follows stored order even where
+        # minPlayerLevel is non-monotonic (2429/2519/2532 in the raw
+        # tables; 2519/2532 ARE exec targets). Residual: the fetched
+        # spelllevels_fr.json object order is discarded by this sort; if a
+        # future fetch makes 2322/2323 exec targets, rank there needs the
+        # class_Spells list, which this loader does not fetch.
 
     def monster(self, monster_id: int) -> Optional[Dict[str, Any]]:
         return self.monsters.get(str(monster_id))
@@ -178,6 +193,35 @@ class TouchData:
             rows.append(dict(empty))
         return rows[:slots]
 
+    def _execute_resolver(self):
+        """Resolver for `resolve_executed_effects`: `TouchData.by_spell`
+        levels in the id order sorted in `__init__` (rank order -- see the
+        note there). `getattr` because `slot` is called on constructor-less
+        instances in the suite; absent the table, exec riders skip (counted
+        by the helper, discarded here) rather than raising."""
+        by_spell = getattr(self, "by_spell", None) or {}
+        return lambda spell_id: by_spell.get(int(spell_id)) or []
+
+    def _expanded_level(self, level: Dict[str, Any]) -> Dict[str, Any]:
+        """Parent level with 792/1160 riders inlined, or the level itself
+        when it carries no rider. Touch pricing then runs unchanged on the
+        expanded effects: damage/heal sums in `slot`, `mechanic_columns`
+        (raw NdS convention, same rows), summon ids. Parent ap/range stay
+        the parent level's. Touch has no TB/TE tick columns, so an exec
+        tick contributes its duration/mechanic columns here but, like every
+        touch TB row, no tick damage -- pre-existing touch residual, not
+        exec-specific."""
+        effects = (level or {}).get("effects") or []
+        if not any(int(e.get("effectId") or e.get("effect_id") or -1)
+                   in EXECUTE_SPELL_EFFECTS for e in effects if isinstance(e, dict)):
+            return level
+        expanded, _skipped = resolve_executed_effects(
+            effects, self._execute_resolver(),
+            parent_spell_id=level.get("spellId") or level.get("spell_id"),
+            parent_level_id=level.get("id") if level.get("id") is not None
+            else level.get("level_id"))
+        return {**level, "effects": expanded}
+
     def _level_for(self, spell_id: int, grade: int = 1) -> Optional[Dict[str, Any]]:
         """The spell level the game actually casts: always the first one.
 
@@ -190,6 +234,10 @@ class TouchData:
         return rows[0] if rows else None
 
     def slot(self, level: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        # Execute-spell riders (792/1160) inline first; everything below --
+        # sums, mechanic columns, summon ids, retention -- prices the
+        # expanded effect list exactly as a flat level.
+        level = self._expanded_level(level)
         damage = 0.0
         heal = 0.0
         counts: Dict[str, float] = {}
@@ -305,10 +353,9 @@ class TouchData:
                              "spells": monster.get("spells") or [], "grades": grades})
         return rows
 
-    @staticmethod
-    def _mechanics(level: Dict[str, Any]) -> set:
+    def _mechanics(self, level: Dict[str, Any]) -> set:
         out = set()
-        for effect in (level.get("effects") or []):
+        for effect in (self._expanded_level(level).get("effects") or []):
             kind = MECHANIC_BY_EFFECT.get(int(effect.get("effectId") or -1))
             if kind:
                 out.add(kind)
