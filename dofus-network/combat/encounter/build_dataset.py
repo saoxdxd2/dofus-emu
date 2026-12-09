@@ -286,7 +286,12 @@ def _fill_ally(b: int, a: int, level: int,
     spec["res"][b, a] = rng.integers(0, 20, size=5)
     # Scalar scratch (converted to pairwise at the end of `build`).
     spec["dist"][b, a] = rng.integers(1, 9)
-    spec["initiative"][b, a] = level + rng.integers(0, 10)
+    # Player initiative: no strength stat exists on this build (the focused
+    # element stat is folded into spell damage, not carried as strength), so
+    # the same documented unverified fallback as live_adapter applies:
+    # 4 x level (the one harvested player sample is initiative 107 ==
+    # strength 107 at level 25, where 4 x level = 100).
+    spec["initiative"][b, a] = 4.0 * float(level)
     spec["alive"][b, a] = True
     spec["level"][b, a] = level
 
@@ -405,6 +410,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
     party_classes = np.zeros((samples, max(allies, 1)), dtype="<U24")
     if allies > 1:
         party_classes[:, 0] = ""
+    # (monster_id, grade) -> raw Touch agility, filled on first use per grade.
+    agility_cache: Dict[Tuple[int, int], Optional[float]] = {}
 
     for b in range(samples):
         level = int(levels[int(rng.integers(len(levels)))])
@@ -476,12 +483,36 @@ def build(samples: int, seed: int, max_enemies: int = 4,
             spec["max_hp"][b, slot] = hp
             spec["ap_max"][b, slot] = min(12.0, max(3.0, float(grade.get("action_points") or 4)))
             spec["mp_max"][b, slot] = min(6.0, max(1.0, float(grade.get("movement_points") or 3)))
-            spec["power"][b, slot] = (10.0 + 1.5 * glevel) if is_boss else 0.0
+            # Enemy power is the harvested permanent_damage_percent: 10 for
+            # every live_fights2 fighter, boss or trash, and env `power` is
+            # exactly that percent bonus. (Was boss 10+1.5*level / trash 0,
+            # two different inventions on the two paths.)
+            spec["power"][b, slot] = 10.0
             spec["res"][b, slot] = [
                 float(grade.get(f"{e_}_res") or 0) for e_ in ELEMENTS]
             spec["dist"][b, slot] = float(np.clip(
                 spec["dist"][b, 0] + rng.integers(-1, 3), 1, 12))
-            spec["initiative"][b, slot] = glevel + rng.integers(0, 10)
+            # Enemy initiative is 4 x grade agility, exact on every harvested
+            # live_fights2 monster. Touch grades carry agility in the raw
+            # tables (monster_rows() drops the field, so read it back through
+            # touch.monster/touch.grades, keyed by grade number); a grade
+            # dict carrying "agility" wins directly. The community cache
+            # grades carry no agility at all (verified key set), so there the
+            # initiative is the documented unverified fallback 4 x level.
+            agility = grade.get("agility")
+            if agility is None and touch is not None:
+                _tkey = (int(monster.get("id") or 0), int(grade.get("grade") or -1))
+                if _tkey not in agility_cache:
+                    agility_cache[_tkey] = None
+                    _tmon = touch.monster(_tkey[0]) if hasattr(touch, "monster") else None
+                    if _tmon is not None:
+                        for _tg in touch.grades(_tmon):
+                            if int(_tg.get("grade") or -1) == _tkey[1]:
+                                agility_cache[_tkey] = _tg.get("agility")
+                                break
+                agility = agility_cache[_tkey]
+            spec["initiative"][b, slot] = (4.0 * float(agility)
+                                          if agility is not None else 4.0 * glevel)
             spec["alive"][b, slot] = True
             spec["level"][b, slot] = glevel
             spec["monster_id"][b, slot] = int(monster.get("id") or 0)
@@ -642,10 +673,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                          if touch else
                          "melee/ranged/heavy scaled by grade level; monster-to-spell"
                          " ids are not in the cache"),
-        "still_invented": ("initiative, power, engagement distance, group size"
+        "still_invented": ("player power, engagement distance, group size "
+                           "(enemy initiative = 4x grade agility, enemy power = "
+                           "harvested permanent_damage_percent 10)"
                            if touch else
-                           "initiative, power, engagement distance, group size,"
-                           " every enemy attack line"),
+                           "player power, engagement distance, group size,"
+                           " every enemy attack line, and enemy initiative "
+                           "(cache grades carry no agility: documented 4x-level "
+                           "fallback; enemy power = harvested "
+                           "permanent_damage_percent 10)"),
         "source_stats": stats,
         "touch_summary": touch.summary() if touch else None,
         "player_build": "one focused element 70%, two 25%, three 5%; elemental"

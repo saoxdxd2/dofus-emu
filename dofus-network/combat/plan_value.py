@@ -223,8 +223,10 @@ def _fill_encounter(board: Board, plan: TurnPlan, cfg: Config,
         mp_max[index, offset] = float(max(1, fighter.max_mp or fighter.mp))
         res[index, offset] = _resists(fighter)
         initiative[index, offset] = float(fighter.level)
-        power[index, offset] = (10.0 + (1.5 if fighter.is_boss else 1.0)
-                                * float(fighter.level))
+        # Enemy power is the harvested permanent_damage_percent: 10 for every
+        # live_fights2 fighter, boss or trash (the bridge's old
+        # 10+level / 10+1.5*level split was invented per path).
+        power[index, offset] = 10.0
         alive[index, offset] = bool(fighter.alive and hp[index, offset] > 0)
         if enemy_rows is not None and fighter.id in enemy_rows:
             rows = list(enemy_rows[fighter.id])

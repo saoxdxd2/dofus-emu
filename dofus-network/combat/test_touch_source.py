@@ -663,6 +663,53 @@ class GeneratorTests(unittest.TestCase):
                          "data/cache (community database + invented enemy loadouts)")
         self.assertGreater(float(data["spell_damage"][:, 1:].max()), 0.0)
 
+    def test_enemy_power_is_the_harvested_constant_for_boss_and_trash(self):
+        # permanent_damage_percent is 10 for every harvested fighter; the
+        # old split (boss 10+1.5*level, trash 0) invented two powers.
+        data = build_dataset.build(64, 5)
+        occupied = data["hp"][:, 1:] > 0
+        self.assertGreater(int(occupied.sum()), 0)
+        self.assertTrue((data["power"][:, 1:][occupied] == 10.0).all())
+        boss = occupied & data["boss"][:, 1:]
+        self.assertGreater(int(boss.sum()), 0,
+                           "seeded corpus must exercise the boss slot")
+        self.assertTrue((data["power"][:, 1:][boss] == 10.0).all())
+
+    def test_cache_path_initiative_is_the_documented_level_fallback(self):
+        # monsters_full.json grades carry no agility (verified key set), so
+        # the cache path cannot read 4x agility: documented fallback 4x level
+        # for enemies and player alike, replacing level+rng.
+        data = build_dataset.build(64, 5)
+        occupied = data["hp"][:, 1:] > 0
+        self.assertTrue(
+            (data["initiative"][:, 1:][occupied]
+             == 4.0 * data["level"][:, 1:][occupied]).all())
+        self.assertTrue(
+            (data["initiative"][:, 0] == 4.0 * data["level"][:, 0]).all())
+
+    def test_touch_enemy_initiative_is_four_times_raw_grade_agility(self):
+        if not (TOUCH / "monsters_fr.json").is_file():
+            self.skipTest("touch tables not fetched")
+        touch = TouchData(TOUCH)
+        data = build_dataset.build(64, 11, touch=touch)
+        checked = 0
+        for b in range(data["hp"].shape[0]):
+            for slot in range(1, data["hp"].shape[1]):
+                if data["hp"][b, slot] <= 0:
+                    continue
+                mid = int(data["monster_id"][b, slot])
+                raw = touch.monster(mid)
+                self.assertIsNotNone(raw)
+                matches = [g for g in touch.grades(raw)
+                           if int(g.get("level") or 0) == int(data["level"][b, slot])
+                           and float(g.get("lifePoints") or 0) == float(data["hp"][b, slot])]
+                self.assertEqual(1, len(matches),
+                                 f"raw grade for monster {mid} at test slot")
+                self.assertEqual(4.0 * float(matches[0]["agility"]),
+                                 float(data["initiative"][b, slot]))
+                checked += 1
+        self.assertGreater(checked, 0)
+
     def test_a_missing_table_refuses_rather_than_inventing(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(FileNotFoundError):

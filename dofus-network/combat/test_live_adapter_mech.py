@@ -2924,6 +2924,84 @@ class PairwiseDistAdapterTests(unittest.TestCase):
         self.assertEqual(20.0, far_step["actors_compare"]["30"]["hp_abs_err"])
         near_step = rep["steps"][1]
         self.assertLess(near_step["actors_compare"]["20"]["env_hp"], 100.0)
+class InitiativeAndEnemyPowerTests(unittest.TestCase):
+    """Initiative/power realism in `FightAdapter.build` (w29).
+
+    Enemy initiative is 4 x grade agility, exact on every harvested
+    live_fights2 monster; the shipped witness is Purple Piwi grade 2
+    (180 HP, level 23, raw agility 38 -> initiative 152, the value its
+    harvested polls carry). Player initiative is strength when a fighter
+    carries it (the one harvested character: initiative 107 == strength
+    107), else the documented 4 x level fallback. Enemy power is the
+    harvested permanent_damage_percent, 10 for every live_fights2 fighter;
+    the player slot stays 0 (callers own player power).
+    """
+
+    # Purple Piwi (monster 236) grade 2: life_points 180, level 23.
+    ENEMY = {"id": 2, "is_me": False, "name": "Purple Piwi", "hp": 180,
+             "ap": 6, "mp": 3, "cell": 1}
+
+    def build(self, player_extra=None, enemy_extra=None):
+        adapter = FightAdapter(Config(spells=1, enemies=1))
+        player = {"id": 1, "is_me": True, "name": "me", "hp": 200,
+                  "ap": 6, "mp": 3, "cell": 0}
+        player.update(player_extra or {})
+        enemy = dict(self.ENEMY)
+        enemy.update(enemy_extra or {})
+        spec, _tables, _slots, grades = adapter.build(
+            [player, enemy], [], pins={})
+        return spec, grades
+
+    def test_enemy_initiative_is_four_times_grade_agility(self):
+        # Expected agility re-derived from the raw shipped monster table,
+        # joined on (monster, grade) -- the game-graph grades drop the field.
+        raw_path = (Path(__file__).resolve().parents[2]
+                    / "recon" / "static" / "raw" / "class_Monsters.json")
+        if not raw_path.is_file():
+            self.skipTest("raw shipped monster table not present")
+        import json as _json
+        raw = _json.loads(raw_path.read_text(encoding="utf-8", errors="replace"))
+        piwi = next(m for m in raw.values() if m.get("nameId") == "Purple Piwi")
+        grade = next(g for g in piwi["grades"] if g["lifePoints"] == 180)
+        self.assertEqual((236, 2, 23, 38),
+                         (piwi["id"], grade["grade"], grade["level"],
+                          grade["agility"]))
+        spec, grades = self.build()
+        self.assertEqual({"monster_id": 236, "grade": 2, "level": 23},
+                         grades["Purple Piwi"])
+        self.assertEqual(4.0 * grade["agility"],
+                         float(spec["initiative"][0, 1]))
+
+    def test_captured_enemy_initiative_wins_over_grade(self):
+        spec, _grades = self.build(enemy_extra={"initiative": 77})
+        self.assertEqual(77.0, float(spec["initiative"][0, 1]))
+
+    def test_player_initiative_strength_then_captured_then_fallback(self):
+        spec, _g = self.build({"strength": 107})
+        self.assertEqual(107.0, float(spec["initiative"][0, 0]))
+        spec, _g = self.build({"my_stats": {"strength": 55}})
+        self.assertEqual(55.0, float(spec["initiative"][0, 0]))
+        spec, _g = self.build({"initiative": 999})
+        self.assertEqual(999.0, float(spec["initiative"][0, 0]))
+        # Documented unverified fallback: 4 x level.
+        spec, _g = self.build({"level": 25})
+        self.assertEqual(100.0, float(spec["initiative"][0, 0]))
+
+    def test_enemy_power_is_the_harvested_constant_player_stays_zero(self):
+        spec, _g = self.build({"strength": 107})
+        self.assertEqual(10.0, float(spec["power"][0, 1]))
+        self.assertEqual(0.0, float(spec["power"][0, 0]))
+
+    def test_initiative_ordering_reflects_the_sides(self):
+        # The adapter spec's first_team stays 0 by contract (generators
+        # derive it from these values); what build() owns is that the
+        # initiative ordering itself is the real one. Enemy is 152 above.
+        spec, _g = self.build({"level": 25})          # player 100 < 152
+        self.assertLess(float(spec["initiative"][0, 0]),
+                        float(spec["initiative"][0, 1]))
+        spec, _g = self.build({"strength": 200})      # player higher
+        self.assertGreater(float(spec["initiative"][0, 0]),
+                           float(spec["initiative"][0, 1]))
 
 
 if __name__ == "__main__":
