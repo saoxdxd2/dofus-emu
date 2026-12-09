@@ -53,7 +53,9 @@ def main() -> int:
                          "(max->high->mid->low->real). Empty = random per-encounter sampling.")
     ap.add_argument("--mech-tables", action="store_true",
                     help="emit spell_kill/push/ap_delta/mp_delta/duration so observe() "
-                         "widens; matching checkpoints must have the wider observation "
+                         "widens, plus the physics-only triggered/state columns and the "
+                         "summon columns the adapter computes under the same flag; "
+                         "matching checkpoints must have the wider observation "
                          "(train.py zero-pads on --init)")
     ap.add_argument("--boss-pack", action="store_true",
                     help="every board carries a boss from the papycha rule table at its own "
@@ -166,8 +168,19 @@ def main() -> int:
                             "spell_ids", "hp", "max_hp", "ap_max", "mp_max",
                             "power", "res", "dist", "initiative", "alive")}
     if args.mech_tables:
+        # Every optional column the adapter emits under mech_tables=True
+        # (live_adapter.FightAdapter.build): the five MECH_TABLES observe()
+        # widens on, the TB/TE tick columns, the state-id columns, and the
+        # summon columns. Registering only the five left generated packs
+        # without ticks/state/summons even though the adapter computed them.
+        # Gated on the flag exactly like the adapter, so legacy packs keep
+        # the pre-fix key set and values byte for byte.
         for _mk in ("spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
-                    "spell_duration"):
+                    "spell_duration", "spell_triggered_start_of_turn",
+                    "spell_triggered_end_of_turn", "spell_state_add",
+                    "spell_state_remove", "spell_state_duration",
+                    "spell_summon_bodies", "spell_summon_hp",
+                    "spell_summon_damage"):
             rows[_mk] = []
     meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [], "first_team": []}
     band_lo, band_hi = args.player_level - 5, args.player_level + 15
@@ -272,7 +285,8 @@ def main() -> int:
             for k in rows:
                 if k in boss_rules.RULE_COLUMNS:
                     continue
-                src = tables[k] if k in tables else spec[k]
+                src = (tables[k] if k in tables else spec[k] if k in spec
+                       else np.zeros((1, cfg.n_actors, cfg.spells), dtype=np.float32))
                 rows[k].append(np.asarray(src)[0])
             rule_cols = boss_rules.columns_for(mids + [0] * (cfg.n_actors - len(mids)),
                                                cfg.n_actors)
@@ -356,7 +370,8 @@ def main() -> int:
         spec["hp"][0, 0] *= _hp_mult
         spec["max_hp"][0, 0] *= _hp_mult
         for k in rows:
-            src = tables[k] if k in tables else spec[k]
+            src = (tables[k] if k in tables else spec[k] if k in spec
+                   else np.zeros((1, cfg.n_actors, cfg.spells), dtype=np.float32))
             rows[k].append(np.asarray(src)[0])
         levels += [0] * (cfg.n_actors - len(levels))
         mids += [0] * (cfg.n_actors - len(mids))

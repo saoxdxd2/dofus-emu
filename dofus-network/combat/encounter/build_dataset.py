@@ -255,10 +255,12 @@ def _fill_ally(b: int, a: int, level: int,
         tables["spell_heal"][b, a, s] = row["heal"]
         tables["spell_element"][b, a, s] = row["element"]
         tables["spell_ally"][b, a, s] = row["ally"]
-        for key in ("kill", "push", "ap_delta", "mp_delta", "duration"):
+        for key in ("kill", "push", "ap_delta", "mp_delta", "duration",
+                    "triggered_start_of_turn", "triggered_end_of_turn",
+                    "state_add", "state_remove", "state_duration"):
             value = float(row.get(key, 0.0))
             tables["spell_" + key][b, a, s] = value
-            if key != "duration" and value:
+            if key not in ("duration", "state_duration") and value:
                 stats["player_slots_with_a_forced_effect"] = \
                     stats.get("player_slots_with_a_forced_effect", 0) + 1
 
@@ -343,7 +345,9 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                   "spell_heal", "spell_element", "spell_ally",
                   "spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
                   "spell_duration", "spell_summon_bodies", "spell_summon_hp",
-                  "spell_summon_damage")
+                  "spell_summon_damage", "spell_triggered_start_of_turn",
+                  "spell_triggered_end_of_turn", "spell_state_add",
+                  "spell_state_remove", "spell_state_duration")
     tables = {k: np.zeros((samples, n, slots), dtype=np.float32)
               for k in table_keys}
     tables["spell_element"] = np.zeros((samples, n, slots), dtype=np.int32)
@@ -352,10 +356,15 @@ def build(samples: int, seed: int, max_enemies: int = 4,
     # those effects in prose and the encoder that would type them has not been wired into this
     # generator, so a player spell that dispels is still invisible here -- recorded rather than
     # silently assumed, because an absent column and a zero column mean the same thing to the
-    # environment and only one of them is true.
+    # environment and only one of them is true. The triggered/state columns below are registered
+    # the same way (`row.get(key, 0)` at every write loop): neither source row builder emits
+    # them yet -- `columns_from_record` types no TB/TE/state, `touch.kit` drops duration!=0
+    # effects -- so they read zero until those builders do, instead of being absent.
     for key in ("spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
                 "spell_duration", "spell_summon_bodies", "spell_summon_hp",
-                "spell_summon_damage"):
+                "spell_summon_damage", "spell_triggered_start_of_turn",
+                "spell_triggered_end_of_turn", "spell_state_add",
+                "spell_state_remove", "spell_state_duration"):
         tables[key] = np.zeros((samples, n, slots), dtype=np.float32)
 
     spec = {
@@ -480,9 +489,11 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 tables["spell_heal"][b, slot, s] = row["heal"]
                 tables["spell_element"][b, slot, s] = row["element"]
                 tables["spell_ally"][b, slot, s] = row["ally"]
-                for key in ("kill", "push", "ap_delta", "mp_delta", "duration"):
+                for key in ("kill", "push", "ap_delta", "mp_delta", "duration",
+                            "triggered_start_of_turn", "triggered_end_of_turn",
+                            "state_add", "state_remove", "state_duration"):
                     tables["spell_" + key][b, slot, s] = float(row.get(key, 0.0))
-                    if key != "duration" and row.get(key):
+                    if key not in ("duration", "state_duration") and row.get(key):
                         stats["enemy_slots_with_a_forced_effect"] = (
                             stats.get("enemy_slots_with_a_forced_effect", 0) + 1)
                 # Bodies, per body's HP, per body's best damage line -- resolved here rather than in
