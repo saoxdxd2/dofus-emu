@@ -49,7 +49,6 @@ logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MAP = REPO_ROOT / "data" / "maps" / "100139008.json"
-DEFAULT_VALUE = REPO_ROOT / "models" / "duel_value_v4_0.pkl"
 DEFAULT_OUT = REPO_ROOT / "benchmarks" / "normal_build_duel_v4_1.json"
 NORMAL_CAPS = {"ap": 12, "mp": 6, "po": 6}
 
@@ -236,7 +235,7 @@ def run(args: argparse.Namespace) -> int:
     rng = random.Random(args.seed)
     two_ply = make_two_ply_policy(solver, opponent_k=3)
     model = None
-    if Path(args.value).exists():
+    if args.value and Path(args.value).exists():
         model = pickle.loads(Path(args.value).read_bytes())["model"]
 
     matchups = {
@@ -291,7 +290,8 @@ def run(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--map", default=str(DEFAULT_MAP))
-    p.add_argument("--value", default=str(DEFAULT_VALUE))
+    p.add_argument("--value", default=None,
+                   help="optional duel value checkpoint (a .pkl with a 'model' entry)")
     p.add_argument("--games", type=int, default=20)
     p.add_argument("--beam-width", type=int, default=16)
     p.add_argument("--max-actions", type=int, default=5)

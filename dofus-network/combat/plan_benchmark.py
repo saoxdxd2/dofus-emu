@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MAP = REPO_ROOT / "data" / "maps" / "100139008.json"
-DEFAULT_DATA = REPO_ROOT / "kaggle" / "tpu_selfplay" / "dataset" / "encounters.npz"
+DEFAULT_DATA = REPO_ROOT / "data" / "game_graph" / "encounters_gen.npz"
 DEFAULT_CHECKPOINT = REPO_ROOT / "models" / "encounter_selfplay.pkl"
 DEFAULT_OUT = REPO_ROOT / "benchmarks" / "plan_v3.json"
 

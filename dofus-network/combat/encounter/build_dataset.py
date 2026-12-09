@@ -29,7 +29,7 @@ from combat.encounter.mechanics import columns_from_record, encode_official
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SPELLS_PATH = REPO_ROOT / "data" / "cache" / "official_class_spells.json"
 MONSTERS_PATH = REPO_ROOT / "data" / "cache" / "monsters_full.json"
-DEFAULT_OUT = REPO_ROOT / "kaggle" / "tpu_selfplay" / "dataset" / "encounters.npz"
+DEFAULT_OUT = None
 
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 
@@ -540,7 +540,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT,
+                        help="output .npz path (required)")
     parser.add_argument("--samples", type=int, default=4096)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--max-enemies", type=int, default=4)
@@ -566,6 +567,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="fetched Dofus Touch tables (fetch_touch_data.py output); without"
                              " it the enemy attack lines stay invented")
     args = parser.parse_args(argv)
+    if args.out is None:
+        parser.error("--out is required: pass an explicit output .npz path")
 
     touch = None
     if args.touch_dir is not None:
