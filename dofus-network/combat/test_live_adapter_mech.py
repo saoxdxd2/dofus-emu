@@ -18,14 +18,16 @@ from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
                                            FightAdapter, _CONDITION_KINDS,
                                            _apply_state_columns,
                                            _apply_triggered_split,
+                                           _crit_ctx_from_grade,
+                                           _crit_probability,
                                            _mechanic_vocab, _partition_damage,
                                            _spell_conditions, expected_damage,
-                                           mechanic_columns_jsonl,
+                                           mechanic_columns_jsonl, replay_segment,
                                            spell_row_from_level,
                                            triggered_end_of_turn,
                                            triggered_start_of_turn)
 from combat.encounter.env import Config
-from combat.encounter.mechanics import KINDS
+from combat.encounter.mechanics import KINDS, lumped_damage, partition_damage
 
 KILL_SPELL = 186      # kill id 141
 PUSH_SPELL = 63       # push id 5
@@ -253,8 +255,11 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
         self.assertEqual("TB", eff["triggers"])
         self.assertEqual(2, eff["duration"])
         self.assertEqual((3, 4), (eff["dice_num"], eff["dice_side"]))
-        # (expected dice, Air element index, duration)
-        self.assertEqual((3.5, 4, 2), triggered_start_of_turn(lv))
+        # (expected dice, Air element index, duration), crit-blended at cp15:
+        # 0.85*3.5 (normal 3-4) + 0.15*5.5 (crit 5-6) = 3.8.
+        _tb = triggered_start_of_turn(lv)
+        self.assertAlmostEqual(3.8, _tb[0])
+        self.assertEqual((4, 2), _tb[1:])
 
     def test_poison_splits_dice_into_the_tick_column_and_zeroes_the_instant_hit(self):
         tables, _lv = self.build_tables(POISON_SPELL)
@@ -263,7 +268,7 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
                          "the delayed hit was also paid on cast")
         self.assertEqual(0.0, float(tables["spell_dmg_min"][0, 0, 0]))
         self.assertEqual(0.0, float(tables["spell_dmg_max"][0, 0, 0]))
-        self.assertEqual(3.5, float(tables["spell_triggered_start_of_turn"][0, 0, 0]))
+        self.assertAlmostEqual(3.8, float(tables["spell_triggered_start_of_turn"][0, 0, 0]), places=4)
         self.assertEqual(4, int(tables["spell_element"][0, 0, 0]))   # Air
         self.assertEqual(2.0, float(tables["spell_duration"][0, 0, 0]))
         self.assertFalse(bool(tables["spell_ally"][0, 0, 0]))
@@ -283,7 +288,7 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
         row = rows[0]
         self.assertEqual(POISON_SPELL, row["spell_id"])
         self.assertEqual(0.0, row["damage"])
-        self.assertEqual(3.5, row["triggered_start_of_turn"])
+        self.assertAlmostEqual(3.8, row["triggered_start_of_turn"])  # crit-blended tick
         self.assertEqual(2.0, row["duration"])
 
     def _main_style_enemy_rows(self, adapter, spell_ids, ref_level):
@@ -306,7 +311,7 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
     def test_mech_tables_false_enemy_kit_is_identical_to_main(self):
         # Setting/ranking `triggered_start_of_turn` with mech_tables=false
         # ranked a poison at instant+tick (spell 5186: 11+11 beats spell
-        # 5184's 15.5) and reordered kits vs main. Off means off: no tick
+        # 5184's 15.875 crit-blended) and reordered kits vs main. Off means off: no tick
         # key, instant damage intact, main's order and numeric fields.
         adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
         for spell_ids in ([5186, 5184], [POISON_SPELL], [POISONING_SPELL],
@@ -319,13 +324,14 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
                     self.assertNotIn("triggered_start_of_turn", row)
         kit = adapter._rows_for_spell_ids([5186, 5184], 1)
         self.assertEqual([5184, 5186], [r["spell_id"] for r in kit])
-        self.assertEqual(15.5, kit[0]["damage"])
+        self.assertAlmostEqual(15.875, kit[0]["damage"])  # cp-blended (was 15.5)
         self.assertEqual(11.0, kit[1]["damage"])
         poison = adapter._rows_for_spell_ids([POISON_SPELL], 1)[0]
-        self.assertEqual((POISON_SPELL, POISON_LEVEL, 3.5, 4, 2.0),
+        self.assertEqual((POISON_SPELL, POISON_LEVEL, 4, 2.0),
                          (poison["spell_id"],
                           level_for(adapter, POISON_SPELL)["level_id"],
-                          poison["damage"], poison["element"], poison["duration"]))
+                          poison["element"], poison["duration"]))
+        self.assertAlmostEqual(3.8, poison["damage"])  # crit-blended lumped (was 3.5)
         poisoning = adapter._rows_for_spell_ids([POISONING_SPELL], 1)[0]
         self.assertEqual((POISONING_SPELL, POISONING_LEVEL, 5.0, 1, 3.0),
                          (poisoning["spell_id"],
@@ -343,10 +349,11 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
             1693: (339, 1, 12.0, 2.0), 1694: (339, 1, 12.0, 2.0),
             1695: (339, 1, 12.0, 2.0),
             4520: (812, 1, 73.0, 2.0),
-            4615: (831, 3, 13.0, 4.0), 4616: (831, 3, 13.0, 4.0),
-            4617: (831, 3, 13.0, 4.0), 4618: (831, 3, 13.0, 4.0),
-            4619: (831, 3, 13.0, 4.0),
-            20484: (3396, 2, 8.0, 4.0),
+            # 831/3396 ticks crit-blended (cp5): 13.625 / 8.375; 339/812 cp0 unchanged.
+            4615: (831, 3, 13.625, 4.0), 4616: (831, 3, 13.625, 4.0),
+            4617: (831, 3, 13.625, 4.0), 4618: (831, 3, 13.625, 4.0),
+            4619: (831, 3, 13.625, 4.0),
+            20484: (3396, 2, 8.375, 4.0),
         }
         adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
         vocab = _mechanic_vocab()
@@ -408,23 +415,23 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
         _spec, tables, slots, _grades = adapter.build(fighters, [sp],
                                                       pins={0: [MIXED_SPELL]})
         self.assertEqual([MIXED_SPELL], slots[0])
-        self.assertEqual(18.0, float(tables["spell_damage"][0, 0, 0]))
-        self.assertEqual(11.0, float(tables["spell_dmg_min"][0, 0, 0]))
-        self.assertEqual(25.0, float(tables["spell_dmg_max"][0, 0, 0]))
+        self.assertAlmostEqual(19.5, float(tables["spell_damage"][0, 0, 0]), places=4)  # 0.85*18+0.15*28
+        self.assertAlmostEqual(13.25, float(tables["spell_dmg_min"][0, 0, 0]), places=4)
+        self.assertAlmostEqual(25.75, float(tables["spell_dmg_max"][0, 0, 0]), places=4)
         self.assertEqual(2, int(tables["spell_element"][0, 0, 0]))     # Fire
         self.assertEqual(10.0, float(tables["spell_triggered_start_of_turn"][0, 0, 0]))
         self.assertEqual(0.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
         self.assertEqual(1.0, float(tables["spell_duration"][0, 0, 0]))
         row = adapter._rows_for_spell_ids([MIXED_SPELL], 1)[0]
-        self.assertEqual(18.0, row["damage"])
+        self.assertAlmostEqual(19.5, row["damage"])  # crit-blended
         self.assertEqual(10.0, row["triggered_start_of_turn"])
         self.assertEqual(1.0, row["duration"])
 
     def test_mech_tables_false_keeps_the_pre_patch_instant_damage(self):
         tables, _lv = self.build_tables(POISON_SPELL, mech_tables=False)
         self.assertNotIn("spell_triggered_start_of_turn", tables)
-        self.assertEqual(3.5, float(tables["spell_damage"][0, 0, 0]),
-                         "mech_tables=false must stay bit-identical to the old fight")
+        self.assertAlmostEqual(3.8, float(tables["spell_damage"][0, 0, 0]), places=4,
+                         msg="mech_tables=false keeps lumped row (crit-blended EV)")
         self.assertNotIn("spell_duration", tables)
 
     def test_immediate_effect_100_is_not_turned_into_a_poison(self):
@@ -432,7 +439,7 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
         self.assertEqual(IMMEDIATE_LEVEL, lv["level_id"])
         self.assertIsNone(triggered_start_of_turn(lv))
         self.assertEqual(0.0, float(tables["spell_triggered_start_of_turn"][0, 0, 0]))
-        self.assertEqual(20.5, float(tables["spell_damage"][0, 0, 0]))
+        self.assertAlmostEqual(20.85, float(tables["spell_damage"][0, 0, 0]), places=4)  # cp-blended
         self.assertEqual(0.0, float(tables["spell_duration"][0, 0, 0]))
 
     def test_state_add_and_cleanse_effect_rows_are_not_poisons(self):
@@ -478,8 +485,10 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
         self.assertEqual("TE", eff["triggers"])
         self.assertEqual(3, eff["duration"])
         self.assertEqual((1, 5), (eff["dice_num"], eff["dice_side"]))
-        # (expected dice, Neutral element index, duration)
-        self.assertEqual((3.0, 0, 3), triggered_end_of_turn(lv))
+        # (expected dice, Neutral element index, duration), cp5-blended: 3.15.
+        _te = triggered_end_of_turn(lv)
+        self.assertAlmostEqual(3.15, _te[0])
+        self.assertEqual((0, 3), _te[1:])
         self.assertIsNone(triggered_start_of_turn(lv))
 
     def test_pure_te_splits_dice_into_the_tick_column_and_zeroes_the_instant_hit(self):
@@ -489,7 +498,7 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
                          "the delayed hit was also paid on cast")
         self.assertEqual(0.0, float(tables["spell_dmg_min"][0, 0, 0]))
         self.assertEqual(0.0, float(tables["spell_dmg_max"][0, 0, 0]))
-        self.assertEqual(3.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
+        self.assertAlmostEqual(3.15, float(tables["spell_triggered_end_of_turn"][0, 0, 0]), places=4)
         self.assertEqual(0.0, float(tables["spell_triggered_start_of_turn"][0, 0, 0]))
         self.assertEqual(0, int(tables["spell_element"][0, 0, 0]))     # Neutral
         self.assertEqual(3.0, float(tables["spell_duration"][0, 0, 0]))
@@ -498,9 +507,9 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
     def test_second_shipped_vector_klime_spell_3490(self):
         tables, lv = self.build_tables(TE_KLIME_SPELL, TE_KLIME_LEVEL)
         self.assertEqual(TE_KLIME_LEVEL, lv["level_id"])
-        self.assertEqual((25.5, 2, 3), triggered_end_of_turn(lv))     # Fire, 3 turns
+        self.assertEqual((30.0, 2, 3), triggered_end_of_turn(lv))     # Fire, cp45-blended, 3 turns
         self.assertEqual(0.0, float(tables["spell_damage"][0, 0, 0]))
-        self.assertEqual(25.5, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
+        self.assertEqual(30.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
         self.assertEqual(2, int(tables["spell_element"][0, 0, 0]))
         self.assertEqual(3.0, float(tables["spell_duration"][0, 0, 0]))
 
@@ -509,7 +518,7 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
         row = adapter._rows_for_spell_ids([TE_SPELL], 1)[0]
         self.assertEqual(TE_SPELL, row["spell_id"])
         self.assertEqual(0.0, row["damage"])
-        self.assertEqual(3.0, row["triggered_end_of_turn"])
+        self.assertAlmostEqual(3.15, row["triggered_end_of_turn"])  # crit-blended
         self.assertEqual(0.0, row["triggered_start_of_turn"])
         self.assertEqual(3.0, row["duration"])
 
@@ -535,8 +544,8 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
         # intact, main's order and numeric fields -- for the 282 host kit
         # (Kanniball Sarbak / Kannemik spell_ids) and for Klime's kit, whose
         # 3490 is pure TE. The [3490, 76] pair is the blocker-1 probe: counting
-        # the tick while mech_tables=false would rank 3490 at 25.5+25.5=51 and
-        # beat spell 76's instant 37; correctly ranked off, 25.5 loses.
+        # the tick while mech_tables=false would rank 3490 at 30+30=60 and
+        # beat spell 76's instant; correctly ranked off, 30.0 loses.
         adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
         for spell_ids in (KLIME_KIT, [282, 283, 213], [TE_KLIME_SPELL, 76],
                           [TE_SPELL, 76]):
@@ -551,9 +560,9 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
         self.assertEqual([76, TE_KLIME_SPELL], [r["spell_id"] for r in kit])
         klime = adapter._rows_for_spell_ids(KLIME_KIT, 1)
         self.assertEqual([3490, 3491, 3489], [r["spell_id"] for r in klime])
-        self.assertEqual(25.5, klime[0]["damage"])
+        self.assertEqual(30.0, klime[0]["damage"])  # crit-blended (was 25.5)
         dart = adapter._rows_for_spell_ids([TE_SPELL], 1)[0]
-        self.assertEqual(3.0, dart["damage"])
+        self.assertAlmostEqual(3.15, dart["damage"])  # crit-blended (was 3.0)
 
     def test_mech_tables_true_kit_order_matches_the_off_order(self):
         # With mech tables on, instant+tick reproduces the averaged damage, so
@@ -570,10 +579,10 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
         tables, _lv = self.build_tables(TE_SPELL, TE_LEVEL, mech_tables=False)
         self.assertNotIn("spell_triggered_end_of_turn", tables)
         self.assertNotIn("spell_triggered_start_of_turn", tables)
-        self.assertEqual(3.0, float(tables["spell_damage"][0, 0, 0]),
-                         "mech_tables=false must stay bit-identical to the old fight")
-        self.assertEqual(1.0, float(tables["spell_dmg_min"][0, 0, 0]))
-        self.assertEqual(5.0, float(tables["spell_dmg_max"][0, 0, 0]))
+        self.assertAlmostEqual(3.15, float(tables["spell_damage"][0, 0, 0]), places=4,
+                         msg="mech_tables=false keeps lumped row (crit-blended EV)")
+        self.assertAlmostEqual(1.25, float(tables["spell_dmg_min"][0, 0, 0]), places=4)
+        self.assertAlmostEqual(5.05, float(tables["spell_dmg_max"][0, 0, 0]), places=4)
         self.assertNotIn("spell_duration", tables)
 
     def test_pure_tb_output_is_unchanged_by_the_te_channel(self):
@@ -581,7 +590,7 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
         # duration/element, and the new TE column reads zero for it.
         tables, _lv = self.build_tables(POISON_SPELL, POISON_LEVEL)
         self.assertEqual(0.0, float(tables["spell_damage"][0, 0, 0]))
-        self.assertEqual(3.5, float(tables["spell_triggered_start_of_turn"][0, 0, 0]))
+        self.assertAlmostEqual(3.8, float(tables["spell_triggered_start_of_turn"][0, 0, 0]), places=4)
         self.assertEqual(0.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
         self.assertEqual(4, int(tables["spell_element"][0, 0, 0]))
         self.assertEqual(2.0, float(tables["spell_duration"][0, 0, 0]))
@@ -601,19 +610,20 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
                            e.get("duration"))
                           for e in (lv.get("effects") or [])
                           if e.get("effect_id") == 97])
-        self.assertEqual((23.0, 1, 2), triggered_end_of_turn(lv))     # Earth
+        self.assertAlmostEqual(24.125, triggered_end_of_turn(lv)[0])  # cp5-blended tick
+        self.assertEqual((1, 2), triggered_end_of_turn(lv)[1:])     # Earth
         self.assertIsNone(triggered_start_of_turn(lv))
         tables, _lv = self.build_tables(MIXED_TE_SPELL, MIXED_TE_LEVEL)
-        self.assertEqual(30.5, float(tables["spell_damage"][0, 0, 0]))
-        self.assertEqual(26.0, float(tables["spell_dmg_min"][0, 0, 0]))
-        self.assertEqual(35.0, float(tables["spell_dmg_max"][0, 0, 0]))
+        self.assertAlmostEqual(32.0, float(tables["spell_damage"][0, 0, 0]), places=4)  # cp5-blended
+        self.assertAlmostEqual(27.25, float(tables["spell_dmg_min"][0, 0, 0]), places=4)
+        self.assertAlmostEqual(36.75, float(tables["spell_dmg_max"][0, 0, 0]), places=4)
         self.assertEqual(1, int(tables["spell_element"][0, 0, 0]))     # Earth
-        self.assertEqual(23.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
+        self.assertAlmostEqual(24.125, float(tables["spell_triggered_end_of_turn"][0, 0, 0]), places=4)
         self.assertEqual(0.0, float(tables["spell_triggered_start_of_turn"][0, 0, 0]))
         self.assertEqual(2.0, float(tables["spell_duration"][0, 0, 0]))
         row = adapter._rows_for_spell_ids([MIXED_TE_SPELL], 1)[0]
-        self.assertEqual(30.5, row["damage"])
-        self.assertEqual(23.0, row["triggered_end_of_turn"])
+        self.assertAlmostEqual(32.0, row["damage"])
+        self.assertAlmostEqual(24.125, row["triggered_end_of_turn"])
 
     def test_mixed_tb_and_te_at_distinct_durations_falls_back_lumped(self):
         # Synthetic level (labelled as such): TB duration 2 + TE duration 3 on
@@ -639,7 +649,9 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
             {"effect_id": 950, "dice_num": 0, "dice_side": 0, "value": 0,
              "duration": 5, "triggers": "TE"}]
         self.assertEqual(5.0, mechanic_columns_jsonl(lv, _mechanic_vocab())["duration"])
-        self.assertEqual((3.0, 0, 3), triggered_end_of_turn(lv))
+        _te = triggered_end_of_turn(lv)  # cp5-blended tick 3.15, TE duration 3
+        self.assertAlmostEqual(3.15, _te[0])
+        self.assertEqual((0, 3), _te[1:])
         adapter.levels[TE_LEVEL] = lv
         sp = {"id": TE_SPELL, "spell_level_id": TE_LEVEL}
         fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
@@ -648,7 +660,7 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
                                                       pins={0: [TE_SPELL]})
         self.assertEqual([TE_SPELL], slots[0])
         self.assertEqual(3.0, float(tables["spell_duration"][0, 0, 0]))
-        self.assertEqual(3.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
+        self.assertAlmostEqual(3.15, float(tables["spell_triggered_end_of_turn"][0, 0, 0]), places=4)
 
     def test_state_effect_rows_are_not_end_of_turn_damage(self):
         for eid in (950, 951):
@@ -662,7 +674,7 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
         tables, lv = self.build_tables(IMMEDIATE_SPELL, IMMEDIATE_LEVEL)
         self.assertIsNone(triggered_end_of_turn(lv))
         self.assertEqual(0.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
-        self.assertEqual(20.5, float(tables["spell_damage"][0, 0, 0]))
+        self.assertAlmostEqual(20.85, float(tables["spell_damage"][0, 0, 0]), places=4)  # cp-blended
 
 
 class MixedTriggeredSplitTests(unittest.TestCase):
@@ -701,6 +713,30 @@ class MixedTriggeredSplitTests(unittest.TestCase):
                 blocked = True
         if not picked or blocked:
             return None
+        # Crit-blended tick (independent recomputation, bonus 0 in these
+        # rows): per-element tiers blended element-wise at cp/100, dominant
+        # picked after blending, duration stays the normal partition's.
+        p = float(lv.get("crit_probability") or 0) / 100.0
+        if p > 0:
+            crit_by = {}
+            crit_lv = {"effects": lv.get("critical_effects") or []}
+            for _idx, eff in MixedTriggeredSplitTests._damage_effects(crit_lv):
+                if str(eff.get("triggers") or "") != trigger:
+                    continue
+                lo = float(eff.get("dice_num") or 0)
+                hi = float(eff.get("dice_side") or (eff.get("dice_num") or 0))
+                elem = EFFECT_ELEMENT[eff["effect_id"]]
+                crit_by[elem] = max(crit_by.get(elem, 0.0), (lo + hi) / 2.0)
+            if crit_by:
+                normal_by = {}
+                for avg, elem, _dur in picked:
+                    normal_by[elem] = max(normal_by.get(elem, 0.0), avg)
+                blended = {e: (1.0 - p) * normal_by.get(e, 0.0)
+                           + p * crit_by.get(e, 0.0)
+                           for e in list(normal_by) + [x for x in crit_by
+                                                       if x not in normal_by]}
+                elem = max(blended, key=lambda e: blended[e])
+                return (blended[elem], elem, picked[0][2])
         return max(picked, key=lambda t: t[0])
 
     def _pre_split_mech_row(self, lv, vocab):
@@ -777,7 +813,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "damage": 0.0, "dmg_min": 0.0, "dmg_max": 0.0, "heal": 0.0,
              "element": 4, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 2.0,
-             "triggered_start_of_turn": 3.5, "triggered_end_of_turn": 0.0,
+             "triggered_start_of_turn": 0.85 * 3.5 + 0.15 * 5.5, "triggered_end_of_turn": 0.0,  # cp15 tick
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0},
@@ -787,14 +823,15 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "damage": 0.0, "dmg_min": 0.0, "dmg_max": 0.0, "heal": 0.0,
              "element": 0, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 3.0,
-             "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 3.0,
+             "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.95 * 3.0 + 0.05 * 6.0,  # cp5 tick
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0},
             adapter._rows_for_spell_ids([282], 1)[0])
         self.assertEqual(
             {"spell_id": 202, "ap": 4.0, "rmin": 1.0, "rmax": 1.0,
-             "damage": 20.5, "dmg_min": 18.0, "dmg_max": 23.0, "heal": 0.0,
+             "damage": 0.95 * 20.5 + 0.05 * 27.5, "dmg_min": 0.95 * 18.0 + 0.05 * 25.0,
+             "dmg_max": 0.95 * 23.0 + 0.05 * 30.0, "heal": 0.0,  # cp5-blended
              "element": 0, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
@@ -805,7 +842,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         # Mixed picked rows (ref_level 1 picks levels 2343 / 5536).
         self.assertEqual(
             {"spell_id": 469, "ap": 4.0, "rmin": 1.0, "rmax": 10.0,
-             "damage": 18.0, "dmg_min": 11.0, "dmg_max": 25.0, "heal": 0.0,
+             "damage": 0.85 * 18.0 + 0.15 * 28.0, "dmg_min": 0.85 * 11.0 + 0.15 * 26.0,
+             "dmg_max": 0.85 * 25.0 + 0.15 * 30.0, "heal": 0.0,  # cp15-blended
              "element": 2, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 1.0,
              "triggered_start_of_turn": 10.0, "triggered_end_of_turn": 0.0,
@@ -815,10 +853,11 @@ class MixedTriggeredSplitTests(unittest.TestCase):
             adapter._rows_for_spell_ids([469], 1)[0])
         self.assertEqual(
             {"spell_id": 1014, "ap": 5.0, "rmin": 1.0, "rmax": 1.0,
-             "damage": 30.5, "dmg_min": 26.0, "dmg_max": 35.0, "heal": 0.0,
+             "damage": 0.95 * 30.5 + 0.05 * 60.5, "dmg_min": 0.95 * 26.0 + 0.05 * 51.0,
+             "dmg_max": 0.95 * 35.0 + 0.05 * 70.0, "heal": 0.0,  # cp5-blended
              "element": 1, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 2.0,
-             "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 23.0,
+             "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.95 * 23.0 + 0.05 * 45.5,  # cp5 tick
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0},
@@ -859,9 +898,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         # Recomputed from the shipped tables: 134 mixed I+tick levels (119
         # I+TB + 15 I+TE), 131 split (3 TB-partition levels carry duration -1
         # and fall back lumped). Among the split levels the I-only instant
-        # differs from the lumped dominant on exactly 10 levels -- where the
-        # tick tier beat the I tier under the lumped per-element max. On the
-        # other 121 the instant number coincides; the tick column is the diff.
+        # differs from the lumped dominant on exactly 9 levels (crit blend
+        # moved 4621 back into coincidence) -- where the tick tier beat the
+        # I tier under the lumped per-element max. On the other 122 the
+        # instant number coincides; the tick column is the diff.
         adapter = FightAdapter(Config())
         mixed, eligible, changed, fallback = [], [], [], []
         for level_id, lv in sorted(adapter.levels.items()):
@@ -881,7 +921,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         self.assertEqual(134, len(mixed))
         self.assertEqual(131, len(eligible))
         self.assertEqual([21720, 32851, 32853], fallback)
-        self.assertEqual([4620, 4621, 4622, 4623, 4624,
+        self.assertEqual([4620, 4622, 4623, 4624,
                           19960, 19961, 19962, 19963, 19964], changed)
 
     def test_cross_partition_element_residual_count(self):
@@ -1001,7 +1041,15 @@ class MixedTriggeredSplitTests(unittest.TestCase):
             split = _partition_damage(lv)
             new_row = self._new_mech_row(lv, vocab)
             is_pure = len(set(trigs)) == 1 and bool(trigs)
-            if split is None or is_pure:
+            # Documented crit residual: a pure level whose crit damage
+            # carries a trigger with no normal partition (e.g. 16691: normal
+            # I, crit TB) prices its instant partition without that unmatched
+            # crit component, so it differs from the lumped pre-split row by
+            # design (see `_partition_damage`). Everything else is byte-equal.
+            _crit_de = self._damage_effects({"effects": lv.get("critical_effects") or []})
+            _crit_unmatched = bool(_crit_de) and float(lv.get("crit_probability") or 0) > 0 \
+                and not {str(e.get("triggers") or "") for _i, e in _crit_de} <= set(trigs)
+            if (split is None or is_pure) and not _crit_unmatched:
                 self.assertEqual(self._pre_split_mech_row(lv, vocab), new_row,
                                  "level %d moved" % level_id)
             if split is None:
@@ -1020,7 +1068,13 @@ class MixedTriggeredSplitTests(unittest.TestCase):
             def price(trigger):
                 part = [e for _i, e in de
                         if str(e.get("triggers") or "") == trigger]
-                dmg, elem, _h, dmin, dmax = expected_damage({"effects": part})
+                # Per-partition crit blend: crit effects of this trigger
+                # blend inside the partition (bonus 0 in sweep rows).
+                crit_part = [e for e in (lv.get("critical_effects") or [])
+                             if str(e.get("triggers") or "") == trigger]
+                dmg, elem, _h, dmin, dmax = expected_damage({
+                    "effects": part, "critical_effects": crit_part,
+                    "crit_probability": lv.get("crit_probability") or 0})
                 return dmg, elem, dmin, dmax
             self.assertEqual(price("I"), instant, "level %d" % level_id)
             if tb is None:
@@ -1240,19 +1294,29 @@ class StealVocabTests(unittest.TestCase):
 
     def test_element_steal_te_level_still_ticks(self):
         # Pre-existing shipped witness: spell 1079 level 5861, effect 91 TE.
+        # Tick crit-blends at cp5: 0.95*15.5 + 0.05*30.5 = 16.25.
         adapter = FightAdapter(Config())
         lv = adapter.levels[5861]
-        self.assertEqual((15.5, 3, 5), triggered_end_of_turn(lv))
+        _te = triggered_end_of_turn(lv)
+        self.assertAlmostEqual(16.25, _te[0])
+        self.assertEqual((3, 5), _te[1:])
 
     def test_heal_effects_aligned_to_solver_set(self):
         self.assertEqual({81, 108, 143}, HEAL_EFFECTS)
-        # Shipped 143 level prices as a plain heal on the ally row.
+        # Shipped 143 level 2348: normal heal 50-50; its crit list carries a
+        # heal 75 AND an earth TB damage line 11-20. The blend prices damage
+        # only (heal stays the normal 50), so EV damage is 0.05*15.5=0.775
+        # earth and the row's heal-if-no-damage rule zeroes the heal column.
         adapter = FightAdapter(Config())
         lv = adapter.levels[self.HEAL143_LEVEL]
-        self.assertEqual((0.0, 0, 50.0, 0.0, 0.0), expected_damage(lv))
+        _exp = expected_damage(lv)
+        self.assertAlmostEqual(0.775, _exp[0])
+        self.assertEqual((1, 50.0), (_exp[1], _exp[2]))
+        self.assertAlmostEqual(0.55, _exp[3])
+        self.assertAlmostEqual(1.0, _exp[4])
         row = spell_row_from_level(lv)
-        self.assertEqual(50.0, row["heal"])
-        self.assertTrue(row["ally"])
+        self.assertEqual(0.0, row["heal"])
+        self.assertFalse(row["ally"])
 
     def test_best_element_1200_contributes_zero_damage(self):
         # Pinned exclusion (synthetic, labelled): 1200 is in no element map and
@@ -1264,13 +1328,15 @@ class StealVocabTests(unittest.TestCase):
         self.assertEqual((0.0, 0, 0.0, 0.0, 0.0), expected_damage(level))
 
     def test_non_steal_non_heal_row_unchanged(self):
-        # Spot-check the legacy change is scoped: spell 202 level 1006
-        # (Gobball Bite, effect 100 dice 18-23) has no 82/81/143 effect and
-        # its row is bit-identical to the pre-patch row.
+        # Spot-check scope: spell 202 level 1006 (Gobball Bite, effect 100
+        # dice 18-23) has no 82/81/143 effect; the only move since the
+        # pre-steal row is the crit EV-blend (cp5), nothing else.
         adapter = FightAdapter(Config())
         lv = adapter.levels[IMMEDIATE_LEVEL]
         self.assertEqual({"spell_id": 202, "ap": 4.0, "rmin": 1.0, "rmax": 1.0,
-                          "damage": 20.5, "dmg_min": 18.0, "dmg_max": 23.0,
+                          "damage": 0.95 * 20.5 + 0.05 * 27.5,
+                          "dmg_min": 0.95 * 18.0 + 0.05 * 25.0,
+                          "dmg_max": 0.95 * 23.0 + 0.05 * 30.0,
                           "heal": 0.0, "element": 0, "ally": False},
                          spell_row_from_level(lv))
 
@@ -1482,11 +1548,14 @@ class SummonEmissionTests(unittest.TestCase):
                           for e in lv["effects"]])
         # Species 55 grades are levels 46/50/54/58/62: nearest to 60 ties
         # 58 and 62, first-minimum wins (grade 4, 730 HP). Kit spells 321
-        # (dice 12-20 -> 16) and 664 (dice 16-20 -> 18): max plain damage 18.
+        # (dice 12-20 -> 16) and 664 (dice 16-20 -> 18, crit-blended 18.15):
+        # max plain damage 18.15.
         want = self._expected_summon(adapter, lv, 60)
-        self.assertEqual((1.0, 730.0, 18.0), want)
+        self.assertEqual((1.0, 730.0), want[:2])
+        self.assertAlmostEqual(18.15, want[2])
         got = tuple(float(tables[k][0, 1, 0]) for k in SUMMON_TABLES)
-        self.assertEqual(want, got)
+        self.assertEqual(want[:2], got[:2])
+        self.assertAlmostEqual(want[2], got[2], places=4)  # float32 table
         # The player's plain damage spell summons nothing but the columns exist.
         for key in SUMMON_TABLES:
             self.assertEqual((1, 2, 4), tables[key].shape)
@@ -1502,9 +1571,10 @@ class SummonEmissionTests(unittest.TestCase):
         # Homogenisation residual (inherited from touch_source): all five
         # bodies price as species[0]=992 -- nearest grade to summoner level
         # 136 is level 137 (3600 HP); its kit's strongest plain line is
-        # spell 5098 dice 27-33 -> 30.
+        # spell 5098 dice 27-33 -> 30, crit-blended to 30.2.
         want = self._expected_summon(adapter, lv, 136)
-        self.assertEqual((5.0, 3600.0, 30.0), want)
+        self.assertEqual((5.0, 3600.0), want[:2])
+        self.assertAlmostEqual(30.2, want[2])
         row = adapter._rows_for_spell_ids([318], 136)[0]
         self.assertEqual((want[0], want[1], want[2]),
                          (row["summon_bodies"], row["summon_hp"],
@@ -1640,6 +1710,305 @@ class SummonEmissionTests(unittest.TestCase):
         self.assertEqual((1.0, 222.0, 5.0),
                          (row_b["summon_bodies"], row_b["summon_hp"],
                           row_b["summon_damage"]))
+
+
+class CritBlendTests(unittest.TestCase):
+    """Crit EV-blend at row-build (scout formula, script.js:4371):
+    `p = 0 if cp == 0 else clamp(cp + critical_hit_bonus, 1, 100)/100`,
+    crit component = crit dice EV + damage_critical bonus, blended
+    element-wise BEFORE the dominant pick. Monsters ship no crit grade
+    fields (bonus 0); the player bonus rides the fighter dict when present.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adapter = FightAdapter(Config())
+
+    def _normal_only(self, lv):
+        return expected_damage({**lv, "crit_probability": 0,
+                                "critical_effects": []})
+
+    def test_shipped_witness_1006_independent_recomputation(self):
+        # Spell 202 level 1006: normal 18-23, crit 25-30, cp5 (read off the
+        # shipped row, recomputed here from raw dice -- not via the blend).
+        lv = self.adapter.levels[IMMEDIATE_LEVEL]
+        self.assertEqual((100, 18, 23), (lv["effects"][0]["effect_id"],
+                                         lv["effects"][0]["dice_num"],
+                                         lv["effects"][0]["dice_side"]))
+        self.assertEqual((100, 25, 30), (lv["critical_effects"][0]["effect_id"],
+                                         lv["critical_effects"][0]["dice_num"],
+                                         lv["critical_effects"][0]["dice_side"]))
+        self.assertEqual(5, lv["crit_probability"])
+        p = 5 / 100.0
+        want_dmg = (1 - p) * ((18 + 23) / 2.0) + p * ((25 + 30) / 2.0)
+        want_min = (1 - p) * 18.0 + p * 25.0
+        want_max = (1 - p) * 23.0 + p * 30.0
+        got = expected_damage(lv)
+        self.assertAlmostEqual(want_dmg, got[0])
+        self.assertEqual(0, got[1])
+        self.assertAlmostEqual(want_min, got[3])
+        self.assertAlmostEqual(want_max, got[4])
+
+    def test_cp0_pure_i_is_bit_identical(self):
+        # Spell 207 level 1031: pure-I cp0 single effect 100 dice 2-10.
+        lv = self.adapter.levels[1031]
+        self.assertEqual(207, lv["spell_id"])
+        self.assertEqual(0, lv.get("crit_probability") or 0)
+        self.assertEqual((6.0, 0, 0.0, 2.0, 10.0), expected_damage(lv))
+        self.assertEqual(expected_damage(lv), self._normal_only(lv))
+
+    def test_crit_equals_normal_is_bit_identical(self):
+        # Spell 230 level 1146: cp35 but crit dice identical to normal.
+        lv = self.adapter.levels[1146]
+        self.assertEqual(230, lv["spell_id"])
+        self.assertEqual((6.0, 2, 0.0, 3.0, 9.0), expected_damage(lv))
+        self.assertEqual(expected_damage(lv), self._normal_only(lv))
+
+    def test_cp_positive_empty_crit_list_treated_as_normal(self):
+        # Level 42055 (spell 12145, cp50, empty crit list): missing list
+        # means no blend, exactly the normal price.
+        lv = self.adapter.levels[42055]
+        self.assertEqual(50, lv["crit_probability"])
+        self.assertFalse(lv.get("critical_effects"))
+        self.assertEqual(self._normal_only(lv), expected_damage(lv))
+        self.assertGreater(expected_damage(lv)[0], 0.0)
+
+    def test_cp0_with_crit_present_no_blend(self):
+        # Level 40717 (spell 11061, cp0, crit present 31-40 vs normal
+        # 21-30): p == 0 by the client rule, crit list ignored.
+        lv = self.adapter.levels[40717]
+        self.assertEqual(0, lv.get("crit_probability") or 0)
+        self.assertTrue(lv.get("critical_effects"))
+        self.assertEqual((25.5, 1, 0.0, 21.0, 30.0), expected_damage(lv))
+
+    def test_cp100_prices_crit_only(self):
+        # Level 21546 (spell 4004, cp100, no normal damage effects):
+        # p == 1, so the price is the crit line alone (water 101-120).
+        lv = self.adapter.levels[21546]
+        self.assertEqual(100, lv["crit_probability"])
+        self.assertEqual(1.0, _crit_probability(lv))
+        self.assertEqual((110.5, 3, 0.0, 101.0, 120.0), expected_damage(lv))
+
+    def test_crit_failure_probability_is_zero_everywhere(self):
+        self.assertEqual(0, max((lv.get("crit_failure_probability") or 0)
+                                 for lv in self.adapter.levels.values()))
+
+    def test_actor_bonus_formula_synthetic_labelled(self):
+        # Synthetic levels (labelled): no shipped monster carries these
+        # bonuses; the seam is exercised directly through caster_ctx.
+        def lvl(cp):
+            return {"effects": [{"effect_id": 100, "dice_num": 20,
+                                 "dice_side": 20, "value": 0}],
+                    "critical_effects": [{"effect_id": 100, "dice_num": 30,
+                                          "dice_side": 30, "value": 0}],
+                    "crit_probability": cp}
+        # cp5 + critical_hit 10 -> p = 0.15: 0.85*20 + 0.15*30 = 21.5.
+        self.assertEqual(0.15, _crit_probability(lvl(5), {"critical_hit": 10}))
+        self.assertAlmostEqual(21.5, expected_damage(lvl(5), {"critical_hit": 10})[0])
+        # damage_critical +4 shifts only the crit component: 0.95*20+0.05*34.
+        self.assertAlmostEqual(20.7, expected_damage(lvl(5), {"damage_critical": 4})[0])
+        # cp0 stays 0 even with a bonus (client `e == 0 ? 0 : ...`).
+        self.assertEqual(0.0, _crit_probability(lvl(0), {"critical_hit": 10}))
+        self.assertEqual(20.0, expected_damage(lvl(0), {"critical_hit": 10})[0])
+        # Clamp at 100: cp95 + 10 -> p = 1.0, never 1.05.
+        self.assertEqual(1.0, _crit_probability(lvl(95), {"critical_hit": 10}))
+        self.assertEqual(30.0, expected_damage(lvl(95), {"critical_hit": 10})[0])
+        # Clamp at 1 from below for cp>0.
+        self.assertEqual(0.01, _crit_probability(lvl(5), {"critical_hit": -10}))
+
+    def test_player_fighter_bonus_threads_through_build(self):
+        # Synthetic labelled fighter stats (captures sample 0 / absent):
+        # critical_hit 10 + damage_critical 4 on 202/1006 (cp5) prices
+        # p=0.15 over crit component 27.5+4=31.5: 0.85*20.5+0.15*31.5=22.15.
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=False)
+        fighter = {"id": 1, "is_me": True, "name": "me", "hp": 200,
+                   "ap": 6, "mp": 3, "cell": 0,
+                   "critical_hit": 10, "damage_critical": 4}
+        sp = {"id": 202, "spell_level_id": IMMEDIATE_LEVEL}
+        _spec, tables, _slots, _g = adapter.build([fighter], [sp],
+                                                  pins={0: [202]})
+        self.assertAlmostEqual(22.15, float(tables["spell_damage"][0, 0, 0]),
+                               places=4)
+        # Nested my_stats spelling reads the same seam.
+        fighter2 = {k: v for k, v in fighter.items()
+                    if k not in ("critical_hit", "damage_critical")}
+        fighter2["my_stats"] = {"critical_hit": 10, "damage_critical": 4}
+        _s2, tables2, _s, _g2 = adapter.build([fighter2], [sp], pins={0: [202]})
+        self.assertAlmostEqual(22.15, float(tables2["spell_damage"][0, 0, 0]),
+                               places=4)
+
+    def test_enemy_grades_carry_no_crit_bonus(self):
+        # No shipped monster grade has critical_hit/damage_critical fields,
+        # so enemy crit ctx is exactly zero (cp-only pricing for enemies).
+        for mon in self.adapter.monsters.values():
+            for grade in mon.get("grades") or []:
+                self.assertNotIn("critical_hit", grade)
+                self.assertNotIn("damage_critical", grade)
+        grade = self.adapter.monsters[58]["grades"][0]
+        self.assertEqual({"critical_hit": 0.0, "damage_critical": 0.0},
+                         _crit_ctx_from_grade(grade))
+
+    def test_elementwise_blend_before_dominant_pick(self):
+        # Synthetic (labelled): normal earth 20 / fire 19, crit earth 10 /
+        # fire 30 at cp50. Element-wise: earth 15, fire 24.5 -> fire wins.
+        # (Dominant-first would blend earth's 20 with crit earth's 10 only.)
+        lv = {"effects": [{"effect_id": 97, "dice_num": 20, "dice_side": 20,
+                           "value": 0},
+                          {"effect_id": 99, "dice_num": 19, "dice_side": 19,
+                           "value": 0}],
+              "critical_effects": [{"effect_id": 97, "dice_num": 10,
+                                    "dice_side": 10, "value": 0},
+                                   {"effect_id": 99, "dice_num": 30,
+                                    "dice_side": 30, "value": 0}],
+              "crit_probability": 50}
+        self.assertEqual((24.5, 2), expected_damage(lv)[:2])
+
+    def test_partition_and_lumped_parity_live_vs_mechanics(self):
+        # Cross-path parity on shipped crit witnesses, mixed I+TB (2343)
+        # and I+TE (5536) included: mechanics port == live pricing exactly.
+        for level_id in (1006, 326, 1406, 20653, 2343, 5536):
+            with self.subTest(level_id=level_id):
+                lv = self.adapter.levels[level_id]
+                self.assertEqual(_partition_damage(lv), partition_damage(lv))
+                exp = expected_damage(lv)
+                self.assertEqual((exp[0], exp[1], exp[3], exp[4]),
+                                 lumped_damage(lv))
+
+    def test_changed_row_set_over_shipped_spells(self):
+        # Quantified legacy diff of the blend at mech_tables=False (lumped
+        # rows): levels whose (damage, element, heal, min, max) tuple moves
+        # vs the normal-only price. Recomputed here by stripping the crit
+        # channel; counts pinned from the shipped graph.
+        changed, spells, uplifts = 0, set(), []
+        for lv in self.adapter.levels.values():
+            got = expected_damage(lv)
+            want = self._normal_only(lv)
+            if got != want:
+                changed += 1
+                spells.add(lv["spell_id"])
+                if want[0] > 0:
+                    uplifts.append(got[0] / want[0] - 1.0)
+        self.assertEqual(6344, changed)
+        self.assertEqual(2044, len(spells))
+        self.assertEqual(6063, len(uplifts))
+        self.assertAlmostEqual(0.0473, sum(uplifts) / len(uplifts), places=4)
+
+
+class ReplayInstrumentationTests(unittest.TestCase):
+    """Synthetic sequential segment (labelled, hermetic): pass-step clean
+    exemption, per-actor dirt, AP/MP/alive records, death steps, winner."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adapter = FightAdapter(Config(sequential_casts=True, enemies=1,
+                                          spells=2))
+        mid = cls.adapter.resolve_actor("Purple Piwi", 200)
+        cls.enemy_spell = next(sid for sid in cls.adapter.monsters[mid]["spell_ids"]
+                               if level_for(cls.adapter, sid) is not None)
+
+    @staticmethod
+    def _f(fid, name, hp, ap, mp, cell, is_me):
+        return {"id": fid, "name": name, "hp": hp, "ap": ap, "mp": mp,
+                "cell": cell, "is_me": is_me}
+
+    def _segment(self):
+        P, E = 10, 20
+        def tick(rnd, php, pap, ehp, eap, log):
+            return {"event": "fight_tick", "round": rnd,
+                    "fighters": [self._f(P, "me", php, pap, 3, 0, True),
+                                 self._f(E, "Purple Piwi", ehp, eap, 3, 1, False)],
+                    "new_log": log}
+        def cast(src, spell, tgt):
+            return {"type": "GameActionFightSpellCastMessage",
+                    "source": src, "spell": spell, "target": tgt}
+        return [
+            {"event": "fight_start", "fight_id": 999001, "map_id": 1,
+             "fighters": [self._f(P, "me", 100, 6, 3, 0, True),
+                          self._f(E, "Purple Piwi", 100, 6, 3, 1, False)],
+             "spells": [{"id": 202, "spell_level_id": IMMEDIATE_LEVEL,
+                         "ap_cost": 4, "min_range": 1, "range": 1}],
+             "new_log": []},
+            tick(1, 100, 2, 80, 6, [cast(P, 202, E)]),          # step 0: bound
+            tick(1, 70, 2, 80, 6, [cast(E, 999999, P)]),        # enemy unmapped
+            tick(2, 70, 2, 60, 6, [cast(P, 202, E)]),           # step 1: pass+bound
+            tick(2, 50, 6, 60, 2, [cast(E, self.enemy_spell, P)]),  # step 2: bound
+            tick(3, 50, 2, 0, 0, [cast(P, 202, E)]),            # step 3: rec. death
+        ]
+
+    def test_steps_carry_ap_mp_alive_and_compat_hp_compare(self):
+        rep = replay_segment(self._segment(), self.adapter)
+        self.assertIsNone(rep["winner"])  # captures won=None: never invented
+        self.assertEqual(4, rep["steps_replayed"])  # unmapped cast = no step
+        for idx, step in enumerate(rep["steps"]):
+            self.assertEqual(idx, step["step_index"])
+            self.assertIn("10", step["hp_compare"])  # legacy keys intact
+            self.assertEqual({"env_hp", "recorded_hp", "abs_err"},
+                             set(step["hp_compare"]["10"]))
+            entry = step["actors_compare"]["10"]
+            for key in ("env_hp", "recorded_hp", "env_ap", "recorded_ap",
+                        "env_mp", "recorded_mp", "env_alive",
+                        "recorded_alive", "clean", "cast_bound"):
+                self.assertIn(key, entry)
+            self.assertIn("10", step["delta_hp_compare"])
+        step0 = rep["steps"][0]
+        self.assertEqual(2, step0["actors_compare"]["10"]["recorded_ap"])
+        self.assertTrue(all(e["clean"] for e in step0["actors_compare"].values()))
+        self.assertTrue(step0["all_casts_bound"])
+
+    def test_inserted_pass_does_not_poison_and_enemy_dirt_is_per_actor(self):
+        rep = replay_segment(self._segment(), self.adapter)
+        step1 = rep["steps"][1]
+        self.assertGreaterEqual(step1["inserted_pass_steps"], 1)
+        # Player bound again after the alignment pass: clean. The enemy's
+        # unmapped cast in the interval dirties only the enemy entry, and
+        # makes the interval not-all-bound (victim delta not clean).
+        self.assertTrue(step1["actors_compare"]["10"]["clean"])
+        self.assertFalse(step1["actors_compare"]["20"]["clean"])
+        self.assertFalse(step1["all_casts_bound"])
+        self.assertFalse(step1["delta_hp_compare"]["10"]["clean"])
+        # Next poll, enemy bound cast: dirt reset, everything bound.
+        step2 = rep["steps"][2]
+        self.assertTrue(step2["all_casts_bound"])
+        self.assertTrue(step2["actors_compare"]["20"]["clean"])
+        self.assertTrue(step2["delta_hp_compare"]["20"]["clean"])
+
+    def test_death_steps_alive_agreement_and_aggregates(self):
+        rep = replay_segment(self._segment(), self.adapter)
+        self.assertEqual({"env_first_death_step": None,
+                          "recorded_first_death_step": 3, "exact": False},
+                         rep["death_steps"]["20"])
+        self.assertEqual({"env_first_death_step": None,
+                          "recorded_first_death_step": None, "exact": True},
+                         rep["death_steps"]["10"])
+        self.assertEqual(1, rep["death_step_exact"])
+        self.assertEqual(2, rep["death_step_total"])
+        self.assertEqual(8, rep["alive_total"])
+        self.assertEqual(7, rep["alive_agree"])
+        self.assertAlmostEqual(0.875, rep["alive_agreement"])
+        self.assertEqual(0, rep["unresolved_comparisons"])
+        self.assertIsNotNone(rep["clean_delta_hp_abs_err_mean"])
+        self.assertGreaterEqual(rep["clean_delta_comparisons"], 2)
+        self.assertIsNotNone(rep["ap_abs_err_mean"])
+        self.assertIsNotNone(rep["mp_abs_err_mean"])
+
+    def test_sim_parity_batch_out_to_tmp_path(self):
+        import json as _json
+        import tempfile
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "parity.json"
+            proc = subprocess.run(
+                [sys.executable, "-m", "tools.sim_parity_batch",
+                 "--sequential", "--limit", "1", "--out", str(out)],
+                cwd=str(root), capture_output=True, text=True, timeout=300)
+            self.assertEqual(0, proc.returncode, proc.stderr[-2000:])
+            report = _json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(1, report["fights"])
+        self.assertIn("clean_delta_hp_abs_err_mean", report)
+        self.assertIn("death_step_exact", report)
+        self.assertIn("unresolved_comparisons", report)
+        self.assertEqual("fight_3173.json", report["per_fight"][0]["file"])
+        self.assertIsNone(report["per_fight"][0]["winner"])
 
 
 if __name__ == "__main__":
