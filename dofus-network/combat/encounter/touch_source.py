@@ -449,7 +449,6 @@ class TouchData:
                 # graph's strongest-per-element tier rule.
                 "damage": damage, "damage_elem": damage_elem,
                 "heal": heal, "element": element,
-                # A summon fills an empty cell next to the caster, not a foe: it has no hostile
                 # target, and the mask's only two options are "some enemy in range" and "a friendly
                 # actor". Reading it as friendly is the one that is true -- the cast ignores range
                 # and lands on the caster's own side, which is what `env.step` then spends as
