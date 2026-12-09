@@ -38,7 +38,8 @@ except ImportError:  # the installed interpreter has no jax (see combat/encounte
     jnp = np
 
 from combat.encounter import model
-from combat.encounter.env import (Config, action_masks, initial_state, observe,
+from combat.encounter.env import (MECH_TABLES, RULE_KINDS, SUMMON_TABLES,
+                                  Config, action_masks, initial_state, observe,
                                   sample_actions, sample_random_actions, step,
                                   terminal_reward)
 
@@ -211,16 +212,159 @@ def _check_init_geometry(payload: Dict[str, Any], hidden: int, layers: int,
     return got
 
 
-def _pad_init_observation(payload: Dict[str, Any], feat_dim: int,
-                          global_dim: int) -> Dict[str, Any]:
-    """net2net warm start: widen the checkpoint's input rows with zeros.
+# `env.observe` layout arithmetic, mirrored here because the warm-start padder has to place
+# zero rows where the wider observation puts its new blocks (env.py observe: base actor block,
+# optional boss-rule block, then per-spell blocks; globals: base, optional pool, optional rules).
+# Segment widths: actor base 13 = 8 status + 5 resists; boss rules 16 one-hot + window +
+# progress per actor; per spell 9 base, then 5 mech, then 3 summon numbers.
+_ACTOR_BASE_FEAT = 13
+_SPELL_BASE_FEAT = 9
+_MECH_FEAT = 5
+_SUMMON_FEAT = 3
+_RULE_FEAT = len(RULE_KINDS) + 2
+_GLOB_BASE = 9
+_POOL_GLOB = 4
+_RULE_GLOB = 4
 
-    A boss corpus appends 16 one-hot rule kinds, 2 rule numbers per actor and 4 globals
-    (`notes/boss_rules_contract.md`), so `env.observe` emits 67/13 where
-    `models/encounter_selfplay.pkl` was trained at 49/9. Refusing that checkpoint would block
-    every boss run from warm-starting; widening its first layer instead is exact -- the new
-    inputs are zero on every board the old model ever saw, so a zero row is identity on them,
-    and the rest of the network (hidden width, layers, heads) is what must still match.
+# An observation layout is `(has_rules, has_mech, has_summons)`. At the default 4 spells the
+# widths are: legacy 49/9, mech 69/9, boss 67/13, summon 61/13, boss+mech 87/13,
+# boss+summon 79/17, mech+summon 81/13, boss+mech+summon 99/17. The pool globals sit BEFORE
+# the rule globals in `observe`'s glob list, so widening boss -> boss+summon must move the old
+# rule rows from 9..12 to 13..16, not append after them.
+_ALL_LAYOUTS = tuple(
+    (rules, mech, summons)
+    for rules in (False, True) for mech in (False, True) for summons in (False, True))
+
+
+def _normalize_layout(layout) -> Tuple[bool, bool, bool]:
+    if isinstance(layout, dict):
+        def pick(*names):
+            for name in names:
+                if name in layout:
+                    return bool(layout[name])
+            return None
+        got = (pick("rules", "has_rules", "boss_rules"),
+               pick("mech", "has_mech", "mechanics"),
+               pick("summons", "has_summons", "summon"))
+        if any(v is None for v in got):
+            raise ValueError(
+                f"observation layout dict needs rules/mech/summons keys, got {layout!r}")
+        return got
+    try:
+        rules, mech, summons = layout
+    except (TypeError, ValueError):
+        raise ValueError(
+            "observation layout must be (has_rules, has_mech, has_summons), "
+            f"got {layout!r}") from None
+    return (bool(rules), bool(mech), bool(summons))
+
+
+def _layout_name(layout: Tuple[bool, bool, bool]) -> str:
+    rules, mech, summons = layout
+    parts = []
+    if rules:
+        parts.append("boss-rules")
+    if mech:
+        parts.append("mech")
+    if summons:
+        parts.append("summon")
+    return "+".join(parts) if parts else "legacy"
+
+
+def _layout_dims(layout: Tuple[bool, bool, bool],
+                 spells: int) -> Tuple[int, int]:
+    rules, mech, summons = _normalize_layout(layout)
+    per_spell = (_SPELL_BASE_FEAT + (_MECH_FEAT if mech else 0)
+                 + (_SUMMON_FEAT if summons else 0))
+    feat = (_ACTOR_BASE_FEAT + spells * per_spell
+            + (_RULE_FEAT if rules else 0))
+    glob = _GLOB_BASE + (_POOL_GLOB if summons else 0) + (_RULE_GLOB if rules else 0)
+    return feat, glob
+
+
+def _feat_segments(layout: Tuple[bool, bool, bool],
+                   spells: int) -> Tuple[Tuple[Any, int], ...]:
+    """`(key, width)` actor-feature blocks in `env.observe` order for one layout."""
+    rules, mech, summons = _normalize_layout(layout)
+    segments = [(("base",), _ACTOR_BASE_FEAT)]
+    if rules:
+        segments.append((("rules",), _RULE_FEAT))
+    for s in range(int(spells)):
+        segments.append((("spell", s, "base"), _SPELL_BASE_FEAT))
+        if mech:
+            segments.append((("spell", s, "mech"), _MECH_FEAT))
+        if summons:
+            segments.append((("spell", s, "summon"), _SUMMON_FEAT))
+    return tuple(segments)
+
+
+def _glob_segments(layout: Tuple[bool, bool, bool]) -> Tuple[Tuple[Any, int], ...]:
+    """`(key, width)` global blocks in `env.observe` order: base, pool, then rules."""
+    rules, mech, summons = _normalize_layout(layout)
+    segments = [(("glob_base",), _GLOB_BASE)]
+    if summons:
+        segments.append((("glob_pool",), _POOL_GLOB))
+    if rules:
+        segments.append((("glob_rules",), _RULE_GLOB))
+    return tuple(segments)
+
+
+def _observe_layout(tables, state) -> Tuple[bool, bool, bool]:
+    """The layout `env.observe` emits for this corpus/state: `(rules, mech, summons)`.
+
+    Mirrors observe's own presence gates: rules come from `"rule_kind" in state`, the mech and
+    summon spell blocks from complete table groups (a partial group emits nothing), and the
+    pool globals ride on the summon tables via `initial_state`'s `pool_hp`.
+    """
+    return ("rule_kind" in state,
+            all(k in tables for k in MECH_TABLES),
+            all(k in tables for k in SUMMON_TABLES))
+
+
+def _scatter_rows(old_w: np.ndarray, source_segments, target_segments,
+                  new_dim: int) -> np.ndarray:
+    """Place each source block's rows at the same block's offset in the wider layout."""
+    def spans(segments):
+        out, pos = {}, 0
+        for key, width in segments:
+            out[key] = (pos, pos + width)
+            pos += width
+        return out
+    src, tgt = spans(source_segments), spans(target_segments)
+    new_w = np.zeros((int(new_dim),) + old_w.shape[1:], dtype=old_w.dtype)
+    for key, (a, b) in src.items():
+        if key not in tgt:
+            raise ValueError(
+                f"observation block {key} is absent from the target layout; "
+                "padding can only add blocks, never drop one the checkpoint reads")
+        c, d = tgt[key]
+        new_w[c:d] = old_w[a:b]
+    return new_w
+
+
+def _pad_init_observation(payload: Dict[str, Any], feat_dim: int,
+                          global_dim: int, *, spells: Optional[int] = None,
+                          source_layout=None,
+                          target_layout=None) -> Dict[str, Any]:
+    """net2net warm start: scatter the checkpoint's input rows into the wider layout.
+
+    `env.observe` does not append new blocks at the end of the actor token: the boss-rule
+    block sits at offset 13, before every spell block, and the mech/summon numbers follow
+    each spell's own 9-number base block. At 4 spells that means, e.g., mech columns for
+    spell `s` at `13 + 14s + 9` (69 wide) and, with boss rules too, at `31 + 14s + 9` (87).
+    Appending zero rows at the end therefore hands spell 1's weights to spell 0's mech
+    columns -- this helper instead copies every block to the offset the target layout
+    assigns it and leaves the new blocks' rows exactly zero, which is net2net identity on
+    every observation the old checkpoint read. Globals scatter the same way (base, pool,
+    rules), so the old 9->13 appends stay appends and boss -> boss+summon moves the rule
+    rows past the new pool block.
+
+    The layouts are `(has_rules, has_mech, has_summons)` triples. `target_layout` should be
+    passed by callers that know the corpus (`_observe_layout`); `source_layout`/`spells` are
+    inferred from the checkpoint widths and its spell head when omitted. Inference refuses
+    when the widths match no layout, when the target drops a block the source reads, or when
+    they match several layouts (at 6 spells, boss-only and summon-only are both 85/13):
+    guessing would silently scramble the warm start.
 
     Operates on the pickle payload before the caller converts to the training backend: the
     arrays are numpy here (the checkpoint was written with `np.asarray`), so this works on the
@@ -234,19 +378,70 @@ def _pad_init_observation(payload: Dict[str, Any], feat_dim: int,
     glob_w = np.asarray(glob_w)
     old_feat = int(enc1_w.shape[0])
     old_glob = int(glob_w.shape[0])
+    feat_dim, global_dim = int(feat_dim), int(global_dim)
     if old_feat > feat_dim or old_glob > global_dim:
         raise ValueError(
             f"initial checkpoint observation is {old_feat}/{old_glob} wide, the corpus is "
             f"{feat_dim}/{global_dim}; a wider checkpoint cannot be narrowed by padding")
+    src_given = _normalize_layout(source_layout) if source_layout is not None else None
+    tgt_given = _normalize_layout(target_layout) if target_layout is not None else None
+
+    if spells is not None:
+        if int(spells) < 1:
+            raise ValueError(f"spells must be positive, got {spells!r}")
+        spell_options = [int(spells)]
+    else:
+        head_spells = None
+        spell_head = params.get("spell") if isinstance(params, dict) else None
+        if spell_head is not None:
+            try:
+                head_spells = int(np.asarray(spell_head[0]).shape[1]) - 1
+            except (IndexError, TypeError, ValueError):
+                head_spells = None
+        if head_spells and head_spells >= 1:
+            spell_options = [head_spells]
+        else:
+            # No explicit count and no head to read it from: spells whose smallest possible
+            # token (13 + 9 per spell) fits the narrower width are the only candidates.
+            spell_options = list(range(1, max(1, (min(old_feat, feat_dim)
+                                                   - _ACTOR_BASE_FEAT)
+                                                  // _SPELL_BASE_FEAT) + 1))
+
+    candidates = []
+    for n_spells in spell_options:
+        src_options = (src_given,) if src_given is not None else _ALL_LAYOUTS
+        tgt_options = (tgt_given,) if tgt_given is not None else _ALL_LAYOUTS
+        for src in src_options:
+            if _layout_dims(src, n_spells) != (old_feat, old_glob):
+                continue
+            for tgt in tgt_options:
+                if _layout_dims(tgt, n_spells) != (feat_dim, global_dim):
+                    continue
+                if all((not s) or t for s, t in zip(src, tgt)):
+                    candidates.append((n_spells, src, tgt))
+    if not candidates:
+        raise ValueError(
+            f"initial checkpoint observation {old_feat}/{old_glob} -> {feat_dim}/{global_dim} "
+            f"matches no widening between env.observe layouts for spells="
+            f"{spell_options} (source_layout={src_given}, target_layout={tgt_given}); "
+            "refusing to guess where the new rows belong")
+    if len(candidates) > 1:
+        shown = ", ".join(
+            f"spells={n} {_layout_name(s)}->{_layout_name(t)}" for n, s, t in candidates)
+        raise ValueError(
+            f"initial checkpoint observation {old_feat}/{old_glob} -> "
+            f"{feat_dim}/{global_dim} is ambiguous across env.observe layouts ({shown}); "
+            "pass explicit spells/source_layout/target_layout instead of guessing")
+    n_spells, src, tgt = candidates[0]
+
     new_params = dict(params)
-    if old_feat < feat_dim:
-        rows = np.zeros((feat_dim - old_feat,) + enc1_w.shape[1:], dtype=enc1_w.dtype)
-        new_params["enc1"] = (np.concatenate([enc1_w, rows], axis=0),
-                              np.asarray(enc1_bias))
-    if old_glob < global_dim:
-        rows = np.zeros((global_dim - old_glob,) + glob_w.shape[1:], dtype=glob_w.dtype)
-        new_params["glob"] = (np.concatenate([glob_w, rows], axis=0),
-                              np.asarray(glob_bias))
+    new_params["enc1"] = (
+        _scatter_rows(enc1_w, _feat_segments(src, n_spells),
+                      _feat_segments(tgt, n_spells), feat_dim),
+        np.asarray(enc1_bias))
+    new_params["glob"] = (
+        _scatter_rows(glob_w, _glob_segments(src), _glob_segments(tgt), global_dim),
+        np.asarray(glob_bias))
     new_payload = dict(payload)
     new_payload["params"] = new_params
     if "feat_dim" in new_payload:
@@ -561,11 +756,16 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         _check_init_geometry(init_payload, args.hidden, args.layers, cfg.n_spells)
         got_feat = int(init_params["enc1"][0].shape[0])
         got_glob = int(init_params["glob"][0].shape[0])
-        # A wider corpus is a net2net warm start, not an error: the boss rule block appends
-        # columns, and refusing would mean no boss run can resume from the shipped 49-wide
-        # checkpoint. A narrower corpus cannot recover the rows the checkpoint already reads.
+        # A wider corpus is a net2net warm start, not an error: refusing would mean no boss
+        # or mech run can resume from the shipped 49-wide checkpoint. A narrower corpus
+        # cannot recover the rows the checkpoint already reads. The target layout comes from
+        # this corpus's own tables/state (the same gates `observe` reads), so the padder
+        # scatters zero rows into the boss/mech/summon blocks at their observed offsets
+        # instead of appending them where spell weights already sit.
         if (got_feat, got_glob) != (want_feat, want_glob):
-            init_payload = _pad_init_observation(init_payload, want_feat, want_glob)
+            init_payload = _pad_init_observation(
+                init_payload, want_feat, want_glob, spells=cfg.spells,
+                target_layout=_observe_layout(tables, state0))
             print(f"[init] padded observation {got_feat}->{want_feat} (enc1), "
                   f"{got_glob}->{want_glob} (glob)")
         params = jax.tree_util.tree_map(jnp.asarray, init_payload["params"])

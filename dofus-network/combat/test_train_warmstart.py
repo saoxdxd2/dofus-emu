@@ -1,17 +1,27 @@
-"""Warm-starting a narrow checkpoint on a wider boss corpus, and per-rule reporting.
+"""Warm-starting a narrow checkpoint on a wider boss/mech corpus, and per-rule reporting.
 
 `models/encounter_selfplay.pkl` is 49 features / 9 globals. A boss corpus carries the rule
-columns (`notes/boss_rules_contract.md`), so `env.observe` emits 67 / 13 for it and the old
-checkpoint would be refused by a hard width equality -- which would block every boss run from
-warm-starting. The fix is net2net: the new input rows are zero, so they are identity on every
-board the checkpoint ever trained on, while hidden width / trunk depth / head width are still
-exact-match geometry.
+columns (`notes/boss_rules_contract.md`), so `env.observe` emits 67 / 13 for it; a mech corpus
+emits 69 / 9. The old checkpoint would be refused by a hard width equality -- which would block
+every such run from warm-starting. The fix is net2net: the new input rows are zero, so they are
+identity on every board the checkpoint ever trained on, while hidden width / trunk depth / head
+width are still exact-match geometry.
+
+Zero rows must land where `env.observe` puts the new blocks, which is NOT the end of the token:
+the boss-rule block sits at offset 13 before the spell blocks, and each spell's mech/summon
+numbers follow that spell's own 9-number base block. The append-at-end padder this replaces
+handed spell 1's weights to spell 0's mech columns (and spell weights to the boss block); the
+sentinel tests below pin every block to its observed offset so that scramble cannot return.
 
 Each test here pins the number that a wrong implementation moves:
 
-  pad        49x8 -> 67x8 with the first 49 rows unchanged and rows 49..66 exactly zero
+  pad        49 -> 67/69/87/... with each shared block copied to its wider-layout offset and
+             every new block's rows exactly zero (boss block at 13, mech at 13+s*stride+9)
+  identity   padded enc1/glob pre-activations on a legacy observation embedded in the wider
+             layout equal the original pre-activations, exactly
   narrower   a 67-wide checkpoint on a 49-wide corpus still refuses (there is no zero-row
-             answer for rows the model already reads)
+             answer for rows the model already reads), as do dropped blocks, unknown widths
+             and ambiguous widths (85/13 at 6 spells is boss-only or summon-only)
   geometry   hidden / layers / head width mismatches still refuse, in all three
   rules      enemy-slot `rule_kind` + final `winner` group into boards/wins/win_rate, and a
              corpus without the column reports nothing rather than an empty section
@@ -49,8 +59,90 @@ def _params(hidden=8, layers=2, head=5, feat=49, glob=9):
     }
 
 
+def _sentinel(feat=49, glob=9, hidden=4, spells=4):
+    """A payload whose enc1/glob rows are filled with their own index (glob's +1000).
+
+    After padding, the value in any row names exactly which source row (if any) landed there,
+    which is what makes a scrambled scatter visible as a wrong number instead of a shape.
+    """
+    payload = _params(hidden=hidden, layers=0, head=spells + 1, feat=feat, glob=glob)
+    payload["params"]["enc1"] = (
+        np.repeat(np.arange(feat, dtype=np.float32)[:, None], hidden, axis=1),
+        np.zeros(hidden, dtype=np.float32))
+    payload["params"]["glob"] = (
+        np.repeat((1000 + np.arange(glob, dtype=np.float32))[:, None], hidden, axis=1),
+        np.zeros(hidden, dtype=np.float32))
+    return payload
+
+
+def _blocks(layout, spells=4):
+    """`(feat_spans, glob_spans)` for a layout, keyed by block name.
+
+    Written straight from `env.observe` (not from train's segment helpers, so a padder bug
+    cannot bless itself): actor base 13 (1367-1376), boss block 16 one-hot + 2 numbers at 13
+    (1384-1389), per spell 9 base (1395-1405) then 5 mech (1411-1419) then 3 summon
+    (1424-1430), spells after the base/rule prefix (1432-1433); globals 9 base (1441-1451),
+    4 pool (1452-1460), 4 rules (1493) -- pool before rules.
+    """
+    rules, mech, summons = layout
+    feat_blocks = [("base", 13)]
+    if rules:
+        feat_blocks.append(("rules", 18))
+    for s in range(spells):
+        feat_blocks.append((("spell", s, "base"), 9))
+        if mech:
+            feat_blocks.append((("spell", s, "mech"), 5))
+        if summons:
+            feat_blocks.append((("spell", s, "summon"), 3))
+    glob_blocks = [("glob_base", 9)]
+    if summons:
+        glob_blocks.append(("glob_pool", 4))
+    if rules:
+        glob_blocks.append(("glob_rules", 4))
+
+    def spans(blocks):
+        out, pos = {}, 0
+        for key, width in blocks:
+            out[key] = (pos, pos + width)
+            pos += width
+        return out
+    return spans(feat_blocks), spans(glob_blocks)
+
+
+def _embed_legacy(obs, glob, layout, spells=4):
+    """Place a legacy-width observation into `layout`'s token/globals, zeros elsewhere."""
+    wide_feat, wide_glob = _blocks(layout, spells)
+    leg_feat, leg_glob = _blocks((False, False, False), spells)
+    feat_dim = max(end for _, end in wide_feat.values())
+    glob_dim = max(end for _, end in wide_glob.values())
+    wide_obs = np.zeros(obs.shape[:-1] + (feat_dim,), dtype=obs.dtype)
+    for key, (a, b) in leg_feat.items():
+        c, d = wide_feat[key]
+        wide_obs[..., c:d] = obs[..., a:b]
+    wide_glob_arr = np.zeros(glob.shape[:-1] + (glob_dim,), dtype=glob.dtype)
+    for key, (a, b) in leg_glob.items():
+        c, d = wide_glob[key]
+        wide_glob_arr[..., c:d] = glob[..., a:b]
+    return wide_obs, wide_glob_arr
+
+
+# (layout, feat_dim, glob_dim) at the default 4 spells, read off `env.observe` widths.
+_WIDE_LAYOUTS = (
+    ((False, True, False), 69, 9),    # mech
+    ((True, False, False), 67, 13),   # boss rules
+    ((True, True, False), 87, 13),    # boss + mech
+    ((False, False, True), 61, 13),   # summon (pool globals)
+    ((True, False, True), 79, 17),    # boss + summon
+    ((False, True, True), 81, 13),    # mech + summon
+    ((True, True, True), 99, 17),     # boss + mech + summon
+)
+
+
 class PadObservationTest(unittest.TestCase):
     def test_pad_widens_observation_rows(self):
+        # Updated from the append era ("first 49 rows unchanged, rows 49..66 zero"): that
+        # assertion encoded the bug. `observe` puts the 18-wide boss block at offset 13,
+        # before the spells, so every spell row must move down by 18 instead.
         payload = _params(feat=49, glob=9)
         old_enc1 = payload["params"]["enc1"][0].copy()
         old_glob = payload["params"]["glob"][0].copy()
@@ -63,9 +155,10 @@ class PadObservationTest(unittest.TestCase):
         glob_w, glob_b = padded["params"]["glob"]
         self.assertEqual(enc1_w.shape, (67, 8))
         self.assertEqual(glob_w.shape, (13, 8))
-        np.testing.assert_array_equal(enc1_w[:49], old_enc1)
-        np.testing.assert_array_equal(glob_w[:9], old_glob)
-        self.assertFalse(np.any(enc1_w[49:]))
+        np.testing.assert_array_equal(enc1_w[:13], old_enc1[:13])       # actor base
+        self.assertFalse(np.any(enc1_w[13:31]))                          # boss block, zero
+        np.testing.assert_array_equal(enc1_w[31:], old_enc1[13:])        # spells shifted +18
+        np.testing.assert_array_equal(glob_w[:9], old_glob)              # globals do append
         self.assertFalse(np.any(glob_w[9:]))
         # The bias is untouched: a zero row contributes nothing, so the pre-existing bias is
         # already the right one for the padded layer.
@@ -76,6 +169,144 @@ class PadObservationTest(unittest.TestCase):
         # The caller's payload is not mutated.
         self.assertEqual(payload["params"]["enc1"][0].shape, (49, 8))
 
+    def test_pad_mech_scatters_after_each_spell_base(self):
+        # Sentinel rows carry their source index. Mech columns for spell s sit at
+        # 13 + 14s + 9 in the 69 layout; the append padder left spell 1's rows there.
+        payload = _sentinel(feat=49, glob=9)
+        padded = train._pad_init_observation(payload, 69, 9)
+        enc1_w = padded["params"]["enc1"][0]
+        self.assertEqual(enc1_w.shape, (69, 4))
+        np.testing.assert_array_equal(enc1_w[:13, 0], np.arange(13, dtype=np.float32))
+        for s in range(4):
+            base_old = 13 + 9 * s
+            np.testing.assert_array_equal(
+                enc1_w[13 + 14 * s:13 + 14 * s + 9, 0],
+                np.arange(base_old, base_old + 9, dtype=np.float32),
+                err_msg="spell %d base block" % s)
+            self.assertFalse(
+                np.any(enc1_w[13 + 14 * s + 9:13 + 14 * s + 14]),
+                "spell %d mech block must be zero rows" % s)
+        # The exact row the old padder got wrong: spell 1's base starts at 27, not 36.
+        np.testing.assert_array_equal(enc1_w[27:36, 0],
+                                      np.arange(22, 31, dtype=np.float32))
+        # Mech widening adds no globals.
+        np.testing.assert_array_equal(padded["params"]["glob"][0],
+                                      payload["params"]["glob"][0])
+
+    def test_pad_boss_and_mech_scatters_both_blocks(self):
+        # Combined 87 layout: boss block at 13..30, then per-spell stride 14 from 31,
+        # mech numbers at 31 + 14s + 9. Both inserts must apply, in that order.
+        payload = _sentinel(feat=49, glob=9)
+        padded = train._pad_init_observation(payload, 87, 13)
+        enc1_w = padded["params"]["enc1"][0]
+        self.assertEqual(enc1_w.shape, (87, 4))
+        self.assertFalse(np.any(enc1_w[13:31]))
+        for s in range(4):
+            base_old = 13 + 9 * s
+            np.testing.assert_array_equal(
+                enc1_w[31 + 14 * s:31 + 14 * s + 9, 0],
+                np.arange(base_old, base_old + 9, dtype=np.float32),
+                err_msg="spell %d base block" % s)
+            self.assertFalse(
+                np.any(enc1_w[31 + 14 * s + 9:31 + 14 * s + 14]),
+                "spell %d mech block must be zero rows" % s)
+        np.testing.assert_array_equal(enc1_w[45:54, 0],
+                                      np.arange(22, 31, dtype=np.float32))
+        glob_w = padded["params"]["glob"][0]
+        self.assertEqual(glob_w.shape, (13, 4))
+        np.testing.assert_array_equal(glob_w[:9], payload["params"]["glob"][0])
+        self.assertFalse(np.any(glob_w[9:]))
+
+    def test_pad_sentinel_every_superset_layout(self):
+        # Every layout that extends legacy, checked row by row against the observe oracle:
+        # a wide row holds its source row's index, or zero if its block is new.
+        payload = _sentinel(feat=49, glob=9)
+        old_enc1 = payload["params"]["enc1"][0]
+        old_glob = payload["params"]["glob"][0]
+        leg_feat, leg_glob = _blocks((False, False, False))
+        for layout, feat_dim, glob_dim in _WIDE_LAYOUTS:
+            with self.subTest(layout=layout):
+                wide_feat, wide_glob = _blocks(layout)
+                padded = train._pad_init_observation(payload, feat_dim, glob_dim)
+                enc1_w, glob_w = padded["params"]["enc1"][0], padded["params"]["glob"][0]
+                self.assertEqual(enc1_w.shape, (feat_dim, 4))
+                self.assertEqual(glob_w.shape, (glob_dim, 4))
+                want_enc1 = np.zeros((feat_dim, 4), dtype=np.float32)
+                for key, (a, b) in leg_feat.items():
+                    c, d = wide_feat[key]
+                    want_enc1[c:d] = old_enc1[a:b]
+                np.testing.assert_array_equal(enc1_w, want_enc1)
+                want_glob = np.zeros((glob_dim, 4), dtype=np.float32)
+                for key, (a, b) in leg_glob.items():
+                    c, d = wide_glob[key]
+                    want_glob[c:d] = old_glob[a:b]
+                np.testing.assert_array_equal(glob_w, want_glob)
+
+    def test_pad_boss_globals_move_past_new_pool_block(self):
+        # Boss (67/13) -> boss+summon (79/17): globals are NOT an append here. `observe`
+        # emits pool before rules, so the old rule rows at glob 9..12 scatter to 13..16
+        # and the pool rows at 9..12 are the new zero rows. Sentinel values pin both.
+        payload = _sentinel(feat=67, glob=13)
+        padded = train._pad_init_observation(payload, 79, 17)
+        enc1_w = padded["params"]["enc1"][0]
+        glob_w = padded["params"]["glob"][0]
+        self.assertEqual(enc1_w.shape, (79, 4))
+        self.assertEqual(glob_w.shape, (17, 4))
+        np.testing.assert_array_equal(glob_w[:9, 0],
+                                      1000 + np.arange(9, dtype=np.float32))
+        self.assertFalse(np.any(glob_w[9:13]))                            # pool, new
+        np.testing.assert_array_equal(glob_w[13:17, 0],
+                                      1000 + np.arange(9, 13, dtype=np.float32))
+        # Feature side: boss block unchanged at 13, spells now stride 12 from 31 with a
+        # zero summon triple after each 9-number base block.
+        np.testing.assert_array_equal(enc1_w[13:31, 0],
+                                      np.arange(13, 31, dtype=np.float32))
+        for s in range(4):
+            np.testing.assert_array_equal(
+                enc1_w[31 + 12 * s:31 + 12 * s + 9, 0],
+                np.arange(31 + 9 * s, 31 + 9 * s + 9, dtype=np.float32),
+                err_msg="spell %d base block" % s)
+            self.assertFalse(np.any(enc1_w[31 + 12 * s + 9:31 + 12 * s + 12]))
+
+    def test_padded_enc1_is_identity_on_embedded_legacy_obs(self):
+        # The net2net property the docstring promises, numerically: a random legacy obs
+        # embedded into the wider layout (new blocks zero) must produce the identical
+        # enc1/glob pre-activations through the padded weights as through the originals.
+        rng = np.random.default_rng(20261209)
+        payload = _params(feat=49, glob=9)
+        enc1_w = rng.normal(size=(49, 8)).astype(np.float32)
+        glob_w = rng.normal(size=(9, 8)).astype(np.float32)
+        payload["params"]["enc1"] = (enc1_w, rng.normal(size=8).astype(np.float32))
+        payload["params"]["glob"] = (glob_w, rng.normal(size=8).astype(np.float32))
+        obs = rng.normal(size=(3, 2, 49)).astype(np.float32)
+        glob = rng.normal(size=(3, 9)).astype(np.float32)
+        want_enc1 = obs.astype(np.float64) @ enc1_w.astype(np.float64) \
+            + payload["params"]["enc1"][1].astype(np.float64)
+        want_glob = glob.astype(np.float64) @ glob_w.astype(np.float64) \
+            + payload["params"]["glob"][1].astype(np.float64)
+
+        for layout, feat_dim, glob_dim in _WIDE_LAYOUTS:
+            with self.subTest(layout=layout):
+                padded = train._pad_init_observation(payload, feat_dim, glob_dim)
+                wide_obs, wide_glob = _embed_legacy(obs, glob, layout)
+                self.assertEqual(wide_obs.shape, (3, 2, feat_dim))
+                got_enc1 = wide_obs.astype(np.float64) \
+                    @ padded["params"]["enc1"][0].astype(np.float64) \
+                    + padded["params"]["enc1"][1].astype(np.float64)
+                got_glob = wide_glob.astype(np.float64) \
+                    @ padded["params"]["glob"][0].astype(np.float64) \
+                    + padded["params"]["glob"][1].astype(np.float64)
+                np.testing.assert_allclose(got_enc1, want_enc1, rtol=1e-5, atol=1e-5)
+                np.testing.assert_allclose(got_glob, want_glob, rtol=1e-5, atol=1e-5)
+
+    def test_pad_equal_widths_copies_weights(self):
+        payload = _sentinel(feat=49, glob=9)
+        padded = train._pad_init_observation(payload, 49, 9)
+        np.testing.assert_array_equal(padded["params"]["enc1"][0],
+                                      payload["params"]["enc1"][0])
+        np.testing.assert_array_equal(padded["params"]["glob"][0],
+                                      payload["params"]["glob"][0])
+
     def test_pad_refuses_wider_checkpoint(self):
         payload = _params(feat=67, glob=13)
         with self.assertRaises(ValueError):
@@ -83,6 +314,54 @@ class PadObservationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             # glob alone being wider is still unrecoverable.
             train._pad_init_observation(_params(feat=49, glob=13), 49, 9)
+
+    def test_pad_refuses_dropped_block(self):
+        # Wider in both dims is not enough: a boss checkpoint (67/13) cannot scatter into a
+        # mech+summon corpus (81/13) because the target has nowhere for the boss block the
+        # checkpoint reads. Padding adds blocks; it never drops or reinterprets them.
+        payload = _sentinel(feat=67, glob=13)
+        with self.assertRaisesRegex(ValueError, "matches no widening"):
+            train._pad_init_observation(payload, 81, 13)
+        # Same refusal when the caller names the layouts; the reason is the dropped block.
+        with self.assertRaisesRegex(ValueError, "matches no widening"):
+            train._pad_init_observation(
+                payload, 81, 13, spells=4,
+                source_layout=(True, False, False), target_layout=(False, True, True))
+
+    def test_pad_refuses_unknown_widths(self):
+        payload = _sentinel(feat=49, glob=9)
+        for feat_dim, glob_dim in ((50, 9), (69, 13)):
+            with self.subTest(feat_dim=feat_dim, glob_dim=glob_dim):
+                with self.assertRaisesRegex(ValueError, "matches no widening"):
+                    train._pad_init_observation(payload, feat_dim, glob_dim)
+        # An explicit layout that disagrees with the requested widths refuses too, rather
+        # than silently padding to a layout the caller did not ask for.
+        with self.assertRaisesRegex(ValueError, "matches no widening"):
+            train._pad_init_observation(payload, 67, 13, spells=4,
+                                        target_layout=(False, True, False))
+
+    def test_pad_refuses_ambiguous_width_until_layout_is_named(self):
+        # At 6 spells, boss-only and summon-only are both 85/13 (13+18+54 == 13+54+18 and
+        # both add 4 globals), so widths alone cannot say which checkpoint this is.
+        # Widening to boss+mech+summon (133/17) is a superset of both: refuse, then let
+        # explicit flags -- as the train call site derives from the corpus -- resolve it.
+        payload = _sentinel(feat=85, glob=13, hidden=4, spells=6)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            train._pad_init_observation(payload, 133, 17)
+        padded = train._pad_init_observation(
+            payload, 133, 17, spells=6,
+            source_layout=(True, False, False), target_layout=(True, True, True))
+        enc1_w = padded["params"]["enc1"][0]
+        glob_w = padded["params"]["glob"][0]
+        self.assertEqual(enc1_w.shape, (133, 4))
+        np.testing.assert_array_equal(enc1_w[13:31, 0],
+                                      np.arange(13, 31, dtype=np.float32))   # boss block
+        np.testing.assert_array_equal(enc1_w[31:40, 0],
+                                      np.arange(31, 40, dtype=np.float32))   # spell 0 base
+        self.assertFalse(np.any(enc1_w[40:48]))      # spell 0 mech+summon, new
+        self.assertFalse(np.any(glob_w[9:13]))                               # pool, new
+        np.testing.assert_array_equal(glob_w[13:17, 0],
+                                      1000 + np.arange(9, 13, dtype=np.float32))
 
 
 class GeometryTest(unittest.TestCase):
