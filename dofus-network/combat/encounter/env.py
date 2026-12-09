@@ -86,6 +86,10 @@ SUMMON_TABLES = ("spell_summon_bodies", "spell_summon_hp", "spell_summon_damage"
 # simultaneous states, so a new add overwrites the stored one, dot-style.
 STATE_TABLES = ("spell_state_add", "spell_state_remove", "spell_state_duration")
 
+# 1017-inverted exec subtree (exec target = parent caster): damage/heal
+# lands on the caster. Physics-only, not observed.
+SELF_TABLES = ("spell_self_damage", "spell_self_damage_elem", "spell_self_heal")
+
 # Boss-rule vocabulary, append-only, index == the `rule_kind` column value. `notes/boss_rules_contract.md`
 # is the source of truth; these tuples are the only copy of the codes in code so the corpus compiler
 # and the environment cannot disagree about what rule 6 means.
@@ -234,6 +238,9 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("state_add", "spell_state_add", 0.0),
             ("state_remove", "spell_state_remove", 0.0),
             ("state_duration", "spell_state_duration", 0.0),
+            ("self_damage", "spell_self_damage", 0.0),
+            ("self_damage_elem", "spell_self_damage_elem", 0),
+            ("self_heal", "spell_self_heal", 0.0),
             ("bodies", "spell_summon_bodies", 0.0), ("summon_hp", "spell_summon_hp", 0.0),
             ("summon_damage", "spell_summon_damage", 0.0),
             ("kill", "spell_kill", False)):
@@ -562,6 +569,7 @@ def step(state: Dict[str, jax.Array],
     if has_state:
         state_id = state.get("state_id", jnp.zeros((batch, cfg.n_actors)))
         state_rounds = state.get("state_rounds", jnp.zeros((batch, cfg.n_actors)))
+    has_self = any(key in tables for key in SELF_TABLES)
     # Boss-rule physics is presence-gated on the corpus column. With no `rule_kind` every
     # block below is skipped and the old fight is reproduced bit for bit.
     has_rules = "rule_kind" in state
@@ -650,6 +658,14 @@ def step(state: Dict[str, jax.Array],
         damage = jnp.floor(f["damage"] * (100.0 + power[:, i]) / 100.0
                            * (100.0 - resist) / 100.0)
         heal = jnp.floor(f["heal"] * (100.0 + power[:, i]) / 100.0)
+        if has_self:
+            # 1017 inverted: exec caster = parent target, victim = parent caster.
+            # Scale by target's power (exec caster), resist by caster's own.
+            self_resist = _element_resist(res, jnp.full((batch,), i, dtype=jnp.int32), f["self_damage_elem"])
+            tgt_power = _gather_target(power, tgt)
+            self_damage = jnp.floor(f["self_damage"] * (100.0 + tgt_power) / 100.0
+                                    * (100.0 - self_resist) / 100.0)
+            self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_power) / 100.0)
 
         for _ in range(cfg.casts_per_turn):
             tgt_alive = _gather_target(alive, tgt)
@@ -696,6 +712,13 @@ def step(state: Dict[str, jax.Array],
                         striking * ((standing - absorb) / jnp.maximum(standing, 1.0)))
                 else:
                     hp = at(hp)[rows, tgt].add(mend - hit)
+            if has_self:
+                # 1017 inverted subtree: hits/heals the caster (actor i).
+                # Applied once per legal cast repetition, regardless of
+                # rules/no-rules path. Heal capped to max_hp by global clip.
+                self_hit = jnp.where(legal, jnp.maximum(self_damage, 0.0), 0.0)
+                self_mend = jnp.where(legal, jnp.maximum(self_heal, 0.0), 0.0)
+                hp = at(hp)[:, i].add(self_mend - self_hit)
             if has_dot:
                 # A pure start-of-turn damage effect (poison) arms a timer on the
                 # target instead of hitting now. A second cast refreshes it rather
@@ -1028,6 +1051,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_state:
         state_id = state.get("state_id", jnp.zeros((batch, n)))
         state_rounds = state.get("state_rounds", jnp.zeros((batch, n)))
+    has_self = any(key in tables for key in SELF_TABLES)
     move_a = actions["move"].astype(jnp.int32)
     spell_a = actions["spell"].astype(jnp.int32)
     target_a = actions["target"].astype(jnp.int32)
@@ -1077,6 +1101,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             damage = jnp.floor(f["damage"] * (100.0 + power[:, i]) / 100.0
                                * (100.0 - resist) / 100.0)
         heal = jnp.floor(f["heal"] * (100.0 + power[:, i]) / 100.0)
+        if has_self:
+            self_resist = _element_resist(res, jnp.full((batch,), i, dtype=jnp.int32), f["self_damage_elem"])
+            tgt_power = _gather_target(power, tgt)
+            self_damage = jnp.floor(f["self_damage"] * (100.0 + tgt_power) / 100.0
+                                    * (100.0 - self_resist) / 100.0)
+            self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_power) / 100.0)
         tgt_alive = _gather_target(alive, tgt)
         legal = act & ~is_pass & (ap[:, i] >= f["ap"]) & tgt_alive & team_ok & range_ok
         landed = legal & ~f["ally"]
@@ -1106,6 +1136,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     striking * ((standing - absorb) / jnp.maximum(standing, 1.0)))
             else:
                 hp = at(hp)[rows, tgt].add(mend - hit)
+        if has_self:
+            self_hit = jnp.where(legal, jnp.maximum(self_damage, 0.0), 0.0)
+            self_mend = jnp.where(legal, jnp.maximum(self_heal, 0.0), 0.0)
+            hp = at(hp)[:, i].add(self_mend - self_hit)
         if has_dot:
             tick = jnp.floor(f["triggered_start_of_turn"]
                              * (100.0 + power[:, i]) / 100.0

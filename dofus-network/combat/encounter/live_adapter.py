@@ -34,7 +34,8 @@ sys.path.insert(0, str(ROOT))
 from combat.encounter import env as enc_env  # noqa: E402
 from combat.encounter.env import Config  # noqa: E402
 from combat.encounter.mechanics import (EXECUTE_SPELL_EFFECTS,  # noqa: E402
-                                        resolve_executed_effects)
+                                        resolve_executed_effects,
+                                        resolve_executed_effects_framed)
 
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 # effect_id -> element index, per combat/duel.py EFFECT_BY_ELEMENT order
@@ -120,8 +121,13 @@ def _raw_level_crit_triggers() -> Dict[int, List[Optional[str]]]:
     return _raw_level_trigger_tables()[1]
 
 
-# --- execute-spell expansion (792/1160) ------------------------------------
-# Client-proven semantics live in `mechanics.resolve_executed_effects`:
+# --- execute-spell expansion (792/793/1160/2160/2953/1017, 2873 deferred) --
+# Client-proven semantics live in `mechanics.resolve_executed_effects_framed`
+# (w36 frames: 793 = 792 frame; 2160/2953 = 1160 frame; 1017 inverted --
+# its subtree is stashed on the expanded row and priced into the
+# physics-only self tables by `_self_damage_pricing`, never into parent
+# damage; 2873 symmetrical is deferred there for the grid wave and only
+# counts as skipped):
 # dice_num = executed spell id, dice_side = 1-based rank into that spell's
 # levels in `spells.jsonl` stored order (= client `class_Spells.spellLevels`
 # order for every shipped spell; NOT min_player_level order -- spells
@@ -165,38 +171,52 @@ def _has_execute_effect(effects) -> bool:
 
 
 def _expanded_level_row(level_row: dict, level_resolver) -> dict:
-    """Parent level with 792/1160 riders inlined in BOTH tiers (normal list
+    """Parent level with execute riders inlined in BOTH tiers (normal list
     at flag False, crit list at flag True -- see the block comment above),
     or the row itself when neither tier carries a rider (identity:
     non-parent rows stay bit-identical and no copy is paid).
-    Skipped-branch counts are not threaded into rows; the helper's return
-    carries them for tests/callers that ask."""
+    Skipped-branch counts are not threaded into rows; the framed helper's
+    return carries them for tests/callers that ask.
+
+    1017-inverted subtree rows are NOT inlined into `effects`/
+    `critical_effects` (they damage/heal the parent caster, so inlining
+    them would double-count them as parent-target damage); they are
+    stashed on the copy as `_exec_inverted_effects` /
+    `_exec_inverted_critical_effects` for `_self_damage_pricing` and
+    `_self_state_columns`. Deferred 2873 rows contribute nothing in
+    either list."""
     if level_resolver is None or not isinstance(level_row, dict):
         return level_row
     effects = level_row.get("effects") or []
     crit_effects = _critical_effects(level_row)
     if not (_has_execute_effect(effects) or _has_execute_effect(crit_effects)):
         return level_row
-    expanded, _skipped = resolve_executed_effects(
+    expanded, inverted, _skipped = resolve_executed_effects_framed(
         effects, level_resolver,
         parent_spell_id=level_row.get("spell_id"),
         parent_level_id=level_row.get("level_id"))
-    out = {**level_row, "effects": expanded}
+    out = {**level_row, "effects": expanded,
+           "_exec_inverted_effects": inverted,
+           "_exec_inverted_critical_effects": []}
     if crit_effects:
-        expanded_crit, _skipped = resolve_executed_effects(
-            crit_effects, level_resolver,
-            parent_spell_id=level_row.get("spell_id"),
-            parent_level_id=level_row.get("level_id"), critical=True)
+        expanded_crit, inverted_crit, _skipped = \
+            resolve_executed_effects_framed(
+                crit_effects, level_resolver,
+                parent_spell_id=level_row.get("spell_id"),
+                parent_level_id=level_row.get("level_id"), critical=True)
         # Preserve the row's own crit key spelling.
         crit_key = "critical_effects" if level_row.get("critical_effects") \
             is not None else "criticalEffect"
         out[crit_key] = expanded_crit
+        out["_exec_inverted_critical_effects"] = inverted_crit
     return out
 
 
 def _expand_effects(level_row: dict, effects, level_resolver, critical=False):
     """`_expanded_level_row` for pricers handed a bare effect list of one
-    tier (`critical=True` when the list is the level's crit list)."""
+    tier (`critical=True` when the list is the level's crit list).
+    Normal-frame only (`resolve_executed_effects`): 1017-inverted rows
+    are excluded here and priced separately by `_self_damage_pricing`."""
     if level_resolver is None:
         return list(effects or [])
     expanded, _skipped = resolve_executed_effects(
@@ -536,6 +556,107 @@ def expected_damage(level_row: dict, caster_ctx=None,
         dmg, dmin, dmax = by_elem[elem]
         return dmg, elem, heal, dmin, dmax
     return 0.0, 0, heal, 0.0, 0.0
+
+
+def _inverted_effects(level_row: dict, level_resolver=None,
+                      critical: bool = False) -> List[dict]:
+    """1017-inverted subtree rows of one tier: the stash on an expanded
+    row (`_expanded_level_row`) when present, else a framed expansion of
+    the raw row with `level_resolver`, else []."""
+    key = ("_exec_inverted_critical_effects" if critical
+           else "_exec_inverted_effects")
+    if isinstance(level_row, dict) and key in level_row:
+        return list(level_row.get(key) or [])
+    if level_resolver is None or not isinstance(level_row, dict):
+        return []
+    effects = (_critical_effects(level_row) if critical
+               else (level_row.get("effects") or []))
+    if not _has_execute_effect(effects):
+        return []
+    _exp, inverted, _sk = resolve_executed_effects_framed(
+        effects, level_resolver,
+        parent_spell_id=level_row.get("spell_id"),
+        parent_level_id=(level_row.get("level_id")
+                         if level_row.get("level_id") is not None
+                         else level_row.get("id")),
+        critical=critical)
+    return inverted
+
+
+def _self_damage_pricing(level_row: dict, caster_ctx=None,
+                         level_resolver=None) -> Tuple[float, int, float]:
+    """`(self_damage, self_damage_elem, self_heal)` for a 1017 parent:
+    the inverted subtree priced exactly the way `expected_damage` prices
+    a normal-frame exec subtree -- strongest tier per element, dominant
+    pick, crit EV-blend element-wise at the PARENT level's crit
+    probability (the client propagates the parent cast's crit flag into
+    the exec cast; the exec caster's own crit stats are the same
+    residual 792 already carries). Heal is the normal tier's max, like
+    `expected_damage`'s heal.
+
+    Frame: exec caster = parent target, exec victim = parent caster.
+    The env applies `self_damage` with the exec caster's power (the
+    parent target's power slot) against the parent caster's resist of
+    `self_damage_elem`, and `self_heal` at the exec caster's power,
+    capped by max_hp. Scalar dominant element, not a per-element
+    vector: this base prices every spell (normal execs included) by the
+    dominant-element tier rule with scalar power, so a summed vector
+    would price the same exec spell higher through 1017 than through
+    793/1160. TB/TE-triggered inverted damage is lumped into
+    `self_damage` instantly (no self-dot tables this wave; shipped
+    direct 1017 exec damage carries no TB/TE trigger)."""
+    inv_normal = _inverted_effects(level_row, level_resolver)
+    inv_crit = _inverted_effects(level_row, level_resolver, critical=True)
+    if not inv_normal and not inv_crit:
+        return 0.0, 0, 0.0
+    by_elem, heal = _price_effects(inv_normal)
+    p = _crit_probability(level_row, caster_ctx)
+    if p > 0 and inv_crit:
+        crit_by, _crit_heal = _price_effects(inv_crit)
+        if crit_by:
+            by_elem = _blended_by_elem(by_elem, crit_by, p,
+                                       _critical_damage_bonus(caster_ctx))
+    if by_elem:
+        elem = max(by_elem, key=lambda e: by_elem[e][0])
+        return by_elem[elem][0], int(elem), heal
+    return 0.0, 0, heal
+
+
+def _self_state_columns(level_row: dict, level_resolver=None) -> Dict[str, float]:
+    """State identity of the 1017-inverted subtree (950 adds / 951 removes
+    land on the parent caster, the exec target): last row in shipped
+    effect order wins, mirroring `mechanic_columns_jsonl`. Normal tier
+    only, like every other state column. Shipped measure (w36 probe over
+    the graph, direct branches following all expandable siblings): 12
+    parent levels reach a 950 through a 1017 subtree -- enough to carry
+    the scatter rather than leave it lumped on the cast target."""
+    out = {"state_add_self_id": 0.0, "state_add_self_duration": 0.0,
+           "state_remove_self_id": 0.0}
+    for eff in _inverted_effects(level_row, level_resolver):
+        eid = int(eff.get("effect_id") or eff.get("effectId") or -1)
+        if eid in _STATE_ADD_IDS:
+            out["state_add_self_id"] = float(eff.get("value") or 0.0)
+            out["state_add_self_duration"] = float(eff.get("duration") or 0)
+        elif eid in _STATE_REMOVE_IDS:
+            out["state_remove_self_id"] = float(eff.get("value") or 0.0)
+    return out
+
+
+def _apply_self_columns(row: dict, level_row: dict, caster_ctx=None,
+                        level_resolver=None) -> dict:
+    """Copy the 1017 self-damage/self-heal/self-state columns onto a build
+    row, in place. Callers gate this on `mech_tables=True` only, exactly
+    like the tick/state/summon keys: with `mech_tables=False` the row
+    gains no self keys and the tables carry no self columns, while the
+    parent damage exclusion (inverted rows never enter normal pricing)
+    applies in both modes."""
+    dmg, elem, heal = _self_damage_pricing(level_row, caster_ctx,
+                                           level_resolver)
+    row["self_damage"] = dmg
+    row["self_damage_elem"] = elem
+    row["self_heal"] = heal
+    row.update(_self_state_columns(level_row, level_resolver))
+    return row
 
 
 def spell_row_from_level(level_row: dict, caster_ctx=None, level_resolver=None) -> dict:
@@ -1101,6 +1222,7 @@ class FightAdapter:
                 # included, without tick/state/summon keys.
                 _apply_triggered_split(row, lvx, caster_ctx)
                 _apply_state_columns(row, mech)
+                _apply_self_columns(row, lvx, caster_ctx)
                 # Summoner level on this path is the `ref_level` the caller
                 # passed: for enemies, the selected grade's level.
                 _apply_summon_columns(row, lvx, ref_level, self.monsters, self.levels)
@@ -1160,6 +1282,7 @@ class FightAdapter:
                             # only under mech_tables -- off keeps the lumped row.
                             _apply_triggered_split(row, lvx, crit_ctx)
                             _apply_state_columns(row, mech)
+                            _apply_self_columns(row, lvx, crit_ctx)
                             # The player path has no grade and no `ref_level`.
                             # Capture/live fighters do NOT carry `level`
                             # (verified: fight_capture player fighters 26/26
@@ -1270,6 +1393,13 @@ class FightAdapter:
                 "summon_hp", lambda r: r.get("summon_hp", 0.0))
             tables["spell_summon_damage"] = table(
                 "summon_damage", lambda r: r.get("summon_damage", 0.0))
+            # 1017 inverted-exec self columns (physics-only, not observed).
+            tables["spell_self_damage"] = table(
+                "self_damage", lambda r: r.get("self_damage", 0.0))
+            tables["spell_self_damage_elem"] = table(
+                "self_damage_elem", lambda r: float(r.get("self_damage_elem", 0)))
+            tables["spell_self_heal"] = table(
+                "self_heal", lambda r: r.get("self_heal", 0.0))
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
         for _ai, _rows in slots.items():
             for _si, _r in enumerate(_rows):

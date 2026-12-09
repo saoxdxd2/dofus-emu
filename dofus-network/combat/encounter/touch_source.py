@@ -203,7 +203,7 @@ class TouchData:
         return lambda spell_id: by_spell.get(int(spell_id)) or []
 
     def _expanded_level(self, level: Dict[str, Any]) -> Dict[str, Any]:
-        """Parent level with 792/1160 riders inlined, or the level itself
+        """Parent level with exec riders (792/793/1160/2160/2953) inlined, or the level itself
         when it carries no rider. Touch pricing then runs unchanged on the
         expanded effects: damage/heal sums in `slot`, `mechanic_columns`
         (raw NdS convention, same rows), summon ids. Parent ap/range stay
