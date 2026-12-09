@@ -180,7 +180,9 @@ def main() -> int:
                     "spell_triggered_end_of_turn", "spell_state_add",
                     "spell_state_remove", "spell_state_duration",
                     "spell_summon_bodies", "spell_summon_hp",
-                    "spell_summon_damage"):
+                    "spell_summon_damage", "spell_max_cast_turn",
+                    "spell_max_cast_target", "spell_max_cast_fight",
+                    "spell_initial_cooldown", "spell_global_cooldown"):
             rows[_mk] = []
     meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [], "first_team": []}
     band_lo, band_hi = args.player_level - 5, args.player_level + 15

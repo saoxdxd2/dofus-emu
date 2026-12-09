@@ -173,7 +173,10 @@ class TouchData:
         empty = {"ap": 6.0, "rmin": 0.0, "rmax": 0.0, "damage": 0.0,
                  "heal": 0.0, "element": 0, "ally": False,
                  "kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0,
-                 "duration": 0.0, "summon_ids": []}
+                 "duration": 0.0, "summon_ids": [],
+                 "max_cast_turn": 0.0, "max_cast_target": 0.0,
+                 "max_cast_fight": 0.0, "initial_cooldown": 0.0,
+                 "global_cooldown": 0.0}
         while len(rows) < slots:
             rows.append(dict(empty))
         return rows[:slots]
@@ -253,7 +256,18 @@ class TouchData:
                 # and lands on the caster's own side, which is what `env.step` then spends as
                 # bodies. Left hostile instead, a 0-0 range summon would be uncastable, and the
                 # mechanic would be typed, priced and never applied.
-                "ally": (heal > damage) or bool(summoned), **columns}
+                "ally": (heal > damage) or bool(summoned),
+                # Shipped cast limits, carried verbatim off the Touch level
+                # (`spelllevels_fr` camelCase, the same fields the graph
+                # snake_cases); pricing/selection above is untouched. 0 --
+                # and negative `globalCooldown` -- is unlimited to the env.
+                # No `minCastInterval`: see `env.LIMIT_TABLES`.
+                "max_cast_turn": float(level.get("maxCastPerTurn") or 0),
+                "max_cast_target": float(level.get("maxCastPerTarget") or 0),
+                "max_cast_fight": float(level.get("maxCastPerFight") or 0),
+                "initial_cooldown": float(level.get("initialCooldown") or 0),
+                "global_cooldown": float(level.get("globalCooldown") or 0),
+                **columns}
 
     def spec(self, monster_id: int, grade_index: int = 0) -> Optional[Dict[str, Any]]:
         monster = self.monster(monster_id)

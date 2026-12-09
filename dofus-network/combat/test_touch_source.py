@@ -75,6 +75,98 @@ class PositionalRetentionSyntheticTests(unittest.TestCase):
         self.assertIsNone(self._slot(999999))
 
 
+class LimitCarryTests(unittest.TestCase):
+    """`slot()` carries the shipped cast limits off the Touch level row,
+    verbatim, without touching pricing or retention."""
+
+    @staticmethod
+    def _data():
+        data = TouchData.__new__(TouchData)
+        data.monsters = {}
+        return data
+
+    def test_slot_carries_limits_and_prices_as_before(self):
+        level = {"spellId": 66, "apCost": 3, "minRange": 1, "range": 4,
+                 "maxCastPerTurn": 0, "maxCastPerTarget": 1,
+                 "maxCastPerFight": 0, "initialCooldown": 2,
+                 "globalCooldown": -1,
+                 "minCastInterval": 5,
+                 "effects": [{"effectId": 98, "diceNum": 3, "diceSide": 4,
+                              "duration": 0, "triggers": "I", "value": 0}]}
+        row = self._data().slot(level)
+        self.assertIsNotNone(row)
+        self.assertEqual(7.5, row["damage"])   # touch NdS expectation: 3 * (4+1)/2
+        self.assertEqual((0.0, 1.0, 0.0, 2.0, -1.0),
+                         (row["max_cast_turn"], row["max_cast_target"],
+                          row["max_cast_fight"], row["initial_cooldown"],
+                          row["global_cooldown"]))
+        self.assertNotIn("min_cast_interval", row,
+                         "minCastInterval is deliberately not carried (env.LIMIT_TABLES)")
+
+    def test_slot_without_limit_fields_defaults_zero(self):
+        level = {"spellId": 1, "apCost": 2, "minRange": 0, "range": 2,
+                 "effects": [{"effectId": 100, "diceNum": 5, "diceSide": 5,
+                              "duration": 0, "triggers": "I", "value": 0}]}
+        row = self._data().slot(level)
+        self.assertEqual((0.0, 0.0, 0.0, 0.0, 0.0),
+                         (row["max_cast_turn"], row["max_cast_target"],
+                          row["max_cast_fight"], row["initial_cooldown"],
+                          row["global_cooldown"]))
+
+    def test_shipped_poison66_level_carries_per_target_one(self):
+        raw = ROOT / "recon" / "static" / "raw" / "class_SpellLevels.json"
+        if not raw.is_file():
+            raise unittest.SkipTest("raw shipped tables not present")
+        level = json.loads(raw.read_text(encoding="utf-8"))["326"]
+        self.assertEqual(66, level["spellId"])
+        row = self._data().slot(level)
+        if row is None:
+            # Effect 98 carries duration 2, so the immediate-damage slot()
+            # drops it as over-time; the limit fields are still on the level
+            # row the corpus builders read. Pin the raw witness itself.
+            self.assertEqual(1, level["maxCastPerTarget"])
+        else:
+            self.assertEqual(1.0, row["max_cast_target"])
+
+    def test_build_dataset_emits_touch_row_limits(self):
+        # A fake Touch source whose kit row carries limits: build_dataset's
+        # enemy loop must land them in the spell_* tables (invented rows
+        # register zero -- covered by the registration tests).
+        kit_row = {"ap": 3.0, "rmin": 1.0, "rmax": 4.0, "damage": 10.0,
+                   "heal": 0.0, "element": 0, "ally": False,
+                   "max_cast_turn": 1.0, "max_cast_target": 2.0,
+                   "max_cast_fight": 7.0, "initial_cooldown": 3.0,
+                   "global_cooldown": 4.0}
+
+        class FakeTouch:
+            def monster_rows(self):
+                return [{"id": 424242, "is_boss": False, "spells": [66],
+                         "grades": [{"grade": 1, "level": 10,
+                                     "life_points": 100, "action_points": 6,
+                                     "movement_points": 3,
+                                     "neutral_res": 0, "earth_res": 0,
+                                     "fire_res": 0, "water_res": 0,
+                                     "air_res": 0}]}]
+
+            def kit(self, monster_id, slots, grade=1):
+                return [dict(kit_row)] + [dict(kit_row)] * (slots - 1)
+
+            def summon_line(self, ids, level):
+                return 0, 0.0, 0.0
+
+            def boss_levels(self):
+                return {}
+
+        data = build_dataset.build(4, 3, touch=FakeTouch())
+        for key, want in (("spell_max_cast_turn", 1.0),
+                          ("spell_max_cast_target", 2.0),
+                          ("spell_max_cast_fight", 7.0),
+                          ("spell_initial_cooldown", 3.0),
+                          ("spell_global_cooldown", 4.0)):
+            self.assertIn(key, data)
+            self.assertTrue((data[key][:, 1:, 0] == want).any(), key)
+
+
 class PositionalRetentionRawTableTests(unittest.TestCase):
     """Real boss/mini witnesses joined in-test from `recon/static/raw`.
 

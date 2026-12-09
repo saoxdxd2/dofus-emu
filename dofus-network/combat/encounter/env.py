@@ -86,6 +86,25 @@ SUMMON_TABLES = ("spell_summon_bodies", "spell_summon_hp", "spell_summon_damage"
 # simultaneous states, so a new add overwrites the stored one, dot-style.
 STATE_TABLES = ("spell_state_add", "spell_state_remove", "spell_state_duration")
 
+# Shipped cast limits, parsed on the level rows (`maxCastPerTurn` /
+# `maxCastPerTarget` / `maxCastPerFight` / `initialCooldown` / `globalCooldown`
+# in `class_SpellLevels`, snake_case in `spells.jsonl`). Physics-only like the
+# TB/TE/STATE tables: deliberately NOT part of `MECH_TABLES`, so `observe`
+# never emits them and the observation width is unchanged. A limit of 0 (or a
+# negative cooldown) is unlimited -- the convention `battle_solver._limit`
+# already applies (`parsed <= 0 -> None`) and the raw distribution demands:
+# 21,624 of 21,656 levels carry `maxCastPerFight=0`, 15,050 carry
+# `maxCastPerTurn=0`, and `globalCooldown=-1` on 133 levels cannot be a
+# 1-turn block. `minCastInterval` is deliberately NOT here: the graph carries
+# no column for it, `mechanics.encode_level` only folds it into a single
+# feature `cooldown` as a fallback to `globalCooldown`, the raw values include
+# 63/99 sentinels (spell 7163's official "Recast interval inf." is raw 63),
+# and the live planners use it only as "no second cast this turn", so a
+# rounds-decrement reading is not shipped-proven.
+LIMIT_TABLES = ("spell_max_cast_turn", "spell_max_cast_target",
+                "spell_max_cast_fight", "spell_initial_cooldown",
+                "spell_global_cooldown")
+
 # Boss-rule vocabulary, append-only, index == the `rule_kind` column value. `notes/boss_rules_contract.md`
 # is the source of truth; these tuples are the only copy of the codes in code so the corpus compiler
 # and the environment cannot disagree about what rule 6 means.
@@ -186,6 +205,29 @@ def initial_state(spec: Dict[str, jax.Array],
         # has no state arrays and plays bit-for-bit like the pre-state fight.
         state["state_id"] = jnp.zeros((batch, cfg.n_actors))
         state["state_rounds"] = jnp.zeros((batch, cfg.n_actors))
+    if any(key in tables for key in LIMIT_TABLES):
+        # Presence-gated like the dot/state timers: a corpus without the
+        # columns has no counter arrays and plays bit-for-bit as before.
+        # `spell_max_cast_turn` counts a spell slot's casts inside the
+        # actor's current turn, `spell_max_cast_target` the same per chosen
+        # target (per-turn scope: the official characteristic is "number of
+        # casts per turn per target"), `spell_max_cast_fight` for the whole
+        # fight. `cast_cooldowns` starts at the shipped initial cooldown.
+        # `cast_turn_seen` tracks whether an actor's first turn has begun
+        # (see `_limits_at_boundary`): the opening team's first turn starts
+        # here at fight start, so their flag is preset; every other actor's
+        # first turn starts at the first flip into their team.
+        s_dim = tables["spell_ap"].shape[2] if "spell_ap" in tables else cfg.spells
+        state["cast_turn_counts"] = jnp.zeros((batch, cfg.n_actors, s_dim))
+        state["cast_target_counts"] = jnp.zeros(
+            (batch, cfg.n_actors, s_dim, cfg.n_actors))
+        state["cast_fight_counts"] = jnp.zeros((batch, cfg.n_actors, s_dim))
+        if "spell_initial_cooldown" in tables:
+            state["cast_cooldowns"] = jnp.maximum(
+                jnp.asarray(tables["spell_initial_cooldown"], dtype=jnp.float32), 0.0)
+        else:
+            state["cast_cooldowns"] = jnp.zeros((batch, cfg.n_actors, s_dim))
+        state["cast_turn_seen"] = ours & alive
     if "rule_kind" in spec:
         # Rule columns are corpus-level, not per-spell: one boss rule per actor slot.
         state["rule_kind"] = spec["rule_kind"].astype(jnp.int32)
@@ -236,12 +278,68 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("state_duration", "spell_state_duration", 0.0),
             ("bodies", "spell_summon_bodies", 0.0), ("summon_hp", "spell_summon_hp", 0.0),
             ("summon_damage", "spell_summon_damage", 0.0),
+            ("max_cast_turn", "spell_max_cast_turn", 0.0),
+            ("max_cast_target", "spell_max_cast_target", 0.0),
+            ("max_cast_fight", "spell_max_cast_fight", 0.0),
+            ("initial_cooldown", "spell_initial_cooldown", 0.0),
+            ("global_cooldown", "spell_global_cooldown", 0.0),
             ("kill", "spell_kill", False)):
         if table_key in tables:
             out[out_key] = tables[table_key][b, i, idx]
         else:
             out[out_key] = jnp.full((b.shape[0],), default)
     return out
+
+
+def _limit_ok(f, cast_turn, cast_target, cast_fight, cast_cd, rows, i, idx, tgt):
+    """All shipped limits for one cast of actor `i` slot `idx` on `tgt`: [B] bool.
+
+    A limit <= 0 is unlimited. The per-target count is keyed by the chosen
+    target slot regardless of team, so ally/self/enemy casts all count.
+    """
+    turn_ok = (f["max_cast_turn"] <= 0.0) | (cast_turn[rows, i, idx] < f["max_cast_turn"])
+    fight_ok = (f["max_cast_fight"] <= 0.0) | (cast_fight[rows, i, idx] < f["max_cast_fight"])
+    tgt_ok = ((f["max_cast_target"] <= 0.0)
+              | (cast_target[rows, i, idx, tgt] < f["max_cast_target"]))
+    return turn_ok & fight_ok & tgt_ok & (cast_cd[rows, i, idx] <= 0.0)
+
+
+def _limits_at_boundary(cast_turn, cast_target, cast_cd, cast_seen, mask):
+    """Turn-start limit bookkeeping at a team flip, for actors under `mask`.
+
+    A flip *is* the incoming actors' turn start -- the same boundary `step`
+    already refills AP/MP and ticks start-of-turn effects on -- so doing the
+    bookkeeping here (in the previous step) rather than inside the upcoming
+    step keeps `action_masks` and `step` reading the same counters between
+    steps. Per-turn and per-target counts reset to zero. Cooldowns decrement
+    by one turn -- except on an actor's first turn start, which the initial
+    cooldown is measured from fight start, not spent by it: an initial
+    cooldown of 1 still blocks the actor's first turn (opening-team actors
+    have `cast_turn_seen` preset by `initial_state`, everyone else's first
+    boundary only sets it). A cast's global cooldown is set during the turn,
+    so it first decrements at the caster's next turn-start boundary (global
+    1 blocks only the rest of the casting turn).
+    """
+    cast_turn = jnp.where(mask[:, :, None], 0.0, cast_turn)
+    cast_target = jnp.where(mask[:, :, None, None], 0.0, cast_target)
+    dec = mask & cast_seen
+    cast_cd = jnp.where(dec[:, :, None],
+                        jnp.maximum(cast_cd - 1.0, 0.0), cast_cd)
+    cast_seen = cast_seen | mask
+    return cast_turn, cast_target, cast_cd, cast_seen
+
+
+def _limits_apply_cast(f, legal, cast_turn, cast_target, cast_fight, cast_cd,
+                       rows, i, idx, tgt):
+    """Count one legal cast against every limit and arm its global cooldown."""
+    one = jnp.where(legal, 1.0, 0.0)
+    cast_turn = at(cast_turn)[rows, i, idx].add(one)
+    cast_target = at(cast_target)[rows, i, idx, tgt].add(one)
+    cast_fight = at(cast_fight)[rows, i, idx].add(one)
+    cast_cd = at(cast_cd)[rows, i, idx].set(
+        jnp.where(legal & (f["global_cooldown"] > 0.0), f["global_cooldown"],
+                  cast_cd[rows, i, idx]))
+    return cast_turn, cast_target, cast_fight, cast_cd
 
 
 def _gather_target(field: jax.Array, target: jax.Array) -> jax.Array:
@@ -562,6 +660,24 @@ def step(state: Dict[str, jax.Array],
     if has_state:
         state_id = state.get("state_id", jnp.zeros((batch, cfg.n_actors)))
         state_rounds = state.get("state_rounds", jnp.zeros((batch, cfg.n_actors)))
+    has_limits = any(key in tables for key in LIMIT_TABLES)
+    if has_limits:
+        _s_dim = tables["spell_ap"].shape[2]
+        cast_turn_counts = state.get(
+            "cast_turn_counts", jnp.zeros((batch, cfg.n_actors, _s_dim)))
+        cast_target_counts = state.get(
+            "cast_target_counts", jnp.zeros((batch, cfg.n_actors, _s_dim, cfg.n_actors)))
+        cast_fight_counts = state.get(
+            "cast_fight_counts", jnp.zeros((batch, cfg.n_actors, _s_dim)))
+        if "cast_cooldowns" in state:
+            cast_cooldowns = state["cast_cooldowns"]
+        elif "spell_initial_cooldown" in tables:
+            cast_cooldowns = jnp.maximum(
+                jnp.asarray(tables["spell_initial_cooldown"], dtype=jnp.float32), 0.0)
+        else:
+            cast_cooldowns = jnp.zeros((batch, cfg.n_actors, _s_dim))
+        cast_turn_seen = state.get(
+            "cast_turn_seen", jnp.zeros((batch, cfg.n_actors), dtype=bool))
     # Boss-rule physics is presence-gated on the corpus column. With no `rule_kind` every
     # block below is skipped and the old fight is reproduced bit for bit.
     has_rules = "rule_kind" in state
@@ -655,6 +771,15 @@ def step(state: Dict[str, jax.Array],
             tgt_alive = _gather_target(alive, tgt)
             legal = (real & (ap[:, i] >= f["ap"]) & tgt_alive
                      & team_ok & range_ok)
+            if has_limits:
+                # Recomputed per repetition: a cast counted or cooled down
+                # by the previous repetition closes the next one, exactly
+                # like the AP check above it (a mask-off direct step cast
+                # no-ops here instead of spending AP).
+                _s_idx = jnp.minimum(s, tables["spell_ap"].shape[2] - 1)
+                legal = legal & _limit_ok(f, cast_turn_counts, cast_target_counts,
+                                          cast_fight_counts, cast_cooldowns,
+                                          rows, i, _s_idx, tgt)
             landed = legal & ~f["ally"]
             if has_rules:
                 # The rule path recomputes the damage per repetition: a strip applied by the
@@ -817,6 +942,11 @@ def step(state: Dict[str, jax.Array],
             if has_rules:
                 # AP spent this turn is what ap_spend_death reads at the turn boundary.
                 ap_spent = at(ap_spent)[:, i].add(jnp.where(legal, f["ap"], 0.0))
+            if has_limits:
+                (cast_turn_counts, cast_target_counts, cast_fight_counts,
+                 cast_cooldowns) = _limits_apply_cast(
+                     f, legal, cast_turn_counts, cast_target_counts,
+                     cast_fight_counts, cast_cooldowns, rows, i, _s_idx, tgt)
             ap = at(ap)[:, i].set(
                 jnp.where(legal, ap[:, i] - f["ap"], ap[:, i]))
             ap = jnp.maximum(ap, 0.0)
@@ -932,6 +1062,14 @@ def step(state: Dict[str, jax.Array],
                    jnp.where(next_team_acts, jnp.maximum(state["ap_max"] + ap_mod, 0.0), 0.0))
     mp = jnp.where(done[:, None], mp,
                    jnp.where(next_team_acts, jnp.maximum(state["mp_max"] + mp_mod, 0.0), 0.0))
+    if has_limits:
+        # The flip is the incoming team's turn start (see
+        # `_limits_at_boundary`): reset/decrement there, on the same
+        # boundary as the refill above, frozen on finished fights.
+        (cast_turn_counts, cast_target_counts, cast_cooldowns,
+         cast_turn_seen) = _limits_at_boundary(
+             cast_turn_counts, cast_target_counts, cast_cooldowns,
+             cast_turn_seen, next_team_acts & ~done[:, None])
     if has_rules:
         # ap_at_least is the one trigger that reads the incoming team's refilled AP.
         triggered = _rule_ap_trigger(ap, alive, team, next_acting, rule_kind,
@@ -965,6 +1103,12 @@ def step(state: Dict[str, jax.Array],
     if has_state:
         out["state_id"] = state_id
         out["state_rounds"] = state_rounds
+    if has_limits:
+        out["cast_turn_counts"] = cast_turn_counts
+        out["cast_target_counts"] = cast_target_counts
+        out["cast_fight_counts"] = cast_fight_counts
+        out["cast_cooldowns"] = cast_cooldowns
+        out["cast_turn_seen"] = cast_turn_seen
     if has_rules:
         out["rule_window"] = rule_window
         out["rule_progress"] = rule_progress
@@ -1028,6 +1172,24 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_state:
         state_id = state.get("state_id", jnp.zeros((batch, n)))
         state_rounds = state.get("state_rounds", jnp.zeros((batch, n)))
+    has_limits = any(key in tables for key in LIMIT_TABLES)
+    if has_limits:
+        _s_dim = tables["spell_ap"].shape[2]
+        cast_turn_counts = state.get(
+            "cast_turn_counts", jnp.zeros((batch, n, _s_dim)))
+        cast_target_counts = state.get(
+            "cast_target_counts", jnp.zeros((batch, n, _s_dim, n)))
+        cast_fight_counts = state.get(
+            "cast_fight_counts", jnp.zeros((batch, n, _s_dim)))
+        if "cast_cooldowns" in state:
+            cast_cooldowns = state["cast_cooldowns"]
+        elif "spell_initial_cooldown" in tables:
+            cast_cooldowns = jnp.maximum(
+                jnp.asarray(tables["spell_initial_cooldown"], dtype=jnp.float32), 0.0)
+        else:
+            cast_cooldowns = jnp.zeros((batch, n, _s_dim))
+        cast_turn_seen = state.get(
+            "cast_turn_seen", jnp.zeros((batch, n), dtype=bool))
     move_a = actions["move"].astype(jnp.int32)
     spell_a = actions["spell"].astype(jnp.int32)
     target_a = actions["target"].astype(jnp.int32)
@@ -1079,6 +1241,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         heal = jnp.floor(f["heal"] * (100.0 + power[:, i]) / 100.0)
         tgt_alive = _gather_target(alive, tgt)
         legal = act & ~is_pass & (ap[:, i] >= f["ap"]) & tgt_alive & team_ok & range_ok
+        if has_limits:
+            _s_idx = jnp.minimum(s, tables["spell_ap"].shape[2] - 1)
+            legal = legal & _limit_ok(f, cast_turn_counts, cast_target_counts,
+                                      cast_fight_counts, cast_cooldowns,
+                                      rows, i, _s_idx, tgt)
         landed = legal & ~f["ally"]
         if has_rules:
             out = _rule_cast(hp, max_hp, team, alive, dist, power[:, i], res,
@@ -1189,6 +1356,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                           mod_rounds[rows, tgt]))
         if has_rules:
             ap_spent = at(ap_spent)[:, i].add(jnp.where(legal, f["ap"], 0.0))
+        if has_limits:
+            (cast_turn_counts, cast_target_counts, cast_fight_counts,
+             cast_cooldowns) = _limits_apply_cast(
+                 f, legal, cast_turn_counts, cast_target_counts,
+                 cast_fight_counts, cast_cooldowns, rows, i, _s_idx, tgt)
         ap = at(ap)[:, i].set(jnp.where(legal, ap[:, i] - f["ap"], ap[:, i]))
         ap = jnp.maximum(ap, 0.0)
         mp = jnp.maximum(mp, 0.0)
@@ -1293,6 +1465,15 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         rule_window = jnp.where((flip & ~state["done"])[:, None], triggered, rule_window)
     actor_done = jnp.where(flip[:, None] & next_team_acts, False, actor_done)
     moved = jnp.where(flip[:, None] & next_team_acts, False, moved)
+    if has_limits:
+        # The flip is the incoming team's turn start, on the same boundary
+        # as the refill above (see `_limits_at_boundary`): every incoming
+        # actor's counts reset and cooldowns spend one turn exactly once,
+        # however many micro-steps their turn spans.
+        (cast_turn_counts, cast_target_counts, cast_cooldowns,
+         cast_turn_seen) = _limits_at_boundary(
+             cast_turn_counts, cast_target_counts, cast_cooldowns,
+             cast_turn_seen, flip[:, None] & next_team_acts)
     cand_next = alive & (team == next_acting[:, None]) & ~actor_done
     first_of_next = jnp.argmax(cand_next.astype(jnp.int32), axis=1).astype(jnp.int32)
     new_turn_pos = jnp.where(flip, first_of_next,
@@ -1328,6 +1509,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_state:
         out["state_id"] = state_id
         out["state_rounds"] = state_rounds
+    if has_limits:
+        out["cast_turn_counts"] = cast_turn_counts
+        out["cast_target_counts"] = cast_target_counts
+        out["cast_fight_counts"] = cast_fight_counts
+        out["cast_cooldowns"] = cast_cooldowns
+        out["cast_turn_seen"] = cast_turn_seen
     if has_rules:
         out["rule_window"] = rule_window
         out["rule_progress"] = rule_progress
@@ -1525,6 +1712,22 @@ def action_masks(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         move_mask = jnp.where((act & state["moved"])[:, :, None], _hold, move_mask)
     spell_mask = jnp.zeros((batch, n, s2), dtype=bool)
     target_mask = jnp.zeros((batch, n, s2, n), dtype=bool)
+    has_limits = any(key in tables for key in LIMIT_TABLES)
+    if has_limits:
+        _s_dim = tables["spell_ap"].shape[2]
+        _cast_turn = state.get(
+            "cast_turn_counts", jnp.zeros((batch, n, _s_dim)))
+        _cast_target = state.get(
+            "cast_target_counts", jnp.zeros((batch, n, _s_dim, n)))
+        _cast_fight = state.get(
+            "cast_fight_counts", jnp.zeros((batch, n, _s_dim)))
+        if "cast_cooldowns" in state:
+            _cast_cd = state["cast_cooldowns"]
+        elif "spell_initial_cooldown" in tables:
+            _cast_cd = jnp.maximum(
+                jnp.asarray(tables["spell_initial_cooldown"], dtype=jnp.float32), 0.0)
+        else:
+            _cast_cd = jnp.zeros((batch, n, _s_dim))
 
     for s in range(cfg.spells):
         ap_cost = tables["spell_ap"][:, :, s]
@@ -1547,6 +1750,22 @@ def action_masks(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         range_gate = jnp.where(ally[..., None], jnp.ones_like(in_range), in_range)
         valid_target = alive[:, None, :] & target_ok & range_gate
         can_cast = act & (state["ap"] >= ap_cost) & jnp.any(valid_target, axis=-1)
+        if has_limits:
+            # The same limits `step` re-checks per cast: a spell at its
+            # per-turn / per-fight cap, on cooldown, or already cast the
+            # allowed number of times on this target is not offered.
+            if "spell_max_cast_turn" in tables:
+                _lim = tables["spell_max_cast_turn"][:, :, s]
+                can_cast = can_cast & ((_lim <= 0.0) | (_cast_turn[:, :, s] < _lim))
+            if "spell_max_cast_fight" in tables:
+                _lim = tables["spell_max_cast_fight"][:, :, s]
+                can_cast = can_cast & ((_lim <= 0.0) | (_cast_fight[:, :, s] < _lim))
+            can_cast = can_cast & (_cast_cd[:, :, s] <= 0.0)
+            if "spell_max_cast_target" in tables:
+                _lim = tables["spell_max_cast_target"][:, :, s]
+                valid_target = valid_target & (
+                    (_lim[..., None] <= 0.0) | (_cast_target[:, :, s, :] < _lim[..., None]))
+                can_cast = can_cast & jnp.any(valid_target, axis=-1)
         spell_mask = at(spell_mask)[:, :, s].set(can_cast)
         target_mask = at(target_mask)[:, :, s, :].set(
             valid_target & can_cast[..., None])

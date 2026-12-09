@@ -16,6 +16,7 @@ from pathlib import Path
 
 from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
                                            FightAdapter, _CONDITION_KINDS,
+                                           _apply_limit_columns,
                                            _apply_state_columns,
                                            _apply_triggered_split,
                                            _mechanic_vocab, _partition_damage,
@@ -780,7 +781,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_start_of_turn": 3.5, "triggered_end_of_turn": 0.0,
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "summon_bodies": 0.0,
-             "summon_hp": 0.0, "summon_damage": 0.0},
+             "summon_hp": 0.0, "summon_damage": 0.0,
+             "max_cast_turn": 0.0, "max_cast_target": 1.0,
+             "max_cast_fight": 0.0, "initial_cooldown": 0.0,
+             "global_cooldown": 0.0},
             adapter._rows_for_spell_ids([66], 1)[0])
         self.assertEqual(
             {"spell_id": 282, "ap": 6.0, "rmin": 1.0, "rmax": 7.0,
@@ -790,7 +794,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 3.0,
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "summon_bodies": 0.0,
-             "summon_hp": 0.0, "summon_damage": 0.0},
+             "summon_hp": 0.0, "summon_damage": 0.0,
+             "max_cast_turn": 0.0, "max_cast_target": 0.0,
+             "max_cast_fight": 0.0, "initial_cooldown": 0.0,
+             "global_cooldown": 0.0},
             adapter._rows_for_spell_ids([282], 1)[0])
         self.assertEqual(
             {"spell_id": 202, "ap": 4.0, "rmin": 1.0, "rmax": 1.0,
@@ -800,7 +807,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "summon_bodies": 0.0,
-             "summon_hp": 0.0, "summon_damage": 0.0},
+             "summon_hp": 0.0, "summon_damage": 0.0,
+             "max_cast_turn": 0.0, "max_cast_target": 1.0,
+             "max_cast_fight": 0.0, "initial_cooldown": 0.0,
+             "global_cooldown": 0.0},
             adapter._rows_for_spell_ids([202], 1)[0])
         # Mixed picked rows (ref_level 1 picks levels 2343 / 5536).
         self.assertEqual(
@@ -811,7 +821,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_start_of_turn": 10.0, "triggered_end_of_turn": 0.0,
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "summon_bodies": 0.0,
-             "summon_hp": 0.0, "summon_damage": 0.0},
+             "summon_hp": 0.0, "summon_damage": 0.0,
+             "max_cast_turn": 0.0, "max_cast_target": 1.0,
+             "max_cast_fight": 0.0, "initial_cooldown": 0.0,
+             "global_cooldown": 0.0},
             adapter._rows_for_spell_ids([469], 1)[0])
         self.assertEqual(
             {"spell_id": 1014, "ap": 5.0, "rmin": 1.0, "rmax": 1.0,
@@ -821,7 +834,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 23.0,
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "summon_bodies": 0.0,
-             "summon_hp": 0.0, "summon_damage": 0.0},
+             "summon_hp": 0.0, "summon_damage": 0.0,
+             "max_cast_turn": 0.0, "max_cast_target": 0.0,
+             "max_cast_fight": 0.0, "initial_cooldown": 0.0,
+             "global_cooldown": 0.0},
             adapter._rows_for_spell_ids([1014], 1)[0])
 
     def test_mech_tables_false_mixed_rows_are_identical_to_pre_split(self):
@@ -1398,7 +1414,9 @@ class PositionalConditionRetentionTests(unittest.TestCase):
                          [r["spell_id"] for r in on_rows])
         extra = {"triggered_start_of_turn", "triggered_end_of_turn",
                  "state_add_id", "state_add_duration", "state_remove_id",
-                 "summon_bodies", "summon_hp", "summon_damage"}
+                 "summon_bodies", "summon_hp", "summon_damage",
+                 "max_cast_turn", "max_cast_target", "max_cast_fight",
+                 "initial_cooldown", "global_cooldown"}
         for on_row, off_row in zip(on_rows, off_rows):
             self.assertEqual(off_row,
                              {k: v for k, v in on_row.items() if k not in extra})
@@ -1596,7 +1614,9 @@ class SummonEmissionTests(unittest.TestCase):
                                  [r["spell_id"] for r in on_rows])
                 extra = {"triggered_start_of_turn", "triggered_end_of_turn",
                          "state_add_id", "state_add_duration", "state_remove_id",
-                         "summon_bodies", "summon_hp", "summon_damage"}
+                         "summon_bodies", "summon_hp", "summon_damage",
+                         "max_cast_turn", "max_cast_target", "max_cast_fight",
+                         "initial_cooldown", "global_cooldown"}
                 for on_row, off_row in zip(on_rows, off_rows):
                     self.assertEqual(
                         off_row,
@@ -1640,6 +1660,101 @@ class SummonEmissionTests(unittest.TestCase):
         self.assertEqual((1.0, 222.0, 5.0),
                          (row_b["summon_bodies"], row_b["summon_hp"],
                           row_b["summon_damage"]))
+
+
+LIMIT_TABLES = ("spell_max_cast_turn", "spell_max_cast_target",
+                "spell_max_cast_fight", "spell_initial_cooldown",
+                "spell_global_cooldown")
+LIMIT_ROW_KEYS = ("max_cast_turn", "max_cast_target", "max_cast_fight",
+                  "initial_cooldown", "global_cooldown")
+
+
+class CastLimitEmissionTests(unittest.TestCase):
+    """Shipped limits ride the mech_tables gate exactly like TB/TE/state:
+    on, the five tables carry the graph level's own values; off, rows and
+    tables gain no limit keys at all (legacy packs bit-identical)."""
+
+    def single_player_tables(self, spell_id, mech_tables=True):
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=mech_tables)
+        lv = level_for(adapter, spell_id)
+        self.assertIsNotNone(lv, f"spell {spell_id} not in shipped table")
+        sp = {"id": spell_id, "spell_level_id": lv["level_id"],
+              "ap_cost": lv.get("ap_cost"), "min_range": lv.get("min_range"),
+              "range": lv.get("range")}
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        _spec, tables, slots, _grades = adapter.build(fighters, [sp], pins={0: [spell_id]})
+        self.assertEqual([spell_id], slots[0])
+        return tables, lv
+
+    def test_apply_limit_columns_carries_graph_fields_verbatim(self):
+        row = {}
+        _apply_limit_columns(row, {"max_cast_per_turn": 1,
+                                   "max_cast_per_target": 2,
+                                   "max_cast_per_fight": 5,
+                                   "initial_cooldown": 3,
+                                   "global_cooldown": -1})
+        self.assertEqual({"max_cast_turn": 1.0, "max_cast_target": 2.0,
+                          "max_cast_fight": 5.0, "initial_cooldown": 3.0,
+                          "global_cooldown": -1.0}, row)
+
+    def test_poison66_emits_per_target_one_under_mech_tables(self):
+        tables, lv = self.single_player_tables(POISON_SPELL)
+        self.assertEqual(1, lv["max_cast_per_target"])
+        self.assertEqual(1.0, float(tables["spell_max_cast_target"][0, 0, 0]))
+        for key in LIMIT_TABLES:
+            self.assertIn(key, tables)
+            self.assertEqual(float(lv[key.replace("spell_", "").replace(
+                "max_cast_turn", "max_cast_per_turn").replace(
+                "max_cast_target", "max_cast_per_target").replace(
+                "max_cast_fight", "max_cast_per_fight")] or 0),
+                float(tables[key][0, 0, 0]), key)
+
+    def test_mech_tables_false_gains_no_limit_keys(self):
+        off, _lv = self.single_player_tables(POISON_SPELL, mech_tables=False)
+        on, _lv = self.single_player_tables(POISON_SPELL, mech_tables=True)
+        for key in LIMIT_TABLES:
+            self.assertNotIn(key, off)
+            self.assertIn(key, on)
+        # (Poison's instant damage legitimately differs off/on via the TB
+        # split, so value parity is pinned on a non-triggered spell.)
+        off_push, _lv = self.single_player_tables(PUSH_SPELL, mech_tables=False)
+        on_push, _lv = self.single_player_tables(PUSH_SPELL, mech_tables=True)
+        for key, value in off_push.items():
+            self.assertEqual(value.tolist(), on_push[key].tolist(), key)
+        # Row-level too: `_rows_for_spell_ids` is the monster path.
+        off_adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+        row = off_adapter._rows_for_spell_ids([POISON_SPELL], 10)[0]
+        for key in LIMIT_ROW_KEYS:
+            self.assertNotIn(key, row)
+
+    def test_graph_limit_distribution_counts(self):
+        # Quantification witness read off the shipped graph: nonzero levels
+        # per limit, and the zero mass that makes 0 = unlimited the only
+        # reading (21,624 of 21,656 levels carry max_cast_per_fight=0).
+        import json as _json
+        path = Path(__file__).resolve().parents[1] / "data/game_graph/spells.jsonl"
+        nonzero = {k: 0 for k in ("max_cast_per_turn", "max_cast_per_target",
+                                  "max_cast_per_fight", "initial_cooldown",
+                                  "global_cooldown")}
+        zero_fight = total = 0
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            for lv in _json.loads(line).get("levels") or []:
+                total += 1
+                for key in nonzero:
+                    if lv.get(key):
+                        nonzero[key] += 1
+                if not lv.get("max_cast_per_fight"):
+                    zero_fight += 1
+        self.assertEqual(21656, total)
+        self.assertEqual({"max_cast_per_turn": 6606,
+                          "max_cast_per_target": 4372,
+                          "max_cast_per_fight": 32,
+                          "initial_cooldown": 538,
+                          "global_cooldown": 166}, nonzero)
+        self.assertEqual(21624, zero_fight)
 
 
 if __name__ == "__main__":
