@@ -155,6 +155,13 @@ def initial_state(spec: Dict[str, jax.Array],
         # its own damage each round, and both of those are one number per team.
         state["pool_hp"] = jnp.zeros((batch, 2))
         state["pool_dmg"] = jnp.zeros((batch, 2))
+    if "spell_triggered_start_of_turn" in tables:
+        # A start-of-turn damage effect (the client's `triggers="TB"`) lives on the
+        # victim: how many of its own turn-starts are left, and how much each one
+        # takes. Presence-gated on the table so a corpus without the column has no
+        # extra state and plays bit-for-bit like the pre-poison fight.
+        state["dot_rounds"] = jnp.zeros((batch, cfg.n_actors))
+        state["dot_damage"] = jnp.zeros((batch, cfg.n_actors))
     if "rule_kind" in spec:
         # Rule columns are corpus-level, not per-spell: one boss rule per actor slot.
         state["rule_kind"] = spec["rule_kind"].astype(jnp.int32)
@@ -198,6 +205,7 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
     for out_key, table_key, default in (
             ("ap_delta", "spell_ap_delta", 0.0), ("mp_delta", "spell_mp_delta", 0.0),
             ("push", "spell_push", 0.0), ("duration", "spell_duration", 0.0),
+            ("triggered_start_of_turn", "spell_triggered_start_of_turn", 0.0),
             ("bodies", "spell_summon_bodies", 0.0), ("summon_hp", "spell_summon_hp", 0.0),
             ("summon_damage", "spell_summon_damage", 0.0),
             ("kill", "spell_kill", False)):
@@ -512,6 +520,12 @@ def step(state: Dict[str, jax.Array],
         # the pool is measured in the same units as the fighters it stands in front of.
         pool_cap = jnp.stack([jnp.sum(max_hp * (team == t), axis=1)
                               for t in range(2)], axis=1)          # [B, 2]
+    # Start-of-turn damage ("TB") is presence-gated on its optional table, exactly like the
+    # summon columns: no table, no state, no tick, and the pre-poison fight is bit-identical.
+    has_dot = "spell_triggered_start_of_turn" in tables
+    if has_dot:
+        dot_rounds = state.get("dot_rounds", jnp.zeros((batch, cfg.n_actors)))
+        dot_damage = state.get("dot_damage", jnp.zeros((batch, cfg.n_actors)))
     # Boss-rule physics is presence-gated on the corpus column. With no `rule_kind` every
     # block below is skipped and the old fight is reproduced bit for bit.
     has_rules = "rule_kind" in state
@@ -646,6 +660,19 @@ def step(state: Dict[str, jax.Array],
                         striking * ((standing - absorb) / jnp.maximum(standing, 1.0)))
                 else:
                     hp = at(hp)[rows, tgt].add(mend - hit)
+            if has_dot:
+                # A pure start-of-turn damage effect (poison) arms a timer on the
+                # target instead of hitting now. A second cast refreshes it rather
+                # than stacking. Each tick is the shipped dice expectation scaled
+                # once by caster power and target resistance, like the instant hit.
+                tick = jnp.floor(f["triggered_start_of_turn"]
+                                 * (100.0 + power[:, i]) / 100.0
+                                 * (100.0 - resist) / 100.0)
+                armed = landed & (f["triggered_start_of_turn"] > 0.0) & (f["duration"] > 0.0)
+                dot_rounds = at(dot_rounds)[rows, tgt].set(
+                    jnp.where(armed, f["duration"], dot_rounds[rows, tgt]))
+                dot_damage = at(dot_damage)[rows, tgt].set(
+                    jnp.where(armed, tick, dot_damage[rows, tgt]))
             if has_summons:
                 # The bodies arrive on every legal repetition of the cast, which is what the AP
                 # economy already does for damage: a summoner that can afford the spell four times
@@ -766,6 +793,17 @@ def step(state: Dict[str, jax.Array],
         res_strip = jnp.where(run[:, None, None], start["res_strip"], res_strip)
         strip_rounds = jnp.where(run[:, None], start["strip_rounds"], strip_rounds)
 
+    if has_dot:
+        # The incoming team's turn start: a poisoned actor takes its tick exactly
+        # here, and one turn is spent. `duration` counts the victim's own turn
+        # starts -- never the caster's -- so the poison ticks `duration` times and
+        # is gone, with no tick before the first one and none after expiry.
+        incoming = (team == (1 - acting)[:, None]) & alive & still_running[:, None]
+        tick_now = incoming & (dot_rounds > 0.0)
+        hp = hp - jnp.where(tick_now, dot_damage, 0.0)
+        dot_rounds = jnp.where(tick_now, dot_rounds - 1.0, dot_rounds)
+        dot_damage = jnp.where(dot_rounds > 0.0, dot_damage, 0.0)
+
     hp = jnp.clip(hp, 0.0, max_hp)
     alive = hp > 0.0
 
@@ -823,6 +861,9 @@ def step(state: Dict[str, jax.Array],
     if has_summons:
         out["pool_hp"] = pool_hp
         out["pool_dmg"] = pool_dmg
+    if has_dot:
+        out["dot_rounds"] = dot_rounds
+        out["dot_damage"] = dot_damage
     if has_rules:
         out["rule_window"] = rule_window
         out["rule_progress"] = rule_progress
@@ -874,6 +915,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             pool_dmg = None
             pool_bodies = None
             pool_cap = None
+    has_dot = "spell_triggered_start_of_turn" in tables
+    if has_dot:
+        dot_rounds = state.get("dot_rounds", jnp.zeros((batch, n)))
+        dot_damage = state.get("dot_damage", jnp.zeros((batch, n)))
     move_a = actions["move"].astype(jnp.int32)
     spell_a = actions["spell"].astype(jnp.int32)
     target_a = actions["target"].astype(jnp.int32)
@@ -952,6 +997,15 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     striking * ((standing - absorb) / jnp.maximum(standing, 1.0)))
             else:
                 hp = at(hp)[rows, tgt].add(mend - hit)
+        if has_dot:
+            tick = jnp.floor(f["triggered_start_of_turn"]
+                             * (100.0 + power[:, i]) / 100.0
+                             * (100.0 - resist) / 100.0)
+            armed = landed & (f["triggered_start_of_turn"] > 0.0) & (f["duration"] > 0.0)
+            dot_rounds = at(dot_rounds)[rows, tgt].set(
+                jnp.where(armed, f["duration"], dot_rounds[rows, tgt]))
+            dot_damage = at(dot_damage)[rows, tgt].set(
+                jnp.where(armed, tick, dot_damage[rows, tgt]))
         if has_summons:
             called = legal & (f["bodies"] > 0)
             own = team[:, i]
@@ -1056,6 +1110,16 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         res_strip = jnp.where(run[:, None, None], start["res_strip"], res_strip)
         strip_rounds = jnp.where(run[:, None], start["strip_rounds"], strip_rounds)
 
+    if has_dot:
+        # A team flip is the incoming team's turn start, exactly like the legacy
+        # body; the poison ticks on the victim's own turns only.
+        incoming = ((team == (1 - acting)[:, None]) & alive
+                    & (flip & still_running)[:, None])
+        tick_now = incoming & (dot_rounds > 0.0)
+        hp = hp - jnp.where(tick_now, dot_damage, 0.0)
+        dot_rounds = jnp.where(tick_now, dot_rounds - 1.0, dot_rounds)
+        dot_damage = jnp.where(dot_rounds > 0.0, dot_damage, 0.0)
+
     hp = jnp.clip(hp, 0.0, max_hp)
     alive = hp > 0.0
     acted = (team == acting[:, None])
@@ -1101,6 +1165,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_summons:
         out["pool_hp"] = pool_hp
         out["pool_dmg"] = pool_dmg
+    if has_dot:
+        out["dot_rounds"] = dot_rounds
+        out["dot_damage"] = dot_damage
     if has_rules:
         out["rule_window"] = rule_window
         out["rule_progress"] = rule_progress

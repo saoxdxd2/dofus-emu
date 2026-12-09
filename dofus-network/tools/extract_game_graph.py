@@ -60,6 +60,10 @@ def effect_row(e: dict) -> dict:
         "delay": e.get("delay"),
         "target_mask": e.get("targetMask"),
         "zone": e.get("rawZone"),
+        # `TB` = start-of-turn trigger (the client's "début de tour"); a pure-TB
+        # damage effect is a damage-over-time, not an instant hit. Without this
+        # column the adapter cannot tell "3-4 now" from "3-4 each turn for 2".
+        "triggers": e.get("triggers"),
     }
 
 
