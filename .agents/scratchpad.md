@@ -301,3 +301,56 @@ Conservative alt policy rule (not applied): serve only when ci95_lower>0 => sram
    feca iop masqueraider +borderline. Whether serve=no_measured_regression vs proven-
    positive is a user call.
 Automation `kaggle-v2-complete-harvest` harvested v2 at COMPLETE.
+
+## 2026-12-09 — Kaggle v3 COMPLETE; per-class policy to rebuild from v3 paired
+V3 max per class (final checkpoint, v3 generated packs incl retention + mech + corrected;
+note v2->v3 not paired-fair across runs):
+  bellaphone 87 cra 95 ecaflip 91 eniripsa 88 enutrof 88 feca 89 foggernaut 87 iop 87
+  masqueraider 95 osamodas 89 pandawa 91 rogue 88 sacrier 81 sadida 93 sram 90 xelor 92 (/103)
+  no tier cleared; vs v2 per class deltas small +-; sacrier -10; cra v3 -2 though v2 was 97;
+  mean direction not proven.
+V3 BOSS (48 rule-bearing per class, 12 iters; boss packs v3 + mech + retention; boss_total
+  extracted =48!; my disk harvest recomputed boss_* from corpus + per_mob; kaggle `row`
+  printed boss_* + rules_detail + per-kind losses/undecided but trainer `report_json`
+  itself only has per_mob + rules; harvest now fills gaps):
+  boss_beaten: bellaphone 0 cra 1 ecaflip 0 eniripsa 1 enutrof 1 feca 0 foggernaut 0 iop 0
+    masqueraider 0 osamodas 0 pandawa 0 rogue 0 sacrier 0 sram 1 xelor 1   (of 48)
+  per-kind ~0; nonzero classes: melee_death ~.02 best .10; reflect cra .33; none low.
+  losses + undecided per kind present (rules_detail printed + rules on disk!); per-mob
+  losses+undecided on disk.
+HARVEST `tools/harvest_ladder.py` extended + tested.
+PAIRED v3 re-measure launched (fresh seed 991 eval + mech; v3 checkpoints; 512; then
+  `tools/build_class_model_policy.py v3compare_*`; `class_model_policy` currently
+  holds v2!). 
+
+## 2026-12-09 — DofusFarm prompt routing investigation (user `kamas`/`level up`)
+Goal mode `_goal_mode` (agent/planner_utils.py) returns `order` on user prompt!
+ matchers: _RE_GOAL_FARM(kill/farm/grind/mob/monster/gather... NOT kamas),
+ _RE_GOAL_FARM_LEGACY(+kamas/resources; only _goal_router=='rules'),
+ _RE_GOAL_QUEST, _RE_GOAL_AUTO_PLAY(play/do everything/take over...),
+ _AUTO_GOALS(auto/autopilot/fullauto...). No `kamas`,`level_up`,`kamas_level_up`.
+Tools (agent.schema + ai policy schema + actual): no kamas/level-up; `farm.start`
+ args monster/resource/zone/map_id/kill_count/duration_min/loot_filter/auto_sell;
+ no kamas/XP scoring in farm targeting; no objective-type `kamas`+`level_up`;
+ order/farm/auto/quest paths. 
+**Planner verified weak spot!** BattleSolver `_templates` includes condition spells
+ (PLANNED_MECHANIC_KINDS push/pull/ap/mp/summon/glyph/trap/shield/teleport/swap...),
+ BUT `_stratify` per bucket reservation can't recover pruned plans; inside
+ `plan_turn`, `frontier=candidates[:beam_width]` + score truncation; at default
+ beam_width=8 fight_3642 all casts=spell61; DOFUS_BEAM_WIDTH=128 recovers pushes/
+ mechanic spells. But chosen output unchanged where a strong hit already wins; recall
+ != win. `_select_by_bucket` can re-rank not invent. `_hp_first` on default preempts
+ `_value_choice`. `_solver_first` on default means checkpoint inert on tested payloads!
+ DOFUS_BEAM_WIDTH / DOFUS_PLAN_K env added (opt-in).
+**Candidate local models tested** (can't verify external benchmarks; can test):
+ ~300M local Q4 candidate? Actually tested ~300M (transformers) FAILED prompt + tools;
+ tested ~230M instruct (native tool calls + French + JSON; correct on simple tool
+ `safe.stop`; FAILED kamas prompt honestly; French ok) - no kamas/XP.
+ **Decision model `laya` tested!** non-autoregressive calibrated classifier; on exact
+ prompt picks `kamas_and_level_up`, probs kamas_and_level_up .794 kamas .053
+ level_up .120; wants_kamas .93 wants_level_up .83; choice/order/score/noul;
+ CAN route + fine-tune but cannot create tools/scoring; calibration warning printed;
+ observed answer keys no abstain/route/prediction_set in this version prints.
+ **Recommendation:** replace `_goal_mode` ambiguity with decision model + regex
+ fallback + implement `kamas`/`level_up`/`kamas_and_level_up` + scoring + tool
+ args + model registry; controller-of-models orchestration pattern; test measured.
