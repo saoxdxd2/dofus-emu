@@ -40,6 +40,9 @@ OPTIONAL_MECH_COLUMNS = (
 
 ELEM_COLUMNS = ("spell_damage_elem", "spell_triggered_start_of_turn_elem",
                 "spell_triggered_end_of_turn_elem")
+    "spell_summon_damage", "spell_max_cast_turn", "spell_max_cast_target",
+    "spell_max_cast_fight", "spell_initial_cooldown",
+    "spell_global_cooldown")
 
 # The npz key set legacy mode (no --mech-tables) produced before the
 # triggered/state/summon registration existed, read off a pre-fix pack.
@@ -176,6 +179,15 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
         tb = sadida["spell_triggered_start_of_turn_elem"]
         np.testing.assert_allclose(
             sadida["spell_triggered_start_of_turn"], tb.sum(axis=-1))
+    def test_mech_tables_carry_nonzero_cast_limits(self):
+        # Registration alone would pass with an all-zero column; the shipped
+        # kits carry per-turn/per-target caps, so at least one limit column
+        # is nonzero in a mech pack (legacy packs carry none of the keys).
+        hits = sum(int(np.count_nonzero(self.sram_mech[k])) for k in (
+            "spell_max_cast_turn", "spell_max_cast_target",
+            "spell_max_cast_fight", "spell_initial_cooldown",
+            "spell_global_cooldown"))
+        self.assertGreater(hits, 0, "cast limits must reach generated packs")
 
     def test_legacy_mode_key_set_is_the_pre_fix_set(self):
         self.assertEqual(LEGACY_KEYS, frozenset(self.sram_legacy))

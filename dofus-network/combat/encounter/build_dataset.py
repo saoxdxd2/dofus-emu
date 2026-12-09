@@ -273,6 +273,12 @@ def _fill_ally(b: int, a: int, level: int,
             vec = row.get(key)
             if vec is not None:
                 tables["spell_" + key][b, a, s] = vec
+        # Shipped cast limits: class rows carry none yet (official rows type
+        # no limit columns, like TB/TE/state above), so they register zero
+        # = unlimited until a player row builder emits them.
+        for key in ("max_cast_turn", "max_cast_target", "max_cast_fight",
+                    "initial_cooldown", "global_cooldown"):
+            tables["spell_" + key][b, a, s] = float(row.get(key, 0.0))
 
     # `pstats`, not `stats`: this name shadowed the counters dict the caller passes in, so
     # the first truncated kit in the run raised KeyError and the meta's `source_stats`
@@ -368,7 +374,10 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                   "spell_duration", "spell_summon_bodies", "spell_summon_hp",
                   "spell_summon_damage", "spell_triggered_start_of_turn",
                   "spell_triggered_end_of_turn", "spell_state_add",
-                  "spell_state_remove", "spell_state_duration", "spell_shield")
+                  "spell_state_remove", "spell_state_duration", "spell_shield",
+                  "spell_max_cast_turn", "spell_max_cast_target",
+                  "spell_max_cast_fight", "spell_initial_cooldown",
+                  "spell_global_cooldown")
     tables = {k: np.zeros((samples, n, slots), dtype=np.float32)
               for k in table_keys}
     tables["spell_element"] = np.zeros((samples, n, slots), dtype=np.int32)
@@ -392,6 +401,10 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 "spell_summon_damage", "spell_triggered_start_of_turn",
                 "spell_triggered_end_of_turn", "spell_state_add",
                 "spell_state_remove", "spell_state_duration", "spell_shield"):
+                "spell_state_remove", "spell_state_duration",
+                "spell_max_cast_turn", "spell_max_cast_target",
+                "spell_max_cast_fight", "spell_initial_cooldown",
+                "spell_global_cooldown"):
         tables[key] = np.zeros((samples, n, slots), dtype=np.float32)
     # Per-element vectors [B, N, S, 5], always registered like the mechanic
     # columns above: Touch rows fill them (`damage_elem` / tick `_elem` keys),
@@ -571,6 +584,12 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                     vec = row.get(key)
                     if vec is not None:
                         tables["spell_" + key][b, slot, s] = vec
+                # Shipped cast limits, off the Touch row when there is one
+                # (`touch_source.slot` carries them); invented enemy lines
+                # and zero padding carry none, registering 0 = unlimited.
+                for key in ("max_cast_turn", "max_cast_target", "max_cast_fight",
+                            "initial_cooldown", "global_cooldown"):
+                    tables["spell_" + key][b, slot, s] = float(row.get(key, 0.0))
                 # Bodies, per body's HP, per body's best damage line -- resolved here rather than in
                 # `slot()` because the grade that decides them is the *summoner's*, which this loop
                 # knows and the row builder does not.

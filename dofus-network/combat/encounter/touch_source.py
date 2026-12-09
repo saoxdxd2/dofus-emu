@@ -220,6 +220,10 @@ class TouchData:
                  "duration": 0.0, "shield_points": 0.0, "summon_ids": [],
                  "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
                  "state_add": 0.0, "state_remove": 0.0, "state_duration": 0.0}
+                 "duration": 0.0, "summon_ids": [],
+                 "max_cast_turn": 0.0, "max_cast_target": 0.0,
+                 "max_cast_fight": 0.0, "initial_cooldown": 0.0,
+                 "global_cooldown": 0.0}
         while len(rows) < slots:
             rows.append(dict(empty))
         return rows[:slots]
@@ -460,6 +464,18 @@ class TouchData:
                 "ally": (heal > damage) or bool(summoned)
                         or (columns.get("shield_points", 0.0) > 0
                             and damage == 0.0 and heal == 0.0), **columns}
+                "ally": (heal > damage) or bool(summoned),
+                # Shipped cast limits, carried verbatim off the Touch level
+                # (`spelllevels_fr` camelCase, the same fields the graph
+                # snake_cases); pricing/selection above is untouched. 0 --
+                # and negative `globalCooldown` -- is unlimited to the env.
+                # No `minCastInterval`: see `env.LIMIT_TABLES`.
+                "max_cast_turn": float(level.get("maxCastPerTurn") or 0),
+                "max_cast_target": float(level.get("maxCastPerTarget") or 0),
+                "max_cast_fight": float(level.get("maxCastPerFight") or 0),
+                "initial_cooldown": float(level.get("initialCooldown") or 0),
+                "global_cooldown": float(level.get("globalCooldown") or 0),
+                **columns}
 
     def spec(self, monster_id: int, grade_index: int = 0) -> Optional[Dict[str, Any]]:
         monster = self.monster(monster_id)

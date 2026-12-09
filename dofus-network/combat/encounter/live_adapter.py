@@ -1082,6 +1082,24 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
     return out
 
 
+def _apply_limit_columns(row: dict, level_row: dict) -> dict:
+    """Copy the shipped cast-limit fields onto a build row, in place.
+
+    Callers gate this on `mech_tables=True` only, exactly like the TB/TE tick
+    and state keys: with `mech_tables=False` the row gains no limit keys and
+    stays bit-identical to the pre-limit fight. Values are the graph level's
+    own fields verbatim (`spells.jsonl` snake_case, from `class_SpellLevels`);
+    0 (and a negative `global_cooldown`, e.g. -1 on spell 4's levels) means
+    unlimited to the env -- see `env.LIMIT_TABLES`.
+    """
+    row["max_cast_turn"] = float(level_row.get("max_cast_per_turn") or 0)
+    row["max_cast_target"] = float(level_row.get("max_cast_per_target") or 0)
+    row["max_cast_fight"] = float(level_row.get("max_cast_per_fight") or 0)
+    row["initial_cooldown"] = float(level_row.get("initial_cooldown") or 0)
+    row["global_cooldown"] = float(level_row.get("global_cooldown") or 0)
+    return row
+
+
 def _apply_state_columns(row: dict, mech: dict) -> dict:
     """Copy the state-identity columns onto a build row, in place.
 
@@ -1286,6 +1304,7 @@ class FightAdapter:
                 _apply_triggered_split(row, lvx, caster_ctx)
                 _apply_state_columns(row, mech)
                 _apply_shield_columns(row, mech)
+                _apply_limit_columns(row, lv)
                 # Summoner level on this path is the `ref_level` the caller
                 # passed: for enemies, the selected grade's level.
                 _apply_summon_columns(row, lvx, ref_level, self.monsters, self.levels)
@@ -1359,6 +1378,7 @@ class FightAdapter:
                             _apply_triggered_split(row, lvx, crit_ctx)
                             _apply_state_columns(row, mech)
                             _apply_shield_columns(row, mech)
+                            _apply_limit_columns(row, lv)
                             # The player path has no grade and no `ref_level`.
                             # Capture/live fighters do NOT carry `level`
                             # (verified: fight_capture player fighters 26/26
@@ -1497,6 +1517,22 @@ class FightAdapter:
                 "triggered_start_of_turn_elem")
             tables["spell_triggered_end_of_turn_elem"] = table_elem(
                 "triggered_end_of_turn_elem")
+            # Shipped cast limits (`env.LIMIT_TABLES`): physics-only columns
+            # like TB/TE/state -- `observe` never emits them (not in
+            # MECH_TABLES), so width is unchanged. Gated on mech_tables
+            # exactly like every column above: off, none of the five keys
+            # exist, the env creates no counters, and the fight is
+            # bit-identical to the pre-limit one. 0 = unlimited.
+            tables["spell_max_cast_turn"] = table(
+                "max_cast_turn", lambda r: r.get("max_cast_turn", 0.0))
+            tables["spell_max_cast_target"] = table(
+                "max_cast_target", lambda r: r.get("max_cast_target", 0.0))
+            tables["spell_max_cast_fight"] = table(
+                "max_cast_fight", lambda r: r.get("max_cast_fight", 0.0))
+            tables["spell_initial_cooldown"] = table(
+                "initial_cooldown", lambda r: r.get("initial_cooldown", 0.0))
+            tables["spell_global_cooldown"] = table(
+                "global_cooldown", lambda r: r.get("global_cooldown", 0.0))
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
         for _ai, _rows in slots.items():
             for _si, _r in enumerate(_rows):

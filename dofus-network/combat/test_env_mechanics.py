@@ -25,15 +25,19 @@ that a formula ignoring its input would survive:
 """
 from __future__ import annotations
 
+import json
 import unittest
 from dataclasses import replace
 from importlib.util import find_spec
+from pathlib import Path
 
 import numpy as np
 
 from combat.encounter.backend import XP
 from combat.encounter.env import (Config, action_masks, initial_state, observe,
                                   step)
+
+DN = Path(__file__).resolve().parent.parent
 
 CFG = Config(allies=1, enemies=1, spells=2, max_rounds=8, max_dist=12,
              casts_per_turn=4)
@@ -934,10 +938,13 @@ class LiveSummonWiringTests(unittest.TestCase):
         self.assertEqual(482.0, float(np.asarray(state["hp"])[0, 0]),
                          "the summoned body did not strike at its master's turn end")
         self.assertEqual(500.0, float(np.asarray(state["hp"])[0, 1]))
-        # Player turn: two bites (8 AP) x floor(20.5) = 40 damage, absorbed by
-        # the pool before the boss HP behind it.
+        # Player turn: spell 202's shipped max_cast_per_target=1 (level 1006)
+        # lets one bite land per turn on the jelly: floor(20.5) = 20 damage,
+        # absorbed by the pool before the boss HP behind it. (Pre-limit this
+        # board bit twice for 40; the mech-off control below still does.)
+        self.assertEqual(1.0, float(np.asarray(tables["spell_max_cast_target"])[0, 0, 0]))
         state = step(state, self._acts(0, self.PASS), tables, cfg)
-        self.assertAlmostEqual(690.0, float(np.asarray(state["pool_hp"])[0, 1]),
+        self.assertAlmostEqual(710.0, float(np.asarray(state["pool_hp"])[0, 1]),
                                places=4)
         self.assertEqual(500.0, float(np.asarray(state["hp"])[0, 1]),
                          "damage went through the summoned body to the boss")
@@ -2851,6 +2858,378 @@ class LabelsScalarFallbackTests(unittest.TestCase):
             [[0.0] * 5, [0.0] * 5])
         self.assertAlmostEqual(450.0, facts.heal_per_turn)
         self.assertAlmostEqual(1000.0, facts.dpt_by_element["earth"])
+LIMIT_CFG = Config(allies=1, enemies=1, spells=2, max_rounds=32, casts_per_turn=4)
+
+
+def _limit_board(cfg, rows, hp, ap_max=None, first_team=0, with_limits=True):
+    """Audit-repro shaped board: `rows` is one spell-dict list per actor.
+
+    Spell dict keys are the env table suffixes (`ap`, `rmin`, `rmax`, `dmg`,
+    `heal`, `ally`) plus the limit suffixes (`max_cast_turn`,
+    `max_cast_target`, `max_cast_fight`, `initial_cooldown`,
+    `global_cooldown`). Limit tables are emitted only when `with_limits`
+    and some row carries a limit key, mirroring a corpus that predates them.
+    """
+    n, s_dim = cfg.n_actors, cfg.spells
+    ap_max = ap_max or [12.0] * n
+
+    def col(key, default=0.0, dt=np.float32):
+        arr = np.full((1, n, s_dim), default, dt)
+        for i, row in enumerate(rows):
+            for s, sp in enumerate(row):
+                if key in sp:
+                    arr[0, i, s] = sp[key]
+        return XP.asarray(arr)
+
+    spec = {
+        "hp": XP.asarray([hp], dtype=np.float32),
+        "max_hp": XP.asarray([hp], dtype=np.float32),
+        "ap_max": XP.asarray([ap_max], dtype=np.float32),
+        "mp_max": XP.asarray([[3.0] * n], dtype=np.float32),
+        "power": XP.asarray([[0.0] * n], dtype=np.float32),
+        "res": XP.zeros((1, n, 5)),
+        "dist": XP.asarray([[3.0] * n], dtype=np.float32),
+        "initiative": XP.asarray([[0.0] * n], dtype=np.float32),
+        "alive": XP.asarray([[True] * n]),
+        "first_team": XP.asarray([first_team], dtype="int32"),
+    }
+    tables = {
+        "spell_ap": col("ap"), "spell_rmin": col("rmin", 1.0),
+        "spell_rmax": col("rmax", 6.0), "spell_damage": col("dmg"),
+        "spell_heal": col("heal"), "spell_element": col("elem", 0, np.int32),
+        "spell_ally": col("ally", False, bool),
+    }
+    limit_keys = ("max_cast_turn", "max_cast_target", "max_cast_fight",
+                  "initial_cooldown", "global_cooldown")
+    if with_limits and any(k in sp for row in rows for sp in row
+                           for k in limit_keys):
+        for key in limit_keys:
+            tables["spell_" + key] = col(key)
+    return spec, tables
+
+
+def _limit_acts(cfg, per_actor):
+    """`per_actor`: (move, spell, target) per actor slot."""
+    return {
+        "move": XP.asarray([[a[0] for a in per_actor]], dtype="int32"),
+        "spell": XP.asarray([[a[1] for a in per_actor]], dtype="int32"),
+        "target": XP.asarray([[a[2] for a in per_actor]], dtype="int32"),
+    }
+
+
+def _limit_pass(cfg):
+    return _limit_acts(cfg, [(1, cfg.spells, 0)] * cfg.n_actors)
+
+
+INERT = {"ap": 6, "rmin": 1, "rmax": 1, "dmg": 5}
+
+
+class CastLimitEnvTests(unittest.TestCase):
+    """Shipped cast limits (`env.LIMIT_TABLES`) enforced in masks and both
+    step paths. Audit repros flipped here: case 4 (max_cast_per_turn=1 cast
+    4x in one team step) and case 9 (poison 66 `maxCastPerTarget=1` recast
+    4x on the same target in one sequential turn)."""
+
+    def _player_board(self, cfg=LIMIT_CFG, limits=None, **kw):
+        slot0 = {"ap": 2, "rmin": 1, "rmax": 6, "dmg": 10}
+        slot0.update(limits or {})
+        rows = [[slot0, dict(INERT)], [dict(INERT), dict(INERT)]]
+        return _limit_board(cfg, rows, hp=kw.pop("hp", [100.0, 300.0]), **kw)
+
+    def _seq_cast(self, state, tables, cfg, actor=0, spell=0, target=1):
+        per = [(1, cfg.spells, 0)] * cfg.n_actors
+        per[actor] = (1, spell, target)
+        return step(state, _limit_acts(cfg, per), tables, cfg)
+
+    def _seq_pass_actor(self, state, tables, cfg, actor=0):
+        per = [(1, cfg.spells, 0)] * cfg.n_actors
+        return step(state, _limit_acts(cfg, per), tables, cfg)
+
+    def _hp(self, state, i):
+        return float(np.asarray(state["hp"])[0, i])
+
+    # -- per-turn cap ----------------------------------------------------
+
+    def test_per_turn_cap_one_team_step_casts_once_not_four(self):
+        spec, tables = self._player_board(limits={"max_cast_turn": 1})
+        state = initial_state(spec, tables, LIMIT_CFG)
+        masks = action_masks(state, tables, LIMIT_CFG)
+        self.assertTrue(bool(np.asarray(masks["spell"])[0, 0, 0]))
+        # 4 team repetitions offered, 1 lands: 300 -> 290, not 260.
+        state = step(state, _limit_acts(LIMIT_CFG, [(1, 0, 1), (1, 2, 0)]),
+                     tables, LIMIT_CFG)
+        self.assertEqual(290.0, self._hp(state, 1))
+        self.assertEqual(1.0, float(np.asarray(state["cast_turn_counts"])[0, 0, 0]))
+        self.assertEqual(1.0, float(np.asarray(state["cast_fight_counts"])[0, 0, 0]))
+
+    def test_per_turn_cap_sequential_blocks_and_resets_next_turn(self):
+        cfg = replace(LIMIT_CFG, sequential_casts=True)
+        spec, tables = self._player_board(cfg=cfg, limits={"max_cast_turn": 1})
+        state = initial_state(spec, tables, cfg)
+        state = self._seq_cast(state, tables, cfg)
+        self.assertEqual(290.0, self._hp(state, 1))
+        self.assertEqual(10.0, float(np.asarray(state["ap"])[0, 0]))
+        masks = action_masks(state, tables, cfg)
+        self.assertFalse(bool(np.asarray(masks["spell"])[0, 0, 0]),
+                         "mask must close the capped spell mid-turn")
+        self.assertTrue(bool(np.asarray(masks["spell"])[0, 0, cfg.spells]),
+                        "pass stays legal at the cap")
+        # Direct mask-off steps no-op (AP untouched), like the AP-overflow guard.
+        for _ in range(2):
+            state = self._seq_cast(state, tables, cfg)
+        self.assertEqual(290.0, self._hp(state, 1))
+        self.assertEqual(10.0, float(np.asarray(state["ap"])[0, 0]))
+        # Finish the turn, enemy passes, the cap resets at the turn boundary.
+        state = self._seq_pass_actor(state, tables, cfg, actor=0)
+        state = self._seq_pass_actor(state, tables, cfg, actor=1)
+        masks = action_masks(state, tables, cfg)
+        self.assertTrue(bool(np.asarray(masks["spell"])[0, 0, 0]))
+        state = self._seq_cast(state, tables, cfg)
+        self.assertEqual(280.0, self._hp(state, 1))
+
+    def test_zero_per_turn_limit_is_unlimited(self):
+        spec, tables = self._player_board(limits={"max_cast_turn": 0})
+        state = initial_state(spec, tables, LIMIT_CFG)
+        state = step(state, _limit_acts(LIMIT_CFG, [(1, 0, 1), (1, 2, 0)]),
+                     tables, LIMIT_CFG)
+        self.assertEqual(260.0, self._hp(state, 1))
+
+    # -- per-target cap ----------------------------------------------------
+
+    def test_poison66_per_target_cap_sequential_same_target(self):
+        # Shipped witness: spell 66 level 326, maxCastPerTarget=1 (graph).
+        self.assertEqual(1, json.loads(
+            next(l for l in (DN / "data/game_graph/spells.jsonl")
+                 .read_text(encoding="utf-8").splitlines()
+                 if '"spell_id": 66' in l))["levels"][0]["max_cast_per_target"])
+        cfg = replace(POISON_CFG, sequential_casts=True, casts_per_turn=4)
+        spec, tables = poison_board()
+        self.assertEqual(1.0, float(np.asarray(tables["spell_max_cast_target"])[0, 0, 0]))
+        _ap = np.asarray(spec["ap_max"]).copy()
+        _ap[0, 0] = 12.0
+        spec["ap_max"] = XP.asarray(_ap)
+        state = initial_state(spec, tables, cfg)
+        acts = {"move": XP.asarray([[1, 1]], dtype="int32"),
+                "spell": XP.asarray([[0, 1]], dtype="int32"),
+                "target": XP.asarray([[1, 0]], dtype="int32")}
+        for _ in range(4):
+            state = step(state, acts, tables, cfg)
+        # One cast paid (12 - 3), one timer armed; recasts spent nothing.
+        self.assertEqual(9.0, float(np.asarray(state["ap"])[0, 0]))
+        self.assertEqual(2.0, float(np.asarray(state["dot_rounds"])[0, 1]))
+        self.assertEqual(3.0, float(np.asarray(state["dot_damage"])[0, 1]))
+        self.assertEqual(300.0, self._hp(state, 1), "poison ticks only at the victim's turn start")
+        masks = action_masks(state, tables, cfg)
+        self.assertFalse(bool(np.asarray(masks["spell"])[0, 0, 0]))
+
+    def test_poison66_per_target_cap_team_step_counts_one_cast(self):
+        cfg = replace(POISON_CFG, casts_per_turn=4)
+        spec, tables = poison_board()
+        _ap = np.asarray(spec["ap_max"]).copy()
+        _ap[0, 0] = 12.0
+        spec["ap_max"] = XP.asarray(_ap)
+        state = initial_state(spec, tables, cfg)
+        state = step(state, poison_actions(cast=True), tables, cfg)
+        self.assertEqual(1.0, float(np.asarray(state["cast_fight_counts"])[0, 0, 0]))
+        self.assertEqual(1.0, float(np.asarray(
+            state["cast_target_counts"])[0, 0, 0, 1]))
+        # Armed once, ticked once at the flip into the victim's turn.
+        self.assertEqual(297.0, self._hp(state, 1))
+        self.assertEqual(1.0, float(np.asarray(state["dot_rounds"])[0, 1]))
+
+    def test_per_target_counts_are_independent_per_target_and_reset(self):
+        cfg = replace(LIMIT_CFG, allies=1, enemies=2, sequential_casts=True)
+        slot0 = {"ap": 2, "rmin": 1, "rmax": 6, "dmg": 10, "max_cast_target": 1}
+        rows = [[slot0, dict(INERT)], [dict(INERT)] * 2, [dict(INERT)] * 2]
+        spec, tables = _limit_board(cfg, rows, hp=[100.0, 300.0, 300.0])
+        state = initial_state(spec, tables, cfg)
+        state = self._seq_cast(state, tables, cfg, target=1)
+        state = self._seq_cast(state, tables, cfg, target=1)   # blocked
+        masks = action_masks(state, tables, cfg)
+        self.assertFalse(bool(np.asarray(masks["target"])[0, 0, 0, 1]))
+        self.assertTrue(bool(np.asarray(masks["target"])[0, 0, 0, 2]),
+                        "the other target stays open")
+        state = self._seq_cast(state, tables, cfg, target=2)   # lands
+        self.assertEqual((290.0, 290.0), (self._hp(state, 1), self._hp(state, 2)))
+        self.assertEqual(8.0, float(np.asarray(state["ap"])[0, 0]))
+        # Next turn the first target is open again (per-turn scope).
+        state = self._seq_pass_actor(state, tables, cfg, actor=0)
+        state = self._seq_pass_actor(state, tables, cfg, actor=1)
+        state = self._seq_pass_actor(state, tables, cfg, actor=2)
+        state = self._seq_cast(state, tables, cfg, target=1)
+        self.assertEqual(280.0, self._hp(state, 1))
+
+    def test_per_target_cap_counts_ally_and_self_targets(self):
+        cfg = replace(LIMIT_CFG, allies=2, enemies=1, sequential_casts=True)
+        slot0 = {"ap": 2, "rmin": 0, "rmax": 0, "dmg": 0, "heal": 30,
+                 "ally": True, "max_cast_target": 1}
+        rows = [[slot0, dict(INERT)], [dict(INERT)] * 2, [dict(INERT)] * 2]
+        spec, tables = _limit_board(cfg, rows, hp=[100.0, 10.0, 300.0])
+        spec["max_hp"] = XP.asarray([[100.0, 500.0, 300.0]], dtype=np.float32)
+        state = initial_state(spec, tables, cfg)
+        state = self._seq_cast(state, tables, cfg, target=1)   # ally 10 -> 40
+        state = self._seq_cast(state, tables, cfg, target=1)   # blocked
+        state = self._seq_cast(state, tables, cfg, target=0)   # self counts separately
+        self.assertEqual(40.0, self._hp(state, 1))
+        self.assertEqual(1.0, float(np.asarray(state["cast_target_counts"])[0, 0, 0, 0]))
+        self.assertEqual(8.0, float(np.asarray(state["ap"])[0, 0]),
+                         "exactly the ally cast and the self cast were paid")
+        # Team step: four repetitions on the ally still heal once.
+        cfg_t = replace(cfg, sequential_casts=False)
+        state = initial_state(spec, tables, cfg_t)
+        state = step(state, _limit_acts(cfg_t, [(1, 0, 1), (1, 2, 0), (1, 2, 0)]),
+                     tables, cfg_t)
+        self.assertEqual(40.0, self._hp(state, 1))
+
+    # -- per-fight cap -----------------------------------------------------
+
+    def test_per_fight_cap_never_resets(self):
+        cfg = replace(LIMIT_CFG, sequential_casts=True)
+        spec, tables = self._player_board(cfg=cfg, limits={"max_cast_fight": 2})
+        state = initial_state(spec, tables, cfg)
+        state = self._seq_cast(state, tables, cfg)
+        state = self._seq_cast(state, tables, cfg)
+        self.assertEqual(280.0, self._hp(state, 1))
+        state = self._seq_pass_actor(state, tables, cfg, actor=0)
+        state = self._seq_pass_actor(state, tables, cfg, actor=1)
+        masks = action_masks(state, tables, cfg)
+        self.assertFalse(bool(np.asarray(masks["spell"])[0, 0, 0]),
+                         "next turn must not reopen a per-fight cap")
+        state = self._seq_cast(state, tables, cfg)
+        self.assertEqual(280.0, self._hp(state, 1))
+        self.assertEqual(12.0, float(np.asarray(state["ap"])[0, 0]))
+        # Team path agrees: four repetitions stop at the fight cap.
+        spec, tables = self._player_board(limits={"max_cast_fight": 2})
+        state = initial_state(spec, tables, LIMIT_CFG)
+        state = step(state, _limit_acts(LIMIT_CFG, [(1, 0, 1), (1, 2, 0)]),
+                     tables, LIMIT_CFG)
+        self.assertEqual(280.0, self._hp(state, 1))
+
+    # -- cooldowns ---------------------------------------------------------
+
+    def test_initial_cooldown_blocks_opening_turns_then_allows(self):
+        for init, blocked_turns in ((1, 1), (2, 2)):
+            for seq in (False, True):
+                with self.subTest(initial=init, sequential=seq):
+                    cfg = replace(LIMIT_CFG, sequential_casts=seq)
+                    spec, tables = self._player_board(
+                        cfg=cfg, limits={"initial_cooldown": init})
+                    state = initial_state(spec, tables, cfg)
+                    for turn in range(blocked_turns + 1):
+                        masks = action_masks(state, tables, cfg)
+                        allowed = turn >= blocked_turns
+                        self.assertEqual(allowed,
+                                         bool(np.asarray(masks["spell"])[0, 0, 0]),
+                                         "turn %d mask (initial %d)" % (turn, init))
+                        if seq:
+                            before = self._hp(state, 1)
+                            state = self._seq_cast(state, tables, cfg)
+                            want = 10.0 if allowed else 0.0
+                            self.assertEqual(want, before - self._hp(state, 1))
+                            state = self._seq_pass_actor(state, tables, cfg, actor=0)
+                            state = self._seq_pass_actor(state, tables, cfg, actor=1)
+                        else:
+                            before = self._hp(state, 1)
+                            state = step(
+                                state,
+                                _limit_acts(cfg, [(1, 0, 1), (1, cfg.spells, 0)]),
+                                tables, cfg)
+                            want = 40.0 if allowed else 0.0
+                            self.assertEqual(want, before - self._hp(state, 1))
+                            state = step(state, _limit_pass(cfg), tables, cfg)
+
+    def test_initial_cooldown_blocks_enemy_opening_turn(self):
+        # The second team's first turn starts at a flip, not at fight start:
+        # its initial cooldown must not be spent by that flip.
+        cfg = LIMIT_CFG
+        enemy_slot = {"ap": 6, "rmin": 1, "rmax": 6, "dmg": 10,
+                      "initial_cooldown": 1}
+        rows = [[dict(INERT), dict(INERT)],
+                [enemy_slot, dict(INERT)]]
+        spec, tables = _limit_board(cfg, rows, hp=[300.0, 300.0],
+                                    ap_max=[12.0, 6.0], first_team=1)
+        state = initial_state(spec, tables, cfg)
+        masks = action_masks(state, tables, cfg)
+        self.assertFalse(bool(np.asarray(masks["spell"])[0, 1, 0]))
+        state = step(state, _limit_acts(cfg, [(1, 2, 0), (1, 0, 0)]), tables, cfg)
+        self.assertEqual(300.0, self._hp(state, 0), "blocked opening cast landed")
+        state = step(state, _limit_pass(cfg), tables, cfg)      # player passes
+        masks = action_masks(state, tables, cfg)
+        self.assertTrue(bool(np.asarray(masks["spell"])[0, 1, 0]))
+        state = step(state, _limit_acts(cfg, [(1, 2, 0), (1, 0, 0)]), tables, cfg)
+        self.assertEqual(290.0, self._hp(state, 0))
+
+    def test_global_cooldown_after_cast(self):
+        # Global 2: the casting turn lands once, the next caster turn is
+        # blocked, the turn after lands (interval of 2 caster turns).
+        # Global 1: only the rest of the casting turn is blocked.
+        for glob, blocked_turns in ((2, 1), (1, 0)):
+            for seq in (False, True):
+                with self.subTest(global_cooldown=glob, sequential=seq):
+                    cfg = replace(LIMIT_CFG, sequential_casts=seq)
+                    spec, tables = self._player_board(
+                        cfg=cfg, limits={"global_cooldown": glob})
+                    state = initial_state(spec, tables, cfg)
+                    for turn in range(blocked_turns + 2):
+                        masks = action_masks(state, tables, cfg)
+                        allowed = turn == 0 or turn > blocked_turns
+                        self.assertEqual(allowed,
+                                         bool(np.asarray(masks["spell"])[0, 0, 0]),
+                                         "turn %d mask (global %d)" % (turn, glob))
+                        before = self._hp(state, 1)
+                        if seq:
+                            state = self._seq_cast(state, tables, cfg)
+                            if turn == 0 and allowed:
+                                again = self._hp(state, 1)
+                                state = self._seq_cast(state, tables, cfg)
+                                self.assertEqual(again, self._hp(state, 1),
+                                                 "global cooldown must close the same turn")
+                            state = self._seq_pass_actor(state, tables, cfg, actor=0)
+                            state = self._seq_pass_actor(state, tables, cfg, actor=1)
+                        else:
+                            state = step(
+                                state,
+                                _limit_acts(cfg, [(1, 0, 1), (1, cfg.spells, 0)]),
+                                tables, cfg)
+                            state = step(state, _limit_pass(cfg), tables, cfg)
+                        want_drop = 10.0 if allowed else 0.0
+                        if not seq and allowed:
+                            want_drop = 10.0   # cooldown stops team repetitions
+                        self.assertEqual(want_drop, before - self._hp(state, 1))
+
+    # -- legacy parity -----------------------------------------------------
+
+    def test_legacy_board_has_no_counters_and_zero_tables_match(self):
+        from combat.encounter.env import LIMIT_TABLES, MECH_TABLES
+        self.assertTrue(set(LIMIT_TABLES).isdisjoint(MECH_TABLES))
+        slot0 = {"ap": 2, "rmin": 1, "rmax": 6, "dmg": 10}
+        rows = [[slot0, dict(INERT)], [dict(INERT), dict(INERT)]]
+        spec, plain = _limit_board(LIMIT_CFG, rows, hp=[100.0, 300.0],
+                                   with_limits=False)
+        zed = dict(plain)
+        for key in LIMIT_TABLES:
+            zed[key] = XP.zeros((1, 2, LIMIT_CFG.spells))
+        legacy = initial_state(spec, plain, LIMIT_CFG)
+        zeroed = initial_state(spec, zed, LIMIT_CFG)
+        for key in ("cast_turn_counts", "cast_target_counts",
+                    "cast_fight_counts", "cast_cooldowns", "cast_turn_seen"):
+            self.assertNotIn(key, legacy)
+            self.assertIn(key, zeroed)
+        # Observation width is the pre-limit width on both boards.
+        for tbls, st in ((plain, legacy), (zed, zeroed)):
+            obs, _g, _m = observe(st, tbls, LIMIT_CFG)
+            self.assertEqual(13 + LIMIT_CFG.spells * 9,
+                             int(np.asarray(obs).shape[-1]))
+        for k in range(4):
+            acts = (_limit_acts(LIMIT_CFG, [(1, 0, 1), (1, 2, 0)]) if k % 2 == 0
+                    else _limit_pass(LIMIT_CFG))
+            legacy = step(legacy, acts, plain, LIMIT_CFG)
+            zeroed = step(zeroed, acts, zed, LIMIT_CFG)
+            for key in ("hp", "ap", "mp", "dist", "alive", "acting_team", "round"):
+                np.testing.assert_allclose(np.asarray(legacy[key]),
+                                           np.asarray(zeroed[key]),
+                                           err_msg="%s diverged step %d" % (key, k))
+            self.assertNotIn("cast_turn_counts", legacy)
 
 
 if __name__ == "__main__":
