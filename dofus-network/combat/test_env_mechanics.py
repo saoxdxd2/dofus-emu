@@ -455,7 +455,8 @@ class LiveSummonWiringTests(unittest.TestCase):
         self.assertEqual(218, int(np.asarray(tables["spell_ids"])[0, 1, 0]))
         self.assertEqual(1.0, float(np.asarray(tables["spell_summon_bodies"])[0, 1, 0]))
         self.assertEqual(730.0, float(np.asarray(tables["spell_summon_hp"])[0, 1, 0]))
-        self.assertEqual(18.0, float(np.asarray(tables["spell_summon_damage"])[0, 1, 0]))
+        self.assertAlmostEqual(18.15, float(np.asarray(tables["spell_summon_damage"])[0, 1, 0]),
+                               places=4)
         cfg = self.LIVE_CFG
         state = initial_state(spec, tables, cfg)
         self.assertIn("pool_hp", state)
@@ -464,12 +465,12 @@ class LiveSummonWiringTests(unittest.TestCase):
         state = step(state, self._acts(self.PASS, self.PASS), tables, cfg)
         self.assertEqual([500.0, 500.0],
                          [float(v) for v in np.asarray(state["hp"])[0]])
-        # Enemy turn: one 4-AP summon cast -> 1 body x 730 HP, 18 damage, and
+        # Enemy turn: one 4-AP summon cast -> 1 body x 730 HP, 18.15 blended damage, and
         # the pool strikes the player at the end of the summoner's turn.
         state = step(state, self._acts(self.PASS, 0), tables, cfg)
         self.assertAlmostEqual(730.0, float(np.asarray(state["pool_hp"])[0, 1]),
                                places=4)
-        self.assertAlmostEqual(18.0, float(np.asarray(state["pool_dmg"])[0, 1]),
+        self.assertAlmostEqual(18.15, float(np.asarray(state["pool_dmg"])[0, 1]),
                                places=4)
         self.assertEqual(482.0, float(np.asarray(state["hp"])[0, 0]),
                          "the summoned body did not strike at its master's turn end")
@@ -794,7 +795,8 @@ class StartOfTurnDamageTests(unittest.TestCase):
 
     def test_tick_damage_scales_with_the_shipped_dice(self):
         spec, tables = poison_board(level_id=POISON_LEVEL_STRONG)
-        self.assertEqual(4.5, float(np.asarray(tables["spell_triggered_start_of_turn"])[0, 0, 0]))
+        self.assertAlmostEqual(4.8, float(np.asarray(tables["spell_triggered_start_of_turn"])[0, 0, 0]),
+                               places=4)
         seq, _state = run_poison(spec, tables, steps=8)
         ticks = self._ticks(seq)
         self.assertEqual(2, len(ticks))
@@ -828,11 +830,12 @@ class StartOfTurnDamageTests(unittest.TestCase):
     def test_mixed_immediate_and_tb_level_hits_once_then_ticks(self):
         # Level 2343 (spell 469): effect 99 'I' fire 11-25 duration 0 plus
         # effect 99 'TB' fire 10 duration 1. The I partition lands on cast
-        # (floor((11+25)/2) = 18) and the TB partition ticks floor(10) once at
-        # the victim's turn-start -- the flip at the end of the cast step --
-        # so the cast step drops 28 and nothing follows.
+        # (crit EV-blend .85*18 + .15*28 = 19.5, floored to 19) and the TB
+        # partition ticks floor(10) once at the victim's turn-start -- the
+        # flip at the end of the cast step -- so the cast step drops 29
+        # and nothing follows.
         spec, tables = poison_board(spell_id=MIXED_SPELL, level_id=MIXED_LEVEL)
-        self.assertEqual(18.0, float(np.asarray(tables["spell_damage"])[0, 0, 0]))
+        self.assertEqual(19.5, float(np.asarray(tables["spell_damage"])[0, 0, 0]))
         self.assertEqual(10.0, float(np.asarray(
             tables["spell_triggered_start_of_turn"])[0, 0, 0]))
         self.assertEqual(0.0, float(np.asarray(
@@ -840,8 +843,8 @@ class StartOfTurnDamageTests(unittest.TestCase):
         self.assertEqual(1.0, float(np.asarray(tables["spell_duration"])[0, 0, 0]))
         seq, state = run_poison(spec, tables, steps=8)
         track = enemy_hp_track(seq)
-        self.assertEqual([28.0] + [0.0] * 7, deltas(track))
-        self.assertAlmostEqual(272.0, track[-1], places=5)
+        self.assertEqual([29.0] + [0.0] * 7, deltas(track))
+        self.assertAlmostEqual(271.0, track[-1], places=5)
         self.assertEqual(0.0, float(np.asarray(state["dot_rounds"])[0, 1]))
         self.assertEqual(0.0, float(np.asarray(state["dot_damage"])[0, 1]))
         # Ablation: zeroing the TB column leaves the instant hit and the rest
@@ -853,7 +856,7 @@ class StartOfTurnDamageTests(unittest.TestCase):
         seq_zero, state_zero = run_poison(spec, zeroed, steps=8)
         self.assertEqual([player for player, _enemy in seq],
                          [player for player, _enemy in seq_zero])
-        self.assertEqual([18.0] + [0.0] * 7,
+        self.assertEqual([19.0] + [0.0] * 7,
                          deltas(enemy_hp_track(seq_zero)))
         cumulative = [round(zero_enemy - open_enemy, 6)
                       for (_p, open_enemy), (_q, zero_enemy)
@@ -1041,7 +1044,8 @@ class EndOfTurnDamageTests(unittest.TestCase):
     def test_the_shipped_te_spell_ticks_exactly_its_duration(self):
         spec, tables = poison_board(spell_id=TE_SPELL, level_id=TE_LEVEL)
         self.assertEqual(0.0, float(np.asarray(tables["spell_damage"])[0, 0, 0]))
-        self.assertEqual(3.0, float(np.asarray(tables["spell_triggered_end_of_turn"])[0, 0, 0]))
+        self.assertAlmostEqual(3.15, float(np.asarray(tables["spell_triggered_end_of_turn"])[0, 0, 0]),
+                               places=4)
         self.assertEqual(3.0, float(np.asarray(tables["spell_duration"])[0, 0, 0]))
         seq, state = run_poison(spec, tables, steps=8)
         track = enemy_hp_track(seq)
@@ -1087,9 +1091,9 @@ class EndOfTurnDamageTests(unittest.TestCase):
 
     def test_the_klime_te_spell_ticks_its_shipped_dice(self):
         spec, tables = poison_board(spell_id=TE_KLIME_SPELL, level_id=TE_KLIME_LEVEL)
-        self.assertEqual(25.5, float(np.asarray(tables["spell_triggered_end_of_turn"])[0, 0, 0]))
+        self.assertEqual(30.0, float(np.asarray(tables["spell_triggered_end_of_turn"])[0, 0, 0]))
         seq, _state = run_poison(spec, tables, steps=8)
-        self.assertEqual([25.0, 25.0, 25.0], self._ticks(seq))   # floor((21+30)/2)
+        self.assertEqual([30.0, 30.0, 30.0], self._ticks(seq))   # .55*25.5 + .45*35.5 (cp 45)
 
     def test_the_sequential_path_ticks_exactly_its_duration(self):
         spec, tables = poison_board(spell_id=TE_SPELL, level_id=TE_LEVEL)
@@ -1204,40 +1208,41 @@ class EndOfTurnDamageTests(unittest.TestCase):
     def test_mixed_immediate_and_te_level_hits_once_then_ticks_at_end(self):
         # Level 5536 (spell 1014): effect 97 'I' earth 26-35 duration 0 plus
         # effect 97 'TE' earth 11-35 duration 2. The I partition lands on cast
-        # (floor((26+35)/2) = 30, nothing TE at cast or at the victim's start);
-        # the TE partition ticks floor((11+35)/2) = 23 at each of the victim's
-        # next two turn-ends (steps 1 and 3), then is spent.
+        # (crit EV-blend .95*30.5 + .05*60.5 = 32, nothing TE at cast or at
+        # the victim's start); the TE partition ticks
+        # floor(.95*23 + .05*45.5) = floor(24.125) = 24 at each of the
+        # victim's next two turn-ends (steps 1 and 3), then is spent.
         spec, tables = poison_board(spell_id=MIXED_TE_SPELL, level_id=MIXED_TE_LEVEL)
-        self.assertEqual(30.5, float(np.asarray(tables["spell_damage"])[0, 0, 0]))
-        self.assertEqual(23.0, float(np.asarray(tables["spell_triggered_end_of_turn"])[0, 0, 0]))
+        self.assertEqual(32.0, float(np.asarray(tables["spell_damage"])[0, 0, 0]))
+        self.assertEqual(24.125, float(np.asarray(tables["spell_triggered_end_of_turn"])[0, 0, 0]))
         self.assertEqual(0.0, float(np.asarray(
             tables["spell_triggered_start_of_turn"])[0, 0, 0]))
         self.assertEqual(2.0, float(np.asarray(tables["spell_duration"])[0, 0, 0]))
         seq, state = run_poison(spec, tables, steps=8)
         track = enemy_hp_track(seq)
-        self.assertEqual(270.0, track[1],
+        self.assertEqual(268.0, track[1],
                          "TE damage was paid on cast or at the victim's start")
-        self.assertEqual([30.0, 23.0, 0.0, 23.0, 0.0, 0.0, 0.0, 0.0], deltas(track))
-        self.assertAlmostEqual(224.0, track[-1], places=5)
+        self.assertEqual([32.0, 24.0, 0.0, 24.0, 0.0, 0.0, 0.0, 0.0], deltas(track))
+        self.assertAlmostEqual(220.0, track[-1], places=5)
         self.assertEqual(0.0, float(np.asarray(state["dot_eot_rounds"])[0, 1]))
         self.assertEqual(0.0, float(np.asarray(state["dot_eot_damage"])[0, 1]))
         self.assertEqual(0.0, float(np.asarray(state["dot_rounds"])[0, 1]),
                          "a TE cast armed the TB timer")
         # Ablation: zeroing the TE column leaves the instant hit and the rest
         # of the trajectory untouched -- full compare, hp differing by the
-        # two 23-point ticks (0, 23, 23, 46 cumulative).
+        # two 24-point ticks (0, 24, 24, 48 cumulative).
         zeroed = dict(tables)
         zeroed["spell_triggered_end_of_turn"] = XP.zeros_like(
             tables["spell_triggered_end_of_turn"])
         seq_zero, state_zero = run_poison(spec, zeroed, steps=8)
         self.assertEqual([player for player, _enemy in seq],
                          [player for player, _enemy in seq_zero])
-        self.assertEqual([30.0] + [0.0] * 7,
+        self.assertEqual([32.0] + [0.0] * 7,
                          deltas(enemy_hp_track(seq_zero)))
         cumulative = [round(zero_enemy - open_enemy, 6)
                       for (_p, open_enemy), (_q, zero_enemy)
                       in zip(seq, seq_zero)]
-        self.assertEqual([0.0, 23.0, 23.0, 46.0, 46.0, 46.0, 46.0, 46.0],
+        self.assertEqual([0.0, 24.0, 24.0, 48.0, 48.0, 48.0, 48.0, 48.0],
                          cumulative)
         for key in state:
             if key == "hp":
@@ -1460,7 +1465,7 @@ class StateCarriageEnvTests(unittest.TestCase):
         state = initial_state(spec, tables, STATE_CFG)
         state = step(state, state_acts(0), tables, STATE_CFG)
         self.assertEqual((106.0, -1.0), victim_state(state))
-        self.assertEqual(260.0, float(np.asarray(state["hp"])[0, 1]))
+        self.assertEqual(257.0, float(np.asarray(state["hp"])[0, 1]))
         for _ in range(19):
             state = step(state, state_acts(2), tables, STATE_CFG)
             self.assertEqual((106.0, -1.0), victim_state(state))
