@@ -15,7 +15,8 @@ import unittest
 from pathlib import Path
 
 from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
-                                           FightAdapter, _mechanic_vocab,
+                                           FightAdapter, _apply_triggered_split,
+                                           _mechanic_vocab, _partition_damage,
                                            _spell_conditions, expected_damage,
                                            mechanic_columns_jsonl,
                                            spell_row_from_level,
@@ -378,18 +379,25 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
         self.assertEqual(11.0, kit[1]["triggered_start_of_turn"])
         self.assertEqual(2.0, kit[1]["duration"])
 
-    def test_mixed_immediate_and_tb_level_keeps_immediate_damage(self):
+    def test_mixed_immediate_and_tb_level_splits_instant_and_tick(self):
         # Real shipped mixed level 2343 (spell 469): fire 11-25 immediate on
-        # effect 99 'I', plus fire 10 'TB' duration 1 on a second effect 99.
-        # Not pure-TB, so no tick is armed and the instant hit stands once.
+        # effect 99 'I' duration 0, plus fire 10 'TB' duration 1 on a second
+        # effect 99 (checked against the raw class table: diceNum 11/diceSide
+        # 25 and diceNum 10/diceSide 0). The I partition prices the instant
+        # hit -- (11+25)/2 = 18, which is also the old lumped per-element max,
+        # so the instant number coincides -- and the TB partition ticks 10
+        # once instead of being folded into that max or dropped.
         adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
         lv = adapter.levels[MIXED_LEVEL]
         self.assertEqual(MIXED_SPELL, lv["spell_id"])
-        self.assertEqual([("I", 0), ("TB", 1)],
-                         [(e.get("triggers"), e.get("duration"))
+        self.assertEqual([(99, "I", 11, 25, 0), (99, "TB", 10, 0, 1)],
+                         [(e.get("effect_id"), e.get("triggers"),
+                           e.get("dice_num"), e.get("dice_side"),
+                           e.get("duration"))
                           for e in (lv.get("effects") or [])
                           if e.get("effect_id") == 99])
-        self.assertIsNone(triggered_start_of_turn(lv))
+        self.assertEqual((10.0, 2, 1), triggered_start_of_turn(lv))   # Fire
+        self.assertIsNone(triggered_end_of_turn(lv))
         sp = {"id": MIXED_SPELL, "spell_level_id": MIXED_LEVEL}
         fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
                      "ap": 6, "mp": 3, "cell": 0}]
@@ -397,10 +405,16 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
                                                       pins={0: [MIXED_SPELL]})
         self.assertEqual([MIXED_SPELL], slots[0])
         self.assertEqual(18.0, float(tables["spell_damage"][0, 0, 0]))
-        self.assertEqual(0.0, float(tables["spell_triggered_start_of_turn"][0, 0, 0]))
+        self.assertEqual(11.0, float(tables["spell_dmg_min"][0, 0, 0]))
+        self.assertEqual(25.0, float(tables["spell_dmg_max"][0, 0, 0]))
+        self.assertEqual(2, int(tables["spell_element"][0, 0, 0]))     # Fire
+        self.assertEqual(10.0, float(tables["spell_triggered_start_of_turn"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
+        self.assertEqual(1.0, float(tables["spell_duration"][0, 0, 0]))
         row = adapter._rows_for_spell_ids([MIXED_SPELL], 1)[0]
         self.assertEqual(18.0, row["damage"])
-        self.assertEqual(0.0, row["triggered_start_of_turn"])
+        self.assertEqual(10.0, row["triggered_start_of_turn"])
+        self.assertEqual(1.0, row["duration"])
 
     def test_mech_tables_false_keeps_the_pre_patch_instant_damage(self):
         tables, _lv = self.build_tables(POISON_SPELL, mech_tables=False)
@@ -568,31 +582,40 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
         self.assertEqual(4, int(tables["spell_element"][0, 0, 0]))
         self.assertEqual(2.0, float(tables["spell_duration"][0, 0, 0]))
 
-    def test_mixed_immediate_and_te_level_keeps_immediate_damage(self):
+    def test_mixed_immediate_and_te_level_splits_instant_and_tick(self):
         # Real shipped mixed level 5536 (spell 1014): Earth 26-35 immediate on
-        # effect 97 'I', plus Earth 11-35 'TE' duration 2. Not pure TE, so no
-        # tick is armed and the instant hit stands once, lumped as before.
+        # effect 97 'I' duration 0, plus Earth 11-35 'TE' duration 2. The I
+        # partition prices the instant hit ((26+35)/2 = 30.5, again the old
+        # lumped per-element max) and the TE partition ticks (11+35)/2 = 23
+        # twice at the victim's turn-ends.
         adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
         lv = adapter.levels[MIXED_TE_LEVEL]
         self.assertEqual(MIXED_TE_SPELL, lv["spell_id"])
-        self.assertEqual([("I", 0), ("TE", 2)],
-                         [(e.get("triggers"), e.get("duration"))
+        self.assertEqual([(97, "I", 26, 35, 0), (97, "TE", 11, 35, 2)],
+                         [(e.get("effect_id"), e.get("triggers"),
+                           e.get("dice_num"), e.get("dice_side"),
+                           e.get("duration"))
                           for e in (lv.get("effects") or [])
                           if e.get("effect_id") == 97])
-        self.assertIsNone(triggered_end_of_turn(lv))
+        self.assertEqual((23.0, 1, 2), triggered_end_of_turn(lv))     # Earth
         self.assertIsNone(triggered_start_of_turn(lv))
         tables, _lv = self.build_tables(MIXED_TE_SPELL, MIXED_TE_LEVEL)
         self.assertEqual(30.5, float(tables["spell_damage"][0, 0, 0]))
-        self.assertEqual(0.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
+        self.assertEqual(26.0, float(tables["spell_dmg_min"][0, 0, 0]))
+        self.assertEqual(35.0, float(tables["spell_dmg_max"][0, 0, 0]))
+        self.assertEqual(1, int(tables["spell_element"][0, 0, 0]))     # Earth
+        self.assertEqual(23.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
         self.assertEqual(0.0, float(tables["spell_triggered_start_of_turn"][0, 0, 0]))
+        self.assertEqual(2.0, float(tables["spell_duration"][0, 0, 0]))
         row = adapter._rows_for_spell_ids([MIXED_TE_SPELL], 1)[0]
         self.assertEqual(30.5, row["damage"])
-        self.assertEqual(0.0, row["triggered_end_of_turn"])
+        self.assertEqual(23.0, row["triggered_end_of_turn"])
 
-    def test_mixed_tb_and_te_damage_is_pure_neither(self):
-        # Synthetic level (labelled as such): TB + TE damage on one level is
-        # neither pure channel, so both detectors refuse it and it stays on
-        # the lumped immediate path.
+    def test_mixed_tb_and_te_at_distinct_durations_falls_back_lumped(self):
+        # Synthetic level (labelled as such): TB duration 2 + TE duration 3 on
+        # one level. The single `spell_duration` column cannot arm both timers
+        # at distinct durations, so both partitions fall back and the level
+        # stays on the lumped immediate path (no shipped level does this).
         level = {"spell_id": 1, "effects": [
             {"effect_id": 100, "dice_num": 3, "dice_side": 4, "value": 0,
              "duration": 2, "triggers": "TB"},
@@ -636,6 +659,361 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
         self.assertIsNone(triggered_end_of_turn(lv))
         self.assertEqual(0.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
         self.assertEqual(20.5, float(tables["spell_damage"][0, 0, 0]))
+
+
+class MixedTriggeredSplitTests(unittest.TestCase):
+    """I+TB / I+TE levels partition by trigger instead of lumping into instant.
+
+    Shipped witnesses: level 2343 (spell 469, I fire 11-25 + TB fire 10 dur 1)
+    and level 5536 (spell 1014, I earth 26-35 + TE earth 11-35 dur 2). Pure
+    levels keep their pre-split rows byte for byte; `mech_tables=False` keeps
+    the lumped row for every level, mixed included.
+    """
+
+    @staticmethod
+    def _damage_effects(lv):
+        """(index, effect) pairs classified as damage, re-derived in the test."""
+        out = []
+        for idx, eff in enumerate(lv.get("effects") or []):
+            lo = eff.get("dice_num") or 0
+            hi = eff.get("dice_side") or lo
+            if lo >= 10000 or hi >= 100000:
+                continue
+            if eff.get("effect_id") in EFFECT_ELEMENT and (lo or hi):
+                out.append((idx, eff))
+        return out
+
+    @staticmethod
+    def _old_pure_tick(lv, trigger):
+        picked, blocked = [], False
+        for _idx, eff in MixedTriggeredSplitTests._damage_effects(lv):
+            lo = float(eff.get("dice_num") or 0)
+            hi = float(eff.get("dice_side") or (eff.get("dice_num") or 0))
+            if (str(eff.get("triggers") or "") == trigger
+                    and int(eff.get("duration") or 0) > 0):
+                picked.append(((lo + hi) / 2.0, EFFECT_ELEMENT[eff["effect_id"]],
+                               int(eff.get("duration") or 0)))
+            else:
+                blocked = True
+        if not picked or blocked:
+            return None
+        return max(picked, key=lambda t: t[0])
+
+    def _pre_split_mech_row(self, lv, vocab):
+        """Pre-split mech-tables row: lumped instant, pure-only tick zeroing."""
+        row = spell_row_from_level(lv)
+        mech = mechanic_columns_jsonl(lv, vocab)
+        row.update({"kill": mech["kill"], "push": mech["push"],
+                    "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                    "duration": mech["duration"]})
+        tb = self._old_pure_tick(lv, "TB")
+        te = self._old_pure_tick(lv, "TE")
+        row["triggered_start_of_turn"] = tb[0] if tb else 0.0
+        row["triggered_end_of_turn"] = te[0] if te else 0.0
+        tick = tb or te
+        if tick:
+            row["damage"] = 0.0
+            row["dmg_min"] = 0.0
+            row["dmg_max"] = 0.0
+            row["element"] = tick[1]
+            row["duration"] = float(tick[2])
+        return row
+
+    def _new_mech_row(self, lv, vocab):
+        row = spell_row_from_level(lv)
+        mech = mechanic_columns_jsonl(lv, vocab)
+        row.update({"kill": mech["kill"], "push": mech["push"],
+                    "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                    "duration": mech["duration"]})
+        return _apply_triggered_split(row, lv)
+
+    def _pre_split_rows(self, adapter, spell_ids, ref_level):
+        """Pre-split `mech_tables=False` enemy rows (no tick keys, damage rank)."""
+        vocab = _mechanic_vocab()
+        picked = []
+        for sid in spell_ids:
+            lv = level_for(adapter, sid, ref_level)
+            if lv is None:
+                continue
+            row = spell_row_from_level(lv)
+            mech = mechanic_columns_jsonl(lv, vocab)
+            row.update({"kill": mech["kill"], "push": mech["push"],
+                        "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                        "duration": mech["duration"]})
+            picked.append((row, _spell_conditions(lv, vocab)))
+        picked.sort(key=lambda rc: (-rc[0]["damage"], -rc[0]["heal"], -rc[1]))
+        return [r for r, _cond in picked]
+
+    def _mixed_spell_ids(self, adapter):
+        ids = set()
+        for lv in adapter.levels.values():
+            if lv["spell_id"] in ids:
+                continue
+            trigs = {str(e.get("triggers") or "")
+                     for _i, e in self._damage_effects(lv)}
+            if "I" in trigs and ("TB" in trigs or "TE" in trigs):
+                ids.add(lv["spell_id"])
+        return sorted(ids)
+
+    def test_pure_rows_are_byte_identical_to_pre_split_rows(self):
+        # Named witnesses: spell 66 / level 326 / effect 98 (pure TB),
+        # spell 282 / level 1406 (pure TE), spell 202 / level 1006 (pure I).
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        lv326 = adapter.levels[326]
+        self.assertEqual((98, "TB", 3, 4, 2),
+                         (lv326["effects"][0]["effect_id"],
+                          lv326["effects"][0]["triggers"],
+                          lv326["effects"][0]["dice_num"],
+                          lv326["effects"][0]["dice_side"],
+                          lv326["effects"][0]["duration"]))
+        self.assertEqual(
+            {"spell_id": 66, "ap": 3.0, "rmin": 1.0, "rmax": 4.0,
+             "damage": 0.0, "dmg_min": 0.0, "dmg_max": 0.0, "heal": 0.0,
+             "element": 4, "ally": False, "kill": 0.0, "push": 0.0,
+             "ap_delta": 0.0, "mp_delta": 0.0, "duration": 2.0,
+             "triggered_start_of_turn": 3.5, "triggered_end_of_turn": 0.0},
+            adapter._rows_for_spell_ids([66], 1)[0])
+        self.assertEqual(
+            {"spell_id": 282, "ap": 6.0, "rmin": 1.0, "rmax": 7.0,
+             "damage": 0.0, "dmg_min": 0.0, "dmg_max": 0.0, "heal": 0.0,
+             "element": 0, "ally": False, "kill": 0.0, "push": 0.0,
+             "ap_delta": 0.0, "mp_delta": 0.0, "duration": 3.0,
+             "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 3.0},
+            adapter._rows_for_spell_ids([282], 1)[0])
+        self.assertEqual(
+            {"spell_id": 202, "ap": 4.0, "rmin": 1.0, "rmax": 1.0,
+             "damage": 20.5, "dmg_min": 18.0, "dmg_max": 23.0, "heal": 0.0,
+             "element": 0, "ally": False, "kill": 0.0, "push": 0.0,
+             "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
+             "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0},
+            adapter._rows_for_spell_ids([202], 1)[0])
+        # Mixed picked rows (ref_level 1 picks levels 2343 / 5536).
+        self.assertEqual(
+            {"spell_id": 469, "ap": 4.0, "rmin": 1.0, "rmax": 10.0,
+             "damage": 18.0, "dmg_min": 11.0, "dmg_max": 25.0, "heal": 0.0,
+             "element": 2, "ally": False, "kill": 0.0, "push": 0.0,
+             "ap_delta": 0.0, "mp_delta": 0.0, "duration": 1.0,
+             "triggered_start_of_turn": 10.0, "triggered_end_of_turn": 0.0},
+            adapter._rows_for_spell_ids([469], 1)[0])
+        self.assertEqual(
+            {"spell_id": 1014, "ap": 5.0, "rmin": 1.0, "rmax": 1.0,
+             "damage": 30.5, "dmg_min": 26.0, "dmg_max": 35.0, "heal": 0.0,
+             "element": 1, "ally": False, "kill": 0.0, "push": 0.0,
+             "ap_delta": 0.0, "mp_delta": 0.0, "duration": 2.0,
+             "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 23.0},
+            adapter._rows_for_spell_ids([1014], 1)[0])
+
+    def test_mech_tables_false_mixed_rows_are_identical_to_pre_split(self):
+        # Quantified legacy diff: zero, by construction -- the split only runs
+        # under mech_tables=True, so off keeps the lumped instant (tick damage
+        # included, never ticking) and pre-split ranking for every mixed spell.
+        off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+        mixed_ids = self._mixed_spell_ids(off)
+        self.assertIn(469, mixed_ids)
+        self.assertIn(1014, mixed_ids)
+        for ref_level in (1, 200):
+            with self.subTest(ref_level=ref_level):
+                got = off._rows_for_spell_ids(mixed_ids, ref_level)
+                want = self._pre_split_rows(off, mixed_ids, ref_level)
+                self.assertEqual(want, got)
+                got_by_id = {r["spell_id"]: r for r in got}
+                want_by_id = {r["spell_id"]: r for r in want}
+                changed = [sid for sid in want_by_id
+                           if got_by_id.get(sid) != want_by_id[sid]]
+                self.assertEqual([], changed)
+                for row in got:
+                    self.assertNotIn("triggered_start_of_turn", row)
+                    self.assertNotIn("triggered_end_of_turn", row)
+        # Spell 832 is a level where split instant (1.5 water) differs from the
+        # lumped dominant (tick fire) -- off must still price the lumped row.
+        lv832 = level_for(off, 832, 1)
+        lumped = expected_damage(lv832)
+        self.assertEqual(lumped[0], off._rows_for_spell_ids([832], 1)[0]["damage"])
+        on = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        self.assertEqual(_partition_damage(lv832)[0][0],
+                         on._rows_for_spell_ids([832], 1)[0]["damage"])
+        self.assertNotEqual(lumped[0], _partition_damage(lv832)[0][0])
+
+    def test_split_instant_diff_set_over_shipped_mixed_levels(self):
+        # Recomputed from the shipped tables: 134 mixed I+tick levels (119
+        # I+TB + 15 I+TE), 131 split (3 TB-partition levels carry duration -1
+        # and fall back lumped). Among the split levels the I-only instant
+        # differs from the lumped dominant on exactly 10 levels -- where the
+        # tick tier beat the I tier under the lumped per-element max. On the
+        # other 121 the instant number coincides; the tick column is the diff.
+        adapter = FightAdapter(Config())
+        mixed, eligible, changed, fallback = [], [], [], []
+        for level_id, lv in sorted(adapter.levels.items()):
+            trigs = {str(e.get("triggers") or "")
+                     for _i, e in self._damage_effects(lv)}
+            if not ("I" in trigs and ("TB" in trigs or "TE" in trigs)):
+                continue
+            mixed.append(level_id)
+            split = _partition_damage(lv)
+            if split is None:
+                fallback.append(level_id)
+                continue
+            eligible.append(level_id)
+            lumped = expected_damage(lv)
+            if split[0] != (lumped[0], lumped[1], lumped[3], lumped[4]):
+                changed.append(level_id)
+        self.assertEqual(134, len(mixed))
+        self.assertEqual(131, len(eligible))
+        self.assertEqual([21720, 32851, 32853], fallback)
+        self.assertEqual([4620, 4621, 4622, 4623, 4624,
+                          19960, 19961, 19962, 19963, 19964], changed)
+
+    def test_cross_partition_element_residual_count(self):
+        # Residual: the row carries one element (the instant's when an I
+        # partition exists) and env ticks are scalar, so a tick partition of a
+        # different element is resisted as the instant element. 22 of the 131
+        # split mixed levels have differing partition dominant elements.
+        adapter = FightAdapter(Config())
+        cross = []
+        for level_id, lv in sorted(adapter.levels.items()):
+            split = _partition_damage(lv)
+            if split is None:
+                continue
+            instant, tb, te = split
+            tick = tb or te
+            trigs = {str(e.get("triggers") or "")
+                     for _i, e in self._damage_effects(lv)}
+            if tick and "I" in trigs and instant[0] > 0 and tick[1] != instant[1]:
+                cross.append((level_id, lv["spell_id"]))
+        self.assertEqual(22, len(cross))
+        self.assertEqual({637, 832, 1163, 1377, 3672, 4248},
+                         {sid for _lid, sid in cross})
+
+    def _synthetic_row(self, adapter, effects):
+        level_id = 990000001
+        while level_id in adapter.levels:
+            level_id += 1
+        spell_id = 424242
+        taken = {lv.get("spell_id") for lv in adapter.levels.values()}
+        while spell_id in taken:
+            spell_id += 1
+        lv = {"level_id": level_id, "spell_id": spell_id,
+              "min_player_level": 0, "ap_cost": 3, "min_range": 1, "range": 4,
+              "effects": effects}
+        adapter.levels[level_id] = lv
+        return adapter._rows_for_spell_ids([spell_id], 1)[0], lv
+
+    @staticmethod
+    def _eff(eid, lo, hi, duration, triggers):
+        return {"effect_id": eid, "dice_num": lo, "dice_side": hi, "value": 0,
+                "duration": duration, "triggers": triggers}
+
+    def test_fallbacks_stay_lumped_synthetically(self):
+        # Synthetic levels (labelled): each fallback keeps lumped instant,
+        # zero ticks and the mechanic-max duration, exactly as pre-split.
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        vocab = _mechanic_vocab()
+        cases = {
+            "trigger_outside_I_TB_TE": [
+                self._eff(97, 10, 10, 0, "I"), self._eff(97, 5, 5, 1, "TB"),
+                self._eff(97, 7, 7, 0, "DP")],
+            "tb_duration_zero": [
+                self._eff(97, 10, 10, 0, "I"), self._eff(97, 5, 5, 0, "TB")],
+            "tb_duration_negative": [
+                self._eff(97, 10, 10, 0, "I"), self._eff(97, 5, 5, -1, "TB")],
+            "tb_durations_nonuniform": [
+                self._eff(97, 10, 10, 0, "I"), self._eff(97, 5, 5, 1, "TB"),
+                self._eff(97, 6, 6, 2, "TB")],
+            "te_durations_nonuniform": [
+                self._eff(97, 10, 10, 0, "I"), self._eff(97, 5, 5, 1, "TE"),
+                self._eff(97, 6, 6, 3, "TE")],
+            "tb_te_distinct_durations": [
+                self._eff(100, 10, 10, 0, "I"), self._eff(97, 5, 5, 1, "TB"),
+                self._eff(99, 6, 6, 3, "TE")],
+        }
+        for name, effects in cases.items():
+            with self.subTest(case=name):
+                row, lv = self._synthetic_row(adapter, effects)
+                self.assertIsNone(_partition_damage(lv))
+                self.assertIsNone(triggered_start_of_turn(lv))
+                self.assertIsNone(triggered_end_of_turn(lv))
+                lumped = spell_row_from_level(lv)
+                self.assertEqual(lumped["damage"], row["damage"])
+                self.assertEqual(lumped["dmg_min"], row["dmg_min"])
+                self.assertEqual(lumped["dmg_max"], row["dmg_max"])
+                self.assertEqual(lumped["element"], row["element"])
+                self.assertEqual(0.0, row["triggered_start_of_turn"])
+                self.assertEqual(0.0, row["triggered_end_of_turn"])
+                self.assertEqual(mechanic_columns_jsonl(lv, vocab)["duration"],
+                                 row["duration"])
+
+    def test_tb_and_te_at_one_duration_split_synthetically(self):
+        # Synthetic (labelled): TB and TE partitions sharing one duration can
+        # both arm from the single spell_duration column, so they split.
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        row, lv = self._synthetic_row(adapter, [
+            self._eff(100, 10, 12, 0, "I"), self._eff(97, 4, 6, 2, "TB"),
+            self._eff(99, 20, 22, 2, "TE")])
+        self.assertEqual(((11.0, 0, 10.0, 12.0), (5.0, 1, 2), (21.0, 2, 2)),
+                         _partition_damage(lv))
+        self.assertEqual(11.0, row["damage"])
+        self.assertEqual(0, row["element"])          # instant partition's element
+        self.assertEqual(5.0, row["triggered_start_of_turn"])
+        self.assertEqual(21.0, row["triggered_end_of_turn"])
+        self.assertEqual(2.0, row["duration"])
+
+    def test_sweep_every_shipped_level_partitions_and_pure_stability(self):
+        # Pure-python sweep over every shipped normal level (no env stepping):
+        # eligible partitions are disjoint, union to the damage set, and price
+        # by the within-partition tier rule; fallback and pure levels keep the
+        # pre-split mech row byte for byte. Shipped TB/TE partitions are
+        # duration-uniform and never co-occur, pinned here as counted.
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        vocab = _mechanic_vocab()
+        nonuniform = 0
+        tb_te_together = 0
+        for level_id, lv in sorted(adapter.levels.items()):
+            de = self._damage_effects(lv)
+            trigs = [str(e.get("triggers") or "") for _i, e in de]
+            for trigger in ("TB", "TE"):
+                ds = {int(e.get("duration") or 0)
+                      for _i, e in de if str(e.get("triggers") or "") == trigger}
+                if len(ds) > 1:
+                    nonuniform += 1
+            if "TB" in trigs and "TE" in trigs:
+                tb_te_together += 1
+            split = _partition_damage(lv)
+            new_row = self._new_mech_row(lv, vocab)
+            is_pure = len(set(trigs)) == 1 and bool(trigs)
+            if split is None or is_pure:
+                self.assertEqual(self._pre_split_mech_row(lv, vocab), new_row,
+                                 "level %d moved" % level_id)
+            if split is None:
+                continue
+            groups = {}
+            for idx, eff in de:
+                groups.setdefault(str(eff.get("triggers") or ""), []).append(idx)
+            idx_sets = [set(v) for v in groups.values()]
+            union = set().union(*idx_sets) if idx_sets else set()
+            self.assertEqual({i for i, _e in de}, union, "level %d" % level_id)
+            for a in range(len(idx_sets)):
+                for b in range(a + 1, len(idx_sets)):
+                    self.assertFalse(idx_sets[a] & idx_sets[b],
+                                     "level %d partitions overlap" % level_id)
+            instant, tb, te = split
+            def price(trigger):
+                part = [e for _i, e in de
+                        if str(e.get("triggers") or "") == trigger]
+                dmg, elem, _h, dmin, dmax = expected_damage({"effects": part})
+                return dmg, elem, dmin, dmax
+            self.assertEqual(price("I"), instant, "level %d" % level_id)
+            if tb is None:
+                self.assertNotIn("TB", groups)
+            else:
+                self.assertEqual(price("TB")[:2] + (tb[2],), tb,
+                                 "level %d" % level_id)
+            if te is None:
+                self.assertNotIn("TE", groups)
+            else:
+                self.assertEqual(price("TE")[:2] + (te[2],), te,
+                                 "level %d" % level_id)
+        self.assertEqual(0, nonuniform)
+        self.assertEqual(0, tb_te_together)
 
 
 class StealVocabTests(unittest.TestCase):
