@@ -9,21 +9,15 @@ using System.Threading.Tasks;
 
 namespace DofusFarm.Engine
 {
-    public sealed class LinuxWebViewBackend : IClientBackend, IAgentBridgeHost
+    public sealed class LinuxWebViewBackend : BackendBase, IAgentBridgeHost
     {
         private readonly ConcurrentDictionary<string, LinuxClientWindow> _windows = new ConcurrentDictionary<string, LinuxClientWindow>(StringComparer.OrdinalIgnoreCase);
-        private readonly ConcurrentDictionary<string, ClientInstanceState> _states = new ConcurrentDictionary<string, ClientInstanceState>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, Process> _autopilot = new ConcurrentDictionary<string, Process>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, bool> _pendingLoginWait = new ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         private readonly string _repoRoot;
         private readonly Action<string> _externalLog;
 
-        public string Name { get { return "Linux Photino WebKitGTK"; } }
-        public BackendType Type { get { return BackendType.WebView2Standalone; } }
-
-        public event Action<string> OnLog;
-        public event Action<string, ClientInstanceState> OnStateChanged;
-        public event Action<string, string> OnAiRequest;
+        public override string Name { get { return "Linux Photino WebKitGTK"; } }
 
         public LinuxWebViewBackend() : this(FindRepoRoot(), null) { }
 
@@ -35,19 +29,19 @@ namespace DofusFarm.Engine
 
         private static string FindRepoRoot() => RepoRootLocator.Resolve();
 
-        public bool IsSupported(out string failureReason)
+        public override bool IsSupported(out string failureReason)
         {
             failureReason = null;
             // Photino/WebKitGTK: assume supported on Linux desktop; runtime errors will surface on Start.
             return true;
         }
 
-        public void Initialize()
+        public override void Initialize()
         {
             Log("[LINUX-BACKEND] Initialized (Photino/WebKitGTK)");
         }
 
-        public void Start(ClientLaunchOptions options)
+        public override void Start(ClientLaunchOptions options)
         {
             if (options == null || string.IsNullOrEmpty(options.InstanceId)) return;
             string id = options.InstanceId;
@@ -94,7 +88,7 @@ namespace DofusFarm.Engine
             options.EntryUrl = "http://127.0.0.1:" + webPort + "/standalone.html";
         }
 
-        public void Stop(string instanceId)
+        public override void Stop(string instanceId)
         {
             if (string.IsNullOrEmpty(instanceId)) return;
             SetState(instanceId, ClientInstanceState.Stopping);
@@ -107,19 +101,13 @@ namespace DofusFarm.Engine
             SetState(instanceId, ClientInstanceState.Stopped);
         }
 
-        public void Focus(string instanceId)
+        public override void Focus(string instanceId)
         {
             if (string.IsNullOrEmpty(instanceId)) return;
             if (_windows.TryGetValue(instanceId, out var window)) window.Focus();
         }
 
-        public ClientInstanceState GetState(string instanceId)
-        {
-            if (string.IsNullOrEmpty(instanceId)) return ClientInstanceState.Stopped;
-            return _states.TryGetValue(instanceId, out var s) ? s : ClientInstanceState.Stopped;
-        }
-
-        public ClientDiagnostics GetDiagnostics(string instanceId)
+        public override ClientDiagnostics GetDiagnostics(string instanceId)
         {
             return new ClientDiagnostics
             {
@@ -132,7 +120,7 @@ namespace DofusFarm.Engine
             };
         }
 
-        public void TileWindows(bool edgeToEdge)
+        public override void TileWindows(bool edgeToEdge)
         {
             var ids = _windows.Keys.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
             if (ids.Count == 0) return;
@@ -145,15 +133,15 @@ namespace DofusFarm.Engine
             }
         }
 
-        public void CascadeWindows() { TileWindows(false); }
+        public override void CascadeWindows() { TileWindows(false); }
 
-        public ICollection<string> GetActiveInstanceIds()
+        public override ICollection<string> GetActiveInstanceIds()
         {
             return _windows.Keys.ToArray();
         }
 
-        public List<int> GetAllBrowserProcessIds() { return new List<int>(); }
-        public int GetActiveBrowserProcessId() { return 0; }
+        public override List<int> GetAllBrowserProcessIds() { return new List<int>(); }
+        public override int GetActiveBrowserProcessId() { return 0; }
 
         public async Task<string> ExecuteAgentScriptAsync(string instanceId, string script, int timeoutMs)
         {
@@ -164,12 +152,7 @@ namespace DofusFarm.Engine
         private void HandleAiRequest(string instanceId, string action)
         {
             Log("[" + instanceId + "] AI_REQUEST " + action);
-            var handler = OnAiRequest;
-            if (handler != null)
-            {
-                try { handler.Invoke(instanceId, action); } catch { }
-                return;
-            }
+            if (RaiseAiRequest(instanceId, action)) return;
 
             if (string.Equals(action, "start_one", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(action, "start_auto", StringComparison.OrdinalIgnoreCase))
@@ -374,16 +357,10 @@ namespace DofusFarm.Engine
             return PythonLocator.Find(_repoRoot) ?? PlatformPaths.PythonCommandName;
         }
 
-        private void SetState(string instanceId, ClientInstanceState state)
-        {
-            _states[instanceId] = state;
-            try { OnStateChanged?.Invoke(instanceId, state); } catch { }
-        }
-
-        private void Log(string msg)
+        protected override void Log(string msg)
         {
             try { _externalLog?.Invoke(msg); } catch { }
-            try { OnLog?.Invoke(msg); } catch { }
+            base.Log(msg);
         }
 
         public void ExecuteScriptOnInstance(string instanceId, string js)
@@ -431,12 +408,13 @@ namespace DofusFarm.Engine
         public System.Windows.Forms.Form GetForm(string instanceId) { return null; }
 #endif
 
-        public void Dispose()
+        public override void Dispose()
         {
             foreach (var id in _windows.Keys.ToArray()) Stop(id);
 #if LINUX
             if (!PhotinoUiLoop.Shutdown()) Log("[LINUX-BACKEND] GTK loop did not stop within 5 s");
 #endif
+            base.Dispose();
         }
     }
 }

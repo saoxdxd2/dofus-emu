@@ -27,6 +27,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="BackendBase.cs" />
     <Compile Include="Linux/StartupProcess.cs" />
     <Compile Include="SharedTypes.cs" />
     <PackageReference Include="Photino.NET" Version="4.0.16" Condition="'$(TargetFramework)' == 'net10.0-windows'" />

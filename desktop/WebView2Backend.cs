@@ -16,10 +16,9 @@ using Microsoft.Web.WebView2.Core;
 
 namespace DofusFarm.Engine
 {
-    public class WebView2Backend : IClientBackend, IAgentBridgeHost
+    public sealed class WebView2Backend : BackendBase, IAgentBridgeHost
     {
         private readonly ConcurrentDictionary<string, WebView2ClientForm> _activeForms = new ConcurrentDictionary<string, WebView2ClientForm>(StringComparer.OrdinalIgnoreCase);
-        private readonly ConcurrentDictionary<string, ClientInstanceState> _states = new ConcurrentDictionary<string, ClientInstanceState>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, string> _latestDiagnostics = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private string _installedVersion = null;
         private volatile bool _disposed;
@@ -30,16 +29,11 @@ namespace DofusFarm.Engine
         private static DateTime _scriptStamp;
         private static string _scriptTextCache;
 
-        public string Name { get { return "Standalone Microsoft Edge WebView2"; } }
-        public BackendType Type { get { return BackendType.WebView2Standalone; } }
-
-        public event Action<string> OnLog;
-        public event Action<string, ClientInstanceState> OnStateChanged;
+        public override string Name { get { return "Standalone Microsoft Edge WebView2"; } }
 
         /// <summary>Forwards in-page AI requests (the HUD's Auto button) to the host.</summary>
-        public event Action<string, string> OnAiRequest;
 
-        public bool IsSupported(out string failureReason)
+        public override bool IsSupported(out string failureReason)
         {
             failureReason = null;
             try
@@ -59,20 +53,20 @@ namespace DofusFarm.Engine
             }
         }
 
-        public void Initialize()
+        public override void Initialize()
         {
             string reason;
             if (IsSupported(out reason))
             {
-                OnLog?.Invoke(string.Format("[WEBVIEW2-BACKEND] Detected Edge WebView2 Runtime: {0}", _installedVersion));
+                Log(string.Format("[WEBVIEW2-BACKEND] Detected Edge WebView2 Runtime: {0}", _installedVersion));
             }
             else
             {
-                OnLog?.Invoke(string.Format("[WEBVIEW2-BACKEND] ?? {0}", reason));
+                Log(string.Format("[WEBVIEW2-BACKEND] ?? {0}", reason));
             }
         }
 
-        public void Start(ClientLaunchOptions options)
+        public override void Start(ClientLaunchOptions options)
         {
             if (options == null || string.IsNullOrEmpty(options.InstanceId)) return;
             string id = options.InstanceId;
@@ -105,13 +99,13 @@ namespace DofusFarm.Engine
                 if (capsule == null)
                 {
                     SetState(id, ClientInstanceState.Faulted);
-                    OnLog?.Invoke(string.Format("[{0}] account isolation refused: {1}", id, isoFailure));
+                    Log(string.Format("[{0}] account isolation refused: {1}", id, isoFailure));
                     return;
                 }
                 if (!AccountIsolation.Preflight(capsule, out isoFailure))
                 {
                     SetState(id, ClientInstanceState.Faulted);
-                    OnLog?.Invoke(string.Format("[{0}] account preflight failed: {1}", id, isoFailure));
+                    Log(string.Format("[{0}] account preflight failed: {1}", id, isoFailure));
                     return;
                 }
                 options.UserDataDirectory = capsule.ProfileDir;
@@ -137,7 +131,7 @@ namespace DofusFarm.Engine
             }
 
             // Dynamically resolve live client & server protocol version
-            DofusVersionInfo verInfo = DynamicVersionResolver.ResolveVersion(null, false, msg => OnLog?.Invoke(msg));
+            DofusVersionInfo verInfo = DynamicVersionResolver.ResolveVersion(null, false, msg => Log(msg));
             if (string.IsNullOrEmpty(options.AppVersion)) options.AppVersion = verInfo.AppVersion;
             if (string.IsNullOrEmpty(options.BuildVersion)) options.BuildVersion = verInfo.BuildVersion;
             if (string.IsNullOrEmpty(options.VersionCode)) options.VersionCode = verInfo.VersionCode;
@@ -153,7 +147,7 @@ namespace DofusFarm.Engine
                 if (!string.IsNullOrEmpty(options.BuildVersion) &&
                     !string.Equals(options.BuildVersion, servedBuild, StringComparison.Ordinal))
                 {
-                    OnLog?.Invoke(string.Format(
+                    Log(string.Format(
                         "[BUNDLE] served script.js reports build {0}; resolver had {1} (bundle wins)",
                         servedBuild, options.BuildVersion));
                 }
@@ -226,7 +220,7 @@ namespace DofusFarm.Engine
                     // An empty DisguiseScript means the page loads with no agent at all,
                     // and nothing downstream can tell that apart from an agent that
                     // simply never fired. Say it once, here, where the decision was made.
-                    OnLog?.Invoke("[AGENT] mobile-disguise.js not found; the agent will not load in this client");
+                    Log("[AGENT] mobile-disguise.js not found; the agent will not load in this client");
                 }
             }
 
@@ -256,14 +250,14 @@ namespace DofusFarm.Engine
                         if (Regex.IsMatch(seedJson, "^\\[\\s*(\"[^\"]*\"\\s*(,\\s*\"[^\"]*\"\\s*)*)?\\]$"))
                         {
                             options.DisguiseScript = "window.__agentKnownKickSignatures=" + seedJson + ";\n" + options.DisguiseScript;
-                            OnLog?.Invoke("[AGENT] seeded known kick signatures from " + seedPath);
+                            Log("[AGENT] seeded known kick signatures from " + seedPath);
                         }
                         break;
                     }
                 }
                 catch (Exception seedEx)
                 {
-                    OnLog?.Invoke("[AGENT] could not seed kick signatures: " + seedEx.Message);
+                    Log("[AGENT] could not seed kick signatures: " + seedEx.Message);
                 }
             }
 
@@ -339,18 +333,18 @@ namespace DofusFarm.Engine
                 if (!foundClient)
                 {
                     SetState(id, ClientInstanceState.Faulted);
-                    OnLog?.Invoke(string.Format("[{0}] [BUNDLE] local client bundle is missing; refusing to launch", id));
+                    Log(string.Format("[{0}] [BUNDLE] local client bundle is missing; refusing to launch", id));
                     return;
                 }
 
                 bool bundleReady = ClientBundle.SelfHeal(clientRoot, delegate(string message)
                 {
-                    OnLog?.Invoke(message);
+                    Log(message);
                 });
                 if (!bundleReady)
                 {
                     SetState(id, ClientInstanceState.Faulted);
-                    OnLog?.Invoke(string.Format(
+                    Log(string.Format(
                         "[{0}] [BUNDLE] local client bundle is unusable and could not be restored; refusing to launch",
                         id));
                     return;
@@ -379,16 +373,15 @@ namespace DofusFarm.Engine
                         _expectedTileCount = Math.Max(_expectedTileCount, planned);
                     }
 
-                    var form = new WebView2ClientForm(options, msg => OnLog?.Invoke(msg));
+                    var form = new WebView2ClientForm(options, msg => Log(msg));
                     form.OnDiagnosticReport += (instId, json) =>
                     {
                         _latestDiagnostics[instId] = json;
-                        OnLog?.Invoke(string.Format("[WEBVIEW2-TELEMETRY] [{0}]: Received capability probe report.", instId));
+                        Log(string.Format("[WEBVIEW2-TELEMETRY] [{0}]: Received capability probe report.", instId));
                     };
                     form.OnAiRequest += (instId, action) =>
                     {
-                        var handler = OnAiRequest;
-                        if (handler != null) handler(instId, action);
+                        RaiseAiRequest(instId, action);
                     };
                     form.OnFormClosedByUser += instId =>
                     {
@@ -401,7 +394,7 @@ namespace DofusFarm.Engine
                         WebView2ClientForm removed;
                         _activeForms.TryRemove(instId, out removed);
                         SetState(instId, ClientInstanceState.Stopped);
-                        OnLog?.Invoke(string.Format("[{0}] WebView2 client closed by user.", instId));
+                        Log(string.Format("[{0}] WebView2 client closed by user.", instId));
                         ScheduleAutoTile(200);
                     };
 
@@ -416,7 +409,7 @@ namespace DofusFarm.Engine
                         {
                             SetState(id, ClientInstanceState.Faulted);
                             lock (_autoTileLock) { _expectedTileCount = 0; }
-                            OnLog?.Invoke(string.Format("[{0}] Startup error: {1}", id, t.Exception != null ? t.Exception.GetBaseException().Message : "Unknown"));
+                            Log(string.Format("[{0}] Startup error: {1}", id, t.Exception != null ? t.Exception.GetBaseException().Message : "Unknown"));
                         }
                         else
                         {
@@ -428,7 +421,7 @@ namespace DofusFarm.Engine
                 catch (Exception ex)
                 {
                     SetState(id, ClientInstanceState.Faulted);
-                    OnLog?.Invoke(string.Format("[WEBVIEW2-BACKEND] Failed to spawn Form for {0}: {1}", id, ex.Message));
+                    Log(string.Format("[WEBVIEW2-BACKEND] Failed to spawn Form for {0}: {1}", id, ex.Message));
                 }
             };
 
@@ -443,12 +436,12 @@ namespace DofusFarm.Engine
             else
             {
                 DofusFarm.UI.UiThread.Post(launchAction);
-                OnLog?.Invoke(string.Format("[WEBVIEW2-BACKEND] {0} queued on the UI thread (from {1})",
+                Log(string.Format("[WEBVIEW2-BACKEND] {0} queued on the UI thread (from {1})",
                     id, DofusFarm.UI.UiThread.Apartment()));
             }
         }
 
-        public void Stop(string instanceId)
+        public override void Stop(string instanceId)
         {
             if (string.IsNullOrEmpty(instanceId)) return;
             SetState(instanceId, ClientInstanceState.Stopping);
@@ -470,7 +463,7 @@ namespace DofusFarm.Engine
             ScheduleAutoTile(200);
         }
 
-        public void Focus(string instanceId)
+        public override void Focus(string instanceId)
         {
             if (string.IsNullOrEmpty(instanceId)) return;
             WebView2ClientForm form;
@@ -528,7 +521,7 @@ namespace DofusFarm.Engine
             }
         }
 
-        public void TileWindows(bool edgeToEdge)
+        public override void TileWindows(bool edgeToEdge)
         {
             var forms = _activeForms.Values
                 .Where(f => !f.IsDisposed)
@@ -550,7 +543,7 @@ namespace DofusFarm.Engine
             }
         }
 
-        public void CascadeWindows()
+        public override void CascadeWindows()
         {
             var forms = _activeForms.Values.Where(f => !f.IsDisposed).ToList();
             if (forms.Count == 0) return;
@@ -568,7 +561,7 @@ namespace DofusFarm.Engine
             }
         }
 
-        public List<int> GetAllBrowserProcessIds()
+        public override List<int> GetAllBrowserProcessIds()
         {
             var pids = new List<int>();
             foreach (var f in _activeForms.Values)
@@ -591,7 +584,7 @@ namespace DofusFarm.Engine
         /// with more than one slot every client but an arbitrary one was pushed to
         /// BelowNormal regardless of which window the user was using.
         /// </summary>
-        public int GetActiveBrowserProcessId()
+        public override int GetActiveBrowserProcessId()
         {
             try
             {
@@ -612,20 +605,12 @@ namespace DofusFarm.Engine
             return 0;
         }
 
-        public ICollection<string> GetActiveInstanceIds()
+        public override ICollection<string> GetActiveInstanceIds()
         {
             return _activeForms.Keys;
         }
 
-        public ClientInstanceState GetState(string instanceId)
-        {
-            if (string.IsNullOrEmpty(instanceId)) return ClientInstanceState.Stopped;
-            ClientInstanceState state;
-            if (_states.TryGetValue(instanceId, out state)) return state;
-            return ClientInstanceState.Stopped;
-        }
-
-        public ClientDiagnostics GetDiagnostics(string instanceId)
+        public override ClientDiagnostics GetDiagnostics(string instanceId)
         {
             var diag = new ClientDiagnostics
             {
@@ -749,7 +734,7 @@ namespace DofusFarm.Engine
             }
             catch (Exception ex)
             {
-                OnLog?.Invoke("[AGENT] could not dispatch script to " + instanceId + ": " + ex.Message);
+                Log("[AGENT] could not dispatch script to " + instanceId + ": " + ex.Message);
                 return null;
             }
 
@@ -762,12 +747,6 @@ namespace DofusFarm.Engine
             return await tcs.Task.ConfigureAwait(false);
         }
 
-        private void SetState(string instanceId, ClientInstanceState newState)
-        {
-            _states[instanceId] = newState;
-            try { OnStateChanged?.Invoke(instanceId, newState); } catch (Exception ex) { Debug.WriteLine("[WARN] WebView2Backend: " + ex.Message); }
-        }
-
         private static void SafeUiInvoke(Control c, Action action)
         {
             if (c == null || c.IsDisposed || !c.IsHandleCreated) return;
@@ -778,7 +757,7 @@ namespace DofusFarm.Engine
             UiDispatcher.Instance.Post(action);
         }
 
-        public void Dispose()
+        public override void Dispose()
         {
             _disposed = true;
             lock (_autoTileLock)
@@ -798,7 +777,7 @@ namespace DofusFarm.Engine
                 catch (Exception ex) { Debug.WriteLine("[WARN] WebView2Backend: " + ex.Message); }
             }
             _activeForms.Clear();
-            _states.Clear();
+            base.Dispose();
         }
     }
 }
