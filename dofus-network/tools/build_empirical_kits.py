@@ -18,24 +18,39 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from combat.encounter.live_adapter import load_graph, resolve_monster_id  # noqa: E402
 from combat.encounter.opponent_empirical import build_probs  # noqa: E402
 
 GG = ROOT / "data/game_graph"
 CAPTURE = Path("/tmp/opencode/fight_capture.jsonl")
 
 
-def load_name_to_id():
-    m = {}
-    for l in (ROOT / "data/dataset_v2/entities_monsters.jsonl").read_text(encoding="utf-8").splitlines():
-        if l.strip():
-            r = json.loads(l)
-            m[r["name"]] = r["id"]
-    return m
+def load_name_maps():
+    """`(name_to_id, names_to_ids, monsters)` from `live_adapter.load_graph`.
+
+    `name_to_id` is the same English-only map the old local loader built
+    from `dataset_v2/entities_monsters.jsonl`; `names_to_ids` adds the
+    fr/en/es fallback multimap and `monsters` carries the graph grades the
+    resolver disambiguates with, so French display names resolve too.
+    """
+    _levels, monsters, name_to_id, names_to_ids = load_graph()
+    return name_to_id, names_to_ids, monsters
+
+
+def lookup_monster_id(name, name_to_id, names_to_ids, monsters, hp=0):
+    """Monster id for an observed fighter `name`, or `None` (cast not counted).
+
+    The cast loops below only have the name in scope (`id2name` maps source
+    id to display name; the fighter rows' poll-current hp is not retained),
+    so the default is the documented `hp=0` nearest-grade semantics of
+    `live_adapter.resolve_monster_id`.
+    """
+    return resolve_monster_id(name, hp, name_to_id, names_to_ids, monsters)
 
 
 def collect_observed():
     """{monster_id: Counter(spell->count)} from bridge harvests + recorder."""
-    name_to_id = load_name_to_id()
+    name_to_id, names_to_ids, monsters = load_name_maps()
     observed: dict[int, Counter] = defaultdict(Counter)
 
     for path in sorted((GG / "live_fights").glob("fight_*.json")):
@@ -54,7 +69,7 @@ def collect_observed():
             if row.get("source") in player_ids:
                 continue
             name = id2name.get(row.get("source"))
-            mid = name_to_id.get(name) if name else None
+            mid = lookup_monster_id(name, name_to_id, names_to_ids, monsters)
             if mid is not None:
                 observed[mid][int(row["spell"])] += 1
 
@@ -80,7 +95,7 @@ def collect_observed():
                 if x.get("source") in player_ids:
                     continue
                 name = id2name.get(x.get("source"))
-                mid = name_to_id.get(name) if name else None
+                mid = lookup_monster_id(name, name_to_id, names_to_ids, monsters)
                 if mid is not None:
                     observed[mid][int(x["spell"])] += 1
     return observed

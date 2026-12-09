@@ -18,7 +18,7 @@ from unittest import mock
 
 from combat.encounter import live_adapter
 from combat.encounter.env import Config
-from combat.encounter.live_adapter import FightAdapter, grade_for_hp
+from combat.encounter.live_adapter import FightAdapter, grade_for_hp, resolve_monster_id
 
 
 def _fighters(enemy_name, hp):
@@ -111,6 +111,81 @@ class ActorNameResolutionTests(unittest.TestCase):
     def test_unresolved_name_still_none(self):
         self.assertIsNone(self.adapter.resolve_actor("Monster That Does Not Exist", 100))
         self.assertIsNone(self.adapter.resolve_actor(None, 100))
+
+    def test_module_resolver_matches_resolve_actor_matrix(self):
+        # `resolve_monster_id` is the shared logic `resolve_actor` delegates
+        # to (the kit tools call it without a Config/adapter): same real
+        # ids/grades, hp disambiguation and English-first rule throughout.
+        cases = [
+            ("Larve Bleue", 240, 31),
+            ("Blue Larva", 240, 31),
+            ("Larva azul", 240, 31),
+            ("Kanniboul Sarbak", 630, 214),
+            ("Kanniball Sarbak", 630, 214),
+            ("Kanniboul Ebil", 1400, 2960),
+            ("Kanniball Andchain", 1400, 2960),
+            ("Bouftou", 29, 36),
+            ("Bouftou", 540, 101),
+            ("Bouftou", 160, 3332),
+            ("Bouftou", 370, 36),   # equidistant tie -> lowest id
+            ("Bouftou", None, 36),  # hp=None -> lowest candidate id
+            ("Gobball", 29, 4765),  # English map first, whatever the hp
+            ("Gobball", 540, 4765),
+            ("Toxoliath", 3300, 5171),
+            ("Minotot", 10000, 827),
+            ("Monster That Does Not Exist", 100, None),
+            (None, 100, None),
+            ("", 100, None),
+        ]
+        for name, hp, expected in cases:
+            with self.subTest(name=name, hp=hp):
+                self.assertEqual(
+                    expected,
+                    resolve_monster_id(name, hp, self.adapter.name_to_id,
+                                       self.adapter.names_to_ids,
+                                       self.adapter.monsters))
+                self.assertEqual(self.adapter.resolve_actor(name, hp), expected)
+
+    def test_module_resolver_hp_zero_is_nearest_grade_not_lowest_id(self):
+        # Documented hp=0 semantics (what the kit tools pass when no hp is
+        # in scope): "Arakne" candidates are 52 (grades from 480) and 246
+        # (from 29), so nearest-to-0 picks 246 where hp=None picks 52.
+        self.assertEqual([52, 246], self.adapter.names_to_ids["Arakne"])
+        self.assertEqual(246, resolve_monster_id(
+            "Arakne", 0, self.adapter.name_to_id, self.adapter.names_to_ids,
+            self.adapter.monsters))
+        self.assertEqual(52, resolve_monster_id(
+            "Arakne", None, self.adapter.name_to_id, self.adapter.names_to_ids,
+            self.adapter.monsters))
+        # The English name still wins through the primary map.
+        self.assertEqual(246, resolve_monster_id(
+            "Arachnee", 0, self.adapter.name_to_id, self.adapter.names_to_ids,
+            self.adapter.monsters))
+
+    def test_module_resolver_on_synthetic_maps_without_adapter(self):
+        # No Config/instantiation: hand-built maps with the real Bouftou /
+        # Gobball / Blue Larva ids and grade life_points suffice.
+        monsters = {
+            31: {"grades": [{"life_points": 240}]},
+            36: {"grades": [{"life_points": 29}, {"life_points": 200}]},
+            101: {"grades": [{"life_points": 540}]},
+            3332: {"grades": [{"life_points": 160}]},
+            4765: {"grades": [{"life_points": 60}]},
+        }
+        name_to_id = {"Blue Larva": 31, "Gobball": 4765}
+        names_to_ids = {"Larve Bleue": [31], "Bouftou": [36, 101, 3332],
+                        "Gobball": [36, 101, 3332, 4765]}
+        self.assertEqual(31, resolve_monster_id(
+            "Larve Bleue", 240, name_to_id, names_to_ids, monsters))
+        self.assertEqual(101, resolve_monster_id(
+            "Bouftou", 540, name_to_id, names_to_ids, monsters))
+        self.assertEqual(4765, resolve_monster_id(
+            "Gobball", 540, name_to_id, names_to_ids, monsters))
+        self.assertIsNone(resolve_monster_id(
+            "Monster That Does Not Exist", 100, name_to_id, names_to_ids,
+            monsters))
+        self.assertIsNone(resolve_monster_id(
+            None, 100, name_to_id, names_to_ids, monsters))
 
     def test_load_graph_returns_names_to_ids(self):
         _levels, monsters, name_to_id, names_to_ids = live_adapter.load_graph()

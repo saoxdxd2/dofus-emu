@@ -723,15 +723,18 @@ def step(state: Dict[str, jax.Array],
                 dot_eot_damage = at(dot_eot_damage)[rows, tgt].set(
                     jnp.where(armed_eot, tick_eot, dot_eot_damage[rows, tgt]))
             if has_state:
-                # Remove-by-id first, then add (shipped effect order on levels
-                # carrying both is remove-then-add, e.g. spell 2987 level
-                # 19189: 951 removes 105, then 950 adds 106): a 951 whose id
-                # does not match the stored one is a no-op. An add overwrites
-                # whatever sat in the one scalar slot; duration 0 stores
-                # nothing; -1 is stored verbatim (no shipped expiry semantics;
-                # -1 stored verbatim, and the boundary below never decrements
-                # it). Like the dot arming above, this fires on a landed
-                # (non-ally) cast only.
+                # Remove-by-id first, then add: a declared modelling choice,
+                # not a shipped universal. The shipped pattern is dominantly
+                # remove-first (371/387 both-row levels carry 951 before 950),
+                # but ~28 levels are add-before-remove same-id and ~3 are
+                # effective inversions under the scalar-slot model (one stored
+                # id, so an add-then-remove of the same id would clear the
+                # just-added state where remove-then-add keeps it). A 951
+                # whose id does not match the stored one is a no-op. An add
+                # overwrites whatever sat in the one slot; duration 0 stores
+                # nothing; -1 is stored verbatim (no shipped expiry semantics,
+                # and the boundary below never decrements it). Like the dot
+                # arming above, this fires on a landed (non-ally) cast only.
                 rem = (landed & (f["state_remove"] > 0.0)
                        & (state_id[rows, tgt] == f["state_remove"]))
                 state_id = at(state_id)[rows, tgt].set(
