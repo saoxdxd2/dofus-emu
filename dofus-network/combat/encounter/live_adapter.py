@@ -37,8 +37,13 @@ from combat.encounter.env import Config  # noqa: E402
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 # effect_id -> element index, per combat/duel.py EFFECT_BY_ELEMENT order
 # (100 neutral, 97 earth, 99 fire, 96 water, 98 air); monster_mech agrees.
+# The base literal is element-correct on its own -- damage 96-100 and steals
+# 91-95 (91 water=3, 92 earth=1, 93 air=4, 94 fire=2, 95 neutral=0) plus the
+# fixed Neutral steal 82=0 -- so correctness survives the `monster_mech`
+# override below failing to import. That override carries no 82, so 82 lives
+# only here. It is kept: it re-asserts the shipped 91-100 values at runtime.
 EFFECT_ELEMENT = {100: 0, 97: 1, 99: 2, 96: 3, 98: 4,
-                  91: 1, 92: 1, 93: 2, 94: 3, 95: 4}
+                  82: 0, 91: 3, 92: 1, 93: 4, 94: 2, 95: 0}
 try:  # prefer the repo's own mapping when importable
     from combat.monster_mech import DAMAGE_EFFECTS as _MECH_DMG
     for _eid, _ename in _MECH_DMG.items():
@@ -46,7 +51,19 @@ try:  # prefer the repo's own mapping when importable
             EFFECT_ELEMENT[int(_eid)] = ELEMENTS.index(str(_ename).lower())
 except Exception:
     pass
-HEAL_EFFECTS = {108}
+# `class_Effects` words 81 and 143 "(HP restored)", the same wording as 108 --
+# all three are plain heals, matching `battle_solver.HEAL_EFFECT_IDS`. Only
+# the damage component of a steal is modelled (see `mechanics.STEAL_ELEMENTS`):
+# heal-back-to-caster is not, so no steal id belongs in this set.
+HEAL_EFFECTS = {81, 108, 143}
+# Effect 1200 "(best element)" is deliberately absent from EFFECT_ELEMENT: no
+# shipped handler prices it caster-independently -- `battle_solver` /
+# `data.game_data_extractor.ELEMENT_BY_EFFECT`, `monster_mech.DAMAGE_EFFECTS`
+# and `touch_source.DAMAGE_KINDS` all omit it, and the one shipped resolver,
+# `advisor.spells._best_element_roll`, needs the caster's focus element (and
+# defaults to earth without one, a build choice, not a fact). Row-building
+# here carries no caster stats, so any element chosen here would be invented;
+# 1200 contributes zero damage until a caster-stat channel exists.
 
 GG = ROOT / "data" / "game_graph"
 DSV2 = ROOT / "data" / "dataset_v2"
@@ -237,7 +254,9 @@ def _triggered_damage(level_row: dict, trigger: str) -> Optional[Tuple[float, in
     that mixes a triggered effect with an immediate one (or with the opposite
     trigger) is left to the immediate path. The roll is the same `dice_num`/
     `dice_side` min/max expectation `expected_damage` uses, so the per-tick
-    number is the average of the shipped dice.
+    number is the average of the shipped dice. Membership is `EFFECT_ELEMENT`,
+    so pure triggered steal levels (82, 91-95) tick their damage component
+    here; the heal-back-to-caster half of a steal is not modelled.
     """
     picked: List[Tuple[float, int, int]] = []
     has_immediate = False

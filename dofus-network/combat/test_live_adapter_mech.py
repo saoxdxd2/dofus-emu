@@ -9,10 +9,14 @@ shipped tables and cross-checked by hand.
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
-from combat.encounter.live_adapter import (FightAdapter, _mechanic_vocab,
-                                           _spell_conditions,
+from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
+                                           FightAdapter, _mechanic_vocab,
+                                           _spell_conditions, expected_damage,
                                            mechanic_columns_jsonl,
                                            spell_row_from_level,
                                            triggered_end_of_turn,
@@ -632,6 +636,105 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
         self.assertIsNone(triggered_end_of_turn(lv))
         self.assertEqual(0.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
         self.assertEqual(20.5, float(tables["spell_damage"][0, 0, 0]))
+
+
+class StealVocabTests(unittest.TestCase):
+    """Steal ids 82/91-95 are damage in the adapter's element map too.
+
+    82 (`class_Effects` "(fixed Neutral steal)") was absent, so its shipped
+    levels priced at zero damage; the base `EFFECT_ELEMENT` literal rotated
+    91/93/94/95 to wrong elements and was saved only by the `monster_mech`
+    import override. Heal ids align to `battle_solver`'s {81, 108, 143} --
+    81 and 143 are both worded "(HP restored)" in `class_Effects`. Effect
+    1200 "(best element)" stays excluded: no shipped handler prices it
+    without caster stats (see the note at `EFFECT_ELEMENT`).
+    """
+
+    # spell 7239 "Bloodthirsty Madness", level 31584: single effect 82, dice 300-300.
+    FIXED_STEAL_LEVEL = 31584
+    # spell 886 "Snack", level 4896: effect 82 dice 1-20, triggers TB, duration 4
+    # (plus non-damage 101/127 TB rows).
+    TB_STEAL_LEVEL = 4896
+    # spell 470 "Seismic Punch", level 2348: single effect 143, dice 50-50.
+    HEAL143_LEVEL = 2348
+    EXPECTED_ELEMENT = {100: 0, 97: 1, 99: 2, 96: 3, 98: 4,
+                        82: 0, 91: 3, 92: 1, 93: 4, 94: 2, 95: 0}
+
+    def test_runtime_element_map_is_element_correct(self):
+        for eid, elem in self.EXPECTED_ELEMENT.items():
+            with self.subTest(effect_id=eid):
+                self.assertEqual(elem, EFFECT_ELEMENT[eid])
+
+    def test_base_element_map_survives_monster_mech_import_failure(self):
+        # Fresh subprocess with `combat.monster_mech` stubbed empty (its
+        # DAMAGE_EFFECTS import then fails and the try-block passes): the
+        # literal base dict alone must still be element-correct, 82 included.
+        root = Path(__file__).resolve().parents[1]
+        code = (
+            "import sys, types\n"
+            "sys.path.insert(0, %r)\n"
+            "sys.modules['combat.monster_mech'] = types.ModuleType('combat.monster_mech')\n"
+            "from combat.encounter.live_adapter import EFFECT_ELEMENT\n"
+            "print(sorted(EFFECT_ELEMENT.items()))\n" % str(root))
+        out = subprocess.run([sys.executable, "-c", code], cwd=str(root),
+                             capture_output=True, text=True, timeout=120)
+        self.assertEqual(0, out.returncode, out.stderr)
+        got = dict(eval(out.stdout.strip(), {"__builtins__": {}}, {}))
+        self.assertEqual({int(k): v for k, v in self.EXPECTED_ELEMENT.items()}, got)
+
+    def test_expected_damage_real_fixed_neutral_steal_level(self):
+        adapter = FightAdapter(Config())
+        lv = adapter.levels[self.FIXED_STEAL_LEVEL]
+        self.assertEqual(7239, lv["spell_id"])
+        self.assertEqual(82, lv["effects"][0]["effect_id"])
+        self.assertEqual((300.0, 0, 0.0, 300.0, 300.0), expected_damage(lv))
+
+    def test_pure_tb_steal_level_ticks_damage_component_only(self):
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        lv = adapter.levels[self.TB_STEAL_LEVEL]
+        self.assertEqual(886, lv["spell_id"])
+        self.assertEqual((10.5, 0, 4), triggered_start_of_turn(lv))
+        self.assertIsNone(triggered_end_of_turn(lv))
+        row = adapter._rows_for_spell_ids([886], 1)[0]
+        self.assertEqual(0.0, row["damage"])
+        self.assertEqual(10.5, row["triggered_start_of_turn"])
+        self.assertEqual(4.0, row["duration"])
+
+    def test_element_steal_te_level_still_ticks(self):
+        # Pre-existing shipped witness: spell 1079 level 5861, effect 91 TE.
+        adapter = FightAdapter(Config())
+        lv = adapter.levels[5861]
+        self.assertEqual((15.5, 3, 5), triggered_end_of_turn(lv))
+
+    def test_heal_effects_aligned_to_solver_set(self):
+        self.assertEqual({81, 108, 143}, HEAL_EFFECTS)
+        # Shipped 143 level prices as a plain heal on the ally row.
+        adapter = FightAdapter(Config())
+        lv = adapter.levels[self.HEAL143_LEVEL]
+        self.assertEqual((0.0, 0, 50.0, 0.0, 0.0), expected_damage(lv))
+        row = spell_row_from_level(lv)
+        self.assertEqual(50.0, row["heal"])
+        self.assertTrue(row["ally"])
+
+    def test_best_element_1200_contributes_zero_damage(self):
+        # Pinned exclusion (synthetic, labelled): 1200 is in no element map and
+        # expected_damage ignores it -- no element is invented for it.
+        self.assertNotIn(1200, EFFECT_ELEMENT)
+        level = {"spell_id": 1, "effects": [
+            {"effect_id": 1200, "dice_num": 15, "dice_side": 15, "value": 0,
+             "duration": 0, "triggers": "I"}]}
+        self.assertEqual((0.0, 0, 0.0, 0.0, 0.0), expected_damage(level))
+
+    def test_non_steal_non_heal_row_unchanged(self):
+        # Spot-check the legacy change is scoped: spell 202 level 1006
+        # (Gobball Bite, effect 100 dice 18-23) has no 82/81/143 effect and
+        # its row is bit-identical to the pre-patch row.
+        adapter = FightAdapter(Config())
+        lv = adapter.levels[IMMEDIATE_LEVEL]
+        self.assertEqual({"spell_id": 202, "ap": 4.0, "rmin": 1.0, "rmax": 1.0,
+                          "damage": 20.5, "dmg_min": 18.0, "dmg_max": 23.0,
+                          "heal": 0.0, "element": 0, "ally": False},
+                         spell_row_from_level(lv))
 
 
 if __name__ == "__main__":
