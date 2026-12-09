@@ -89,6 +89,50 @@ def legal_player_spell(state, tables, spell=0):
     return bool(np.asarray(masks["spell"])[0, 0, spell])
 
 
+def powervec_board(power, spells, player_hp=200.0, player_max_hp=200.0,
+                   enemy_hp=200.0):
+    """Synthetic 1v1 board: both actor rows carry `spells`, the player acts first.
+
+    `spells` is a list of (damage, heal, element, ally, ap) tuples. `power` is
+    the player's scalar (%) board or a 5-vector in env element order; the
+    enemy's power is zero in the matching shape.
+    """
+    cfg = replace(CFG, spells=len(spells))
+
+    def column(index, dtype=np.float32):
+        arr = np.zeros((1, 2, len(spells)), dtype)
+        for s, spell in enumerate(spells):
+            arr[0, :, s] = spell[index]
+        return XP.asarray(arr)
+
+    if np.ndim(power) == 0:
+        power_arr = XP.asarray([[float(power), 0.0]])
+    else:
+        power_arr = XP.asarray([[list(power), [0.0] * 5]], dtype=np.float32)
+    spec = {
+        "hp": XP.asarray([[player_hp, enemy_hp]]),
+        "max_hp": XP.asarray([[player_max_hp, enemy_hp]]),
+        "ap_max": XP.asarray([[12.0, 6.0]]),
+        "mp_max": XP.asarray([[6.0, 3.0]]),
+        "power": power_arr,
+        "res": XP.zeros((1, 2, 5)),
+        "dist": XP.asarray([[3.0, 3.0]]),
+        "initiative": XP.asarray([[0.0, 1.0]]),
+        "alive": XP.asarray([[True, True]]),
+        "first_team": XP.asarray([0], dtype="int32"),
+    }
+    tables = {
+        "spell_ap": column(4),
+        "spell_rmin": XP.full((1, 2, len(spells)), 1.0),
+        "spell_rmax": XP.full((1, 2, len(spells)), 6.0),
+        "spell_damage": column(0),
+        "spell_heal": column(1),
+        "spell_element": column(2, np.int32),
+        "spell_ally": column(3, bool),
+    }
+    return spec, tables, cfg
+
+
 @unittest.skipUnless(find_spec("jax"), "the offline scripted opponent requires JAX")
 class OpponentMovementTests(unittest.TestCase):
     def test_melee_opponent_walks_on_pass_turns_and_then_hits(self):
@@ -124,6 +168,138 @@ class OpponentMovementTests(unittest.TestCase):
         state = initial_state(spec, tables, CFG)
         state = step(state, heuristic_actions(state, tables, CFG), tables, CFG)
         self.assertEqual(float(state["dist"][0, 1]), 9)
+
+
+@unittest.skipUnless(find_spec("jax"), "the offline scripted opponent requires JAX")
+class PowerVectorHeuristicTests(unittest.TestCase):
+    """A [B,N,5] power board must price spells like env: damage by the spell
+    element (neutral -> earth), heals by the fire slot; scalar boards unchanged."""
+
+    def test_vector_board_rollout_completes_and_respects_masks(self):
+        from combat.encounter.heuristic import heuristic_actions
+
+        spells = [(10.0, 0.0, 4, False, 3.0), (10.0, 0.0, 1, False, 3.0),
+                  (0.0, 8.0, 2, True, 3.0)]
+        spec, tables, cfg = powervec_board([0.0, 150.0, 100.0, 0.0, 0.0], spells,
+                                           player_hp=1000.0, player_max_hp=1000.0,
+                                           enemy_hp=1000.0)
+        state = initial_state(spec, tables, cfg)
+        for _ in range(6):
+            masks = action_masks(state, tables, cfg)
+            actions = heuristic_actions(state, tables, cfg)
+            for value in actions.values():
+                self.assertTrue(np.all(np.isfinite(np.asarray(value))))
+            actor = int(np.asarray(state["acting_team"])[0])
+            spell = int(np.asarray(actions["spell"])[0, actor])
+            target = int(np.asarray(actions["target"])[0, actor])
+            move = int(np.asarray(actions["move"])[0, actor])
+            self.assertTrue(bool(np.asarray(masks["target"])[0, actor, spell, target]),
+                            f"illegal target for spell {spell} target {target}")
+            self.assertTrue(bool(np.asarray(masks["move"])[0, actor, move]))
+            state = step(state, actions, tables, cfg)
+            self.assertTrue(np.all(np.isfinite(np.asarray(state["hp"]))))
+        self.assertFalse(bool(np.asarray(state["done"])[0]))
+
+    def test_mono_earth_actor_picks_earth_spell_over_equal_air_spell(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        # Air first: without the earth pick the tie breaks to the air slot.
+        spells = [(100.0, 0.0, 4, False, 3.0), (100.0, 0.0, 1, False, 3.0)]
+        spec, tables, cfg = powervec_board([0.0, 150.0, 0.0, 0.0, 0.0], spells)
+        state = initial_state(spec, tables, cfg)
+        value, _legal, _acting = action_values(state, tables, cfg)
+        self.assertEqual(float(np.asarray(value)[0, 0, 0, 1]), 100.0)   # air x1
+        self.assertEqual(float(np.asarray(value)[0, 0, 1, 1]), 250.0)   # earth x(1+150/100)
+        actions = heuristic_actions(state, tables, cfg)
+        self.assertEqual(int(np.asarray(actions["spell"])[0, 0]), 1)
+        self.assertEqual(int(np.asarray(actions["target"])[0, 0]), 1)
+
+    def test_neutral_spell_reads_earth_slot_not_neutral_slot(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        spells = [(100.0, 0.0, 4, False, 3.0), (100.0, 0.0, 0, False, 3.0)]
+        spec, tables, cfg = powervec_board([0.0, 150.0, 0.0, 0.0, 0.0], spells)
+        state = initial_state(spec, tables, cfg)
+        value, _legal, _acting = action_values(state, tables, cfg)
+        self.assertEqual(float(np.asarray(value)[0, 0, 1, 1]), 250.0)
+        actions = heuristic_actions(state, tables, cfg)
+        self.assertEqual(int(np.asarray(actions["spell"])[0, 0]), 1)
+
+    def test_heal_reads_fire_slot_regardless_of_spell_element(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        # The heal spell's element column is earth: env heals scale on the
+        # fire/intelligence slot, so earth power (0 here) must not price it.
+        spells = [(100.0, 0.0, 4, False, 3.0), (0.0, 100.0, 1, True, 3.0)]
+        spec, tables, cfg = powervec_board([0.0, 0.0, 150.0, 0.0, 0.0], spells,
+                                           player_hp=50.0)
+        state = initial_state(spec, tables, cfg)
+        value, _legal, _acting = action_values(state, tables, cfg)
+        self.assertEqual(float(np.asarray(value)[0, 0, 0, 1]), 100.0)
+        self.assertEqual(float(np.asarray(value)[0, 0, 1, 0]), 187.5)
+        actions = heuristic_actions(state, tables, cfg)
+        self.assertEqual(int(np.asarray(actions["spell"])[0, 0]), 1)
+        self.assertEqual(int(np.asarray(actions["target"])[0, 0]), 0)
+
+    def test_scalar_board_actions_identical_to_pre_fix_pin(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        # Captured from the pre-fix scalar code path: scalar 50 ties both
+        # 100-damage spells at 150, the air slot wins the tie, enemy passes.
+        spells = [(100.0, 0.0, 4, False, 3.0), (100.0, 0.0, 1, False, 3.0)]
+        spec, tables, cfg = powervec_board(50.0, spells)
+        state = initial_state(spec, tables, cfg)
+        value, _legal, _acting = action_values(state, tables, cfg)
+        self.assertEqual(float(np.asarray(value)[0, 0, 0, 1]), 150.0)
+        self.assertEqual(float(np.asarray(value)[0, 0, 1, 1]), 150.0)
+        actions = heuristic_actions(state, tables, cfg)
+        self.assertEqual(np.asarray(actions["move"]).tolist(), [[1, 1]])
+        self.assertEqual(np.asarray(actions["spell"]).tolist(), [[0, cfg.spells]])
+        self.assertEqual(np.asarray(actions["target"]).tolist(), [[1, 0]])
+
+
+@unittest.skipUnless(find_spec("jax"), "labels imports jax directly")
+class PowerVectorLabelTests(unittest.TestCase):
+    SPELLS = [(100.0, 0.0, 1, False, 3.0), (100.0, 0.0, 4, False, 3.0),
+              (100.0, 0.0, 0, False, 3.0), (0.0, 100.0, 1, True, 4.0)]
+
+    def _facts(self, power):
+        from combat.encounter.labels import _player_facts
+
+        def column(index, dtype=np.float32):
+            arr = np.zeros((1, 1, len(self.SPELLS)), dtype)
+            for s, spell in enumerate(self.SPELLS):
+                arr[0, 0, s] = spell[index]
+            return arr
+
+        power_arr = (np.asarray([[float(power)]]) if np.ndim(power) == 0
+                     else np.asarray([[list(power)]], dtype=np.float32))
+        spec = {
+            "hp": np.asarray([[200.0]]),
+            "max_hp": np.asarray([[200.0]]),
+            "power": power_arr,
+            "res": np.zeros((1, 1, 5)),
+            "level": np.asarray([[10]]),
+        }
+        tables = {
+            "spell_ap": column(4), "spell_damage": column(0),
+            "spell_heal": column(1), "spell_element": column(2, np.int32),
+            "spell_ally": column(3, bool),
+        }
+        return _player_facts(spec, tables, 0, 12)
+
+    def test_player_facts_reads_per_element_power_and_fire_heal(self):
+        facts = self._facts([0.0, 150.0, 50.0, 0.0, 0.0])
+        self.assertAlmostEqual(facts.dpt_by_element["earth"], 1000.0)    # 100*2.5/3*12
+        self.assertAlmostEqual(facts.dpt_by_element["air"], 400.0)       # 100*1/3*12
+        self.assertAlmostEqual(facts.dpt_by_element["neutral"], 1000.0)  # earth slot, not slot 0
+        self.assertAlmostEqual(facts.heal_per_turn, 450.0)               # 100*1.5/4*12, fire slot
+
+    def test_player_facts_scalar_power_unchanged(self):
+        facts = self._facts(50.0)
+        for element in ("earth", "air", "neutral"):
+            self.assertAlmostEqual(facts.dpt_by_element[element], 600.0)
+        self.assertAlmostEqual(facts.heal_per_turn, 450.0)
 
 
 class KillTests(unittest.TestCase):

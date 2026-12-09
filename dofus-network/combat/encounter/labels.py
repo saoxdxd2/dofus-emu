@@ -26,7 +26,7 @@ import numpy as np
 
 from combat.encounter import model
 from combat.encounter.checkpoint import config_from_payload
-from combat.encounter.env import initial_state, observe
+from combat.encounter.env import _HEAL_POWER_INDEX, initial_state, observe
 from combat.encounter.train import make_eval_rollout
 from combat.fight_estimate import EnemyFacts, EnemyMember, PlayerFacts, estimate_from_facts
 
@@ -49,16 +49,28 @@ def _load(path: Path, samples: int):
 def _player_facts(spec: Dict[str, np.ndarray], tables: Dict[str, np.ndarray],
                   b: int, ap_max: int) -> PlayerFacts:
     hp = float(spec["hp"][b, 0])
-    power = float(spec["power"][b, 0])
+    # Scalar [B,N] power broadcasts to every element (legacy rows unchanged);
+    # a [B,N,5] row is per-element: damage reads the spell element's slot
+    # (neutral 0 -> earth 1, clipped like env._power_row_pick), heals read
+    # the fire/intelligence slot (env._HEAL_POWER_INDEX).
+    power = spec["power"][b, 0]
+    power_vec = np.asarray(power).shape != ()
     dpt: Dict[str, float] = {}
     heal_turn = 0.0
     for s in range(tables["spell_ap"].shape[2]):
         ap = float(tables["spell_ap"][b, 0, s])
         if ap <= 0:
             continue
-        mult = (100.0 + power) / 100.0
-        damage = float(tables["spell_damage"][b, 0, s]) * mult
-        heal = float(tables["spell_heal"][b, 0, s]) * mult
+        if power_vec:
+            row = np.asarray(power)
+            idx = min(max(int(tables["spell_element"][b, 0, s]), 0), row.shape[0] - 1)
+            idx = 1 if idx == 0 else idx
+            damage_mult = (100.0 + float(row[idx])) / 100.0
+            heal_mult = (100.0 + float(row[_HEAL_POWER_INDEX])) / 100.0
+        else:
+            damage_mult = heal_mult = (100.0 + float(power)) / 100.0
+        damage = float(tables["spell_damage"][b, 0, s]) * damage_mult
+        heal = float(tables["spell_heal"][b, 0, s]) * heal_mult
         if bool(tables["spell_ally"][b, 0, s]) and heal > 0:
             heal_turn = max(heal_turn, heal / ap * ap_max)
         elif damage > 0:

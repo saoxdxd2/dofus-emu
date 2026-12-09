@@ -22,7 +22,7 @@ from typing import Dict
 # invisible because the training box always has jax.
 from combat.encounter.backend import XP as jnp, at, jax
 
-from combat.encounter.env import Config, action_masks
+from combat.encounter.env import Config, _HEAL_POWER_INDEX, _power_row_pick, action_masks
 
 
 def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
@@ -38,9 +38,28 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
     acting = state["acting_team"][:, None]
     acting_actor = state["alive"] & (team == acting)
 
-    power = (100.0 + state["power"]) / 100.0                  # [B,N]
-    damage = tables["spell_damage"] * power[:, :, None]       # [B,N,S]
-    heal = tables["spell_heal"] * power[:, :, None]           # [B,N,S]
+    # Per-spell power mirrors env exactly: reused env pickers, no duplicated
+    # mapping -- damage reads the spell element's slot (neutral 0 -> earth 1,
+    # `_power_row_pick`), heals read the fire/intelligence slot
+    # (`_HEAL_POWER_INDEX`). state["power"] is [B,N] scalar or [B,N,5]
+    # per-element; the scalar branch is the original broadcast, unchanged.
+    element = tables["spell_element"]                         # [B,N,S]
+    if state["power"].ndim == 2:
+        power = (100.0 + state["power"]) / 100.0              # [B,N]
+        damage = tables["spell_damage"] * power[:, :, None]   # [B,N,S]
+        heal = tables["spell_heal"] * power[:, :, None]       # [B,N,S]
+    else:
+        bsz, n_actors, n_spells = element.shape
+        power_rows = jnp.repeat(state["power"].reshape(bsz * n_actors, -1),
+                                n_spells, axis=0)             # [B*N*S,5]
+        flat_element = element.reshape(bsz * n_actors * n_spells)
+        spell_power = _power_row_pick(
+            power_rows, flat_element).reshape(element.shape)  # [B,N,S]
+        heal_power = _power_row_pick(
+            power_rows,
+            jnp.full_like(flat_element, _HEAL_POWER_INDEX)).reshape(element.shape)
+        damage = tables["spell_damage"] * ((100.0 + spell_power) / 100.0)
+        heal = tables["spell_heal"] * ((100.0 + heal_power) / 100.0)
     onehot = jax_one_hot(tables["spell_element"], 5)          # [B,N,S,5]
     # Resistance of each *target* to each caster's spell element:
     # state.res [B,T,E], onehot [B,C,S,E] -> [B,C,S,T].
