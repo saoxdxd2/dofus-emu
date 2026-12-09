@@ -58,6 +58,23 @@ NAMED_KIND = {
 }
 ELEMENT_DAMAGE = {96: "water", 97: "earth", 98: "air", 99: "fire", 100: "neutral"}
 
+# Steal effects (`class_Effects`): 82 is the fixed Neutral steal, 91-95 the
+# element steals. Each carries category=2, characteristic=0, bonusType=0 and a
+# template with no minus sign, so the generic fallthrough typed every one of
+# them `stat_up` -- while `live_adapter.expected_damage` already priced 91-95
+# as damage and the env only simulates the damage component. They therefore
+# classify as "damage" here: the damage component only. The heal-back-to-caster
+# half of a steal is NOT modelled (no new KINDS entry: feature width and
+# checkpoint compatibility), the same residual class as a mixed triggered level.
+STEAL_ELEMENTS = {82: "neutral", 91: "water", 92: "earth", 93: "air", 94: "fire",
+                  95: "neutral"}
+STEAL_EFFECTS = frozenset(STEAL_ELEMENTS)
+
+# Effect 1200 "(best element)" is deliberately in neither set above: its element
+# depends on the caster's own stats, and row-building carries none (see
+# `live_adapter` for the shipped-handler evidence). It stays excluded rather
+# than inventing an element for it.
+
 # The `{~1~2 to }` slot marker and `#N` substitutions carry the dice, not the meaning.
 _TEMPLATE = re.compile(r"#\d|\{~1~2 to\s*-?\}|~1~2|\{\}")
 _AP = re.compile(r"\baction points?\b|\bAP\b", re.I)
@@ -83,6 +100,11 @@ def classify_effect(defn: Dict[str, Any]) -> str:
     if eid in NAMED_KIND:
         return NAMED_KIND[eid]
     if eid in ELEMENT_DAMAGE:
+        return "damage"
+    # Steals before the AP/MP/heal wording and the category==2 stat fallthrough:
+    # their templates name no stat, and "damage" here is the damage component
+    # only -- heal-back-to-caster is not modelled (see STEAL_ELEMENTS).
+    if eid in STEAL_EFFECTS:
         return "damage"
     text = defn.get("descriptionId") or ""
     sign, body = _signed(text)
@@ -189,7 +211,7 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
         has_duration = int(effect.get("duration") or 0) != 0
         if kind == "damage":
             damage += amount
-            element = ELEMENT_DAMAGE.get(eid)
+            element = ELEMENT_DAMAGE.get(eid) or STEAL_ELEMENTS.get(eid)
             if element:
                 per_element[elements.index(element)] += amount
         elif kind == "heal":
