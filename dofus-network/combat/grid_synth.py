@@ -126,7 +126,26 @@ def _random_variant(payload: Dict[str, Any], rng: random.Random) -> Dict[str, An
 
 def duel_rows(games: int, seed: int, beam_width: int = 8,
               max_actions: int = 2, plan_k: int = 6) -> List[Dict[str, Any]]:
-    """Record every board the beam actually plays in a duel."""
+    """Record every board the beam actually plays in a duel.
+
+    Each payload carries two fields the rest of the pipeline needs and that used
+    to be thrown away:
+
+    ``breed``     the controlled fighter's class slug. The ladder trains one
+                  specialist per breed (``combat/encounter/class_registry``), and
+                  the grid ranker is the spatial companion of that per-class
+                  actor, so it has to be splittable the same way. ``class_name``
+                  is already on the Duelist -- the encoder just never wrote it
+                  down, which is why every synthetic board was class-agnostic and
+                  ``detect_class`` returned None for all of them.
+
+    ``_outcome``  the duel's result for the side that owned this board: 1.0 won,
+                  0.0 lost, 0.5 drawn. This is a real outcome, not the solver's
+                  own score -- the distinction matters because a ranker distilled
+                  from solver scores can only ever imitate the solver (measured:
+                  77.7% faithful, -3.31% aggregate, 292 ms vs 0.4 ms), while an
+                  outcome is something the shallow beam search cannot compute.
+    """
     import numpy as np
     from combat import duel as du
     from combat.battle_solver import BattleSolver
@@ -148,15 +167,30 @@ def duel_rows(games: int, seed: int, beam_width: int = 8,
             if state is None:
                 continue
 
+            # (row index, actor id) for every decision this duel recorded, so the
+            # result can be attributed once the duel ends.
+            pending: List[Tuple[int, int]] = []
+
             def record(state, actor, plans, rng, model=None):
                 board = du.board_for(state, actor)
                 board.round = state.round
-                rows.append(board.to_fight_state())
+                payload = board.to_fight_state()
+                slug = str(getattr(actor, "class_name", "") or "").strip().lower()
+                if slug:
+                    payload["breed"] = slug
+                rows.append(payload)
+                pending.append((len(rows) - 1, actor.id))
                 return plans[0]
 
             final, _ = du.play_game(state, {1: record, 2: record}, solver, rng, k=plan_k)
             if not final.done:
                 raise RuntimeError("duel %d-%d did not terminate" % tuple(ids))
+            winner = final.winner
+            for row_index, actor_id in pending:
+                if winner is None:
+                    rows[row_index]["_outcome"] = 0.5
+                else:
+                    rows[row_index]["_outcome"] = 1.0 if winner == actor_id else 0.0
     return rows
 
 

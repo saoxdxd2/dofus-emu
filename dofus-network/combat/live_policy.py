@@ -712,7 +712,12 @@ class LivePolicy:
             return None
         self._gc_asked = getattr(self, "_gc_asked", 0) + 1
         try:
-            ranked = grid_rank_plans(board, plans)
+            # The ranker is routed by the same class key as the actor above, so
+            # `models/combat_grid/<slug>.pkl` is the spatial companion of
+            # `models/encounter_policy_<slug>.pkl`. `model_class` is None when no
+            # specialist is active, and `checkpoint_for(None)` resolves the
+            # generalist, so the fallback is unchanged.
+            ranked = grid_rank_plans(board, plans, slug=self.model_class)
         except Exception:  # noqa: BLE001 - a ranker failure must not cost the turn
             return None
         if ranked is None:

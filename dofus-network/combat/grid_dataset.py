@@ -325,6 +325,8 @@ def build(rows: Iterable[Dict[str, Any]]) -> Tuple[Dict[str, np.ndarray], Dict[s
     targets: List[np.ndarray] = []
     labels: List[int] = []
     groups: List[str] = []
+    breeds: List[str] = []
+    outcomes: List[float] = []
     stats = Counter()
     best_sizes: List[int] = []
     permutation_count = 0
@@ -366,6 +368,13 @@ def build(rows: Iterable[Dict[str, Any]]) -> Tuple[Dict[str, np.ndarray], Dict[s
         targets.append(target)
         labels.append(int(np.argmax(target)))
         groups.append(group)
+        # Class slug and the duel result for the side that owned this board. Both
+        # are optional: a live corpus has no class key until `detect_class` runs on
+        # it, and an unplayed board has no outcome. Missing is recorded as "" and
+        # 0.5 (a draw, i.e. no information) rather than silently as class 0.
+        breeds.append(str(payload.get("breed") or ""))
+        raw_outcome = payload.get("_outcome")
+        outcomes.append(0.5 if raw_outcome is None else float(raw_outcome))
         stats["actionable"] += 1
         best_sizes.append(int(np.count_nonzero(target)))
         if best_sizes[-1] > 1:
@@ -403,6 +412,8 @@ def build(rows: Iterable[Dict[str, Any]]) -> Tuple[Dict[str, np.ndarray], Dict[s
         "targets": np.stack(targets).astype(np.float32),
         "labels": label_values,
         "groups": np.asarray(groups),
+        "breeds": np.asarray(breeds),
+        "outcomes": np.asarray(outcomes, dtype=np.float32),
     }, {
         "rows": len(cells),
         **dict(stats),
@@ -464,6 +475,43 @@ def write_splits(arrays: Dict[str, np.ndarray], manifest: Dict[str, Any],
                                            arrays["plans"][train_index])
     else:
         manifest["normalizer"] = None
+    # Per-class corpora. The ladder trains one specialist per breed
+    # (`combat/encounter/class_registry`), and the grid ranker is the spatial
+    # companion of that per-class actor, so it is split the same way. Each class
+    # gets its own directory and its own normaliser, fit on that class's train
+    # rows only -- a shared normaliser would leak the other 14 classes' feature
+    # statistics into a specialist that is never allowed to see them.
+    breeds = arrays.get("breeds")
+    manifest["classes"] = {}
+    if breeds is not None:
+        for slug in sorted({str(b) for b in breeds.tolist()}):
+            if not slug:
+                continue
+            class_dir = out / slug
+            class_buckets: Dict[str, List[int]] = {"train": [], "val": [], "test": []}
+            for index, group in enumerate(arrays["groups"]):
+                if str(arrays["breeds"][index]) != slug:
+                    continue
+                digest = int(hashlib.sha256(str(group).encode()).hexdigest()[:8], 16) % 10
+                key = "train" if digest < 7 else ("val" if digest < 9 else "test")
+                class_buckets[key].append(index)
+            if not class_buckets["train"]:
+                continue
+            class_dir.mkdir(parents=True, exist_ok=True)
+            for key, indices in class_buckets.items():
+                subset = {name: value[indices] for name, value in arrays.items()
+                          if name != "groups"}
+                np.savez_compressed(class_dir / (key + ".npz"), **subset)
+            class_manifest: Dict[str, Any] = {"slug": slug}
+            class_manifest.update({k: len(v) for k, v in class_buckets.items()})
+            class_manifest["normalizer"] = fit_stats(
+                arrays["cells"][class_buckets["train"]],
+                arrays["fighters"][class_buckets["train"]],
+                arrays["plans"][class_buckets["train"]])
+            (class_dir / "manifest.json").write_text(
+                json.dumps(class_manifest, indent=1, sort_keys=True),
+                encoding="utf-8")
+            manifest["classes"][slug] = class_manifest
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8")
     return manifest

@@ -685,3 +685,146 @@ BLOCKER 2: `live_adapter.py:214,362,415` + `:289-303` + `env.py:671-675,1004-100
 Fix: pure-TB row duration = TB effect duration. Non-blocking: no mixed-row test, sequential path untested (manual 2 ticks ok),
 ablation assert by-construction only. Backfill join verified sound (0 order dups over 21656, positional, missing→[] safe).
 Fix folded into running `w2-actor-name-resolution` worker (same file, sequential) — write-set expanded to the two mech test files.
+
+### w2 landed: agent/w2-actor-name-resolution @ 4ccb5d6 (on ba65c96)
+Suite 109 passed + 91 subtests, 1 pre-existing test_env_rules float32 failure. env.py untouched.
+Diff vs ba65c96: live_adapter.py +110/-18ish, test_env_mechanics +96, test_live_adapter_mech +125,
+test_live_adapter_names +192. Worktree clean.
+Blocker1 closed: triggered gated on mech_tables both paths; 5184(15.5) precedes 5186(11.0);
+dict-identical to main algorithm asserted over [5186,5184],[66],[219],combined.
+Blocker2 closed: pure-TB duration = tb[2] when mech on (off keeps main max); all 12 mismatch levels asserted;
+env tick-count via 1691 = exactly one 12-dmg tick.
+Deviation (verified by worker, supersedes my earlier note): id2960 EN name is 'Kanniball Andchain' in
+dataset_v2/graph/cache — 'Kanniball Ebil' exists nowhere; alias deliberately not invented. FR 'Kanniboul Ebil'→2960 tested.
+load_graph() now 4-tuple; sole in-repo caller claimed updated — reviewer checking repo-wide callers.
+Reviewer ses (new dispatch) over ba65c96..4ccb5d6 + blocker re-verification.
+
+### Reviewer PASS on 4ccb5d6 (ses_da47a00cfffeXVA3Q7FGxI37gG)
+Merge-base = ba65c96 (main 84ef07c already merged w1). B1+B2 closed verified. English map untouched,
+load_graph 4-tuple sole caller updated, degradation scoped. Non-blocking residuals:
+- `tools/opponent_lofo.py:92,122` still reads `adapter.name_to_id` directly → French names give monster_id 0 there.
+  Dispatched `w3-lofo-names` (ses_da476faa0ffe5WXyolxl1b4NEK) off 4ccb5d6, write-set tools/opponent_lofo.py + new test.
+- test_live_adapter_names.py:57-60 rows_fr==rows_en tautology (real coverage in build/resolve tests).
+Integrate dispatched (ses_da476faa2fferscwQbWyX7cnJr): merge 4ccb5d6 → main, preserve dirty scratchpad + combat_grid.stale deletions.
+Next wave after integrate: w4 TE channel (env+live_adapter), then w5 steal vocab (mechanics+live_adapter) — sequential, overlapping files.
+
+### w3 PASS + w4 TE dispatched
+Reviewer PASS on e78b22b (ses_da474e79bffeTHbFQzVrZ9F8Ad): zero name_to_id in opponent_lofo (docstring only),
+resolver normalization sound, hp0 nearest-0 verified (Arakne 52/246→246). Non-blocking: Bouftou "lowest id"
+phrasing is example-specific.
+w2 integrate (ses_da476faa2fferscwQbWyX7cnJr) still pending at last report.
+w4-te-triggered-damage dispatched off e78b22b: pure-TE (10 spells/66 levels, vector 282/1406/100 TE dur3 1d5),
+mirror TB contract. Next after w4: w5 steal vocab.
+
+### Integration state
+main now `206e3f1` = merge of agent/w2-actor-name-resolution (4ccb5d6) on top of 84ef07c (w1 merge).
+w3-lofo (e78b22b) and w4-te (0c333e1) not yet merged; stack order w3 then w4.
+### w4 TE done @ 0c333e1, reviewer ses_da468d460ffe6Ne48d6N2T0joS
+Design: parallel timers dot_eot_rounds/dot_eot_damage (TB cast cannot overwrite live TE timer).
+142 passed, 1 pre-existing float32 failure. Deviation: 0 shipped TE duration mismatches (sweep),
+armed-duration test synthetic; extract untouched.
+
+### w4 PASS; integrate w3+w4 dispatched; w5 steal dispatched
+Reviewer PASS on 0c333e1 (ses_da468d460ffe6Ne48d6N2T0joS): placement parity, cross-fire separate timers,
+43 pure-TE levels/0 duration mismatches verified, scope clean.
+Integrate (ses_da465b210ffeK5EO5rcHvbBLKu): merge e78b22b then 0c333e1 → main; preserve user dirty files
+(scratchpad, grid_*.py, live_policy.py, test_grid_train.py, combat_grid.stale deletions).
+w5-steal-vocab (ses_da465b20dffeobC397jFGWMvze) off 0c333e1: classify 82/91-95 as damage (no KINDS width change),
+fix base EFFECT_ELEMENT rotation, 1200 investigate-or-document, heal-set alignment {108} vs {81,108,143}.
+
+### w5 steal done @ 7ce0a41, reviewer ses_da45eee06ffezwZJsi3LM3JFYm
+Classify 82/91-95→damage (KINDS unchanged, heal-back residual). Base EFFECT_ELEMENT rotation fixed.
+HEAL_EFFECTS={81,108,143}. 1200 excluded+pinned (210 spells/380 levels/97 monsters, caster-dependent).
+Legacy quantified: 82→11 levels/2 spells (886,7239); heal 97 levels/86 rows; pure-TB 372→377.
+Integrate w3+w4: staging integration/wave-w3w4 83f5ff3+7d0ce3f, suite relaunched after restart kill at 34%.
+
+### w5 PASS (ses_da45eee06ffezwZJsi3LM3JFYm)
+No blockers. KINDS byte-identical; base map + heal verified raw; 1200 exclusion verified (210/380/97).
+Residual: exhaustive old-vs-new row-diff test would pin legacy harder (only 202/1006 spot-check).
+### w6 mixed split grounded + dispatched
+Normal mixed: I+TB 119 levels/38 spells/42 monsters (bosses Ougah, Kanniboul Ebil, Réplique du Ougah,
+Trancharnier, Kabahal); I+TE 15 levels; TB+TE same level 0. TB partitions uniform-duration in shipped data.
+w6 off 7ce0a41: partition by trigger under mech_tables only; legacy lumped path unchanged by construction.
+
+### w3+w4 integrated → main 7d0ce3f
+Merges 83f5ff3 (w3) + 7d0ce3f (w4) via staging integration/wave-w3w4, FF main, staging deleted,
+w3/w4 worktrees pruned. Full combat suite: 751 passed, 8 skipped, 141 subtests, 1 pre-existing float32 failure.
+Root dirty entries byte-identical before/after (scratchpad, grid_*, live_policy, test_grid_train, stale deletions).
+Integrate w5 dispatched (ses_da45bd08affehVuk4I0ji8neXx) off 7ce0a41; w6 running parallel in own worktree.
+
+### w5 integrated → main ea8c21e
+FF 7d0ce3f→ea8c21e via integration/wave-w5 (deleted). Full suite 765 passed, 8 skipped, 158 subtests,
+1 pre-existing float32 failure. User-dirty diff sha256 unchanged 70312f73…; w6 worktree untouched.
+
+### w6 done @ c51957b, reviewer ses_da455d289ffeKjMyqeJxujc4T6
+Partition by trigger under mech_tables only; env untouched. 134 mixed normal levels, 131 split,
+3 fallback (TB dur=-1: 21720/4107, 32851+32853/7705). Legacy diff zero (46 mixed spells ref1/200).
+Cross-partition element residual 22/131 pinned. Suite 163 passed + pre-existing float32 failure.
+
+### w6 PASS (ses_da455d289ffeKjMyqeJxujc4T6); integrate + state scout dispatched
+Reviewer PASS, no blockers: pure/legacy proofs independent, counts raw-verified (134=119+15, 131 split,
+3 fallback), env both-arm code-verified. Non-blocking: no sequential mixed e2e, no env cross-element-resist e2e.
+Integrate w6 (ses_da4528a7cffe3chbdCxOcSWM5y); state-semantics scout (ses_da4528a7affeGOhfwee0A2cNcJ):
+950 applied states × flags, semantics evidence table before any state worker spec.
+
+### State scout verdict (ses_da4528a7affeGOhfwee0A2cNcJ) — strict evidence table
+950: 4823 rows/786 states; 951: 2229/388; 952: 98/7 (mislabelled state_add in mechanics.py:84,119-120,327).
+class_SpellStates = id+name+3 booleans only (PSC 7 true, PF 9, CRIT 36); 751/786 applied states all-false.
+SUPPORTED: flag-only marker; 951 removes by id. UNSUPPORTED: PF turn-skip, PSC cast-block, crit-only-from-crit
+(contradicted: 580 normal vs 184 crit rows for CRIT states), duration expiry tick, -1 permanent, stacking rule.
+Duration text corroboration only 38/749 FR descriptions. No per-state payload table exists in recon.
+Monster reach 950: 468 monsters/84 boss rows; 951: 110/30.
+→ w7-state-carriage dispatched off c51957b at evidence scope: fix 952→other, carry state id+duration
+physics-only (STATE_TABLES distinct from MECH_TABLES, observe unchanged), store/remove-by-id, NO gating.
+Modelling choices flagged: single scalar slot overwrite, -1 verbatim, turn-start decrement mirroring dot.
+
+### w6 integrated → main ae595c1
+FF ea8c21e→ae595c1 via integration/wave-w6 (deleted). Full suite 772 passed, 8 skipped, 166 subtests,
+1 pre-existing float32 failure. Dirty sha drift explained: orchestrator scratchpad appends only.
+
+### w7 done @ 6a6f763, reviewer ses_da448b757ffeF5coXEtr7Lq8N5
+952→other both paths; state id/duration carriage, scalar slot overwrite, remove-then-add within cast,
+-1 verbatim, turn-start decrement. Vectors: 851/4721 (950 st12 d2), 852/4726 (951 rm12), 2987/19189 (951 rm105→950 add106 d-1).
+Suite 186 passed + pre-existing float32 failure.
+
+### w7 PASS (ses_da448b757ffeF5coXEtr7Lq8N5); integrate dispatched
+No blockers. Non-blocking: (a) env.py:726 comment overclaims shipped remove-first order — raw: 28/387 both-row
+levels add-before-remove same-id, ~3 effective inversions (22113, 44091, 33101) — fix comment next env wave.
+(b) ally-targeted 950 dropped by landed gate (spell-level ally only 70/2662 levels; per-effect 'a' mask 1331 rows unmodelled env-wide).
+Integrate w7 (ses_da4472824ffe4NDg4J5G79DUcp) → main ae595c1 base.
+Deferred queue: env comment fix rides next env wave; glyph/summon/teleport/swap scoping; pack regeneration with mech tables.
+
+### w7 integrated → main 6d7fc14
+FF ae595c1→6d7fc14 via integration/wave-w7 (deleted). Suite 795 passed, 8 skipped, 173 subtests,
+1 pre-existing float32 failure. Dirty sha identical before/after (d7f38ca2…).
+Stack in main: w1 TB ba65c96, w2 names 4ccb5d6, w3 lofo e78b22b, w4 TE 0c333e1, w5 steal 7ce0a41,
+w6 mixed c51957b, w7 state 6a6f763.
+Final full-range reviewer (ses_da44213afffe3Q9zx9xmmCQISr) + glyph/summon/swap/teleport scout
+(ses_da44213adffepltS8jgvAe41DB) dispatched.
+Open after stack: glyph/summon/teleport/swap/carry physics; state gating (unsupported evidence);
+env.py:726 comment wording; stealth heal-back; 1200 caster-dependent; pack regen + retraining + paired eval NOT done.
+
+### Glyph/summon/swap/teleport scout (ses_da44213adffepltS8jgvAe41DB)
+Rank: summon completion > teleport > glyph/trap > swap > carry.
+Summon: env pool physics EXISTS (SUMMON_TABLES) but live_adapter emits none → live path never summons.
+181:2080 rows/393 spells, 1011:149; diceNum=species (542 distinct, 100% in Monsters), diceSide=grade 1-6.
+Bodies-vs-choice UNSUPPORTED; cap/turn-order UNSUPPORTED (env cap=team HP invented).
+Glyph 401/1091/400: diceNum=ref spellId 100%; zone decode UNSUPPORTED → env physics blocked.
+Teleport 4: caster→target cell SUPPORTED (diceNum=range 319/319); env dist semantics unsupported.
+Swap 8: text only, no magnitude. Carry 50: 9 rows, 0 boss reach.
+Retention slice (zero invention): slot has_mechanic + _CONDITION_KINDS drop glyph/teleport/swap spells
+(6+13+20 boss/mini species). → w8-kind-retention dispatched off 6d7fc14.
+
+### FINAL full-range review PASS (ses_da44213afffe3Q9zx9xmmCQISr) over 8e48b49..6d7fc14
+No blockers. Cross-slice simultaneous cast verified (instant+TB+TE+state disjoint). Stack files=10.
+Non-blocking residuals: own-loader EN-only readers tools/augment_enemy_kits.py:101,
+tools/build_empirical_kits.py:57,83; spell339 tick AP/MP duration yields to TB duration;
+91 text-fallthrough damage ids unpriced by detector (pre-existing).
+Completion gate for w1-w7 stack: PASS (integrate @6d7fc14 suite 795p/1 pre-existing float32; reviewer PASS).
+Open queue: w8 retention (running), w9 summon-live emission, lofo-style fixes for augment/empirical tools,
+glyph/teleport/swap env physics blocked (no geometry), pack regen + retraining + paired eval NOT done.
+
+### w8 PASS (ses_da43a8484ffegtgk9R91qFIGgT); integrate dispatched
+No blockers, no phantom pricing (positional ids in neither damage nor heal sets).
+Counts reconciled: glyph 7, teleport 17, swap 32 species newly retained (boss∪mini first-levels).
+Integrate w8 (ses_da4384d80ffex4nWRBbqswTGF1) 36024c3→main 6d7fc14. w9 summon-live stacked above, running.

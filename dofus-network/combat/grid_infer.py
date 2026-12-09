@@ -23,11 +23,33 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from combat.grid_backend import XP, tree_map, BACKEND
-import logging
-logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = Path(__file__).resolve().parent.parent / "models" / "combat_grid" / "model.pkl"
-_CACHE: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
+DEFAULT_DIR = Path(__file__).resolve().parent.parent / "models" / "combat_grid"
+DEFAULT_MODEL = DEFAULT_DIR / "model.pkl"
+_CACHE: Dict[str, Any] = {}
+
+
+def checkpoint_for(slug: Optional[str] = None,
+                   models_dir: Path = DEFAULT_DIR) -> Path:
+    """Resolve the checkpoint a routed class should use.
+
+    Mirrors ``class_registry.checkpoint_for``: one file per class, named after
+    the slug, with the generalist as fallback. The ranker is the spatial
+    companion of the per-class actor, so it follows the same routing key -- a
+    single shared ranker would be a 15-way average of incompatible boards,
+    which is what the first attempt at this shipped.
+
+    A missing specialist is not an error. It returns the generalist path, which
+    may also not exist; ``rank_plans`` then returns ``None`` and ``live_policy``
+    falls through to the solver, the same degradation path as having no
+    checkpoint at all.
+    """
+    root = Path(models_dir)
+    if slug:
+        path = root / (slug + ".pkl")
+        if path.is_file():
+            return path
+    return root / "model.pkl"
 
 
 def _deps() -> Optional[Dict[str, Any]]:
@@ -47,8 +69,8 @@ def _deps() -> Optional[Dict[str, Any]]:
     return {"grid_dataset": grid_dataset, "grid_model": grid_model}
 
 
-def load_model(path: Path = DEFAULT_MODEL
-               ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+def load_model(path: Path = DEFAULT_MODEL) -> Optional[Tuple[Dict[str, Any],
+                                                             Dict[str, Any], Any]]:
     """Load the checkpoint's params and config, backend-agnostic.
 
     On jax the leaves become jax arrays; on numpy they stay numpy arrays. The
@@ -137,13 +159,19 @@ def _padded(board, plans: Sequence[Any], stats: Any = None) -> Any:
 
 
 def rank_plans(board, plans: Sequence[Any],
-               model_path: Path = DEFAULT_MODEL
+               model_path: Optional[Path] = None,
+               slug: Optional[str] = None
                ) -> Optional[Tuple[List[Tuple[float, Any]], Dict[str, Any]]]:
     deps = _deps()
     if deps is None:
         return None
     grid_model = deps["grid_model"]
-    loaded = load_model(model_path)
+    # `slug` selects a per-class specialist; `model_path` overrides both and is
+    # what the tests and tools pass. Defaulting the path here rather than in the
+    # signature keeps `rank_plans(board, plans)` working for the generalist while
+    # letting `live_policy` hand over the class it already resolved.
+    path = Path(model_path) if model_path is not None else checkpoint_for(slug)
+    loaded = load_model(path)
     if loaded is None:
         return None
     params, config, stats = loaded
@@ -157,38 +185,49 @@ def rank_plans(board, plans: Sequence[Any],
     ranked = sorted(zip((float(score) for score in scores[:len(plans)]), plans),
                     key=lambda item: item[0], reverse=True)
     return ranked, {
-        "checkpoint": str(model_path),
+        "checkpoint": str(path),
+        "slug": slug,
         "params": grid_model.param_count(params),
-        "kind": "solver_distillation",
+        "kind": "outcome_trained",
         "live_calibrated": False,
         "config": config,
         "backend": BACKEND,
     }
 
 
-def _check() -> int:
-    """Report whether the shipped checkpoint can serve the current encoder.
+def _check(slug: Optional[str] = None) -> int:
+    """Report whether a checkpoint can serve the current encoder.
 
     This used to require `data/combat_grid_synth/val.npz` to exist and never read
     it, so it reported on a corpus the encoder had already outgrown while saying
     nothing about the only thing that can break a fight turn: whether the saved
     `cell_in` width still matches `grid_model.CELL_FEATS`.
+
+    Printed, not logged: this is the output of a CLI subcommand. `logger.debug`
+    with no handler configured prints nothing at all, so `--check` used to exit
+    with a code and no explanation.
     """
-    loaded = load_model()
+    path = checkpoint_for(slug)
+    loaded = load_model(path)
     if loaded is None:
-        logger.debug("grid model unavailable: %s backend could not load %s"
-              % (BACKEND, DEFAULT_MODEL))
-        logger.debug("  (a checkpoint trained on an older encoder is refused by design)")
+        print("grid model unavailable: %s backend could not load %s"
+              % (BACKEND, path))
+        if slug and path.name == "model.pkl":
+            # Worth naming: a missing specialist is not a broken install, it is
+            # an unrouted class, and the two need different fixes.
+            print("  (no specialist for %r; fell back to the generalist)" % slug)
+        print("  (a checkpoint trained on an older encoder is refused by design)")
         return 2
     deps = _deps()
-    params, config, _stats = loaded
+    params, config, stats = loaded
     width = int(np.asarray(params["cell_in"][0]).shape[0])
-    logger.debug("model", DEFAULT_MODEL, "params", deps["grid_model"].param_count(params),
-          "backend", BACKEND)
-    logger.debug("encoder cell width", width, "live CELL_FEATS",
+    print("model", path, "params", deps["grid_model"].param_count(params),
+          "backend", BACKEND, "slug", slug or "-")
+    print("encoder cell width", width, "live CELL_FEATS",
           deps["grid_model"].CELL_FEATS, "config", config)
+    print("normalizer", "frozen" if stats else "MISSING (inputs will be raw)")
     if width != int(deps["grid_model"].CELL_FEATS):
-        logger.debug("MISMATCH: the ranker would be refused at load time")
+        print("MISMATCH: the ranker would be refused at load time")
         return 1
     return 0
 
@@ -197,9 +236,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--slug", default=None,
+                        help="class slug; checks <slug>.pkl instead of the generalist")
     args = parser.parse_args(argv)
     if args.check:
-        return _check()
+        return _check(args.slug)
     parser.print_help()
     return 0
 

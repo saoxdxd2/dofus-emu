@@ -180,5 +180,91 @@ class SoftTargetLossTests(unittest.TestCase):
         self.assertAlmostEqual(metrics["top1"], 0.5, places=6)
 
 
+class PerClassRoutingTests(unittest.TestCase):
+    """The per-class layout, which is a naming contract between two modules.
+
+    `grid_train` decides the file name and `grid_infer.checkpoint_for` decides
+    which name to look for. If those two ever disagree the ranker silently falls
+    back to the generalist -- no exception, no log, just a specialist that is
+    never loaded -- so the agreement is pinned here rather than left to review.
+    """
+
+    def test_slug_names_its_own_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+            original = grid_train._train_one
+
+            def fake(args, data_dir, out_path, slug=None):
+                calls.append((Path(out_path).name, slug))
+                return 0
+
+            grid_train._train_one = fake
+            try:
+                code = grid_train.main(["--data", tmp, "--out", tmp, "--slug", "iop"])
+            finally:
+                grid_train._train_one = original
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [("iop.pkl", "iop")])
+
+    def test_no_slug_writes_the_generalist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+            original = grid_train._train_one
+
+            def fake(args, data_dir, out_path, slug=None):
+                calls.append((Path(out_path).name, slug))
+                return 0
+
+            grid_train._train_one = fake
+            try:
+                grid_train.main(["--data", tmp, "--out", tmp])
+            finally:
+                grid_train._train_one = original
+        # The generalist is the fallback every unrouted class lands on, so it
+        # must keep the fixed name `checkpoint_for(None)` looks for.
+        self.assertEqual(calls, [("model.pkl", None)])
+
+    def test_all_classes_skips_directories_without_splits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "iop").mkdir()
+            np.savez_compressed(root / "iop" / "train.npz", labels=np.zeros(1))
+            # A class directory with no train split cannot be trained and must be
+            # skipped, not attempted with zero rows.
+            (root / "sram").mkdir()
+            calls = []
+            original = grid_train._train_one
+
+            def fake(args, data_dir, out_path, slug=None):
+                calls.append((slug, Path(data_dir).name, Path(out_path).name))
+                return 0
+
+            grid_train._train_one = fake
+            try:
+                code = grid_train.main(["--data", tmp, "--out", str(root / "m"),
+                                        "--all-classes"])
+            finally:
+                grid_train._train_one = original
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [("iop", "iop", "iop.pkl")])
+
+    def test_all_classes_without_any_splits_reports_the_corpus_gap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(grid_train.main(["--data", tmp, "--out", tmp,
+                                              "--all-classes"]), 2)
+
+    def test_checkpoint_for_prefers_the_slug_then_the_generalist(self):
+        from combat.grid_infer import checkpoint_for
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "iop.pkl").write_bytes(b"")
+            self.assertEqual(checkpoint_for("iop", root).name, "iop.pkl")
+            # No specialist for this class: fall back to the generalist rather
+            # than refusing, which is what `rank_plans` expects.
+            self.assertEqual(checkpoint_for("sram", root).name, "model.pkl")
+            self.assertEqual(checkpoint_for(None, root).name, "model.pkl")
+
+
 if __name__ == "__main__":
     unittest.main()
