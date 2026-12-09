@@ -16,7 +16,7 @@ from combat.encounter.env import Config
 
 KILL_SPELL = 186      # kill id 141
 PUSH_SPELL = 63       # push id 5
-PULL_SPELL_IDS = (6, 1042)
+PULL_SPELL = 288
 AP_LOSS_SPELL = 203   # ap_loss id 101
 MP_LOSS_SPELL = 244   # mp_loss id 127
 AP_GAIN_SPELL = 577   # ap_gain id 84 (+ ap_gain; avoid other conditions)
@@ -107,6 +107,11 @@ class FightAdapterMechEmissionTests(unittest.TestCase):
     def test_pushed_spell_63_emits_player_push(self):
         self.assertGreater(self.mech_values(PUSH_SPELL, "spell_push", "push"), 0.0)
         self.assertEqual(2.0, self.mech_values(PUSH_SPELL, "spell_push", "push"))
+
+    def test_pulled_spell_288_emits_player_pull(self):
+        tables, lv = self.single_player_tables(PULL_SPELL)
+        self.assertEqual(-2.0, mechanic_columns_jsonl(lv, _mechanic_vocab())["push"])
+        self.assertEqual(-2.0, float(tables["spell_push"][0, 0, 0]))
 
     def test_kill_spell_186_emits_player_kill(self):
         self.assertEqual(1.0, self.mech_values(KILL_SPELL, "spell_kill", "kill"))
