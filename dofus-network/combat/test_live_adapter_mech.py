@@ -12,7 +12,9 @@ from __future__ import annotations
 import unittest
 
 from combat.encounter.live_adapter import (FightAdapter, _mechanic_vocab,
+                                           _spell_conditions,
                                            mechanic_columns_jsonl,
+                                           spell_row_from_level,
                                            triggered_start_of_turn)
 from combat.encounter.env import Config
 
@@ -29,6 +31,8 @@ POISONING_SPELL = 219  # second shipped TB vector
 POISONING_LEVEL = 1091  # effect 97, triggers TB, duration 3, dice 5-5
 IMMEDIATE_SPELL = 202  # "Gobball Bite", effect 100, duration 0
 IMMEDIATE_LEVEL = 1006
+MIXED_SPELL = 469        # immediate + TB damage on one shipped level
+MIXED_LEVEL = 2343       # effect 99 'I' dice 11-25 dur 0 + effect 99 'TB' dice 10 dur 1
 
 MECH_TABLES = ("spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
                "spell_duration")
@@ -264,6 +268,127 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
         self.assertEqual(0.0, row["damage"])
         self.assertEqual(3.5, row["triggered_start_of_turn"])
         self.assertEqual(2.0, row["duration"])
+
+    def _main_style_enemy_rows(self, adapter, spell_ids, ref_level):
+        """`main`'s `_rows_for_spell_ids`: instant-damage rank, no tick key."""
+        vocab = _mechanic_vocab()
+        picked = []
+        for sid in spell_ids:
+            lv = level_for(adapter, sid, ref_level)
+            if lv is None:
+                continue
+            row = spell_row_from_level(lv)
+            mech = mechanic_columns_jsonl(lv, vocab)
+            row.update({"kill": mech["kill"], "push": mech["push"],
+                        "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                        "duration": mech["duration"]})
+            picked.append((row, _spell_conditions(lv, vocab)))
+        picked.sort(key=lambda rc: (-rc[0]["damage"], -rc[0]["heal"], -rc[1]))
+        return [r for r, _cond in picked]
+
+    def test_mech_tables_false_enemy_kit_is_identical_to_main(self):
+        # Setting/ranking `triggered_start_of_turn` with mech_tables=false
+        # ranked a poison at instant+tick (spell 5186: 11+11 beats spell
+        # 5184's 15.5) and reordered kits vs main. Off means off: no tick
+        # key, instant damage intact, main's order and numeric fields.
+        adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+        for spell_ids in ([5186, 5184], [POISON_SPELL], [POISONING_SPELL],
+                          [5186, 5184, POISON_SPELL, POISONING_SPELL]):
+            with self.subTest(spell_ids=spell_ids):
+                got = adapter._rows_for_spell_ids(spell_ids, 1)
+                want = self._main_style_enemy_rows(adapter, spell_ids, 1)
+                self.assertEqual(want, got)
+                for row in got:
+                    self.assertNotIn("triggered_start_of_turn", row)
+        kit = adapter._rows_for_spell_ids([5186, 5184], 1)
+        self.assertEqual([5184, 5186], [r["spell_id"] for r in kit])
+        self.assertEqual(15.5, kit[0]["damage"])
+        self.assertEqual(11.0, kit[1]["damage"])
+        poison = adapter._rows_for_spell_ids([POISON_SPELL], 1)[0]
+        self.assertEqual((POISON_SPELL, POISON_LEVEL, 3.5, 4, 2.0),
+                         (poison["spell_id"],
+                          level_for(adapter, POISON_SPELL)["level_id"],
+                          poison["damage"], poison["element"], poison["duration"]))
+        poisoning = adapter._rows_for_spell_ids([POISONING_SPELL], 1)[0]
+        self.assertEqual((POISONING_SPELL, POISONING_LEVEL, 5.0, 1, 3.0),
+                         (poisoning["spell_id"],
+                          level_for(adapter, POISONING_SPELL)["level_id"],
+                          poisoning["damage"], poisoning["element"],
+                          poisoning["duration"]))
+
+    def test_armed_duration_is_the_tb_duration_not_the_mechanic_max(self):
+        # The 12 shipped pure-TB levels where the mechanic max duration
+        # across *all* effects disagrees with the TB effect's own duration:
+        # spell 339 (TB 1 vs max 2), spell 812 (1 vs 2), spell 831 (3 vs 4),
+        # spell 3396 (2 vs 4). Arming from the max ticked once too many.
+        mismatching = {
+            1691: (339, 1, 12.0, 2.0), 1692: (339, 1, 12.0, 2.0),
+            1693: (339, 1, 12.0, 2.0), 1694: (339, 1, 12.0, 2.0),
+            1695: (339, 1, 12.0, 2.0),
+            4520: (812, 1, 73.0, 2.0),
+            4615: (831, 3, 13.0, 4.0), 4616: (831, 3, 13.0, 4.0),
+            4617: (831, 3, 13.0, 4.0), 4618: (831, 3, 13.0, 4.0),
+            4619: (831, 3, 13.0, 4.0),
+            20484: (3396, 2, 8.0, 4.0),
+        }
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        vocab = _mechanic_vocab()
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        for level_id, (spell_id, tb_duration, tick, mech_duration) in mismatching.items():
+            with self.subTest(level_id=level_id):
+                lv = adapter.levels[level_id]
+                self.assertEqual(spell_id, lv["spell_id"])
+                tb = triggered_start_of_turn(lv)
+                self.assertIsNotNone(tb)
+                self.assertEqual((tick, tb_duration), (tb[0], tb[2]))
+                self.assertEqual(mech_duration,
+                                 mechanic_columns_jsonl(lv, vocab)["duration"])
+                sp = {"id": spell_id, "spell_level_id": level_id,
+                      "ap_cost": lv.get("ap_cost"), "min_range": lv.get("min_range"),
+                      "range": lv.get("range")}
+                _spec, tables, slots, _grades = adapter.build(
+                    fighters, [sp], pins={0: [spell_id]})
+                self.assertEqual([spell_id], slots[0])
+                self.assertEqual(float(tb_duration),
+                                 float(tables["spell_duration"][0, 0, 0]))
+                self.assertEqual(tick, float(
+                    tables["spell_triggered_start_of_turn"][0, 0, 0]))
+        # The enemy row path arms the same duration (spell 339, level 1691).
+        row = adapter._rows_for_spell_ids([339], 1)[0]
+        self.assertEqual(0.0, row["damage"])
+        self.assertEqual(12.0, row["triggered_start_of_turn"])
+        self.assertEqual(1.0, row["duration"])
+        # ...while a mech_tables enemy poison still splits and ranks by tick.
+        kit = adapter._rows_for_spell_ids([5186, 5184], 1)
+        self.assertEqual([5184, 5186], [r["spell_id"] for r in kit])
+        self.assertEqual(0.0, kit[1]["damage"])
+        self.assertEqual(11.0, kit[1]["triggered_start_of_turn"])
+        self.assertEqual(2.0, kit[1]["duration"])
+
+    def test_mixed_immediate_and_tb_level_keeps_immediate_damage(self):
+        # Real shipped mixed level 2343 (spell 469): fire 11-25 immediate on
+        # effect 99 'I', plus fire 10 'TB' duration 1 on a second effect 99.
+        # Not pure-TB, so no tick is armed and the instant hit stands once.
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        lv = adapter.levels[MIXED_LEVEL]
+        self.assertEqual(MIXED_SPELL, lv["spell_id"])
+        self.assertEqual([("I", 0), ("TB", 1)],
+                         [(e.get("triggers"), e.get("duration"))
+                          for e in (lv.get("effects") or [])
+                          if e.get("effect_id") == 99])
+        self.assertIsNone(triggered_start_of_turn(lv))
+        sp = {"id": MIXED_SPELL, "spell_level_id": MIXED_LEVEL}
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        _spec, tables, slots, _grades = adapter.build(fighters, [sp],
+                                                      pins={0: [MIXED_SPELL]})
+        self.assertEqual([MIXED_SPELL], slots[0])
+        self.assertEqual(18.0, float(tables["spell_damage"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_triggered_start_of_turn"][0, 0, 0]))
+        row = adapter._rows_for_spell_ids([MIXED_SPELL], 1)[0]
+        self.assertEqual(18.0, row["damage"])
+        self.assertEqual(0.0, row["triggered_start_of_turn"])
 
     def test_mech_tables_false_keeps_the_pre_patch_instant_damage(self):
         tables, _lv = self.build_tables(POISON_SPELL, mech_tables=False)
