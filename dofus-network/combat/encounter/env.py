@@ -46,6 +46,21 @@ from typing import Dict, Optional, Tuple
 # annotations below still say `jax.Array`; with `from __future__ import annotations` they are never
 # evaluated, so they cost nothing and keep the shapes readable on the training box.
 from combat.encounter.backend import XP as jnp, at, jax, log_softmax, random as jrandom
+from combat.encounter import grid_arenas as _grid_arenas
+
+# Physics-only spell columns for grid geometry (cast alignment / LoS). Like
+# STATE_TABLES they are enforced by `step` but never emitted by `observe`, so
+# the observation width is unchanged this wave; absent columns gather False
+# and a board without them plays bit-for-bit as before. Only consulted in
+# grid mode (spec carries `cell` + a loadable `arena_id`).
+GRID_ALIGN_TABLES = ("spell_cast_in_line", "spell_cast_in_diagonal",
+                     "spell_test_los")
+
+_GRID_MAX_STEPS = 16        # MP unroll cap for grid descent (mp_max <= 12 shipped)
+_GRID_MAX_PUSH = 24         # slide unroll cap for grid push/pull
+_POINTS_XP = jnp.asarray(_grid_arenas.POINTS)                    # [560, 2]
+_POINT_LOOKUP_XP = jnp.asarray(_grid_arenas.POINT_LOOKUP)        # [W, H]
+_POINT_MIN_XY = _grid_arenas.POINT_MIN
 
 
 @dataclass(frozen=True)
@@ -268,6 +283,194 @@ def _apply_move_delta(pair, i, delta, active, legacy, cfg):
     return jnp.where(touch, shifted, pair)
 
 
+def _grid_ctx(state):
+    """Grid-mode context or None. Presence gate is spec-level: `cell` in the
+    state (stamped by initial_state iff the spec carried it). Rows whose
+    arena_id is -1 (capture map unknown) keep pairwise semantics exactly."""
+    if "cell" not in state or "arena_dist_stack" not in state:
+        return None
+    arena = state["arena_id"].astype(jnp.int32)
+    return {"cell": state["cell"].astype(jnp.int32), "arena": arena,
+            "dstack": state["arena_dist_stack"],
+            "lstack": state["arena_los_stack"],
+            "wstack": state["arena_walk_stack"],
+            "nstack": state["arena_neigh_stack"],
+            "row_valid": arena >= 0}
+
+
+def _grid_pair(ctx, arena, ca, cb, stack_key="dstack", default=999):
+    """Gather stack[arena, ca, cb] for broadcastable index arrays; invalid
+    arena/cells read `default`. Flat take keeps this backend-agnostic."""
+    stack = ctx[stack_key]
+    p = stack.shape[0]
+    a = jnp.clip(arena, 0, p - 1)
+    x = jnp.clip(ca, 0, 559)
+    y = jnp.clip(cb, 0, 559)
+    flat = ((a * 560) + x) * 560 + y
+    vals = jnp.take(stack.reshape(-1), flat)
+    valid = (arena >= 0) & (ca >= 0) & (cb >= 0)
+    return jnp.where(valid, vals, default)
+
+
+def _grid_pair_matrix(ctx, cell):
+    """[B, N, N] raw BFS distances from cells, 999 where a pair is invalid."""
+    arena = jnp.broadcast_to(ctx["arena"][:, None, None],
+                             (cell.shape[0], cell.shape[1], cell.shape[1]))
+    ca = jnp.broadcast_to(cell[:, :, None], arena.shape)
+    cb = jnp.broadcast_to(cell[:, None, :], arena.shape)
+    return _grid_pair(ctx, arena, ca, cb).astype(jnp.float32)
+
+
+def _grid_recompute_dist(ctx, cell, dist, cfg):
+    """Grid rows: dist = clipped gather from cells (valid pairs only).
+    Non-grid rows and invalid pairs keep their pairwise entries."""
+    raw = _grid_pair_matrix(ctx, cell)
+    valid = (ctx["row_valid"][:, None, None]
+             & (cell[:, :, None] >= 0) & (cell[:, None, :] >= 0))
+    gathered = jnp.clip(raw, 0.0, float(cfg.max_dist))
+    return jnp.where(valid, gathered, dist)
+
+
+def _grid_legality(ctx, arena, ca, cb, rmin, rmax, f):
+    """Full grid cast legality for one (caster cell, target cell) pair set:
+    BFS range, static-LoS when the spell tests LoS, and line/diagonal
+    alignment on point coordinates when the spell requires it (both flags
+    set = union, matching battle_solver's range ring)."""
+    gd = _grid_pair(ctx, arena, ca, cb).astype(jnp.float32)
+    in_range = (gd >= rmin) & (gd <= rmax)
+    xa = _POINTS_XP[jnp.clip(ca, 0, 559), 0]
+    ya = _POINTS_XP[jnp.clip(ca, 0, 559), 1]
+    xb = _POINTS_XP[jnp.clip(cb, 0, 559), 0]
+    yb = _POINTS_XP[jnp.clip(cb, 0, 559), 1]
+    on_line = (xa == xb) | (ya == yb)
+    on_diag = jnp.abs(xa - xb) == jnp.abs(ya - yb)
+    req_line = f["cast_in_line"] > 0
+    req_diag = f["cast_in_diagonal"] > 0
+    aligned = jnp.where(req_line & req_diag, on_line | on_diag,
+                        jnp.where(req_line, on_line,
+                                  jnp.where(req_diag, on_diag, True)))
+    los = _grid_pair(ctx, arena, ca, cb, stack_key="lstack", default=False)
+    los_ok = jnp.where(f["test_los"] > 0, los > 0, True)
+    return in_range & aligned & los_ok
+
+
+def _grid_descent(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
+                  budget_steps, stop_at_legal, f, rmin, rmax):
+    """Greedy BFS-field walk for actor slot i. Approach steps to the valid
+    neighbour with smallest arena distance to the reference cell (a shortest
+    -path step whenever one exists); retreat maximises it. Occupied cells
+    (living actors other than the mover) are never entered, so an approach
+    stops adjacent to a living reference. `stop_at_legal` freezes a row at
+    the first fully-legal landing cell (the grid snap). Returns new cell."""
+    arena = ctx["arena"]
+    rows = jnp.arange(cell.shape[0])
+    cur_cell = cell
+    frozen = jnp.zeros((cell.shape[0],), dtype=bool)
+    for step_no in range(_GRID_MAX_STEPS):
+        cur = cur_cell[:, i]
+        p = ctx["nstack"].shape[0]
+        nflat = (jnp.clip(arena, 0, p - 1) * 560 + jnp.clip(cur, 0, 559))
+        neigh = jnp.take(ctx["nstack"].reshape(-1, 4), nflat, axis=0)  # [B,4]
+        valid = neigh >= 0
+        occ = jnp.any(alive[:, None, :] & (jnp.arange(cell.shape[1])[None, None, :] != i)
+                      & (cell[:, None, :] == neigh[:, :, None]), axis=2)
+        valid = valid & ~occ
+        arena4 = jnp.broadcast_to(arena[:, None], neigh.shape)
+        ref4 = jnp.broadcast_to(ref_cell[:, None], neigh.shape)
+        cand_d = _grid_pair(ctx, arena4, neigh, ref4).astype(jnp.float32)
+        cur_d = _grid_pair(ctx, arena, cur, ref_cell).astype(jnp.float32)
+        score_a = jnp.where(valid, cand_d, 9999.0)
+        score_r = jnp.where(valid, cand_d, -1.0)
+        best_a = jnp.argmin(score_a, axis=1)
+        best_r = jnp.argmax(score_r, axis=1)
+        best = jnp.where(approach, best_a, best_r)
+        best_d = jnp.where(approach,
+                           score_a[rows, best_a], score_r[rows, best_r])
+        improving = jnp.where(approach, best_d < cur_d, best_d > cur_d)
+        do_step = (applies & (step_no < budget_steps) & improving & ~frozen
+                   & jnp.any(valid, axis=1))
+        nxt = neigh[rows, best]
+        cur_cell = at(cur_cell)[:, i].set(
+            jnp.where(do_step, nxt, cur))
+        if stop_at_legal is not None:
+            legal_next = _grid_legality(ctx, arena, nxt, ref_cell,
+                                        rmin, rmax, f)
+            frozen = frozen | (stop_at_legal & do_step & legal_next)
+    return cur_cell
+
+
+def _grid_move(ctx, cell, dist, i, tgt, alive, team, direction, budget,
+               act, real, use_ref, f, cfg):
+    """One grid walk (wave-1 movement rule): cells move on the arena graph,
+    then every grid row's pairwise matrix is re-gathered from cells -- no
+    delta maintenance in grid mode. Destination-cell move actions are
+    wave 2; the move head (-1/0/+1) is unchanged."""
+    rows = jnp.arange(cell.shape[0])
+    enemy = alive & (team != team[:, i][:, None])
+    masked = jnp.where(enemy, dist[:, i, :], 1.0e9)
+    nearest_idx = jnp.argmin(masked, axis=1).astype(jnp.int32)
+    ref_idx = jnp.where(use_ref, nearest_idx, tgt)
+    ref_cell = cell[rows, ref_idx]
+    applies = (ctx["row_valid"] & act & (cell[:, i] >= 0) & (ref_cell >= 0)
+               & (direction != 0.0))
+    steps = jnp.clip(jnp.floor(budget), 0, _GRID_MAX_STEPS).astype(jnp.int32)
+    approach = direction < 0.0
+    # Snap: on approach-to-cast, freeze at the first landing cell that is
+    # fully legal (range+alignment+LoS) so "walk in, then cast" lands on a
+    # castable cell instead of overrunning into melee/LoS loss. If already
+    # legal at the start, don't move.
+    snap_legal = applies & real & ~use_ref & approach
+    cur_legal = _grid_legality(ctx, ctx["arena"], cell[:, i], ref_cell,
+                               f["rmin"], f["rmax"], f)
+    moved = _grid_descent(ctx, cell, i, ref_cell, ref_idx, alive,
+                          applies & ~(snap_legal & cur_legal),
+                          approach, steps, snap_legal, f,
+                          f["rmin"], f["rmax"])
+    moved = jnp.where(applies[:, None], moved, cell)
+    dist = _grid_recompute_dist(ctx, moved, dist, cfg)
+    return moved, dist
+
+
+def _grid_slide(ctx, cell, i, tgt, push, landed, alive):
+    """Push/pull on the arena: slide the victim cell-by-cell along the sign
+    of the caster->victim point line (reversed for pull), stopping at the
+    first off-lattice, unwalkable, occupied-by-living, or caster cell."""
+    rows = jnp.arange(cell.shape[0])
+    arena = ctx["arena"]
+    caster_cell = cell[:, i]
+    victim_cell = cell[rows, tgt]
+    applies = (ctx["row_valid"] & landed & (caster_cell >= 0)
+               & (victim_cell >= 0) & (jnp.abs(push) > 0.0))
+    cx = _POINTS_XP[jnp.clip(caster_cell, 0, 559), 0]
+    cy = _POINTS_XP[jnp.clip(caster_cell, 0, 559), 1]
+    vx = _POINTS_XP[jnp.clip(victim_cell, 0, 559), 0]
+    vy = _POINTS_XP[jnp.clip(victim_cell, 0, 559), 1]
+    dirx = jnp.sign(vx - cx) * jnp.where(push < 0.0, -1, 1)
+    diry = jnp.sign(vy - cy) * jnp.where(push < 0.0, -1, 1)
+    steps = jnp.clip(jnp.floor(jnp.abs(push)), 0, _GRID_MAX_PUSH).astype(jnp.int32)
+    cur = victim_cell
+    curx, cury = vx, vy
+    look_flat = _POINT_LOOKUP_XP.reshape(-1)
+    for step_no in range(_GRID_MAX_PUSH):
+        nx, ny = curx + dirx, cury + diry
+        ix, iy = nx - _POINT_MIN_XY[0], ny - _POINT_MIN_XY[1]
+        inb = ((ix >= 0) & (ix < _grid_arenas.POINT_W)
+               & (iy >= 0) & (iy < _grid_arenas.POINT_H))
+        nxt = jnp.take(look_flat, jnp.clip(ix * _grid_arenas.POINT_H
+                                           + iy, 0, look_flat.shape[0] - 1))
+        p = ctx["wstack"].shape[0]
+        walk = jnp.take(ctx["wstack"].reshape(-1),
+                        jnp.clip(arena, 0, p - 1) * 560 + jnp.clip(nxt, 0, 559))
+        occ = jnp.any(alive & (jnp.arange(cell.shape[1])[None, :] != tgt[:, None])
+                      & (cell == nxt[:, None]), axis=1)
+        valid = (applies & (step_no < steps) & inb & (nxt >= 0) & walk
+                 & (nxt != caster_cell) & ~occ)
+        cur = jnp.where(valid, nxt, cur)
+        curx = jnp.where(valid, nx, curx)
+        cury = jnp.where(valid, ny, cury)
+    return at(cell)[rows, tgt].set(jnp.where(applies, cur, victim_cell))
+
+
 def _apply_push(pair, caster, tgt, push, landed, legacy, cfg):
     """Push/pull [B]: vector mode moves only the caster-victim pair (both
     entries, symmetrically); legacy mode moves the victim's whole row, which
@@ -414,6 +617,65 @@ def initial_state(spec: Dict[str, jax.Array],
         else:
             state["cast_cooldowns"] = jnp.zeros((batch, cfg.n_actors, s_dim))
         state["cast_turn_seen"] = ours & alive
+    if "cell" in spec:
+        # Grid mode (presence-gated like SUMMON/STATE, but on the spec):
+        # per-actor arena cells + one map id per row. Referenced arenas are
+        # loaded lazily and stacked once; state["arena_id"] is remapped to
+        # the local stack index (-1 = pairwise fallback row, e.g. a capture
+        # with no recorded map). Grid rows derive `dist` from cells here and
+        # the pairwise delta path never touches them again. A spec without
+        # `cell` gets no grid state at all -- legacy boards bit-identical.
+        import numpy as _np
+        cell_np = _np.asarray(spec["cell"]).astype(_np.int32)
+        if "arena_id" in spec:
+            arena_np = _np.asarray(spec["arena_id"]).astype(_np.int32).reshape(-1)
+        else:
+            arena_np = _np.full((batch,), -1, dtype=_np.int32)
+        uniq = sorted({int(x) for x in arena_np if int(x) >= 0})
+        if uniq:
+            arenas = [_grid_arenas.get_arena(m, with_los=True) for m in uniq]
+            dstack = _np.stack([a.dist for a in arenas])
+            lstack = _np.stack([a.los for a in arenas])
+            wstack = _np.stack([a.walkable for a in arenas])
+            nstack = _np.stack([a.neigh for a in arenas])
+            local_of = {m: k for k, m in enumerate(uniq)}
+            arena_local = _np.asarray([local_of.get(int(x), -1) for x in arena_np],
+                                      dtype=_np.int32)
+        else:
+            dstack = _np.full((1, 560, 560), _grid_arenas.UNREACHABLE,
+                              dtype=_np.int16)
+            lstack = _np.zeros((1, 560, 560), dtype=bool)
+            wstack = _np.zeros((1, 560), dtype=bool)
+            nstack = _np.full((1, 560, 4), -1, dtype=_np.int32)
+            arena_local = _np.full((batch,), -1, dtype=_np.int32)
+            uniq = []
+        state["cell"] = jnp.asarray(cell_np)
+        state["arena_id"] = jnp.asarray(arena_local)
+        state["arena_dist_stack"] = jnp.asarray(dstack)
+        state["arena_los_stack"] = jnp.asarray(lstack)
+        state["arena_walk_stack"] = jnp.asarray(wstack)
+        state["arena_neigh_stack"] = jnp.asarray(nstack)
+        state["arena_pool_ids"] = jnp.asarray(
+            _np.asarray(uniq, dtype=_np.int32))
+        pair_np = _np.array(dist_pair, copy=True)
+        for b in range(batch):
+            loc = int(arena_local[b])
+            if loc < 0:
+                continue
+            cb = cell_np[b]
+            valid = cb >= 0
+            if not valid.any():
+                continue
+            sub = dstack[loc][_np.clip(cb, 0, 559)[:, None],
+                              _np.clip(cb, 0, 559)[None, :]].astype(_np.float32)
+            sub = _np.clip(sub, 0.0, float(cfg.max_dist))
+            ok = valid[:, None] & valid[None, :]
+            pair_np[b] = _np.where(ok, sub, pair_np[b])
+            pair_np[b][_np.arange(cfg.n_actors), _np.arange(cfg.n_actors)] = 0.0
+        state["dist"] = jnp.asarray(pair_np)
+        state["dist_scalar_legacy"] = jnp.where(
+            jnp.asarray(arena_local) >= 0, False,
+            state["dist_scalar_legacy"])
     if "rule_kind" in spec:
         # Rule columns are corpus-level, not per-spell: one boss rule per actor slot.
         state["rule_kind"] = spec["rule_kind"].astype(jnp.int32)
@@ -471,6 +733,9 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("initial_cooldown", "spell_initial_cooldown", 0.0),
             ("global_cooldown", "spell_global_cooldown", 0.0),
             ("min_cast_interval", "spell_min_cast_interval", 0.0),
+            ("cast_in_line", "spell_cast_in_line", False),
+            ("cast_in_diagonal", "spell_cast_in_diagonal", False),
+            ("test_los", "spell_test_los", False),
             ("kill", "spell_kill", False)):
         if table_key in tables:
             out[out_key] = tables[table_key][b, i, idx]
@@ -1078,6 +1343,9 @@ def step(state: Dict[str, jax.Array],
             pool_bodies = None
             pool_cap = None
 
+    grid = _grid_ctx(state)
+    cell = grid["cell"] if grid is not None else None
+
     move = actions["move"].astype(jnp.int32)
     spell = actions["spell"].astype(jnp.int32)
     target = actions["target"].astype(jnp.int32)
@@ -1155,7 +1423,18 @@ def step(state: Dict[str, jax.Array],
         landed_tgt = jnp.where(snap, jnp.clip(walked, land_lo, land_hi), walked)
         delta = jnp.where(act, jnp.where(use_ref, walked_ref - ref_dist,
                                          landed_tgt - pair_tgt), 0.0)
-        dist = _apply_move_delta(dist, i, delta, act, dist_legacy, cfg)
+        if grid is not None:
+            # Grid rows walk cells on the arena graph and re-gather dist;
+            # fallback rows keep the pairwise delta path (delta above).
+            new_cell, grid_dist = _grid_move(
+                grid, cell, dist, i, tgt, alive, team, direction, budget,
+                act, real, use_ref, f, cfg)
+            cell = jnp.where(grid["row_valid"][:, None], new_cell, cell)
+            dist = jnp.where(grid["row_valid"][:, None, None], grid_dist, dist)
+            dist = _apply_move_delta(dist, i, jnp.where(grid["row_valid"], 0.0, delta),
+                                     act, dist_legacy, cfg)
+        else:
+            dist = _apply_move_delta(dist, i, delta, act, dist_legacy, cfg)
         mp = at(mp)[:, i].set(jnp.where(act, 0.0, mp[:, i]))
 
         # -- cast (repeat while AP allows), at the distance just landed on --
@@ -1164,6 +1443,15 @@ def step(state: Dict[str, jax.Array],
         team_ok = jnp.where(f["ally"], same_side, ~same_side)
         in_range = (dist[rows, i, tgt] >= f["rmin"]) & (dist[rows, i, tgt] <= f["rmax"])
         range_ok = jnp.where(f["ally"] & dist_legacy, jnp.ones_like(in_range), in_range)
+        if grid is not None:
+            # Grid rows judge range on arena BFS distance + alignment/LoS,
+            # never on the pairwise entry.
+            tgt_cell = cell[rows, tgt]
+            g_ok = _grid_legality(grid, grid["arena"], cell[:, i], tgt_cell,
+                                  f["rmin"], f["rmax"], f)
+            g_applies = (grid["row_valid"] & (cell[:, i] >= 0)
+                         & (tgt_cell >= 0))
+            range_ok = jnp.where(g_applies, g_ok, range_ok)
 
         # Power and resistance do not change inside a turn, so the per-cast
         # amount is computed once; only legality and the target's life are
@@ -1393,7 +1681,11 @@ def step(state: Dict[str, jax.Array],
             if "spell_push" in tables:
                 # Pushback and attraction move the target, which is what makes a spell's range
                 # window and the walk that reaches it one coupled problem instead of two.
-                dist = _apply_push(dist, i, tgt, f["push"], landed, dist_legacy, cfg)
+                if grid is not None:
+                    cell = _grid_slide(grid, cell, i, tgt, f["push"], landed, alive)
+                    dist = _grid_recompute_dist(grid, cell, dist, cfg)
+                else:
+                    dist = _apply_push(dist, i, tgt, f["push"], landed, dist_legacy, cfg)
                 if has_rules:
                     pushed = landed & (f["push"] != 0.0)
                     pk = _gather_target(rule_kind, tgt)
@@ -1636,6 +1928,8 @@ def step(state: Dict[str, jax.Array],
         out["ap_spent"] = ap_spent
         if has_summons:
             out["pool_bodies"] = pool_bodies
+    if grid is not None:
+        out["cell"] = cell
     return out
 
 
@@ -1719,6 +2013,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             cast_cooldowns = jnp.zeros((batch, n, _s_dim))
         cast_turn_seen = state.get(
             "cast_turn_seen", jnp.zeros((batch, n), dtype=bool))
+    grid = _grid_ctx(state)
+    cell = grid["cell"] if grid is not None else None
     move_a = actions["move"].astype(jnp.int32)
     spell_a = actions["spell"].astype(jnp.int32)
     target_a = actions["target"].astype(jnp.int32)
@@ -1762,7 +2058,18 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         delta = jnp.where(act & do_walk,
                           jnp.where(use_ref, walked_ref - ref_dist,
                                     landed_tgt - pair_tgt), 0.0)
-        dist = _apply_move_delta(dist, i, delta, act & do_walk, dist_legacy, cfg)
+        if grid is not None:
+            new_cell, grid_dist = _grid_move(
+                grid, cell, dist, i, tgt, alive, team, direction, budget,
+                act & do_walk, act & do_walk & ~is_pass,
+                use_ref, f, cfg)
+            cell = jnp.where(grid["row_valid"][:, None], new_cell, cell)
+            dist = jnp.where(grid["row_valid"][:, None, None], grid_dist, dist)
+            dist = _apply_move_delta(
+                dist, i, jnp.where(grid["row_valid"], 0.0, delta),
+                act & do_walk, dist_legacy, cfg)
+        else:
+            dist = _apply_move_delta(dist, i, delta, act & do_walk, dist_legacy, cfg)
         moved = at(moved)[:, i].set(jnp.where(do_walk, True, moved[:, i]))
         mp = at(mp)[:, i].set(jnp.where(do_walk, 0.0, mp[:, i]))
 
@@ -1771,6 +2078,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         team_ok = jnp.where(f["ally"], same_side, ~same_side)
         in_range = (dist[rows, i, tgt] >= f["rmin"]) & (dist[rows, i, tgt] <= f["rmax"])
         range_ok = jnp.where(f["ally"] & dist_legacy, jnp.ones_like(in_range), in_range)
+        if grid is not None:
+            tgt_cell = cell[rows, tgt]
+            g_ok = _grid_legality(grid, grid["arena"], cell[:, i], tgt_cell,
+                                  f["rmin"], f["rmax"], f)
+            g_applies = (grid["row_valid"] & (cell[:, i] >= 0)
+                         & (tgt_cell >= 0))
+            range_ok = jnp.where(g_applies, g_ok, range_ok)
         resist = _element_resist(res, tgt, f["element"])
         # Same per-element picks as the legacy body: spell element for
         # damage/ticks (neutral -> earth), fire slot for heals.
@@ -1937,7 +2251,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             hp = at(hp)[rows, tgt].set(
                 jnp.where(landed & (f["kill"] > 0), 0.0, hp_after))
         if "spell_push" in tables:
-            dist = _apply_push(dist, i, tgt, f["push"], landed, dist_legacy, cfg)
+            if grid is not None:
+                cell = _grid_slide(grid, cell, i, tgt, f["push"], landed, alive)
+                dist = _grid_recompute_dist(grid, cell, dist, cfg)
+            else:
+                dist = _apply_push(dist, i, tgt, f["push"], landed, dist_legacy, cfg)
             if has_rules:
                 pushed = landed & (f["push"] != 0.0)
                 pk = _gather_target(rule_kind, tgt)
@@ -2177,6 +2495,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["ap_spent"] = ap_spent
         if has_summons:
             out["pool_bodies"] = pool_bodies
+    if grid is not None:
+        out["cell"] = cell
     return out
 
 
@@ -2396,6 +2716,17 @@ def action_masks(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
                 jnp.asarray(tables["spell_initial_cooldown"], dtype=jnp.float32), 0.0)
         else:
             _cast_cd = jnp.zeros((batch, n, _s_dim))
+    _gctx = _grid_ctx(state)
+    if _gctx is not None:
+        # Grid rows mask on raw arena BFS distance (999 unreachable -> no
+        # reachable interval); line/diagonal/LoS stay step-enforced this
+        # wave (movement can change alignment), so masks may over-admit
+        # aligned spells exactly like pairwise masks over-admit pre-walk.
+        _raw = _grid_pair_matrix(_gctx, _gctx["cell"])
+        _valid = (_gctx["row_valid"][:, None, None]
+                  & (_gctx["cell"][:, :, None] >= 0)
+                  & (_gctx["cell"][:, None, :] >= 0))
+        pair = jnp.where(_valid, _raw, pair)
 
     for s in range(cfg.spells):
         ap_cost = tables["spell_ap"][:, :, s]

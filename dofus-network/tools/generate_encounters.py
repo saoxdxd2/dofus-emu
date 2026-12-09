@@ -175,6 +175,10 @@ def main() -> int:
                     help="mono: the one element; hybrid: a pair like 'earth,fire'. "
                          "Defaults: mono = first class element in earth/fire/water/air "
                          "order, hybrid = first two. Must be in the class element set.")
+    ap.add_argument("--grid", action="store_true",
+                    help="emit grid-mode encounters (arena_id + per-actor cell, "
+                         "real-map arenas from grid_arenas.pool); default off = "
+                         "legacy pairwise packs, byte-identical to before.")
     ap.add_argument("--stats-preset", default="",
                     choices=["", "max", "high", "mid", "low", "real"],
                     help="fixed player-stat tier for the win-gated curriculum "
@@ -406,7 +410,16 @@ def main() -> int:
             # some carry 440 or 800). Kit / player level clamp, boss stats don't.
             boss_level = max(1, min(200, int(grade.get("level") or args.player_level)))
             player_spells = kit_for_level(boss_level)
-            pcell = rng.randrange(560)
+            _grid_map = None
+            if args.grid:
+                from combat.encounter import grid_arenas as _ga
+                _pool = _ga.arena_pool()
+                _grid_map = int(_pool[int(rng.randrange(len(_pool)))])
+                _arena = _ga.get_arena(_grid_map, with_los=True)
+                _cells = _ga.sample_spawn_cells(_arena, 1 + cfg.enemies, rng)
+                pcell = int(_cells[0])
+            else:
+                pcell = rng.randrange(560)
             fighters = [{"id": 4404438, "name": "Myai", "cell": pcell,
                          "hp": player_hp * (1.0 + args.hp_per_level * max(0, boss_level - 20)),
                          "ap": args.boss_player_ap, "mp": args.boss_player_mp, "is_me": True,
@@ -414,11 +427,16 @@ def main() -> int:
                          # the adapter's documented fallback is 4 x level.
                          "level": boss_level}]
             ecell = pcell
-            for _try in range(50):
-                cand = rng.randrange(560)
-                if 2 <= manhattan(pcell, cand) <= 10:
-                    ecell = cand
-                    break
+            if args.grid:
+                ecell = int(_cells[1]); _ei = 2
+            else:
+                ecell = pcell
+                for _try in range(50):
+                    cand = rng.randrange(560)
+                    if 2 <= manhattan(pcell, cand) <= 10:
+                        ecell = cand
+                        break
+                _ei = 2
             fighters.append({"id": -1, "name": mon.get("name_id"), "cell": ecell,
                              "hp": grade.get("life_points") or 100,
                              "ap": grade.get("action_points") or 6,
@@ -441,12 +459,15 @@ def main() -> int:
                 if not mate_grades:
                     continue
                 mg = rng.choice(mate_grades)
-                mcell = pcell
-                for _try in range(50):
-                    cand = rng.randrange(560)
-                    if 2 <= manhattan(pcell, cand) <= 10:
-                        mcell = cand
-                        break
+                if args.grid:
+                    mcell = int(_cells[_ei]); _ei += 1
+                else:
+                    mcell = pcell
+                    for _try in range(50):
+                        cand = rng.randrange(560)
+                        if 2 <= manhattan(pcell, cand) <= 10:
+                            mcell = cand
+                            break
                 fighters.append({"id": -len(fighters), "name": mate.get("name_id"),
                                  "cell": mcell, "hp": mg.get("life_points") or 100,
                                  "ap": mg.get("action_points") or 6,
@@ -454,7 +475,8 @@ def main() -> int:
                 levels.append(int(mg.get("level") or 0))
                 mids.append(int(mate_id))
                 bosses.append(bool(mate.get("is_boss") or mate.get("is_mini_boss")))
-            spec, tables, _slots, _grades = adapter.build(fighters, player_spells, pins={})
+            spec, tables, _slots, _grades = adapter.build(
+                fighters, player_spells, pins={}, map_id=_grid_map)
             if args.stats_preset and args.stats_preset != "real":
                 _pw, _rs, _hp_mult = {
                     "max": (150, 30.0, 1.5), "high": (60, 20.0, 1.2),
@@ -502,7 +524,16 @@ def main() -> int:
         if not eligible:
             continue
         chosen = rng.sample(eligible, min(n_en, len(eligible)))
-        pcell = rng.randrange(560)
+        _grid_map = None
+        if args.grid:
+            from combat.encounter import grid_arenas as _ga
+            _pool = _ga.arena_pool()
+            _grid_map = int(_pool[int(rng.randrange(len(_pool)))])
+            _arena = _ga.get_arena(_grid_map, with_los=True)
+            _cells = _ga.sample_spawn_cells(_arena, 1 + len(chosen), rng)
+            pcell = int(_cells[0])
+        else:
+            pcell = rng.randrange(560)
         fighters = [{"id": 4404438, "name": "Myai", "cell": pcell, "hp": player_hp,
                      "ap": player_ap, "mp": player_mp, "is_me": True,
                      # The harvested sheet carries no strength field; the
@@ -511,6 +542,7 @@ def main() -> int:
         levels = [args.player_level]
         mids = [0]
         bosses = [False]
+        _ei = 1
         for mid in chosen:
             mon = monsters.get(mid)
             if mon is None:
@@ -518,14 +550,17 @@ def main() -> int:
             grade = grade_in_band(mon, band_lo, band_hi)
             if grade is None:
                 continue
-            # random cell at Manhattan distance 2..10 from the player
-            ecell = pcell
-            for _try in range(50):
-                cand = rng.randrange(560)
-                d = manhattan(pcell, cand)
-                if 2 <= d <= 10:
-                    ecell = cand
-                    break
+            if args.grid:
+                ecell = int(_cells[_ei]); _ei += 1
+            else:
+                # random cell at Manhattan distance 2..10 from the player
+                ecell = pcell
+                for _try in range(50):
+                    cand = rng.randrange(560)
+                    d = manhattan(pcell, cand)
+                    if 2 <= d <= 10:
+                        ecell = cand
+                        break
             fighters.append({"id": -len(fighters), "name": mon.get("name_id"),
                              "cell": ecell, "hp": grade.get("life_points") or 100,
                              "ap": grade.get("action_points") or 6,
@@ -537,7 +572,8 @@ def main() -> int:
             continue
         # adapter resolves enemy by NAME (dataset_v2 names); game_graph names are
         # text ids in some builds -- resolve via dataset_v2 id->name when needed
-        spec, tables, _slots, _grades = adapter.build(fighters, player_spells, pins={})
+        spec, tables, _slots, _grades = adapter.build(
+            fighters, player_spells, pins={}, map_id=_grid_map)
         # Stat curriculum: sample the player's power/resists/hp multiplier per
         # encounter (max-stats regimes down to harvested-real values), so the
         # policy learns mechanics across regimes instead of only at the

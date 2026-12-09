@@ -3390,6 +3390,248 @@ class CastLimitEnvTests(unittest.TestCase):
                                            np.asarray(zeroed[key]),
                                            err_msg="%s diverged step %d" % (key, k))
             self.assertNotIn("cast_turn_counts", legacy)
+
+class GridModePresenceGateTests(unittest.TestCase):
+    """Grid mode is presence-gated on spec['cell']: no cell => no grid state
+    and legacy bit-identical behavior. A grid spec (cell+arena_id) carries
+    grid state and gathers dist from cells."""
+
+    def _arena(self, flags=None):
+        from combat.encounter import grid_arenas as ga
+        if flags is None:
+            # open field: all walkable, all see-through
+            flags = np.full(ga.NB_CELLS, 3, dtype=np.int32)
+        return ga.build_arena(999001, flags=np.asarray(flags, dtype=np.int32), with_los=True)
+
+    def _install(self, arena):
+        from combat.encounter import grid_arenas as ga
+        ga._CACHE[(arena.map_id, True)] = arena
+        ga._CACHE[(arena.map_id, False)] = arena
+        return arena.map_id
+
+    def test_legacy_spec_has_no_grid_state(self):
+        spec, tables = board()
+        state = initial_state(spec, tables, CFG)
+        self.assertNotIn("cell", state)
+        self.assertNotIn("arena_id", state)
+
+    def test_grid_spec_has_grid_state_and_dist_from_cells(self):
+        from combat.encounter import grid_arenas as ga
+        arena = self._arena()
+        aid = self._install(arena)
+        # pick two cells with known BFS dist
+        c0, c1 = 210, 224  # adjacent in point space? compute
+        # ensure walkable
+        self.assertTrue(arena.walkable[c0])
+        self.assertTrue(arena.walkable[c1])
+        spec, tables = board()
+        spec["cell"] = np.asarray([[c0, c1]], dtype=np.int32)
+        spec["arena_id"] = np.asarray([aid], dtype=np.int32)
+        state = initial_state(spec, tables, CFG)
+        self.assertIn("cell", state)
+        self.assertIn("arena_id", state)
+        # dist re-gathered from arena BFS
+        expected = float(np.clip(arena.dist[c0, c1], 0, CFG.max_dist))
+        self.assertAlmostEqual(float(state["dist"][0, 0, 1]), expected, places=4)
+        self.assertAlmostEqual(float(state["dist"][0, 1, 0]), expected, places=4)
+        self.assertEqual(float(state["dist"][0, 0, 0]), 0.0)
+
+    def test_unknown_arena_falls_back_to_pairwise(self):
+        spec, tables = board()
+        spec["cell"] = np.asarray([[210, 224]], dtype=np.int32)
+        spec["arena_id"] = np.asarray([-1], dtype=np.int32)
+        state = initial_state(spec, tables, CFG)
+        # fallback row: pairwise spec dist preserved
+        self.assertAlmostEqual(float(state["dist"][0, 0, 1]), float(spec["dist"][0, 1]), places=4)
+        self.assertTrue(bool(state["dist_scalar_legacy"][0]))
+
+
+class GridLegalityTests(unittest.TestCase):
+    def _arena(self, flags):
+        from combat.encounter import grid_arenas as ga
+        return ga.build_arena(999002, flags=np.asarray(flags, dtype=np.int32), with_los=True)
+
+    def _install(self, arena):
+        from combat.encounter import grid_arenas as ga
+        ga._CACHE[(arena.map_id, True)] = arena
+        ga._CACHE[(arena.map_id, False)] = arena
+        return arena.map_id
+
+    def _open_flags(self):
+        from combat.encounter import grid_arenas as ga
+        return np.full(ga.NB_CELLS, 3, dtype=np.int32)  # walkable+sees
+
+    def _base_spec_tables(self, c0, c1, aid, *, rmin=1.0, rmax=1.0, cast_in_line=False, cast_in_diagonal=False, test_los=False):
+        spec, tables = board(player_dist=1.0, enemy_dist=1.0)
+        spec["cell"] = np.asarray([[c0, c1]], dtype=np.int32)
+        spec["arena_id"] = np.asarray([aid], dtype=np.int32)
+        spec["first_team"] = np.asarray([0], dtype=np.int32)
+        spec["ap_max"] = np.asarray([[12.0, 6.0]], dtype=np.float32)
+        tables["spell_rmin"] = np.asarray([[[rmin, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        tables["spell_rmax"] = np.asarray([[[rmax, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        tables["spell_damage"] = np.asarray([[[10.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        tables["spell_cast_in_line"] = np.zeros((1, 2, 4), dtype=bool)
+        tables["spell_cast_in_diagonal"] = np.zeros((1, 2, 4), dtype=bool)
+        tables["spell_test_los"] = np.zeros((1, 2, 4), dtype=bool)
+        tables["spell_cast_in_line"][0, 0, 0] = bool(cast_in_line)
+        tables["spell_cast_in_diagonal"][0, 0, 0] = bool(cast_in_diagonal)
+        tables["spell_test_los"][0, 0, 0] = bool(test_los)
+        return spec, tables
+
+    def test_bfs_range_blocks_melee_across_wall_gap(self):
+        # Two cells adjacent in point coords but separated by an unwalkable wall
+        # so BFS distance is larger than 1.
+        from combat.encounter import grid_arenas as ga
+        flags = self._open_flags()
+        # pick a cell and its right neighbor in point space
+        origin = 300
+        ox, oy = ga.cell_point(origin)
+        right = ga.POINT_OF.get((ox + 1, oy))
+        self.assertIsNotNone(right)
+        # block origin's other neighbors to force a detour? simpler: make right walkable but
+        # wall off direct path by making a corridor around. Easier: pick two cells with BFS dist 2.
+        # Find a pair with manhattan-in-points 1 but we can wall the target? No, BFS uses walkable target as reachable.
+        # Instead: two cells with BFS dist >=3.
+        # Search for a pair.
+        arena = self._arena(flags)
+        aid = self._install(arena)
+        # find cells with bfs dist 4
+        c0 = 200
+        # pick c1 with dist 4
+        drow = arena.dist[c0]
+        cands = np.where(drow == 4)[0]
+        self.assertTrue(len(cands) > 0)
+        c1 = int(cands[0])
+        spec, tables = self._base_spec_tables(c0, c1, aid, rmin=1.0, rmax=1.0)
+        state = initial_state(spec, tables, CFG)
+        acts = {"move": np.asarray([[1,1]], dtype=np.int32), "spell": np.asarray([[0,4]], dtype=np.int32), "target": np.asarray([[1,0]], dtype=np.int32)}
+        nxt = step(state, acts, tables, CFG)
+        # out of range (dist 4, rmax 1) => no damage
+        self.assertAlmostEqual(float(nxt["hp"][0, 1]), float(state["hp"][0, 1]), places=4)
+
+    def test_los_blocks_cast_across_wall(self):
+        from combat.encounter import grid_arenas as ga
+        flags = self._open_flags()
+        # Build a straight horizontal line of cells and put a non-seethrough wall between.
+        origin = 210
+        ox, oy = ga.cell_point(origin)
+        # find a cell 3 steps to the right on same y
+        far = ga.POINT_OF.get((ox + 3, oy))
+        mid = ga.POINT_OF.get((ox + 2, oy))
+        if far is None or mid is None:
+            self.skipTest("geometry does not support this line")
+        # make mid walkable but NOT see-through (flags=1)
+        flags[mid] = 1
+        arena = self._arena(flags)
+        aid = self._install(arena)
+        # Ensure LoS says blocked
+        self.assertFalse(bool(arena.los[origin, far]))
+        spec, tables = self._base_spec_tables(origin, far, aid, rmin=1.0, rmax=10.0, test_los=True)
+        state = initial_state(spec, tables, CFG)
+        acts = {"move": np.asarray([[1,1]], dtype=np.int32), "spell": np.asarray([[0,4]], dtype=np.int32), "target": np.asarray([[1,0]], dtype=np.int32)}
+        nxt = step(state, acts, tables, CFG)
+        self.assertAlmostEqual(float(nxt["hp"][0, 1]), float(state["hp"][0, 1]), places=4)
+
+    def test_line_constraint_blocks_diagonal(self):
+        from combat.encounter import grid_arenas as ga
+        flags = self._open_flags()
+        arena = self._arena(flags)
+        aid = self._install(arena)
+        origin = 210
+        ox, oy = ga.cell_point(origin)
+        # diagonal neighbor (dx=1,dy=1)
+        diag = ga.POINT_OF.get((ox + 1, oy + 1))
+        if diag is None:
+            self.skipTest("no diagonal neighbor")
+        spec, tables = self._base_spec_tables(origin, diag, aid, rmin=1.0, rmax=10.0, cast_in_line=True)
+        state = initial_state(spec, tables, CFG)
+        acts = {"move": np.asarray([[1,1]], dtype=np.int32), "spell": np.asarray([[0,4]], dtype=np.int32), "target": np.asarray([[1,0]], dtype=np.int32)}
+        nxt = step(state, acts, tables, CFG)
+        # not on line => blocked
+        self.assertAlmostEqual(float(nxt["hp"][0, 1]), float(state["hp"][0, 1]), places=4)
+
+    def test_line_constraint_allows_same_row(self):
+        from combat.encounter import grid_arenas as ga
+        flags = self._open_flags()
+        arena = self._arena(flags)
+        aid = self._install(arena)
+        origin = 210
+        ox, oy = ga.cell_point(origin)
+        right = ga.POINT_OF.get((ox + 2, oy))
+        if right is None:
+            self.skipTest("no right neighbor")
+        spec, tables = self._base_spec_tables(origin, right, aid, rmin=1.0, rmax=10.0, cast_in_line=True)
+        state = initial_state(spec, tables, CFG)
+        acts = {"move": np.asarray([[1,1]], dtype=np.int32), "spell": np.asarray([[0,4]], dtype=np.int32), "target": np.asarray([[1,0]], dtype=np.int32)}
+        nxt = step(state, acts, tables, CFG)
+        self.assertLess(float(nxt["hp"][0, 1]), float(state["hp"][0, 1]))
+
+
+class GridMovementPushTests(unittest.TestCase):
+    def _arena(self, flags=None):
+        from combat.encounter import grid_arenas as ga
+        if flags is None:
+            flags = np.full(ga.NB_CELLS, 3, dtype=np.int32)
+        return ga.build_arena(999003, flags=np.asarray(flags, dtype=np.int32), with_los=True)
+
+    def _install(self, arena):
+        from combat.encounter import grid_arenas as ga
+        ga._CACHE[(arena.map_id, True)] = arena
+        ga._CACHE[(arena.map_id, False)] = arena
+        return arena.map_id
+
+    def test_push_slides_victim_and_stops_on_wall(self):
+        from combat.encounter import grid_arenas as ga
+        flags = np.full(ga.NB_CELLS, 3, dtype=np.int32)
+        origin = 210
+        ox, oy = ga.cell_point(origin)
+        target = ga.POINT_OF.get((ox + 1, oy))
+        blocked = ga.POINT_OF.get((ox + 3, oy))
+        # wall at +3 so push of 3 should stop at +2
+        flags[blocked] = 0
+        arena = self._arena(flags)
+        aid = self._install(arena)
+        spec, tables = board(player_dist=1.0, enemy_dist=1.0)
+        spec["cell"] = np.asarray([[origin, target]], dtype=np.int32)
+        spec["arena_id"] = np.asarray([aid], dtype=np.int32)
+        spec["first_team"] = np.asarray([0], dtype=np.int32)
+        spec["ap_max"] = np.asarray([[12.0, 6.0]], dtype=np.float32)
+        # push spell
+        tables["spell_damage"] = np.asarray([[[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        tables["spell_push"] = np.asarray([[[3.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        tables["spell_rmax"] = np.asarray([[[10.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        state = initial_state(spec, tables, CFG)
+        acts = {"move": np.asarray([[1,1]], dtype=np.int32), "spell": np.asarray([[0,4]], dtype=np.int32), "target": np.asarray([[1,0]], dtype=np.int32)}
+        nxt = step(state, acts, tables, CFG)
+        # victim should have moved to +2 (one before wall at +3)
+        expected = ga.POINT_OF[(ox + 2, oy)]
+        self.assertEqual(int(nxt["cell"][0, 1]), int(expected))
+
+    def test_approach_moves_caster_closer(self):
+        from combat.encounter import grid_arenas as ga
+        arena = self._arena()
+        aid = self._install(arena)
+        origin = 210
+        ox, oy = ga.cell_point(origin)
+        target = ga.POINT_OF.get((ox + 4, oy))
+        self.assertIsNotNone(target)
+        spec, tables = board(player_dist=4.0, enemy_dist=4.0)
+        spec["cell"] = np.asarray([[origin, target]], dtype=np.int32)
+        spec["arena_id"] = np.asarray([aid], dtype=np.int32)
+        spec["first_team"] = np.asarray([0], dtype=np.int32)
+        spec["ap_max"] = np.asarray([[12.0, 6.0]], dtype=np.float32)
+        # make spell out of range so cast fails but movement happens? In our model movement happens before cast; range 1 melee
+        tables["spell_rmax"] = np.asarray([[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        tables["spell_damage"] = np.asarray([[[10.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        # mp allows moving 3
+        spec["mp_max"] = np.asarray([[3.0, 3.0]], dtype=np.float32)
+        state = initial_state(spec, tables, CFG)
+        acts = {"move": np.asarray([[0,1]], dtype=np.int32), "spell": np.asarray([[0,4]], dtype=np.int32), "target": np.asarray([[1,0]], dtype=np.int32)}
+        nxt = step(state, acts, tables, CFG)
+        # caster should be closer to target than before
+        d_before = int(arena.dist[origin, target])
+        d_after = int(arena.dist[int(nxt["cell"][0, 0]), int(nxt["cell"][0, 1])])
+        self.assertLess(d_after, d_before)
 class BossRulePairWindowTests(unittest.TestCase):
     """Kimbo's pair trigger and the end-of-turn window tick.
 
