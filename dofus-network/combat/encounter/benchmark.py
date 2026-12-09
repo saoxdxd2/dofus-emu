@@ -30,7 +30,7 @@ import argparse
 import json
 import pickle
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -42,8 +42,9 @@ from combat.metrics import auc as _auc, ece as _ece
 from combat.encounter import model
 from combat.encounter.env import Config, action_masks, initial_state, observe
 from combat.encounter.labels import _enemy_facts, _player_facts
-from combat.encounter.data import load_slice
-from combat.encounter.train import (TABLE_KEYS, make_baseline_rollout, make_eval_rollout)
+from combat.encounter.train import (SPEC_KEYS, TABLE_KEYS, make_baseline_rollout,
+                                    make_eval_rollout, require_stochastic_tables,
+                                    table_keys)
 from combat.fight_estimate import estimate_from_facts, fit_calibrator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -87,6 +88,33 @@ def load_checkpoint(name: str, path: Path) -> Checkpoint:
     )
 
 
+def load_slice(path: Path, start: int, samples: int):
+    """One held-out slice as (tables, spec); same body as es/head_to_head/pbt.
+
+    This module imported it from `combat.encounter.data`, which does not exist
+    at this base, so the benchmark was unimportable. The table list is derived
+    from the file (`train.table_keys`) so dice/mech columns a corpus carries
+    are never silently dropped.
+    """
+    data = np.load(path)
+    total = int(data["hp"].shape[0])
+    start = max(0, min(int(start), total))
+    take = min(int(samples), total - start)
+    tables = {key: jnp.asarray(data[key][start:start + take])
+              for key in table_keys(data)}
+    spec = {key: jnp.asarray(data[key][start:start + take])
+            for key in SPEC_KEYS if key in data}
+    return tables, spec
+
+
+def rollout_length(cfg: Config) -> int:
+    """Scan length to the round cap; sequential micro-steps scale like train()."""
+    length = 2 * cfg.max_rounds
+    if cfg.sequential_casts:
+        length = length * cfg.n_actors * 2
+    return length
+
+
 def config_from_saved(saved: Dict[str, Any], fallback: Config) -> Config:
     return Config(
         allies=int(saved.get("allies", fallback.allies)),
@@ -95,6 +123,13 @@ def config_from_saved(saved: Dict[str, Any], fallback: Config) -> Config:
         max_rounds=int(saved.get("max_rounds", fallback.max_rounds)),
         max_dist=int(saved.get("max_dist", fallback.max_dist)),
         casts_per_turn=int(saved.get("casts_per_turn", fallback.casts_per_turn)),
+        # Same contract as checkpoint.config_from_payload: shipped
+        # sequential+stochastic checkpoints save both keys, and dropping
+        # them benchmarked dice-trained weights in the legacy EV fight.
+        # A checkpoint without the keys takes the fallback's flags (the
+        # benchmark override cfg, default False: pre-flag behaviour).
+        sequential_casts=bool(saved.get("sequential_casts", fallback.sequential_casts)),
+        stochastic_damage=bool(saved.get("stochastic_damage", fallback.stochastic_damage)),
     )
 
 
@@ -422,7 +457,7 @@ def evaluate_policy(cfg: Config, state0: Dict[str, jax.Array],
                     spec: Dict[str, jax.Array], tables: Dict[str, jax.Array],
                     checkpoint: Optional[Checkpoint], kind: str,
                     seeds: Sequence[int]) -> Dict[str, Any]:
-    length = 2 * cfg.max_rounds
+    length = rollout_length(cfg)
     if kind == "heuristic":
         baseline = make_baseline_rollout(cfg, length)
         final = baseline(state0, tables)
@@ -528,13 +563,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if saved_cfg.max_rounds != cfg.max_rounds:
             print(f"[benchmark] note: {checkpoint.name} was trained with "
                   f"max_rounds={saved_cfg.max_rounds}, benchmarking at {cfg.max_rounds}")
+        # Dice mode is part of the checkpoint's fight contract, not a
+        # benchmark knob: a sequential+stochastic checkpoint evaluated under
+        # the override cfg silently reverts to legacy EV team-steps (and a
+        # sequential step needs the turn_pos state keys the override state0
+        # lacks). Keep the benchmark's actor/spell/round geometry, take the
+        # saved dice flags, and rebuild the start state when they differ.
+        # Stochastic on a corpus without dice tables is the same silent-EV
+        # trap train refuses, so refuse it here too.
+        eval_cfg = replace(
+            cfg,
+            sequential_casts=saved_cfg.sequential_casts,
+            stochastic_damage=saved_cfg.stochastic_damage)
+        require_stochastic_tables(tables, eval_cfg, source=str(Path(args.data)))
+        eval_state0 = (initial_state(spec, tables, eval_cfg)
+                       if eval_cfg.sequential_casts != cfg.sequential_casts
+                       else state0)
         policies[checkpoint.name] = evaluate_policy(
-            cfg, state0, spec, tables, checkpoint, "checkpoint", args.seeds)
+            eval_cfg, eval_state0, spec, tables, checkpoint, "checkpoint", args.seeds)
         contracts[checkpoint.name] = contract_checks(
             checkpoint, cfg, state0, tables, obs0, glob0)
         values = _values_at_start(checkpoint, cfg, state0, tables)
         winner = _winner_for_calibration(
-            cfg, state0, tables, checkpoint, args.seeds[0])
+            eval_cfg, eval_state0, tables, checkpoint, args.seeds[0])
         calibration[checkpoint.name] = calibration_report(
             values, winner, features, splits=args.calibration_splits)
 
@@ -577,7 +628,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 def _winner_for_calibration(cfg: Config, state0: Dict[str, jax.Array],
                             tables: Dict[str, jax.Array],
                             checkpoint: Checkpoint, seed: int) -> np.ndarray:
-    length = 2 * cfg.max_rounds
+    length = rollout_length(cfg)
     rollout = jax.jit(make_eval_rollout(cfg, length, opponent="heuristic",
                                         player="learned"))
     final = rollout(checkpoint.params, state0, tables, jax.random.PRNGKey(int(seed)))

@@ -123,6 +123,29 @@ def load_encounters(path: Path, samples: Optional[int] = None
     return tables, spec
 
 
+STOCHASTIC_TABLES = ("spell_dmg_min", "spell_dmg_max")
+
+
+def require_stochastic_tables(tables, cfg: Config, source: str = "corpus") -> None:
+    """Refuse dice damage on a corpus that cannot roll dice.
+
+    `env.step` gates the stochastic branch on `"spell_dmg_min" in tables` and
+    otherwise falls through to the EV damage column, so requesting
+    `--stochastic-damage` against a pre-dice corpus (build_dataset output
+    without spell_dmg_min/max) trained EV damage while every artifact said
+    dice. Fail here, at the training entry, naming the missing columns.
+    """
+    if not getattr(cfg, "stochastic_damage", False):
+        return
+    missing = [k for k in STOCHASTIC_TABLES if k not in tables]
+    if missing:
+        raise ValueError(
+            f"stochastic_damage requested but {source} lacks {', '.join(missing)}; "
+            "env.step would silently fall back to EV damage (spell_damage) for every "
+            "cast. Rebuild the corpus with dice tables (spell_dmg_min/spell_dmg_max, "
+            "e.g. a generated *_dice pack) or drop --stochastic-damage")
+
+
 def _win_rate(mask: np.ndarray, winner: np.ndarray) -> Optional[float]:
     return float((winner[mask] == 0).mean()) if bool(mask.any()) else None
 
@@ -640,6 +663,46 @@ def make_baseline_rollout(cfg: Config, length: int):
     return jax.jit(rollout)
 
 
+def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Config] = None):
+    """Training-only terminal return: a round-cap draw is a loss, not a draw.
+
+    `env.terminal_reward` is untouched (eval/heuristic semantics keep
+    winner==2 at 0); this shaping lives only in `prepare_batch`, the one
+    place PPO returns are built. The env conflates two winner==2 endings
+    and `final_hp` separates them exactly:
+
+    * cap/timeout -- both teams still have a living actor at the end, so
+      nobody was killed: -1 for the acting team. Failure to kill is a loss.
+      With the terminal-only return this removes the stall premium measured
+      on held-out boards (pass-only draws ~14% vs ~0.4% heuristic mirror):
+      a stalling policy now scores exactly like a losing one, so there is
+      nothing left to farm. No per-step cost is added: it would tax long
+      legitimate wins and, under the broadcast terminal return, distort
+      every value target rather than just the stall tie this replaces.
+    * mutual death -- no living actor on either side (simultaneous trade,
+      reflect/DoT double-kill): 0, unchanged. Both sides did kill the
+      other; that is a genuine draw, not a stall, and scoring it -1 would
+      punish lines that secure the kill while dying.
+    * elimination (winner 0/1) and unfinished (winner -1, rollout horizon
+      exhausted without a kill): env semantics (+1 acting team wins, else
+      -1), which already scores an unfinished episode as a loss.
+
+    In heuristic-opponent training only player-team (team 0) steps are
+    valid, so the enemy side's shaped -1 on a cap draw is never trained
+    on; in self-play the cap draw is -1 for both teams symmetrically.
+    Without `final_hp`/`cfg` the cap-vs-mutual split is unknowable and the
+    env return is returned unchanged (real rollouts always carry final_hp).
+    """
+    base = terminal_reward(winner, acting_team)
+    if final_hp is None or cfg is None:
+        return base
+    final_hp = jnp.asarray(final_hp)
+    player_alive = jnp.any(final_hp[..., :cfg.allies] > 0, axis=-1)
+    enemy_alive = jnp.any(final_hp[..., cfg.allies:] > 0, axis=-1)
+    cap_draw = (jnp.asarray(winner) == 2) & player_alive & enemy_alive
+    return jnp.where(cap_draw, jnp.float32(-1.0), base).astype(jnp.float32)
+
+
 def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Array]:
     if traj["team"].ndim == 3:
         # pmap trajectory: [D,T,B,...]. Each device owns one D slice and its own
@@ -654,7 +717,11 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
             flat[key] = _merge_time_device(value)
         winner = jnp.broadcast_to(traj["winner"][:, None, :], (D, T, B))
         team = traj["team"]
-        ret = terminal_reward(winner, team).reshape(D, T * B)
+        # final_hp is [D,B,N]; the leading-1 time axis broadcasts over T.
+        final_hp = traj.get("final_hp")
+        if final_hp is not None:
+            final_hp = final_hp[:, None, :, :]
+        ret = shaped_terminal_reward(winner, team, final_hp, cfg).reshape(D, T * B)
         learned = _merge_time_device(traj["learned"])
         valid = (~_merge_time_device(traj["done_before"])) & learned
         flat["ret"] = ret
@@ -677,7 +744,11 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
             flat[key] = value.reshape((T * B,) + value.shape[2:])
     winner = jnp.broadcast_to(traj["winner"][None, :], (T, B))
     team = traj["team"]
-    ret = terminal_reward(winner, team).reshape(T * B)
+    # final_hp is [B,N]; the leading-1 time axis broadcasts over T.
+    final_hp = traj.get("final_hp")
+    if final_hp is not None:
+        final_hp = final_hp[None, :, :]
+    ret = shaped_terminal_reward(winner, team, final_hp, cfg).reshape(T * B)
     learned = traj["learned"].reshape(T * B)
     valid = (~traj["done_before"]).reshape(T * B) & learned
     flat["ret"] = ret
@@ -758,6 +829,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         # that OOM'd the 24.5GiB gather at batch 1024).
         length = length * cfg.n_actors * 2
     tables, spec = load_encounters(Path(args.data), args.samples)
+    require_stochastic_tables(tables, cfg, source=str(args.data))
     slots = int(spec["hp"].shape[1])
     if slots != cfg.n_actors:
         # The architecture is permutation-invariant over actors, so the same weights run at any

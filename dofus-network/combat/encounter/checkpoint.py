@@ -20,6 +20,13 @@ def config_from_payload(payload: Dict[str, Any]) -> Config:
         max_rounds=int(saved.get("max_rounds", 24)),
         max_dist=int(saved.get("max_dist", 12)),
         casts_per_turn=int(saved.get("casts_per_turn", 4)),
+        # Dice mode is part of the trained fight's contract: shipped
+        # sequential+stochastic checkpoints save both keys (cfg.__dict__ in
+        # train.checkpoint), and dropping them here silently reverted
+        # eval/live play to legacy EV team-steps. Old checkpoints without
+        # the keys keep the pre-flag behaviour (False).
+        sequential_casts=bool(saved.get("sequential_casts", False)),
+        stochastic_damage=bool(saved.get("stochastic_damage", False)),
     )
 
 
