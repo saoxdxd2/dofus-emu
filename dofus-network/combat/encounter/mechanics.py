@@ -85,7 +85,8 @@ NAMED_KIND = {
     # `other` (unmodelled) beats wrong-direction damage until a DR kind is
     # sanctioned. 2850 "Shield Splash (#1% of damage inflicted)" is a
     # damage-outcome-scaled shield, not an instant amount, so it is `other`
-    # here and priced nowhere. 164 joins the set on its identical sentence
+    # here and priced nowhere. 164 ("Reduces damage by #1%", percent form
+    # of the same sentence) joins the set on the same semantics
     # (battle_solver.PROTECTION_EFFECT_KINDS groups it the same way).
     105: "other", 164: "other", 265: "other", 1163: "other", 2850: "other",
     # Shield grants (1040 flat, 1039 % of HP, 2849 % of level): no KINDS

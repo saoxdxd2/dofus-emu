@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+import numpy as np
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 EVIDENCE = pathlib.Path(os.environ.get(
@@ -109,6 +111,58 @@ class ShieldSlotTests(unittest.TestCase):
         shield_rows = [r for r in kit if r.get("shield_points")]
         self.assertEqual(1, len(shield_rows))
         self.assertEqual(100.0, shield_rows[0]["shield_points"])  # 10% of grade HP
+
+
+class _StubTouch:
+    """One-species fake Touch source for `build_dataset.build(touch=...)`:
+    a damage row plus a shield row whose `shield_points` the corpus write
+    loop must carry into `spell_shield` at the same slot."""
+
+    def __init__(self, shield_points):
+        self._rows = [
+            {"ap": 3.0, "rmin": 1.0, "rmax": 3.0, "damage": 12.0, "heal": 0.0,
+             "element": 0, "ally": False, "shield_points": 0.0, "summon_ids": []},
+            {"ap": 3.0, "rmin": 0.0, "rmax": 0.0, "damage": 0.0, "heal": 0.0,
+             "element": 0, "ally": True, "shield_points": shield_points,
+             "summon_ids": []}]
+
+    def monster_rows(self):
+        return [{"id": 7, "name_en": "Stub", "name_fr": "Stub", "is_boss": False,
+                 "spells": [1, 2], "grades": [
+                     {"grade": 1, "level": 10, "life_points": 100,
+                      "action_points": 6, "movement_points": 3,
+                      "neutral_res": 0, "earth_res": 0, "fire_res": 0,
+                      "water_res": 0, "air_res": 0, "fixed_res": 0}]}]
+
+    def kit(self, monster_id, slots, grade=1):
+        return [dict(r) for r in self._rows]
+
+    def summon_line(self, ids, level):
+        return (0, 0.0, 0.0)
+
+    def boss_levels(self):
+        return {}
+
+
+class ShieldCorpusRegistrationTests(unittest.TestCase):
+    """build_dataset registers `spell_shield` and writes each Touch row's
+    `shield_points` into it (enemy loop); official ally rows default 0."""
+
+    def test_shield_points_reach_the_corpus_at_their_slot(self):
+        data = build_dataset.build(8, 11, touch=_StubTouch(150.0), stats={})
+        self.assertIn("spell_shield", data)
+        self.assertEqual((8, 5, 4), data["spell_shield"].shape)
+        hits = [(int(b), int(a), int(s))
+                for b, a, s in zip(*np.where(data["spell_shield"] == 150.0))]
+        self.assertTrue(hits, "shield_points>0 never reached the corpus tables")
+        for b, a, s in hits:
+            self.assertEqual(1, s)          # the stub's shield row is slot 1
+            self.assertGreaterEqual(a, 1)   # enemy side, not the player slot
+
+    def test_zero_shield_corpus_is_all_zero_same_shape(self):
+        data = build_dataset.build(8, 11, touch=_StubTouch(0.0), stats={})
+        self.assertEqual((8, 5, 4), data["spell_shield"].shape)
+        self.assertEqual(0, int(np.count_nonzero(data["spell_shield"])))
 
 
 class PositionalRetentionSyntheticTests(unittest.TestCase):

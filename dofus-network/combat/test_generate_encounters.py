@@ -34,7 +34,7 @@ OPTIONAL_MECH_COLUMNS = (
     "spell_duration", "spell_triggered_start_of_turn",
     "spell_triggered_end_of_turn", "spell_state_add", "spell_state_remove",
     "spell_state_duration", "spell_summon_bodies", "spell_summon_hp",
-    "spell_summon_damage")
+    "spell_summon_damage", "spell_shield")
 
 # The npz key set legacy mode (no --mech-tables) produced before the
 # triggered/state/summon registration existed, read off a pre-fix pack.
@@ -104,9 +104,8 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
     def test_shield_column_registered_under_mech_tables_only(self):
         # spell_shield is physics-only (env.SHIELD_TABLES, not MECH_TABLES):
         # registered under --mech-tables like TB/TE/state, absent in legacy
-        # packs. OPTIONAL_MECH_COLUMNS above deliberately excludes it: that
-        # tuple is shared with the build_dataset registration pin, and
-        # build_dataset does not emit spell_shield yet (Needs from others).
+        # packs, and in OPTIONAL_MECH_COLUMNS (shared with the build_dataset
+        # registration pin, which now emits it too).
         cfg = Config()
         for pack in (self.sram_mech, self.sadida_mech, self.feca_mech):
             self.assertIn("spell_shield", pack)
