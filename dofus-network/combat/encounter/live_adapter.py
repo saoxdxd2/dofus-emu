@@ -69,36 +69,53 @@ GG = ROOT / "data" / "game_graph"
 DSV2 = ROOT / "data" / "dataset_v2"
 MONSTERS_FULL_PATH = ROOT / "data" / "cache" / "monsters_full.json"
 
-_RAW_TRIGGERS = None  # level_id -> [triggers per effect], lazily loaded once
+_RAW_TRIGGERS = None  # (normal, crit) level_id -> [triggers per effect], lazily loaded once
 
 
-def _raw_level_triggers() -> Dict[int, List[Optional[str]]]:
-    """`level_id -> [triggers, ...]` from the shipped `class_SpellLevels`.
+def _raw_level_trigger_tables():
+    """`((normal_triggers), (crit_triggers))` from the shipped `class_SpellLevels`.
 
     `data/game_graph/spells.jsonl` is a generated artifact that predates the
-    `triggers` column; `extract_game_graph.effect_row` now emits it, but the
-    checked-in graph has not been regenerated. Reading the raw class table is
-    the bridge, keyed by `level_id` and effect order (the extractor preserves
-    the client's effect order). A missing file degrades to "no triggers", which
-    is exactly the pre-patch behaviour.
+    `triggers` column (on both `effects` and `critical_effects`);
+    `extract_game_graph.effect_row` now emits it, but the checked-in graph has
+    not been regenerated. Reading the raw class table is the bridge, keyed by
+    `level_id` and effect order (the extractor preserves the client's effect
+    order; the raw crit list is `criticalEffect`). A missing file degrades to
+    "no triggers", which is exactly the pre-patch behaviour. The crit table
+    exists so `_partition_damage` can price a crit effect in the trigger
+    partition it actually belongs to (shipped mixed levels mirror their
+    partitions in the crit list, e.g. 2343 I+TB).
     """
     global _RAW_TRIGGERS
     if _RAW_TRIGGERS is None:
         raw_path = ROOT.parent / "recon" / "static" / "raw" / "class_SpellLevels.json"
         triggers: Dict[int, List[Optional[str]]] = {}
+        crit_triggers: Dict[int, List[Optional[str]]] = {}
         if raw_path.is_file():
             raw = json.loads(raw_path.read_text(encoding="utf-8", errors="replace"))
             for key, lv in raw.items():
                 if not isinstance(lv, dict):
                     continue
                 try:
-                    triggers[int(key)] = [e.get("triggers")
-                                          for e in (lv.get("effects") or [])
+                    lid = int(key)
+                    triggers[lid] = [e.get("triggers")
+                                     for e in (lv.get("effects") or [])
+                                     if isinstance(e, dict)]
+                    crit_triggers[lid] = [e.get("triggers")
+                                          for e in (lv.get("criticalEffect") or [])
                                           if isinstance(e, dict)]
                 except (TypeError, ValueError):
                     continue
-        _RAW_TRIGGERS = triggers
+        _RAW_TRIGGERS = (triggers, crit_triggers)
     return _RAW_TRIGGERS
+
+
+def _raw_level_triggers() -> Dict[int, List[Optional[str]]]:
+    return _raw_level_trigger_tables()[0]
+
+
+def _raw_level_crit_triggers() -> Dict[int, List[Optional[str]]]:
+    return _raw_level_trigger_tables()[1]
 
 
 def cellpoint(cell: int) -> Tuple[int, int]:
@@ -160,6 +177,15 @@ def load_graph(monsters_full_path=None):
                 for pos, eff in enumerate(effects):
                     if "triggers" not in eff and pos < len(raw):
                         eff["triggers"] = raw[pos]
+            crit_effects = lv.get("critical_effects") or []
+            if crit_effects and any("triggers" not in e for e in crit_effects):
+                # Same bridge for the crit list: `_partition_damage` prices a
+                # crit effect in its own trigger partition, which needs the
+                # trigger the generated graph dropped.
+                raw_crit = _raw_level_crit_triggers().get(int(lv["level_id"])) or []
+                for pos, eff in enumerate(crit_effects):
+                    if "triggers" not in eff and pos < len(raw_crit):
+                        eff["triggers"] = raw_crit[pos]
             levels[lv["level_id"]] = {**lv, "spell_id": sp["spell_id"]}
             spell_of_level[lv["level_id"]] = sp["spell_id"]
     monsters = {json.loads(l)["monster_id"]: json.loads(l)
@@ -211,15 +237,117 @@ def resolve_monster_id(name, hp, name_to_id, names_to_ids, monsters) -> Optional
     return min(candidates, key=lambda candidate: (distance(candidate), candidate))
 
 
-def expected_damage(level_row: dict) -> Tuple[float, int, float, float, float]:
-    """(damage, element_idx, heal, dmg_min, dmg_max) — dominant-element
-    expected value with its roll bounds, mirroring
-    combat/encounter/build_dataset._spell_row semantics."""
+# --- crit EV blend -------------------------------------------------------
+# Scout-verified client formula (script.js:4371 `totalCriticalHitRate`):
+#   p = 0 if cp == 0 else clamp(cp + actor_critical_hit_bonus, 1, 100) / 100
+# and the crit roll itself gains the actor's damage_critical bonus
+# (script.js:87053; solver damage_calculator.py:271-273). Wisdom does NOT
+# enter crit (dodge/XP only, script.js:48389) -- no wisdom term anywhere here.
+# `criticalFailureProbability` is 0 on all 21,656 shipped levels
+# (`crit_failure_probability` max is 0 over spells.jsonl), so there is no
+# failure term to blend; a test sweeps the shipped graph to keep that true.
+_CRIT_HIT_KEYS = ("critical_hit", "criticalHit", "critical_hit_bonus", "crit_bonus")
+_CRIT_DMG_KEYS = ("damage_critical", "critical_damage", "damage_critical_bonus",
+                  "crit_damage")
+
+
+def _ctx_stat(ctx, keys) -> float:
+    """First numeric stat in `ctx` (or its nested stat dicts) under `keys`, else 0."""
+    if not isinstance(ctx, dict):
+        return 0.0
+    for source in (ctx, ctx.get("stats") or {}, ctx.get("my_stats") or {},
+                   ctx.get("characteristics") or {}, ctx.get("characteristic") or {}):
+        if not isinstance(source, dict):
+            continue
+        for key in keys:
+            val = source.get(key)
+            if val is not None:
+                try:
+                    return float(val)
+                except (TypeError, ValueError):
+                    continue
+    return 0.0
+
+
+def _crit_ctx_from_actor(actor) -> Dict[str, float]:
+    """Crit bonuses readable from a fighter/actor dict, defensively.
+
+    Player fighters in captures carry no crit fields directly
+    (`my_stats.critical_hit` is where the capture puts it, sampled constant
+    0); this reads `critical_hit`/`damage_critical` off the fighter dict or
+    its nested `stats`/`my_stats`/`characteristics` dicts when present and
+    defaults to 0 -- exactly the sampled-capture value -- when absent.
+    """
+    return {"critical_hit": _ctx_stat(actor, _CRIT_HIT_KEYS),
+            "damage_critical": _ctx_stat(actor, _CRIT_DMG_KEYS)}
+
+
+def _crit_ctx_from_grade(grade, actor=None) -> Dict[str, float]:
+    """Crit bonuses for a monster grade: none shipped, so 0 by construction.
+
+    `class_Monsters` grades carry level/hp/ap/mp/dodges/wisdom/resists/
+    agility/tackleBlock only -- there is no critical_hit or damage_critical
+    grade field (weapons add flat crit bonuses, Items only). Read
+    defensively anyway so a future graph regeneration carrying the fields
+    prices through the same seam instead of being silently dropped.
+    """
+    ctx = _crit_ctx_from_actor(grade)
+    if actor is not None:
+        actor_ctx = _crit_ctx_from_actor(actor)
+        ctx = {key: ctx[key] or actor_ctx[key] for key in ctx}
+    return ctx
+
+
+def _crit_probability(level_row: dict, caster_ctx=None) -> float:
+    """Critical-hit probability for one cast -- THE seam for the crit term.
+
+    `p = 0 if cp == 0 else clamp(cp + bonus, 1, 100) / 100`, where `cp` is
+    the spell level's critical-hit probability (`crit_probability` in the
+    jsonl graph, `criticalHitProbability` in raw class tables) and `bonus`
+    is the caster's `critical_hit` stat from `caster_ctx` (see
+    `_crit_ctx_from_actor` / `_crit_ctx_from_grade` for what row-build can
+    actually supply per path: monsters 0, player from fighter stats if
+    present else 0). A stat term enters ONLY here: blend callers pass the
+    ctx through and never recompute `p` themselves.
+    """
+    cp = None
+    for key in ("crit_probability", "criticalHitProbability", "critical_hit_probability"):
+        if level_row.get(key) is not None:
+            cp = level_row.get(key)
+            break
+    try:
+        cp = float(cp or 0)
+    except (TypeError, ValueError):
+        cp = 0.0
+    if cp == 0:
+        return 0.0
+    bonus = _ctx_stat(caster_ctx, _CRIT_HIT_KEYS)
+    return min(100.0, max(1.0, cp + bonus)) / 100.0
+
+
+def _critical_damage_bonus(caster_ctx=None) -> float:
+    """Flat damage added to a crit roll (`damage_critical` stat), else 0."""
+    return _ctx_stat(caster_ctx, _CRIT_DMG_KEYS)
+
+
+def _critical_effects(level_row: dict) -> List[dict]:
+    """The level's crit effect list under either graph key spelling."""
+    for key in ("critical_effects", "criticalEffect"):
+        effs = level_row.get(key)
+        if effs:
+            return effs
+    return level_row.get("critical_effects") or []
+
+
+def _price_effects(effects) -> Tuple[Dict[int, Tuple[float, float, float]], float]:
+    """`(by_elem, heal)`: strongest-per-element tiers + max heal, pre-crit.
+
+    `dice_num`/`dice_side` are the roll MIN/MAX (battle_solver convention),
+    and duplicate same-id rows are tiers: the strongest applies.
+    """
     by_elem: Dict[int, Tuple[float, float, float]] = {}
     heal = 0.0
-    for eff in (level_row.get("effects") or []):
-        # dice_num/dice_side are the roll MIN/MAX (battle_solver convention),
-        # and duplicate same-id rows are tiers: the strongest applies.
+    for eff in effects or []:
         lo = eff.get("dice_num") or 0
         hi = eff.get("dice_side") or lo
         if lo >= 10000 or hi >= 100000:
@@ -234,7 +362,70 @@ def expected_damage(level_row: dict) -> Tuple[float, int, float, float, float]:
             prev = by_elem.get(elem)
             if prev is None or avg > prev[0]:
                 by_elem[elem] = (avg, float(lo), float(hi))
-    # critical effects are a separate roll in game; env has no crit channel
+    return by_elem, heal
+
+
+def _blended_by_elem(normal_by, crit_by, p: float, crit_bonus: float
+                     ) -> Dict[int, Tuple[float, float, float]]:
+    """Element-wise crit EV: `(1-p)*normal + p*(crit + bonus)` per element.
+
+    Blending happens BEFORE the dominant-element pick (the bonus shifts
+    every crit element equally, so the dominant pick is unchanged by it and
+    the result carries `p*bonus` exactly once). Bounds blend analogously --
+    `(1-p)*min + p*(crit_min + bonus)`, same for max -- because
+    `dmg_min`/`dmg_max` are the roll bounds the sequential stochastic path
+    draws from, and a crit roll's bounds shift by the same flat bonus. An
+    element present on only one side blends against 0 on the other (no
+    bonus on a side with no crit tier for that element).
+    """
+    out: Dict[int, Tuple[float, float, float]] = {}
+    elems = list(normal_by) + [e for e in crit_by if e not in normal_by]
+    for elem in elems:
+        n = normal_by.get(elem)
+        c = crit_by.get(elem)
+        out[elem] = (
+            (1.0 - p) * (n[0] if n else 0.0) + p * ((c[0] + crit_bonus) if c else 0.0),
+            (1.0 - p) * (n[1] if n else 0.0) + p * ((c[1] + crit_bonus) if c else 0.0),
+            (1.0 - p) * (n[2] if n else 0.0) + p * ((c[2] + crit_bonus) if c else 0.0),
+        )
+    return out
+
+
+def _damage_effects_from(effects) -> List[dict]:
+    picked = []
+    for eff in effects or []:
+        lo = eff.get("dice_num") or 0
+        hi = eff.get("dice_side") or lo
+        if lo >= 10000 or hi >= 100000:
+            continue
+        if eff.get("effect_id") not in EFFECT_ELEMENT or not (lo or hi):
+            continue
+        picked.append(eff)
+    return picked
+
+
+def _crit_damage_effects(level_row: dict) -> List[dict]:
+    """Damage-classified crit effects -- the set the blend prices on the crit side."""
+    return _damage_effects_from(_critical_effects(level_row))
+
+
+def expected_damage(level_row: dict, caster_ctx=None) -> Tuple[float, int, float, float, float]:
+    """(damage, element_idx, heal, dmg_min, dmg_max) — dominant-element
+    expected value with its roll bounds, mirroring
+    combat/encounter/build_dataset._spell_row semantics, plus the crit
+    EV-blend: `(1-p)*normal + p*crit` element-wise (see `_crit_probability`
+    for `p`, `_blended_by_elem` for bounds/heal). Heal stays the normal
+    line's EV: the blend prices damage only. With `p == 0`, no crit damage
+    effects, or no crit list, the returned tuple is bit-identical to the
+    pre-blend normal-only price.
+    """
+    by_elem, heal = _price_effects(level_row.get("effects") or [])
+    p = _crit_probability(level_row, caster_ctx)
+    if p > 0:
+        crit_by, _crit_heal = _price_effects(_critical_effects(level_row))
+        if crit_by:
+            by_elem = _blended_by_elem(by_elem, crit_by, p,
+                                       _critical_damage_bonus(caster_ctx))
     if by_elem:
         elem = max(by_elem, key=lambda e: by_elem[e][0])
         dmg, dmin, dmax = by_elem[elem]
@@ -242,8 +433,8 @@ def expected_damage(level_row: dict) -> Tuple[float, int, float, float, float]:
     return 0.0, 0, heal, 0.0, 0.0
 
 
-def spell_row_from_level(level_row: dict) -> dict:
-    dmg, elem, heal, dmin, dmax = expected_damage(level_row)
+def spell_row_from_level(level_row: dict, caster_ctx=None) -> dict:
+    dmg, elem, heal, dmin, dmax = expected_damage(level_row, caster_ctx)
     return {
         "spell_id": level_row["spell_id"],
         "ap": float(level_row.get("ap_cost") or 0),
@@ -290,19 +481,10 @@ def _damage_effects(level_row: dict) -> List[dict]:
     plus steals 82/91-95) that is not a sentinel/mechanic row. Heal ids and
     effect 1200 are not damage here.
     """
-    picked = []
-    for eff in (level_row.get("effects") or []):
-        lo = eff.get("dice_num") or 0
-        hi = eff.get("dice_side") or lo
-        if lo >= 10000 or hi >= 100000:
-            continue
-        if eff.get("effect_id") not in EFFECT_ELEMENT or not (lo or hi):
-            continue
-        picked.append(eff)
-    return picked
+    return _damage_effects_from(level_row.get("effects") or [])
 
 
-def _partition_damage(level_row: dict) -> Optional[Tuple[Tuple[float, int, float, float],
+def _partition_damage(level_row: dict, caster_ctx=None) -> Optional[Tuple[Tuple[float, int, float, float],
                                                          Optional[Tuple[float, int, int]],
                                                          Optional[Tuple[float, int, int]]]]:
     """Split a level's damage effects by `triggers` in {I, TB, TE}.
@@ -311,11 +493,25 @@ def _partition_damage(level_row: dict) -> Optional[Tuple[Tuple[float, int, float
     `(damage, element, dmg_min, dmg_max)` over the `I` partition alone,
     `tb`/`te` are `(per-tick damage, element, duration)` over their partitions
     (`None` when that partition is empty). Each partition prices its effects
-    with `expected_damage` on that partition only, so duplicate same-id rows
-    are tiers within the partition (strongest per element, then dominant
-    element) -- never summed, and never tiered across partitions. Membership
-    is `EFFECT_ELEMENT`, so steal partitions (82, 91-95) tick their damage
-    component; the heal-back-to-caster half of a steal is not modelled.
+    on that partition only, so duplicate same-id rows are tiers within the
+    partition (strongest per element, then dominant element) -- never summed,
+    and never tiered across partitions. Membership is `EFFECT_ELEMENT`, so
+    steal partitions (82, 91-95) tick their damage component; the
+    heal-back-to-caster half of a steal is not modelled.
+
+    Crit blend, per partition: the partition STRUCTURE (which triggers
+    exist, their durations, every fallback guard) is determined by the
+    NORMAL damage effects exactly as before this channel existed. Pricing
+    inside each existing partition then blends element-wise with the crit
+    damage effects carrying the same trigger (`load_graph` backfills those
+    triggers from the raw class table; crit lists mirror the normal
+    partitions on shipped mixed levels). Residuals, stated rather than
+    hidden: a crit damage effect whose trigger has no normal partition (or
+    no trigger at all) is ignored by partition pricing -- the lumped path
+    still blends it -- and a tick partition arms at the NORMAL partition's
+    duration even when the crit tick's duration differs (spell 469 level
+    2343: normal TB duration 1, crit TB duration 3; the per-tick EV blends,
+    the armed timer is the normal one).
 
     Returns `None` -- stay lumped-instant, zero ticks, exactly the pre-split
     row -- when the level has no damage effects, or any damage effect carries
@@ -346,23 +542,40 @@ def _partition_damage(level_row: dict) -> Optional[Tuple[Tuple[float, int, float
             and durations["TB"] != durations["TE"]):
         return None
 
-    def price(partition) -> Tuple[float, int, float, float]:
-        dmg, elem, _heal, dmin, dmax = expected_damage({"effects": partition})
-        return dmg, elem, dmin, dmax
+    p = _crit_probability(level_row, caster_ctx)
+    crit_parts = {trigger: [] for trigger in ("I", "TB", "TE")}
+    if p > 0:
+        for eff in _crit_damage_effects(level_row):
+            trig = str(eff.get("triggers") or "")
+            if trig in crit_parts:
+                crit_parts[trig].append(eff)
 
-    instant = price(parts["I"])
+    def price(partition, trigger) -> Tuple[float, int, float, float]:
+        normal_by, _heal = _price_effects(partition)
+        if p > 0 and crit_parts[trigger]:
+            crit_by, _crit_heal = _price_effects(crit_parts[trigger])
+            if crit_by:
+                normal_by = _blended_by_elem(
+                    normal_by, crit_by, p, _critical_damage_bonus(caster_ctx))
+        if normal_by:
+            elem = max(normal_by, key=lambda e: normal_by[e][0])
+            dmg, dmin, dmax = normal_by[elem]
+            return dmg, elem, dmin, dmax
+        return 0.0, 0, 0.0, 0.0
+
+    instant = price(parts["I"], "I")
     tb = None
     if parts["TB"]:
-        dmg, elem, _dmin, _dmax = price(parts["TB"])
+        dmg, elem, _dmin, _dmax = price(parts["TB"], "TB")
         tb = (dmg, elem, durations["TB"])
     te = None
     if parts["TE"]:
-        dmg, elem, _dmin, _dmax = price(parts["TE"])
+        dmg, elem, _dmin, _dmax = price(parts["TE"], "TE")
         te = (dmg, elem, durations["TE"])
     return instant, tb, te
 
 
-def _triggered_damage(level_row: dict, trigger: str) -> Optional[Tuple[float, int, int]]:
+def _triggered_damage(level_row: dict, trigger: str, caster_ctx=None) -> Optional[Tuple[float, int, int]]:
     """`(per_tick_expected_damage, element_idx, duration)` for one partition.
 
     The level is partitioned by trigger (see `_partition_damage`): the `TB`
@@ -372,7 +585,7 @@ def _triggered_damage(level_row: dict, trigger: str) -> Optional[Tuple[float, in
     Pure levels give the same tuple the pure-only detector gave: the partition
     is then every damage effect, priced by `expected_damage`'s tier rule.
     """
-    split = _partition_damage(level_row)
+    split = _partition_damage(level_row, caster_ctx)
     if split is None:
         return None
     if trigger == "TB":
@@ -382,7 +595,7 @@ def _triggered_damage(level_row: dict, trigger: str) -> Optional[Tuple[float, in
     return None
 
 
-def triggered_start_of_turn(level_row: dict) -> Optional[Tuple[float, int, int]]:
+def triggered_start_of_turn(level_row: dict, caster_ctx=None) -> Optional[Tuple[float, int, int]]:
     """`(per_tick_expected_damage, element_idx, duration)` for the TB partition.
 
     A mixed I+TB level (spell 469 level 2343: effect 99 `I` dice 11-25
@@ -391,10 +604,10 @@ def triggered_start_of_turn(level_row: dict) -> Optional[Tuple[float, int, int]]
     the row builder. Fallback levels (see `_partition_damage`) return `None`
     and stay lumped on the immediate path.
     """
-    return _triggered_damage(level_row, "TB")
+    return _triggered_damage(level_row, "TB", caster_ctx)
 
 
-def triggered_end_of_turn(level_row: dict) -> Optional[Tuple[float, int, int]]:
+def triggered_end_of_turn(level_row: dict, caster_ctx=None) -> Optional[Tuple[float, int, int]]:
     """`(per_tick_expected_damage, element_idx, duration)` for the TE partition.
 
     End-of-turn twin of `triggered_start_of_turn`. Spell 282 level 1406
@@ -402,10 +615,10 @@ def triggered_end_of_turn(level_row: dict) -> Optional[Tuple[float, int, int]]:
     shipped witness; spell 1014 level 5536 (effect 97 `I` 26-35 plus effect
     97 `TE` 11-35 duration 2) is the mixed one.
     """
-    return _triggered_damage(level_row, "TE")
+    return _triggered_damage(level_row, "TE", caster_ctx)
 
 
-def _apply_triggered_split(row: dict, level_row: dict) -> dict:
+def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None) -> dict:
     """Set the mech-table tick columns and the I-only instant on `row` in place.
 
     Callers gate this on `mech_tables=True` only: with `mech_tables=False` the
@@ -418,7 +631,7 @@ def _apply_triggered_split(row: dict, level_row: dict) -> dict:
     as the pure channels already did. `heal`/`ally` are left as
     `spell_row_from_level` set them.
     """
-    split = _partition_damage(level_row)
+    split = _partition_damage(level_row, caster_ctx)
     tb = split[1] if split is not None else None
     te = split[2] if split is not None else None
     row["triggered_start_of_turn"] = tb[0] if tb else 0.0
@@ -664,11 +877,13 @@ def _summon_line(level_row: dict, summoner_level: int, monsters: Dict[int, dict]
         return 0.0, 0.0, 0.0
     nearest = min(grades, key=lambda g: abs(int(g.get("level") or 0) - int(summoner_level)))
     ref_level = int(nearest.get("level") or summoner_level)
+    # Summoned species are monsters: no crit grade fields shipped (bonus 0).
+    crit_ctx = _crit_ctx_from_grade(nearest)
     damage = 0.0
     for sid in species.get("spell_ids") or []:
         lv = _pick_level(levels, int(sid), ref_level)
         if lv is not None:
-            damage = max(damage, float(spell_row_from_level(lv)["damage"]))
+            damage = max(damage, float(spell_row_from_level(lv, crit_ctx)["damage"]))
     return float(len(real)), float(nearest.get("life_points") or 0.0), float(damage)
 
 
@@ -725,7 +940,8 @@ class FightAdapter:
         return resolve_monster_id(name, hp, self.name_to_id,
                                   self.names_to_ids, self.monsters)
 
-    def _rows_for_spell_ids(self, spell_ids: List[int], ref_level: int) -> List[dict]:
+    def _rows_for_spell_ids(self, spell_ids: List[int], ref_level: int,
+                            caster_ctx=None) -> List[dict]:
         rows = []
         picked = []   # (row, has_condition)
         vocab = _mechanic_vocab()
@@ -733,7 +949,7 @@ class FightAdapter:
             lv = _pick_level(self.levels, sid, ref_level)
             if lv is None:
                 continue
-            row = spell_row_from_level(lv)
+            row = spell_row_from_level(lv, caster_ctx)
             mech = mechanic_columns_jsonl(lv, vocab)
             row.update({"kill": mech["kill"], "push": mech["push"],
                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
@@ -741,7 +957,7 @@ class FightAdapter:
             if self.mech_tables:
                 # Split by trigger (I instant / TB tick / TE tick); only here --
                 # mech_tables=False above keeps the lumped row bit-identical.
-                _apply_triggered_split(row, lv)
+                _apply_triggered_split(row, lv, caster_ctx)
                 _apply_state_columns(row, mech)
                 # Summoner level on this path is the `ref_level` the caller
                 # passed: for enemies, the selected grade's level.
@@ -781,10 +997,15 @@ class FightAdapter:
             pin_ids = (pins or {}).get(slot_idx, [])
             if is_player:
                 rows = []
+                # Player crit bonuses come off the fighter dict when a
+                # capture carries them (nested `my_stats` included); sampled
+                # captures carry no such field / constant 0, so shipped
+                # pricing is the cp-only clamp. See `_crit_ctx_from_actor`.
+                crit_ctx = _crit_ctx_from_actor(actor)
                 for sp in player_spells:
                     lv = self.levels.get(sp.get("spell_level_id"))
                     if lv:
-                        row = spell_row_from_level(lv)
+                        row = spell_row_from_level(lv, crit_ctx)
                         if self.mech_tables:
                             mech = mechanic_columns_jsonl(lv, _mechanic_vocab())
                             row.update({"kill": mech["kill"], "push": mech["push"],
@@ -792,7 +1013,7 @@ class FightAdapter:
                                         "duration": mech["duration"]})
                             # Split by trigger (I instant / TB tick / TE tick);
                             # only under mech_tables -- off keeps the lumped row.
-                            _apply_triggered_split(row, lv)
+                            _apply_triggered_split(row, lv, crit_ctx)
                             _apply_state_columns(row, mech)
                             # The player path has no grade and no `ref_level`.
                             # Capture/live fighters do NOT carry `level`
@@ -827,8 +1048,13 @@ class FightAdapter:
                 return []
             grade = grade_for_hp(mon.get("grades") or [], actor.get("hp") or 0)
             kit = self.learned_kits.get(actor.get("name")) or (mon.get("spell_ids") or [])
+            # Enemy crit bonuses: monster grades ship no critical_hit /
+            # damage_critical field, so this is 0 on every shipped enemy
+            # (read defensively in `_crit_ctx_from_grade`).
+            crit_ctx = _crit_ctx_from_grade(grade, actor)
             return apply_pins(self._rows_for_spell_ids(kit,
-                                                       grade.get("level") or 1), pin_ids)
+                                                       grade.get("level") or 1,
+                                                       caster_ctx=crit_ctx), pin_ids)
 
         slots: Dict[int, List[dict]] = {}
         for idx, actor in enumerate(actors):
@@ -966,6 +1192,15 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
                     _pins[_slot].append(_x.get("spell"))
     spec, tables, slot_spells, grades_used = adapter.build(fighters0, player_spells, pins=dict(_pins))
     state = enc_env.initial_state(spec, tables, cfg)
+    # `build`'s spec arrays are numpy; `env.step` indexes `dist` through the
+    # backend's `.at`, which needs a backend array. Converting here (this
+    # module only) keeps a pass-first replay from dying on
+    # `'numpy.ndarray' object has no attribute 'at'` before any step lands.
+    try:
+        from combat.encounter.backend import XP as _XP
+        state = {**state, "dist": _XP.asarray(state["dist"])}
+    except Exception:
+        pass
 
     player_id = next(f["id"] for f in fighters0 if f.get("is_me"))
     enemy_ids = [f["id"] for f in fighters0 if not f.get("is_me")]
@@ -1033,6 +1268,190 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
                 out[f.get("id")] = min(manhattan(c, o["cell"]) for o in opps)
         return out
 
+    # -- Phase 1.5 instrumentation -------------------------------------------
+    # Per-actor-step clean definition (replaces the old global
+    # `unmapped_so_far`-nonempty poison, which discarded most comparisons
+    # after the first inserted pass step):
+    #   * an actor's compare entry is `clean` iff no cast BY THAT ACTOR was
+    #     unmapped (spell not bound / AP overflow) since the last poll
+    #     snapshot consumed -- dirt resets when a step's comparison snapshot
+    #     is a new poll row, because per-step deltas re-baseline there;
+    #   * inserted pass steps (replay alignment steps carrying the pass
+    #     sentinel `spell == cfg.spells`) never dirty anyone: they are not
+    #     recorded casts, so they cannot poison other actors' comparisons;
+    #   * `cast_bound` per actor is the same test over the current interval
+    #     only, and a step's `all_casts_bound` requires every recorded cast
+    #     in the interval bound. Delta-HP entries are `clean` only under
+    #     both (a victim's delta is contaminated by the caster's missed
+    #     cast even when the victim itself dirtied nothing).
+    _slot_actors_all = [next(f for f in fighters0 if f.get("is_me"))] + \
+                       [f for f in fighters0 if not f.get("is_me")]
+    _clean_state = {"since_poll": set(), "interval": set(), "prev_snap_seg": None}
+
+    def _note_unmapped(slot):
+        _clean_state["interval"].add(int(slot))
+
+    def snap_at_or_after_idx(seg_idx: int):
+        for idx, row in snaps:
+            if idx >= seg_idx:
+                return idx, row
+        return (snaps[-1][0], snaps[-1][1]) if snaps else (seg_idx, start)
+
+    def _actors_compare(snap):
+        rec_by_id = {}
+        if snap:
+            for f in snap.get("fighters") or []:
+                rec_by_id[f.get("id")] = f
+        comp = {}
+        for si, f in enumerate(_slot_actors_all):
+            rf = rec_by_id.get(f.get("id")) or {}
+            rhp, rap, rmp = rf.get("hp"), rf.get("ap"), rf.get("mp")
+            env_hp = float(state["hp"][0, si]) if si < cfg.n_actors else 0.0
+            env_ap = float(state["ap"][0, si]) if si < cfg.n_actors else 0.0
+            env_mp = float(state["mp"][0, si]) if si < cfg.n_actors else 0.0
+            if "alive" in state and si < cfg.n_actors:
+                env_alive = bool(state["alive"][0, si])
+            else:
+                env_alive = env_hp > 0
+            comp[str(f.get("id"))] = {
+                "slot": si, "actor_id": f.get("id"),
+                "env_hp": env_hp, "recorded_hp": rhp,
+                "hp_abs_err": (abs(env_hp - rhp) if rhp is not None else None),
+                "env_ap": env_ap, "recorded_ap": rap,
+                "ap_abs_err": (abs(env_ap - rap) if rap is not None else None),
+                "env_mp": env_mp, "recorded_mp": rmp,
+                "mp_abs_err": (abs(env_mp - rmp) if rmp is not None else None),
+                "env_alive": env_alive,
+                "recorded_alive": (bool(rhp > 0) if rhp is not None else None),
+            }
+        return comp
+
+    def _hp_compare_from(actors_compare):
+        return {aid: {"env_hp": c["env_hp"], "recorded_hp": c["recorded_hp"],
+                      "abs_err": c["hp_abs_err"]}
+                for aid, c in actors_compare.items()}
+
+    def _finish_clean(actors_compare, snap_seg):
+        """Stamp `clean`/`cast_bound` on entries; return step-level clean info."""
+        if snap_seg != _clean_state["prev_snap_seg"]:
+            _clean_state["since_poll"] = set()
+        effective = _clean_state["since_poll"] | _clean_state["interval"]
+        all_bound = not _clean_state["interval"]
+        clean_ids, dirty_ids = [], []
+        for aid, entry in actors_compare.items():
+            entry["cast_bound"] = entry["slot"] not in _clean_state["interval"]
+            entry["clean"] = entry["slot"] not in effective
+            (clean_ids if entry["clean"] else dirty_ids).append(entry["actor_id"])
+        _clean_state["since_poll"] = set(effective)
+        _clean_state["interval"] = set()
+        _clean_state["prev_snap_seg"] = snap_seg
+        return {"clean_actors": clean_ids, "dirty_actors": dirty_ids,
+                "all_casts_bound": all_bound}
+
+    def _winner_of():
+        # Captures carry `won=None` (unrecorded): never invent a winner.
+        for row in segment:
+            if row.get("won") is not None:
+                return row.get("won")
+        return start.get("won")
+
+    def _summarize_steps(steps):
+        """Delta-HP per step (vs previous step / fight-start baseline) plus
+        the Phase 1.5 aggregates. Mutates steps with `step_index` and
+        `delta_hp_compare`; returns the additive aggregate dict."""
+        prev_env = {}
+        prev_rec = {}
+        for f in _slot_actors_all:
+            prev_env[str(f.get("id"))] = float(f.get("hp") or 0)
+            prev_rec[str(f.get("id"))] = f.get("hp")
+        hp_errs, clean_hp_errs = [], []
+        ap_errs, mp_errs = [], []
+        delta_errs, clean_delta_errs = [], []
+        alive_agree = alive_total = unresolved = 0
+        env_death: Dict[str, Optional[int]] = {}
+        rec_death: Dict[str, Optional[int]] = {}
+        seen_rec = set()
+        for step_idx, step in enumerate(steps):
+            step["step_index"] = step_idx
+            delta_comp = {}
+            for aid, entry in (step.get("actors_compare") or {}).items():
+                if entry.get("hp_abs_err") is not None:
+                    hp_errs.append(entry["hp_abs_err"])
+                    if entry.get("clean"):
+                        clean_hp_errs.append(entry["hp_abs_err"])
+                if entry.get("ap_abs_err") is not None:
+                    ap_errs.append(entry["ap_abs_err"])
+                if entry.get("mp_abs_err") is not None:
+                    mp_errs.append(entry["mp_abs_err"])
+                if entry.get("recorded_alive") is not None:
+                    alive_total += 1
+                    seen_rec.add(aid)
+                    if entry.get("env_alive") == entry.get("recorded_alive"):
+                        alive_agree += 1
+                    if aid not in env_death and not entry.get("env_alive"):
+                        env_death[aid] = step_idx
+                    if aid not in rec_death and entry.get("recorded_alive") is False:
+                        rec_death[aid] = step_idx
+                else:
+                    unresolved += 1
+                env_delta = entry["env_hp"] - prev_env.get(aid, entry["env_hp"])
+                rhp = entry.get("recorded_hp")
+                pr = prev_rec.get(aid)
+                rec_delta = (rhp - pr) if (rhp is not None and pr is not None) else None
+                d_err = (abs(env_delta - rec_delta)
+                         if rec_delta is not None else None)
+                d_clean = bool(entry.get("clean") and step.get("all_casts_bound"))
+                delta_comp[aid] = {"env_delta_hp": env_delta,
+                                   "recorded_delta_hp": rec_delta,
+                                   "abs_err": d_err, "clean": d_clean}
+                if d_err is not None:
+                    delta_errs.append(d_err)
+                    if d_clean:
+                        clean_delta_errs.append(d_err)
+                prev_env[aid] = entry["env_hp"]
+                prev_rec[aid] = rhp
+            step["delta_hp_compare"] = delta_comp
+
+        def _mean_max(xs):
+            return ((sum(xs) / len(xs)) if xs else None,
+                    (max(xs) if xs else None))
+
+        hp_mean, hp_max = _mean_max(hp_errs)
+        cl_mean, cl_max = _mean_max(clean_hp_errs)
+        ap_mean, ap_max = _mean_max(ap_errs)
+        mp_mean, mp_max = _mean_max(mp_errs)
+        d_mean, d_max = _mean_max(delta_errs)
+        cd_mean, cd_max = _mean_max(clean_delta_errs)
+        death_steps = {}
+        for f in _slot_actors_all:
+            aid = str(f.get("id"))
+            e_step, r_step = env_death.get(aid), rec_death.get(aid)
+            death_steps[aid] = {"env_first_death_step": e_step,
+                                "recorded_first_death_step": r_step,
+                                "exact": e_step == r_step}
+        unresolved_actors = [f.get("id") for f in _slot_actors_all
+                             if str(f.get("id")) not in seen_rec]
+        return {
+            "hp_abs_err_mean": hp_mean, "hp_abs_err_max": hp_max,
+            "ap_abs_err_mean": ap_mean, "ap_abs_err_max": ap_max,
+            "mp_abs_err_mean": mp_mean, "mp_abs_err_max": mp_max,
+            "clean_hp_abs_err_mean": cl_mean, "clean_hp_abs_err_max": cl_max,
+            "clean_comparisons": len(clean_hp_errs),
+            "delta_hp_abs_err_mean": d_mean, "delta_hp_abs_err_max": d_max,
+            "delta_comparisons": len(delta_errs),
+            "clean_delta_hp_abs_err_mean": cd_mean,
+            "clean_delta_hp_abs_err_max": cd_max,
+            "clean_delta_comparisons": len(clean_delta_errs),
+            "alive_agreement": (alive_agree / alive_total) if alive_total else None,
+            "alive_agree": alive_agree, "alive_total": alive_total,
+            "death_steps": death_steps,
+            "death_step_exact": sum(1 for d in death_steps.values() if d["exact"]),
+            "death_step_total": len(death_steps),
+            "unresolved_comparisons": unresolved,
+            "unresolved_actors": unresolved_actors,
+            "winner": _winner_of(),
+        }
+
     if getattr(cfg, "sequential_casts", False):
         seq_steps: List[dict] = []
         seq_unmapped = Counter()
@@ -1041,6 +1460,7 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
         for cast in casts:
             want_slot = slot_of(cast.get("source"))
             want_team = 0 if cast.get("source") == player_id else 1
+            _inserted_pass = 0
             for _guard in range(2 * cfg.n_actors + 2):
                 if bool(state["done"][0]):
                     break
@@ -1052,17 +1472,21 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
                          "target": np.zeros((1, cfg.n_actors), dtype=np.int32)}
                 state = enc_env.step(state, _pass, tables, cfg)
                 seq_unmapped["inserted_pass_step"] += 1
+                _inserted_pass += 1  # alignment only: never dirties clean flags
             if bool(state["done"][0]):
                 seq_unmapped["fight_already_done"] += 1
+                _note_unmapped(want_slot)
                 continue
             sid = cast.get("spell")
             if sid not in slot_spells.get(want_slot, []):
                 seq_unmapped[f"spell_not_bound:{sid}"] += 1
+                _note_unmapped(want_slot)
                 continue
             s_slot = slot_spells[want_slot].index(sid)
             if float(state["ap"][0, want_slot]) \
                     < float(tables["spell_ap"][0, want_slot, s_slot]) - 1e-6:
                 seq_unmapped["ap_overflow_casts"] += 1
+                _note_unmapped(want_slot)
                 continue
             _pd = snap_actor_dists(snap_before_idx(cast.get("_seg_idx", 0)))
             if _pd:
@@ -1087,23 +1511,24 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
             acts["target"][0, want_slot] = (slot_of(cast.get("target"))
                                             if cast.get("target") is not None else 0)
             state = enc_env.step(state, acts, tables, cfg)
-            snap = snap_at_or_after(cast.get("_seg_idx", 0))
+            snap_seg, snap = snap_at_or_after_idx(cast.get("_seg_idx", 0))
             env_hp = [float(state["hp"][0, i]) for i in range(cfg.n_actors)]
-            rec_hp = {f.get("id"): f.get("hp") for f in (snap.get("fighters") or [])} if snap else {}
-            comp = {}
-            for si, f in enumerate(_slot_actors):
-                rhp = rec_hp.get(f.get("id"))
-                comp[str(f.get("id"))] = {"env_hp": env_hp[si], "recorded_hp": rhp,
-                                          "abs_err": (abs(env_hp[si] - rhp) if rhp is not None else None)}
+            actors_comp = _actors_compare(snap)
+            clean_info = _finish_clean(actors_comp, snap_seg)
             seq_steps.append({"team": want_team, "spell_id": sid, "actor_slot": want_slot,
                               "spell_slot": int(s_slot),
                               "target_slot": int(acts["target"][0, want_slot]),
                               "env_hp": env_hp,
+                              "env_ap": [float(state["ap"][0, i]) for i in range(cfg.n_actors)],
+                              "env_mp": [float(state["mp"][0, i]) for i in range(cfg.n_actors)],
                               "recorded_tick_round": snap.get("round") if snap else None,
-                              "hp_compare": comp, "env_done": bool(state["done"][0]),
+                              "hp_compare": _hp_compare_from(actors_comp),
+                              "actors_compare": actors_comp,
+                              "inserted_pass_steps": _inserted_pass,
+                              **clean_info,
+                              "env_done": bool(state["done"][0]),
                               "unmapped_so_far": dict(seq_unmapped)})
-        hp_errs = [c["abs_err"] for s in seq_steps for c in s["hp_compare"].values()
-                   if c["abs_err"] is not None]
+        _agg = _summarize_steps(seq_steps)
         _tt = 0
         _prev_team = None
         for _c in casts:
@@ -1122,8 +1547,7 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
             "casts_recorded": len(casts), "team_turns": _tt,
             "steps_replayed": len(seq_steps),
             "unmapped": dict(seq_unmapped),
-            "hp_abs_err_mean": (sum(hp_errs) / len(hp_errs)) if hp_errs else None,
-            "hp_abs_err_max": max(hp_errs) if hp_errs else None,
+            **_agg,
             "steps": seq_steps,
             "caveats": [
                 "sequential micro-step replay: one env step per recorded cast",
@@ -1131,11 +1555,12 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
                 "includes live dice/crit variance by construction",
                 "player resists/power and initiatives are documented defaults, "
                 "not recorded values",
-                "recorder poll gaps can omit casts; comparisons after unmapped "
-                "casts are contaminated (see unmapped_so_far)",
+                "recorder poll gaps can omit casts; per-actor clean flags mark "
+                "comparisons with no unmapped cast by that actor since the last "
+                "poll (inserted pass steps never dirty them; see dirty_actors)",
             ],
             "unsupported_fields": ["cells/LoS/placement (env is 1-D distance)",
-                                   "dice variance + crits (env damage is expected value)",
+                                   "dice variance (env damage is crit-blended expected value)",
                                    "effects/shields/durations beyond mech-table columns",
                                    "multiple spells per actor-turn beyond env AP-loop repeats"],
         }
@@ -1158,6 +1583,7 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
             break
         # env expects the acting team to match state; step flips each call.
         acting_now = int(state["acting_team"][0])
+        _inserted_pass = 0
         if acting_now != team:
             # insert a pass step for the other team (recorded turn order mismatch)
             pass_actions = {"move": np.ones((1, cfg.n_actors), dtype=np.int32),
@@ -1165,6 +1591,7 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
                             "target": np.zeros((1, cfg.n_actors), dtype=np.int32)}
             state = enc_env.step(state, pass_actions, tables, cfg)
             unmapped["inserted_pass_step"] += 1
+            _inserted_pass = 1  # alignment only: never dirties clean flags
         acts = {"move": np.ones((1, cfg.n_actors), dtype=np.int32),
                 "spell": np.full((1, cfg.n_actors), cfg.spells, dtype=np.int32),
                 "target": np.zeros((1, cfg.n_actors), dtype=np.int32)}
@@ -1180,6 +1607,7 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
             s_id = c.get("spell")
             if s_id not in slot_spells.get(a_slot, []):
                 unmapped[f"spell_not_bound:{s_id}"] += 1
+                _note_unmapped(a_slot)
                 continue
             s_slot = slot_spells[a_slot].index(s_id)
             ap_spent[a_slot] += float(tables["spell_ap"][0, a_slot, s_slot])
@@ -1197,6 +1625,7 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
         for a_slot, spent in ap_spent.items():
             if spent > float(spec["ap_max"][0, a_slot]) + 1e-6:
                 unmapped["ap_overflow_casts"] += 1
+                _note_unmapped(a_slot)
         first = run_casts[0]
         actor_slot = slot_of(first.get("source"))
         sid = first.get("spell")
@@ -1217,28 +1646,25 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
             state = {**state, "dist": XP.asarray([_dists], dtype=XP.float32)}
         state = enc_env.step(state, acts, tables, cfg)
         # compare vs the recorded snapshot at/after the run's LAST cast
-        snap = snap_at_or_after(run_casts[-1].get("_seg_idx", 0))
+        snap_seg, snap = snap_at_or_after_idx(run_casts[-1].get("_seg_idx", 0))
         tick_cursor += 1
         env_hp = [float(state["hp"][0, i]) for i in range(cfg.n_actors)]
-        rec_hp = {}
-        if snap:
-            for f in snap.get("fighters") or []:
-                rec_hp[f.get("id")] = f.get("hp")
-        # slots: 0 = player, 1.. = enemies in fighters0 order (build() order)
-        slot_actors = [next(f for f in fighters0 if f.get("is_me"))] + \
-                      [f for f in fighters0 if not f.get("is_me")]
-        comp = {}
-        for slot_idx, f in enumerate(slot_actors):
-            rhp = rec_hp.get(f.get("id"))
-            comp[str(f.get("id"))] = {"env_hp": env_hp[slot_idx], "recorded_hp": rhp,
-                                      "abs_err": (abs(env_hp[slot_idx] - rhp) if rhp is not None else None)}
+        actors_comp = _actors_compare(snap)
+        clean_info = _finish_clean(actors_comp, snap_seg)
         steps_report.append({"team": team, "spell_id": sid, "actor_slot": actor_slot,
                              "spell_slot": int(spell_slot), "target_slot": int(target_slot),
-                             "env_hp": env_hp, "recorded_tick_round": snap.get("round") if snap else None,
-                             "hp_compare": comp, "env_done": bool(state["done"][0]),
+                             "env_hp": env_hp,
+                             "env_ap": [float(state["ap"][0, i]) for i in range(cfg.n_actors)],
+                             "env_mp": [float(state["mp"][0, i]) for i in range(cfg.n_actors)],
+                             "recorded_tick_round": snap.get("round") if snap else None,
+                             "hp_compare": _hp_compare_from(actors_comp),
+                             "actors_compare": actors_comp,
+                             "inserted_pass_steps": _inserted_pass,
+                             **clean_info,
+                             "env_done": bool(state["done"][0]),
                              "unmapped_so_far": dict(unmapped)})
 
-    hp_errs = [c["abs_err"] for s in steps_report for c in s["hp_compare"].values() if c["abs_err"] is not None]
+    _agg = _summarize_steps(steps_report)
     return {
         "fight_id": start.get("fight_id"),
         "map_id": start.get("map_id"),
@@ -1250,8 +1676,7 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
         "casts_recorded": len(casts), "team_turns": len(runs),
         "steps_replayed": len(steps_report),
         "unmapped": dict(unmapped),
-        "hp_abs_err_mean": (sum(hp_errs) / len(hp_errs)) if hp_errs else None,
-        "hp_abs_err_max": max(hp_errs) if hp_errs else None,
+        **_agg,
         "steps": steps_report,
         "caveats": [
             "recorder new_log is poll-based: casts between polls can be missing "
@@ -1263,7 +1688,7 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
             "not recorded values",
         ],
         "unsupported_fields": ["cells/LoS/placement (env is 1-D distance)",
-                               "dice variance + crits (env damage is expected value)",
+                               "dice variance (env damage is crit-blended expected value)",
                                "effects/shields/durations beyond mech-table columns",
                                "multiple casts per turn beyond the first"]
     }

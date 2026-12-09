@@ -498,6 +498,208 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
     }
 
 
+# --------------------------------------------------------------------------- damage pricing port
+# `partition_damage` / `lumped_damage` are the mechanics-side port of
+# `live_adapter._partition_damage` / `expected_damage` (damage only; heal is
+# not priced here). They exist so the Touch/corpus path can price a level
+# exactly the way the live adapter prices it -- same tier rule (strongest
+# per element, then dominant element), same trigger partitions, same crit
+# EV-blend -- instead of carrying a third pricer that drifts. Convention:
+# `spells.jsonl`-shaped rows (and raw `class_SpellLevels` rows) where
+# `dice_num`/`diceSide` are the roll MIN/MAX. This is NOT the Touch
+# `spelllevels_fr` NdS convention `touch_source._expected` prices; feeding
+# NdS rows here would misprice, and `touch_source.slot` does not call these
+# yet (its pricer is unchanged, out of this port's scope).
+_PORT_ELEMENT = {**ELEMENT_DAMAGE, **STEAL_ELEMENTS}
+_PORT_CRIT_HIT_KEYS = ("critical_hit", "criticalHit", "critical_hit_bonus", "crit_bonus")
+_PORT_CRIT_DMG_KEYS = ("damage_critical", "critical_damage", "damage_critical_bonus",
+                       "crit_damage")
+
+
+def _port_ctx_stat(ctx, keys) -> float:
+    if not isinstance(ctx, dict):
+        return 0.0
+    for source in (ctx, ctx.get("stats") or {}, ctx.get("my_stats") or {},
+                   ctx.get("characteristics") or {}, ctx.get("characteristic") or {}):
+        if not isinstance(source, dict):
+            continue
+        for key in keys:
+            val = source.get(key)
+            if val is not None:
+                try:
+                    return float(val)
+                except (TypeError, ValueError):
+                    continue
+    return 0.0
+
+
+def crit_probability(level: Dict[str, Any], caster_ctx=None) -> float:
+    """Crit probability -- the mechanics-side seam, mirroring
+    `live_adapter._crit_probability` exactly (scout-verified client formula,
+    script.js:4371): `0 if cp == 0 else clamp(cp + bonus, 1, 100)/100`.
+    `cp` reads `crit_probability` (jsonl) or `criticalHitProbability`
+    (raw); `bonus` is the caster's `critical_hit` from `caster_ctx`
+    (monsters: no grade field ships it, so 0; player: fighter stats when
+    present). Wisdom never enters. `criticalFailureProbability` is 0 on
+    every shipped level, so no failure term exists to blend.
+    """
+    cp = None
+    for key in ("crit_probability", "criticalHitProbability", "critical_hit_probability"):
+        if level.get(key) is not None:
+            cp = level.get(key)
+            break
+    try:
+        cp = float(cp or 0)
+    except (TypeError, ValueError):
+        cp = 0.0
+    if cp == 0:
+        return 0.0
+    bonus = _port_ctx_stat(caster_ctx, _PORT_CRIT_HIT_KEYS)
+    return min(100.0, max(1.0, cp + bonus)) / 100.0
+
+
+def _port_critical_effects(level: Dict[str, Any]) -> List[Dict[str, Any]]:
+    for key in ("critical_effects", "criticalEffect"):
+        effs = level.get(key)
+        if effs:
+            return effs
+    return level.get("critical_effects") or []
+
+
+def _port_by_element(effects) -> Dict[int, Tuple[float, float, float]]:
+    by_elem: Dict[int, Tuple[float, float, float]] = {}
+    for eff in effects or []:
+        eid = eff.get("effect_id")
+        if eid is None:
+            eid = eff.get("effectId")
+        lo = eff.get("dice_num")
+        if lo is None:
+            lo = eff.get("diceNum") or 0
+        hi = eff.get("dice_side")
+        if hi is None:
+            hi = eff.get("diceSide")
+        hi = hi or lo
+        if lo >= 10000 or hi >= 100000:
+            continue
+        name = _PORT_ELEMENT.get(eid)
+        if name is None or not (lo or hi):
+            continue
+        elem = ELEMENTS.index(name)
+        avg = (lo + hi) / 2.0
+        prev = by_elem.get(elem)
+        if prev is None or avg > prev[0]:
+            by_elem[elem] = (avg, float(lo), float(hi))
+    return by_elem
+
+
+def _port_blend(normal_by, crit_by, p: float, bonus: float):
+    """Element-wise `(1-p)*normal + p*(crit + bonus)` before dominant pick;
+    bounds blend analogously (see `live_adapter._blended_by_elem`)."""
+    out: Dict[int, Tuple[float, float, float]] = {}
+    for elem in list(normal_by) + [e for e in crit_by if e not in normal_by]:
+        n = normal_by.get(elem)
+        c = crit_by.get(elem)
+        out[elem] = (
+            (1.0 - p) * (n[0] if n else 0.0) + p * ((c[0] + bonus) if c else 0.0),
+            (1.0 - p) * (n[1] if n else 0.0) + p * ((c[1] + bonus) if c else 0.0),
+            (1.0 - p) * (n[2] if n else 0.0) + p * ((c[2] + bonus) if c else 0.0),
+        )
+    return out
+
+
+def _port_dominant(by_elem) -> Tuple[float, int, float, float]:
+    if by_elem:
+        elem = max(by_elem, key=lambda e: by_elem[e][0])
+        dmg, dmin, dmax = by_elem[elem]
+        return dmg, elem, dmin, dmax
+    return 0.0, 0, 0.0, 0.0
+
+
+def _port_blended(level, effects, p: float, bonus: float):
+    by_elem = _port_by_element(effects)
+    if p > 0:
+        crit_by = _port_by_element(_port_critical_effects(level))
+        if crit_by:
+            by_elem = _port_blend(by_elem, crit_by, p, bonus)
+    return by_elem
+
+
+def lumped_damage(level: Dict[str, Any], caster_ctx=None) -> Tuple[float, int, float, float]:
+    """`(damage, element_idx, dmg_min, dmg_max)` over all damage effects --
+    the port of `live_adapter.expected_damage` minus its heal return."""
+    p = crit_probability(level, caster_ctx)
+    bonus = _port_ctx_stat(caster_ctx, _PORT_CRIT_DMG_KEYS)
+    return _port_dominant(_port_blended(level, level.get("effects") or [], p, bonus))
+
+
+def partition_damage(level: Dict[str, Any], caster_ctx=None):
+    """`(instant, tb, te)` mirroring `live_adapter._partition_damage`.
+
+    Structure and fallback guards come from the NORMAL damage effects;
+    each existing partition blends element-wise with the crit damage
+    effects carrying the same trigger. `None` -- lumped -- under exactly
+    the live guards (no damage effects, trigger outside {I, TB, TE},
+    non-positive or non-uniform tick durations, TB/TE duration mismatch).
+    """
+    def is_damage(eff) -> bool:
+        eid = eff.get("effect_id")
+        if eid is None:
+            eid = eff.get("effectId")
+        lo = eff.get("dice_num")
+        if lo is None:
+            lo = eff.get("diceNum") or 0
+        hi = eff.get("dice_side")
+        if hi is None:
+            hi = eff.get("diceSide")
+        hi = hi or lo
+        if lo >= 10000 or hi >= 100000:
+            return False
+        return eid in _PORT_ELEMENT and bool(lo or hi)
+
+    effects = [e for e in (level.get("effects") or []) if is_damage(e)]
+    if not effects:
+        return None
+    if any(str(e.get("triggers") or "") not in ("I", "TB", "TE") for e in effects):
+        return None
+    parts = {t: [e for e in effects if str(e.get("triggers") or "") == t]
+             for t in ("I", "TB", "TE")}
+    durations: Dict[str, int] = {}
+    for trigger in ("TB", "TE"):
+        if parts[trigger]:
+            ds = {int(e.get("duration") or 0) for e in parts[trigger]}
+            if len(ds) != 1 or next(iter(ds)) <= 0:
+                return None
+            durations[trigger] = next(iter(ds))
+    if len(durations) == 2 and durations["TB"] != durations["TE"]:
+        return None
+    p = crit_probability(level, caster_ctx)
+    bonus = _port_ctx_stat(caster_ctx, _PORT_CRIT_DMG_KEYS)
+    crit_parts = {t: [] for t in ("I", "TB", "TE")}
+    if p > 0:
+        for eff in _port_critical_effects(level):
+            if is_damage(eff) and str(eff.get("triggers") or "") in crit_parts:
+                crit_parts[str(eff.get("triggers") or "")].append(eff)
+
+    def price(partition, trigger):
+        by_elem = _port_by_element(partition)
+        if p > 0 and crit_parts[trigger]:
+            crit_by = _port_by_element(crit_parts[trigger])
+            if crit_by:
+                by_elem = _port_blend(by_elem, crit_by, p, bonus)
+        return _port_dominant(by_elem)
+
+    instant = price(parts["I"], "I")
+    tb = None
+    if parts["TB"]:
+        d = price(parts["TB"], "TB")
+        tb = (d[0], d[1], durations["TB"])
+    te = None
+    if parts["TE"]:
+        d = price(parts["TE"], "TE")
+        te = (d[0], d[1], durations["TE"])
+    return instant, tb, te
+
+
 # --------------------------------------------------------------------------- report
 def _load(root: Path, name: str) -> Dict[str, Any]:
     return json.loads((root / name).read_text(encoding="utf-8"))

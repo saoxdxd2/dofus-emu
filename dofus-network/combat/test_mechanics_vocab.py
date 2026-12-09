@@ -13,8 +13,9 @@ from __future__ import annotations
 import unittest
 
 from combat.encounter.mechanics import (KINDS, KIND_INDEX, MechanicVocabulary,
-                                        classify_effect, encode_level,
-                                        encode_official)
+                                        classify_effect, crit_probability,
+                                        encode_level, encode_official,
+                                        lumped_damage, partition_damage)
 
 
 def _defn(eid, description):
@@ -168,6 +169,54 @@ class Summon1008ClassifyTests(unittest.TestCase):
         rec = encode_level(level, vocab)
         self.assertEqual(1.0, rec["kinds"][KIND_INDEX["summon"]])
         self.assertEqual([3113], rec["summon_ids"])
+
+
+class CritProbabilitySeamTests(unittest.TestCase):
+    """Mechanics-side crit seam (synthetic labelled levels): scout formula
+    `p = 0 if cp == 0 else clamp(cp + critical_hit_bonus, 1, 100)/100`.
+    This mirrors `live_adapter._crit_probability`; a stat term enters only
+    through `caster_ctx`, and wisdom/damage_critical never move `p`."""
+
+    def test_cp_read_from_either_key_spelling(self):
+        self.assertEqual(0.05, crit_probability({"crit_probability": 5}))
+        self.assertEqual(0.05, crit_probability({"criticalHitProbability": 5}))
+
+    def test_bonus_adds_and_clamps(self):
+        self.assertEqual(0.15, crit_probability(
+            {"crit_probability": 5}, {"critical_hit": 10}))
+        self.assertEqual(1.0, crit_probability(
+            {"crit_probability": 95}, {"critical_hit": 10}))
+        self.assertEqual(0.01, crit_probability(
+            {"crit_probability": 5}, {"critical_hit": -10}))
+
+    def test_cp0_stays_zero_with_bonus(self):
+        self.assertEqual(0.0, crit_probability(
+            {"crit_probability": 0}, {"critical_hit": 10}))
+
+    def test_damage_critical_and_wisdom_do_not_move_p(self):
+        self.assertEqual(0.05, crit_probability(
+            {"crit_probability": 5},
+            {"damage_critical": 4, "wisdom": 180}))
+
+    def test_partition_port_blends_crit_mixed_level(self):
+        # Synthetic labelled I+TB with crit lists: instant blends cp50
+        # (20 -> 30 crit = 25), TB tick blends (10 -> 20 crit = 15).
+        lv = {"crit_probability": 50,
+              "effects": [
+                  {"effect_id": 99, "dice_num": 20, "dice_side": 20,
+                   "value": 0, "duration": 0, "triggers": "I"},
+                  {"effect_id": 99, "dice_num": 10, "dice_side": 10,
+                   "value": 0, "duration": 2, "triggers": "TB"}],
+              "critical_effects": [
+                  {"effect_id": 99, "dice_num": 30, "dice_side": 30,
+                   "value": 0, "duration": 0, "triggers": "I"},
+                  {"effect_id": 99, "dice_num": 20, "dice_side": 20,
+                   "value": 0, "duration": 2, "triggers": "TB"}]}
+        self.assertEqual(((25.0, 2, 25.0, 25.0), (15.0, 2, 2), None),
+                         partition_damage(lv))
+        # Lumped dominant blends per element across tiers: fire normal
+        # tier 20, crit tier 30 -> 25.
+        self.assertEqual((25.0, 2, 25.0, 25.0), lumped_damage(lv))
 
 
 if __name__ == "__main__":
