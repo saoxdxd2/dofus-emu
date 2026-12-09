@@ -126,18 +126,19 @@ def _raw_level_crit_triggers() -> Dict[int, List[Optional[str]]]:
 # levels in `spells.jsonl` stored order (= client `class_Spells.spellLevels`
 # order for every shipped spell; NOT min_player_level order -- spells
 # 2429/2519/2532 prove stored order is the client order). Row-build inlines
-# the executed levels' NORMAL effects into a shallow copy of the parent
-# level so the existing pricers (expected/lumped damage, TB/TE partition,
+# executed effects into a shallow copy of the parent level (BOTH tiers) so
+# the existing pricers (expected/lumped damage, TB/TE partition,
 # mechanic/state columns, summon ids, condition retention) handle them
 # unchanged. Parent ap/range/cooldown are the parent level's either way.
-# Crit lists are NOT expanded: shipped crit execs point at crit-variant
-# spells (e.g. spell 46 level 226 crit 1160 -> 12503, whose levels carry
-# only crit effects mirroring the parent crit tier 99 dice 25-28), so the
-# parent's own crit rows already price that tier; expanding crit execs
-# into exec NORMAL effects would price a crit tier the client never
-# writes. Residual: a crit exec whose crit-variant tier beat the parent
-# crit tier would be missed -- no shipped witness found in the audit for
-# the dominant tier (46/12503 ties it).
+# Tier selection is the client's `_computeSpell` rule (script.js:86215):
+# rank picks the exec level ROW (`setLevel`, :65376), then crit list iff
+# `(incoming crit flag OR normal list empty) AND crit list non-empty`,
+# flag propagating to nested execs (:86359). The NORMAL tier therefore
+# reaches crit-only targets through the empty-normal fallback (spell
+# 6061 via 6063 level 26721: crit 98 dice 17-19), and the CRIT tier
+# prices exec crit lists where present (spell 4005 level 21547: crit
+# tier 110.5 from 4004's crit list, beating the parent crit row's 55.5;
+# spell 630 level 2698: crit exec rank 3 falls back to normal dice 50).
 def _levels_by_spell(levels: Dict[int, dict]) -> Dict[int, List[dict]]:
     """Graph levels grouped by spell_id, preserving `load_graph` insertion
     (= `spells.jsonl` stored = client rank) order within each spell."""
@@ -164,30 +165,45 @@ def _has_execute_effect(effects) -> bool:
 
 
 def _expanded_level_row(level_row: dict, level_resolver) -> dict:
-    """Parent level with 792/1160 riders inlined, or the row itself when it
-    carries no rider (identity: non-parent rows stay bit-identical and no
-    copy is paid). Skipped-branch counts are not threaded into rows; the
-    helper's return carries them for tests/callers that ask."""
+    """Parent level with 792/1160 riders inlined in BOTH tiers (normal list
+    at flag False, crit list at flag True -- see the block comment above),
+    or the row itself when neither tier carries a rider (identity:
+    non-parent rows stay bit-identical and no copy is paid).
+    Skipped-branch counts are not threaded into rows; the helper's return
+    carries them for tests/callers that ask."""
     if level_resolver is None or not isinstance(level_row, dict):
         return level_row
     effects = level_row.get("effects") or []
-    if not _has_execute_effect(effects):
+    crit_effects = _critical_effects(level_row)
+    if not (_has_execute_effect(effects) or _has_execute_effect(crit_effects)):
         return level_row
     expanded, _skipped = resolve_executed_effects(
         effects, level_resolver,
         parent_spell_id=level_row.get("spell_id"),
         parent_level_id=level_row.get("level_id"))
-    return {**level_row, "effects": expanded}
+    out = {**level_row, "effects": expanded}
+    if crit_effects:
+        expanded_crit, _skipped = resolve_executed_effects(
+            crit_effects, level_resolver,
+            parent_spell_id=level_row.get("spell_id"),
+            parent_level_id=level_row.get("level_id"), critical=True)
+        # Preserve the row's own crit key spelling.
+        crit_key = "critical_effects" if level_row.get("critical_effects") \
+            is not None else "criticalEffect"
+        out[crit_key] = expanded_crit
+    return out
 
 
-def _expand_effects(level_row: dict, effects, level_resolver):
-    """`_expanded_level_row` for pricers handed a bare effect list."""
+def _expand_effects(level_row: dict, effects, level_resolver, critical=False):
+    """`_expanded_level_row` for pricers handed a bare effect list of one
+    tier (`critical=True` when the list is the level's crit list)."""
     if level_resolver is None:
         return list(effects or [])
     expanded, _skipped = resolve_executed_effects(
         list(effects or []), level_resolver,
         parent_spell_id=(level_row or {}).get("spell_id"),
-        parent_level_id=(level_row or {}).get("level_id"))
+        parent_level_id=(level_row or {}).get("level_id"),
+        critical=critical)
     return expanded
 
 
@@ -477,9 +493,15 @@ def _damage_effects_from(effects) -> List[dict]:
     return picked
 
 
-def _crit_damage_effects(level_row: dict) -> List[dict]:
-    """Damage-classified crit effects -- the set the blend prices on the crit side."""
-    return _damage_effects_from(_critical_effects(level_row))
+def _crit_damage_effects(level_row: dict, level_resolver=None) -> List[dict]:
+    """Damage-classified crit effects -- the set the blend prices on the crit side.
+
+    With `level_resolver` the crit list expands at flag True first, so
+    exec crit lists (and empty-normal fallbacks) price the crit tier.
+    """
+    return _damage_effects_from(_expand_effects(
+        level_row, _critical_effects(level_row), level_resolver,
+        critical=True))
 
 
 def expected_damage(level_row: dict, caster_ctx=None,
@@ -492,14 +514,20 @@ def expected_damage(level_row: dict, caster_ctx=None,
     line's EV: the blend prices damage only. With `p == 0`, no crit damage
     effects, or no crit list, the returned tuple is bit-identical to the
     pre-blend normal-only price. With `level_resolver`, 792/1160 riders
-    inline into the normal effects first (see `_expanded_level_row`);
-    without one this prices the parent level alone, exactly as before.
+    inline per tier first (normal at flag False, crit at flag True; see
+    `_expanded_level_row`); without one this prices the parent level
+    alone, exactly as before.
     """
     by_elem, heal = _price_effects(
         _expand_effects(level_row, level_row.get("effects") or [], level_resolver))
     p = _crit_probability(level_row, caster_ctx)
     if p > 0:
-        crit_by, _crit_heal = _price_effects(_critical_effects(level_row))
+        # Crit tier expands at flag True (client selection): exec crit
+        # lists price here -- spell 4005 level 21547 blends 110.5, not
+        # the parent crit row's 55.5.
+        crit_by, _crit_heal = _price_effects(_expand_effects(
+            level_row, _critical_effects(level_row), level_resolver,
+            critical=True))
         if crit_by:
             by_elem = _blended_by_elem(by_elem, crit_by, p,
                                        _critical_damage_bonus(caster_ctx))
@@ -600,9 +628,10 @@ def _partition_damage(level_row: dict, caster_ctx=None,
     durations also falls back: the one `spell_duration` column cannot arm two
     timers at two durations (no shipped level carries TB and TE together).
 
-    With `level_resolver`, 792/1160 riders inline into the NORMAL damage
-    effects before partitioning, so an executed TB/TE tick creates and
-    prices its partition here; crit riders are not expanded (above).
+    With `level_resolver`, 792/1160 riders inline per tier before
+    partitioning: NORMAL (flag False) sets structure, so an executed
+    TB/TE tick creates and prices its partition here; the crit tiers
+    blend from the CRIT list expanded at flag True.
     """
     effects = _damage_effects_from(_expand_effects(
         level_row, level_row.get("effects") or [], level_resolver))
@@ -628,7 +657,7 @@ def _partition_damage(level_row: dict, caster_ctx=None,
     p = _crit_probability(level_row, caster_ctx)
     crit_parts = {trigger: [] for trigger in ("I", "TB", "TE")}
     if p > 0:
-        for eff in _crit_damage_effects(level_row):
+        for eff in _crit_damage_effects(level_row, level_resolver):
             trig = str(eff.get("triggers") or "")
             if trig in crit_parts:
                 crit_parts[trig].append(eff)

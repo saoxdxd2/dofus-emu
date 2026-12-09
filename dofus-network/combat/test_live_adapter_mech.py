@@ -2037,7 +2037,9 @@ class ExecuteSpellTests(unittest.TestCase):
         # (same level): expansion adds nothing and counts the stop.
         lv = self.adapter.levels[2698]
         self.assertEqual((0.0, 0, 0.0, 0.0, 0.0), expected_damage(lv))
-        self.assertEqual((25.0, 4, 0.0, 25.0, 25.0),
+        # Crit tier (cp5): parent crit exec rank3 crit list empty ->
+        # normal fallback dice 50; blend 0.95*25 + 0.05*50 = 26.25.
+        self.assertEqual((26.25, 4, 0.0, 26.25, 26.25),
                          expected_damage(lv, level_resolver=self.resolver))
         lv_same = self.adapter.levels[17101]
         expanded, skipped = resolve_executed_effects(
@@ -2045,6 +2047,111 @@ class ExecuteSpellTests(unittest.TestCase):
             parent_level_id=17101)
         self.assertEqual(1, skipped)
         self.assertEqual(lv_same["effects"], expanded)
+
+    def test_crit_tier_exec_selection_4005(self):
+        # Reviewer witness (client _computeSpell tier rule, script.js
+        # 86215): spell 4005 level 21547 cp35. Raw shipped dice: parent
+        # normal 96 water 41-50, parent crit 96 51-60 (avg 55.5); normal
+        # rider 792 -> 4004 rank1 = level 21545 normal 96 81-100 (90.5);
+        # crit rider 792 -> 4004 rank2 = level 21546, normal EMPTY, crit
+        # 96 101-120 (110.5). Crit-tier selection therefore blends
+        # 0.65*90.5 + 0.35*110.5 = 97.5 (bounds 88.0/107.0) -- not the
+        # parent-only blend 49.0, and not normal-expansion-only 78.25.
+        lv = self.adapter.levels[21547]
+        self.assertEqual(35, lv["crit_probability"])
+        self.assertEqual([(96, 41, 50), (792, 4004, 1)],
+                         [(e["effect_id"], e["dice_num"], e["dice_side"])
+                          for e in lv["effects"]])
+        self.assertEqual([(96, 51, 60), (792, 4004, 2)],
+                         [(e["effect_id"], e["dice_num"], e["dice_side"])
+                          for e in lv.get("critical_effects") or []])
+        rank1, rank2 = self.resolver(4004)
+        self.assertEqual([], rank2["effects"])
+        self.assertEqual([(96, 101, 120)],
+                         [(e["effect_id"], e["dice_num"], e["dice_side"])
+                          for e in rank2["critical_effects"]
+                          if e["effect_id"] == 96])
+        normal_exp, _ = resolve_executed_effects(
+            lv["effects"], self.resolver, parent_spell_id=4005,
+            parent_level_id=21547)
+        self.assertIn((96, 81, 100), {(e["effect_id"], e["dice_num"],
+                                       e["dice_side"]) for e in normal_exp})
+        crit_exp, _ = resolve_executed_effects(
+            lv["critical_effects"], self.resolver, parent_spell_id=4005,
+            parent_level_id=21547, critical=True)
+        self.assertIn((96, 101, 120), {(e["effect_id"], e["dice_num"],
+                                        e["dice_side"]) for e in crit_exp})
+        self.assertEqual((49.0, 3, 0.0, 44.5, 53.5), expected_damage(lv))
+        self.assertEqual((97.5, 3, 0.0, 88.0, 107.0),
+                         expected_damage(lv, level_resolver=self.resolver))
+        self.assertEqual(((97.5, 3, 88.0, 107.0), None, None),
+                         _partition_damage(lv, level_resolver=self.resolver))
+        row = self.adapter._rows_for_spell_ids([4005], 1)[0]
+        self.assertEqual((97.5, 88.0, 107.0, 3),
+                         (row["damage"], row["dmg_min"], row["dmg_max"],
+                          row["element"]))
+
+    def test_empty_normal_fallback_6063_both_tiers(self):
+        # Spell 6063 level 26721 (cp0): sole effect 1160 -> 6061 rank1
+        # (value 63, ignored). Target level 26709: normal EMPTY, crit
+        # 98 air 17-19 (avg 18) + 1080. Client rule (normal empty ->
+        # crit list) prices 18 in the NORMAL tier; the crit flag selects
+        # the same crit list in the crit tier. Rank2 = 19-21 (20).
+        lv = self.adapter.levels[26721]
+        self.assertEqual([(1160, 6061, 1, 63)],
+                         [(e["effect_id"], e["dice_num"], e["dice_side"],
+                           e["value"]) for e in lv["effects"]])
+        target = self.resolver(6061)[0]
+        self.assertEqual([], target["effects"])
+        self.assertEqual((18.0, 4, 17.0, 19.0),
+                         _partition_damage(lv, level_resolver=self.resolver)[0])
+        self.assertEqual((18.0, 4, 0.0, 17.0, 19.0),
+                         expected_damage(lv, level_resolver=self.resolver))
+        self.assertEqual((0.0, 0, 0.0, 0.0, 0.0), expected_damage(lv))
+        for critical in (False, True):
+            with self.subTest(critical=critical):
+                expanded, skipped = resolve_executed_effects(
+                    lv["effects"], self.resolver, parent_spell_id=6063,
+                    parent_level_id=26721, critical=critical)
+                self.assertEqual(0, skipped)
+                self.assertIn((98, 17, 19),
+                              {(e["effect_id"], e["dice_num"], e["dice_side"])
+                               for e in expanded})
+        lv2 = self.adapter.levels[26723]
+        self.assertEqual((20.0, 4, 0.0, 19.0, 21.0),
+                         expected_damage(lv2, level_resolver=self.resolver))
+        row = self.adapter._rows_for_spell_ids([6063], 1)[0]
+        self.assertEqual(18.0, row["damage"])
+
+    def test_crit_tier_anomalies_still_skip(self):
+        # Tier-independent anomaly rules: the 3 shipped crit-list
+        # over-rank rows still skip at flag True, and total crit-tier
+        # skipped branches over all shipped crit lists is 10.
+        total = 0
+        for lv in self.adapter.levels.values():
+            crit = lv.get("critical_effects") or []
+            if crit:
+                _exp, sk = resolve_executed_effects(
+                    crit, self.resolver, parent_spell_id=lv["spell_id"],
+                    parent_level_id=lv["level_id"], critical=True)
+                total += sk
+        self.assertEqual(10, total)
+        for level_id, _sid, tgt, rank in ((41782, 11979, 12513, 2),
+                                          (42051, 12143, 12147, 2),
+                                          (42056, 12147, 12143, 2)):
+            with self.subTest(level_id=level_id):
+                lv = self.adapter.levels[level_id]
+                eff = [e for e in (lv.get("critical_effects") or [])
+                       if e["effect_id"] in (792, 1160)
+                       and e["dice_num"] == tgt and e["dice_side"] == rank][0]
+                expanded, skipped = resolve_executed_effects(
+                    [eff], self.resolver, critical=True)
+                self.assertEqual(([eff], 1), (expanded, skipped))
+                self.assertGreaterEqual(
+                    resolve_executed_effects(
+                        lv.get("critical_effects") or [], self.resolver,
+                        parent_spell_id=lv["spell_id"],
+                        parent_level_id=level_id, critical=True)[1], 1)
 
     def test_summon_bearing_execs_1160_and_792(self):
         # 1160 witness: spell 426 level 2128 -- 1160 -> 3932 r1 summons
@@ -2211,7 +2318,8 @@ class ExecuteSpellTests(unittest.TestCase):
     def test_cross_path_parity_live_vs_mechanics_on_exec_witnesses(self):
         # w15 cross-test pattern, extended: live and mechanics ports agree
         # exactly on exec-expanded witnesses, partition and lumped alike.
-        for level_id in (9171, 16066, 16067, 2698, 226, 227, 11501, 2128):
+        for level_id in (9171, 16066, 16067, 2698, 226, 227, 11501, 2128,
+                         21547, 26721):
             with self.subTest(level_id=level_id):
                 lv = self.adapter.levels[level_id]
                 self.assertEqual(_partition_damage(lv, level_resolver=self.resolver),

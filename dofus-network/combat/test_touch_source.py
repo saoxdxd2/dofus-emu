@@ -232,6 +232,20 @@ class ExecuteSpellTouchSyntheticTests(unittest.TestCase):
                               _touch_eff(99, 1, 6)]}
                 self.assertEqual(3.5, data.slot(parent)["damage"])
 
+    def test_empty_normal_target_contributes_crit_list(self):
+        # Client empty-normal fallback (script.js:86215): exec target
+        # level 9011 normal=[] crit=[99 2d6] prices 7.0 in touch slot
+        # (normal tier expansion, flag False) -- spell 6061/6063 shape.
+        by_spell = {7002: [
+            {"id": 9011, "spellId": 7002, "apCost": 3, "minRange": 1, "range": 4,
+             "effects": [], "criticalEffect": [_touch_eff(99, 2, 6)]}]}
+        data = self._data(by_spell)
+        parent = {"id": 9006, "spellId": 7001, "apCost": 4, "minRange": 1,
+                  "range": 5, "effects": [_touch_eff(1160, 7002, 1)]}
+        row = data.slot(parent)
+        self.assertIsNotNone(row)
+        self.assertEqual(7.0, row["damage"])
+
     def test_constructor_less_without_by_spell_skips_not_crashes(self):
         data = TouchData.__new__(TouchData)
         data.monsters = {}

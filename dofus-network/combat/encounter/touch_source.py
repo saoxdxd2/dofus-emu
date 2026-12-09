@@ -207,8 +207,14 @@ class TouchData:
         when it carries no rider. Touch pricing then runs unchanged on the
         expanded effects: damage/heal sums in `slot`, `mechanic_columns`
         (raw NdS convention, same rows), summon ids. Parent ap/range stay
-        the parent level's. Touch has no TB/TE tick columns, so an exec
-        tick contributes its duration/mechanic columns here but, like every
+        the parent level's. Tier: NORMAL expansion (flag False), so a
+        crit-only exec target contributes its crit list through the
+        client's empty-normal fallback (spell 6061 via 6063). Touch prices
+        no crit tier at all (pre-existing: `slot` sums the normal list),
+        so crit-list exec rows in a parent crit list are not expanded
+        here -- the live/mechanics-port crit pricing is the tiered path.
+        Touch has no TB/TE tick columns either, so an exec tick
+        contributes its duration/mechanic columns here but, like every
         touch TB row, no tick damage -- pre-existing touch residual, not
         exec-specific."""
         effects = (level or {}).get("effects") or []

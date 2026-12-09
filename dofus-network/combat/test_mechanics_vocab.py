@@ -356,6 +356,86 @@ class ExecuteSpellResolutionTests(unittest.TestCase):
         self.assertEqual((20.0, 2, 20.0, 20.0),
                          lumped_damage(lv, level_resolver=self.resolver))
 
+    def test_crit_tier_selects_crit_lists_and_propagates(self):
+        # Crit-in-crit (synthetic, labelled): A crit exec -> B; B crit
+        # exec -> C. At flag True both levels contribute CRIT lists; the
+        # same parent crit list at flag False contributes normal lists.
+        levels = {
+            7002: [{"level_id": 9011, "effects": [
+                        _jsonl_eff(99, 5, 5), _jsonl_eff(1160, 7003, 1)],
+                      "critical_effects": [
+                        _jsonl_eff(99, 9, 9), _jsonl_eff(1160, 7003, 1)]}],
+            7003: [{"level_id": 9021, "effects": [_jsonl_eff(97, 3, 3)],
+                    "critical_effects": [_jsonl_eff(97, 7, 7)]}],
+        }
+        resolver = lambda s: levels.get(int(s)) or []
+        parent_crit = [_jsonl_eff(1160, 7002, 1)]
+        crit_exp, sk = resolve_executed_effects(
+            parent_crit, resolver, critical=True)
+        self.assertEqual(0, sk)
+        self.assertEqual([1160, 99, 1160, 97],
+                         [e["effect_id"] for e in crit_exp])
+        self.assertEqual([(99, 9), (97, 7)],
+                         [(e["effect_id"], e["dice_num"])
+                          for e in crit_exp if e["effect_id"] in (97, 99)])
+        norm_exp, sk = resolve_executed_effects(
+            parent_crit, resolver, critical=False)
+        self.assertEqual(0, sk)
+        self.assertEqual([(99, 5), (97, 3)],
+                         [(e["effect_id"], e["dice_num"])
+                          for e in norm_exp if e["effect_id"] in (97, 99)])
+
+    def test_crit_flag_drops_when_crit_list_empty(self):
+        # B has no crit list: crit-tier expansion falls back to B normal
+        # and the flag drops, so nested C contributes NORMAL, not crit.
+        levels = {
+            7002: [{"level_id": 9011, "critical_effects": [],
+                    "effects": [_jsonl_eff(1160, 7003, 1)]}],
+            7003: [{"level_id": 9021, "effects": [_jsonl_eff(97, 3, 3)],
+                    "critical_effects": [_jsonl_eff(97, 7, 7)]}],
+        }
+        expanded, sk = resolve_executed_effects(
+            [_jsonl_eff(1160, 7002, 1)], lambda s: levels.get(int(s)) or [],
+            critical=True)
+        self.assertEqual(0, sk)
+        self.assertEqual([(97, 3)],
+                         [(e["effect_id"], e["dice_num"])
+                          for e in expanded if e["effect_id"] == 97])
+
+    def test_empty_normal_fallback_both_tiers(self):
+        # Target normal empty, crit present: BOTH flags select crit list
+        # (client 86215 empty-normal clause) -- spell 6061/6063 shape.
+        levels = {7002: [{"level_id": 9011, "effects": [],
+                           "critical_effects": [_jsonl_eff(98, 17, 19)]}]}
+        resolver = lambda s: levels.get(int(s)) or []
+        for critical in (False, True):
+            with self.subTest(critical=critical):
+                expanded, sk = resolve_executed_effects(
+                    [_jsonl_eff(1160, 7002, 1)], resolver, critical=critical)
+                self.assertEqual(0, sk)
+                self.assertEqual([1160, 98],
+                                 [e["effect_id"] for e in expanded])
+
+    def test_partition_crit_tier_prices_exec_crit_list(self):
+        # Parent normal instant 10 (no exec row); parent crit list carries
+        # 20 plus exec -> B whose crit list is 40 (normal 30). Crit tier
+        # selection blends 0.5*10 + 0.5*max(20,40) = 25; normal-list or
+        # unexpanded crit blends would give 20 / 15 respectively.
+        levels = {7002: [{"level_id": 9011, "spell_id": 7002,
+                           "effects": [_jsonl_eff(99, 30, 30)],
+                           "critical_effects": [_jsonl_eff(99, 40, 40)]}]}
+        lv = {"spell_id": 7001, "level_id": 9001, "crit_probability": 50,
+              "effects": [_jsonl_eff(99, 10, 10)],
+              "critical_effects": [_jsonl_eff(99, 20, 20),
+                                   _jsonl_eff(1160, 7002, 1)]}
+        resolver = lambda s: levels.get(int(s)) or []
+        self.assertEqual(((15.0, 2, 15.0, 15.0), None, None),
+                         partition_damage(lv))
+        self.assertEqual(((25.0, 2, 25.0, 25.0), None, None),
+                         partition_damage(lv, level_resolver=resolver))
+        self.assertEqual((25.0, 2, 25.0, 25.0),
+                         lumped_damage(lv, level_resolver=resolver))
+
     def test_encode_level_counts_exec_kinds_with_resolver(self):
         vocab = MechanicVocabulary({"181": {
             "id": 181, "descriptionId": "Summons #1", "category": 0,
