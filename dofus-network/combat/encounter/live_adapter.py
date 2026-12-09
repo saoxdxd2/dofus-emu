@@ -760,7 +760,12 @@ class FightAdapter:
         actors = [player] + enemies
         self.assumptions += [
             "player resists/power = 0 (not in capture)",
-            "initiative slots: player first, enemies in capture order",
+            "initiative: captured value when present, else 4x grade agility "
+            "(enemies) / strength (player), else the documented 4x-level "
+            "fallback (spec first_team stays 0 in the adapter; the "
+            "generators derive it from these initiative values)",
+            "enemy power = 10 (harvested permanent_damage_percent, every "
+            "live_fights2 fighter)",
             "enemy grade chosen by closest life_points to recorded start hp",
         ]
 
@@ -915,16 +920,61 @@ class FightAdapter:
         dist = np.zeros((1, n), dtype=np.float32)
         initiative = np.zeros((1, n), dtype=np.float32)
         alive = np.zeros((1, n), dtype=bool)
+        power = np.zeros((1, n), dtype=np.float32)
         base_dist = 0
         grades_used = {}
+
+        def raw_grade_agility(mid, grade_no):
+            """Agility from the shipped Touch monster table, cached per adapter.
+
+            The game-graph grades drop `agility` (they keep `wisdom`); the raw
+            class_Monsters grades carry it and match the graph grades grade for
+            grade (verified over all 14203 grades: life_points and wisdom
+            agree), so `(monster_id, grade)` is an exact join, not a proxy.
+            Loaded lazily on first enemy use and only when the graph grade
+            itself carries no agility.
+            """
+            cache = getattr(self, "_raw_grade_agility", None)
+            if cache is None:
+                cache = {}
+                raw_path = ROOT.parent / "recon" / "static" / "raw" / "class_Monsters.json"
+                if raw_path.is_file():
+                    raw = json.loads(raw_path.read_text(encoding="utf-8", errors="replace"))
+                    for row in (raw.values() if isinstance(raw, dict) else raw):
+                        if not isinstance(row, dict):
+                            continue
+                        for g in (row.get("grades") or []):
+                            if isinstance(g, dict) and g.get("agility") is not None:
+                                cache[(int(row.get("id") or g.get("monsterId") or -1),
+                                       int(g.get("grade") or -1))] = g.get("agility")
+                self._raw_grade_agility = cache
+            return cache.get((int(mid or -1), int(grade_no or -1)))
+
         for idx, actor in enumerate(actors):
             hp[0, idx] = actor.get("hp") or 0
             alive[0, idx] = (actor.get("hp") or 0) > 0
             ap_max[0, idx] = actor.get("ap") or 6
             mp_max[0, idx] = actor.get("mp") or 3
-            initiative[0, idx] = 100 - idx
             if idx == 0:
                 max_hp[0, idx] = actor.get("hp") or 1
+                # Player initiative. The one harvested sample (live_fights2,
+                # all six fights are the same character) has initiative 107
+                # == strength 107 in my_stats, at level 25-26 with agility 0:
+                # strength is the only stat that matches, but n=1 character,
+                # so it is used only when a fighter actually carries it. A
+                # captured `initiative` field is that fighter's own ground
+                # truth and wins over both. Absent both, the unverified
+                # fallback is 4 x level (level 25 -> 100, near the sampled
+                # 107 at that level; level defaults to 1 when absent).
+                stats = actor.get("my_stats") or {}
+                if actor.get("initiative") is not None:
+                    initiative[0, idx] = float(actor["initiative"])
+                elif actor.get("strength") is not None:
+                    initiative[0, idx] = float(actor["strength"])
+                elif stats.get("strength") is not None:
+                    initiative[0, idx] = float(stats["strength"])
+                else:
+                    initiative[0, idx] = 4.0 * float(actor.get("level") or 1)
             else:
                 mid = self.resolve_actor(actor.get("name"), actor.get("hp") or 0)
                 mon = self.monsters.get(mid) if mid is not None else None
@@ -935,13 +985,39 @@ class FightAdapter:
                 res[0, idx] = [grade.get("neutral_res") or 0, grade.get("earth_res") or 0,
                                grade.get("fire_res") or 0, grade.get("water_res") or 0,
                                grade.get("air_res") or 0]
+                # Enemy initiative is 4 x grade agility, exact on every
+                # harvested live_fights2 monster (Purple Piwi grade 2:
+                # agility 38, initiative 152; Blue Piwi grade 5: 50 -> 200).
+                # A captured fighter's own initiative is ground truth and
+                # wins; the raw Touch table supplies agility where the graph
+                # grade dropped it. Last resort is the unverified fallback
+                # 4 x grade level, documented here rather than randomised.
+                if actor.get("initiative") is not None:
+                    initiative[0, idx] = float(actor["initiative"])
+                else:
+                    agility = grade.get("agility")
+                    if agility is None:
+                        agility = raw_grade_agility(mid, grade.get("grade"))
+                    if agility is not None:
+                        initiative[0, idx] = 4.0 * float(agility)
+                    else:
+                        initiative[0, idx] = 4.0 * float(grade.get("level") or 1)
+                # Harvested permanent_damage_percent is 10 for every
+                # live_fights2 fighter, foes included, and env `power` is
+                # exactly that percent bonus. Enemies carry the constant;
+                # the player slot stays 0 (callers own player power).
+                power[0, idx] = 10.0
         if len(actors) > 1 and actors[0].get("cell") is not None and actors[1].get("cell") is not None:
             base_dist = manhattan(actors[0]["cell"], actors[1]["cell"])
         for idx in range(n):
             dist[0, idx] = base_dist if idx > 0 else base_dist
+        # first_team stays 0 in the adapter (the pre-existing contract live
+        # boards are built on); initiative values themselves never reorder
+        # slots in env, so the generators derive first_team from them --
+        # tools/generate_encounters.py and build_dataset both do.
         spec = {
             "hp": hp, "max_hp": max_hp, "ap_max": ap_max, "mp_max": mp_max,
-            "power": np.zeros((1, n), dtype=np.float32), "res": res, "dist": dist,
+            "power": power, "res": res, "dist": dist,
             "initiative": initiative, "alive": alive,
             "first_team": np.zeros((1,), dtype=np.int32),
         }

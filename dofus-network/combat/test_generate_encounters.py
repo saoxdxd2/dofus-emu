@@ -47,14 +47,31 @@ LEGACY_KEYS = frozenset({
     "spell_rmax", "spell_rmin"})
 
 
-def _generate(out: Path, class_name: str, samples: int, mech: bool) -> dict:
+def _generate(out: Path, class_name: str, samples: int, mech: bool,
+              seed: int = 11, player_level=None, stats_preset=None) -> dict:
     cmd = [sys.executable, str(GENERATOR), "--samples", str(samples),
-           "--seed", "11", "--class-name", class_name, "--out", str(out)]
+           "--seed", str(seed), "--class-name", class_name, "--out", str(out)]
     if mech:
         cmd.append("--mech-tables")
+    if player_level is not None:
+        cmd += ["--player-level", str(player_level)]
+    if stats_preset is not None:
+        cmd += ["--stats-preset", stats_preset]
     subprocess.run(cmd, cwd=str(DN), check=True, capture_output=True, text=True)
     with np.load(out) as data:
         return {k: data[k] for k in data.files}
+
+
+def _first_team_matches_initiative(pack: dict) -> bool:
+    """first_team is the higher-initiative side (ties to the player)."""
+    inits, groups, mids = pack["initiative"], pack["group"], pack["monster_id"]
+    for row in range(len(pack["first_team"])):
+        foes = [inits[row, j] for j in range(1, 1 + int(groups[row]))
+                if mids[row, j] != 0]
+        want = 0 if not foes or inits[row, 0] >= max(foes) else 1
+        if want != int(pack["first_team"][row]):
+            return False
+    return True
 
 
 class GeneratedPackMechColumnsTests(unittest.TestCase):
@@ -73,6 +90,9 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
         cls.sram_legacy = _generate(tmp / "sram_legacy.npz", "Sram", 16, mech=False)
         cls.sram_mech_a = _generate(tmp / "sram_mech_a.npz", "Sram", 16, mech=True)
         cls.sram_mech_b = _generate(tmp / "sram_mech_b.npz", "Sram", 16, mech=True)
+        cls.sram_real = _generate(tmp / "sram_real.npz", "Sram", 16, mech=False,
+                                  stats_preset="real")
+        cls.tmp_path = tmp
 
     @classmethod
     def tearDownClass(cls):
@@ -101,6 +121,43 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
         self.assertEqual(LEGACY_KEYS, frozenset(self.sram_legacy))
         for col in OPTIONAL_MECH_COLUMNS:
             self.assertNotIn(col, self.sram_legacy, col)
+
+    def test_first_team_matches_the_higher_initiative_side(self):
+        # Was hardcoded 0 (player always first). Empty packs are impossible
+        # here (the generator only writes groups >= 1), so both sides of the
+        # comparison are exercised across the seeded pack.
+        for pack in (self.sram_mech, self.sram_legacy, self.sram_real):
+            self.assertTrue(_first_team_matches_initiative(pack))
+        self.assertTrue(bool((self.sram_mech["first_team"] == 1).any()),
+                        "seeded lvl-20 pack must contain enemy-first boards")
+
+    def test_real_preset_player_resist_is_the_harvested_zero(self):
+        # Harvested player resist_percent is 0 in every element on every
+        # live_fights2 poll; only the `real` preset pins it (the curriculum
+        # tiers keep their resist knobs). Player power stays the real 20.
+        pack = self.sram_real
+        self.assertTrue(bool((pack["res"][:, 0, :] == 0.0).all()))
+        self.assertTrue(bool((pack["power"][:, 0] == 20).all()))
+        # Enemies carry the harvested permanent_damage_percent constant.
+        occupied = pack["monster_id"][:, 1:] != 0
+        self.assertGreater(int(occupied.sum()), 0)
+        self.assertTrue(bool((pack["power"][:, 1:][occupied] == 10.0).all()))
+
+    def test_player_level_200_pack_contains_over_1500hp_trash(self):
+        # The old life_points <= 1500 filter passed 80/1291 in-band grades at
+        # player level 200. Bounded deterministic seed search (first seed
+        # already hits: 93% of in-band grades exceed 1500 HP).
+        found = None
+        for seed in range(6):
+            pack = _generate(self.tmp_path / f"lvl200_{seed}.npz", "Sram", 32,
+                             mech=False, seed=seed, player_level=200)
+            trash = (pack["monster_id"][:, 1:] != 0) & ~pack["boss"][:, 1:]
+            if trash.any() and float(pack["hp"][:, 1:][trash].max()) > 1500.0:
+                found = pack
+                break
+        self.assertIsNotNone(found,
+                             "no >1500 HP trash monster in 6 seeded lvl-200 packs")
+        self.assertTrue(_first_team_matches_initiative(found))
 
     def test_same_seed_mech_packs_are_identical(self):
         self.assertEqual(sorted(self.sram_mech_a), sorted(self.sram_mech_b))

@@ -156,12 +156,36 @@ def main() -> int:
     player_hp, player_ap, player_mp = me.get("hp") or 200, me.get("ap") or 6, me.get("mp") or 3
 
     def grade_in_band(mon, lo, hi):
-        # Strict band: no fallback to out-of-band grades (that fallback put
-        # level-404 bosses into a level-20 training set).
+        # Band [lo, hi], uniform over the monster's grades in it. Strict at
+        # the bottom: no fallback to below-band grades (that fallback put
+        # level-404 bosses into a level-20 training set). No HP cap: the old
+        # life_points <= 1500 filter passed only 80/1291 in-band grades at
+        # player level 200 and 289/1190 at level 100, silently restricting
+        # high-level packs to the weakest sliver of the band; at level 20 it
+        # passed everything, so the distortion was level-dependent. If the
+        # band is empty for this monster, widen upward only: to the next
+        # grade tier above `hi`, by at most one band width -- species that
+        # top out below `lo` stay out, and far-above raid grades stay out.
         grades = [g for g in (mon.get("grades") or [])
                   if lo <= (g.get("level") or 0) <= hi
-                  and (g.get("life_points") or 0) <= 1500]
+                  and (g.get("life_points") or 0) > 0]
+        if not grades:
+            above = [g for g in (mon.get("grades") or [])
+                     if hi < (g.get("level") or 0) <= hi + (hi - lo)
+                     and (g.get("life_points") or 0) > 0]
+            if above:
+                nxt = min(g.get("level") or 0 for g in above)
+                grades = [g for g in above if (g.get("level") or 0) == nxt]
         return rng.choice(grades) if grades else None
+
+    def first_team_of(spec, n_fighters):
+        # The side holding the highest initiative acts first (ties to the
+        # player side, as in build_dataset). Was hardcoded 0, so generated
+        # packs always opened on the player whatever the monsters carried.
+        inits = np.asarray(spec["initiative"], dtype=float)[0]
+        if n_fighters < 2 or inits[0] >= inits[1:n_fighters].max():
+            return 0
+        return 1
 
     rows = {k: [] for k in ("spell_ap", "spell_damage", "spell_heal", "spell_rmin", "spell_rmax",
                             "spell_element", "spell_ally", "spell_dmg_min", "spell_dmg_max",
@@ -228,7 +252,10 @@ def main() -> int:
             pcell = rng.randrange(560)
             fighters = [{"id": 4404438, "name": "Myai", "cell": pcell,
                          "hp": player_hp * (1.0 + args.hp_per_level * max(0, boss_level - 20)),
-                         "ap": args.boss_player_ap, "mp": args.boss_player_mp, "is_me": True}]
+                         "ap": args.boss_player_ap, "mp": args.boss_player_mp, "is_me": True,
+                         # No harvested strength exists for a boss-pack level;
+                         # the adapter's documented fallback is 4 x level.
+                         "level": boss_level}]
             ecell = pcell
             for _try in range(50):
                 cand = rng.randrange(560)
@@ -276,6 +303,11 @@ def main() -> int:
                     "max": (150, 30.0, 1.5), "high": (60, 20.0, 1.2),
                     "mid": (20, 10.0, 1.0), "low": (0, 5.0, 1.0),
                 }[args.stats_preset]
+            elif args.stats_preset == "real":
+                # Harvested player resist_percent is 0 in every element on
+                # every live_fights2 poll (160 polls); the tier resist above
+                # stays a curriculum knob, only `real` pins the harvest.
+                _pw, _rs, _hp_mult = (20, 0.0, 1.0)
             else:
                 _pw, _rs, _hp_mult = (20, 10.0, 1.0)
             spec["power"][0, 0] = _pw
@@ -300,7 +332,7 @@ def main() -> int:
             meta["boss"].append(bosses[: cfg.n_actors])
             meta["group"].append(len(fighters) - 1)
             meta["_classes"].append(args.class_name or "Sram")
-            meta["first_team"].append(0)
+            meta["first_team"].append(first_team_of(spec, len(fighters)))
             continue
         pool = rng.choice(pools)
         n_en = min(rng.choices(size_choices, weights=size_weights)[0], len(pool["monster_ids"]), cfg.enemies)
@@ -313,7 +345,10 @@ def main() -> int:
         chosen = rng.sample(eligible, min(n_en, len(eligible)))
         pcell = rng.randrange(560)
         fighters = [{"id": 4404438, "name": "Myai", "cell": pcell, "hp": player_hp,
-                     "ap": player_ap, "mp": player_mp, "is_me": True}]
+                     "ap": player_ap, "mp": player_mp, "is_me": True,
+                     # The harvested sheet carries no strength field; the
+                     # adapter falls back to its documented 4 x level.
+                     "level": args.player_level}]
         levels = [args.player_level]
         mids = [0]
         bosses = [False]
@@ -350,7 +385,10 @@ def main() -> int:
         # nerfed defaults (power=0/resist=0) the adapter defaults to.
         if args.real_stats or args.stats_preset == "real":
             spec["power"][0, 0] = 20
-            spec["res"][0, 0, :] = 10.0
+            # Harvested player resist_percent is 0 in every element on every
+            # live_fights2 poll (160 polls). The max/high/mid/low tiers keep
+            # their resist knobs (30/20/10/5); only the real values pin 0.
+            spec["res"][0, 0, :] = 0.0
             _hp_mult = 1.0
         elif args.stats_preset:
             # Fixed tiers of the win-gated ladder: start at max stats, nerf
@@ -381,7 +419,7 @@ def main() -> int:
         meta["boss"].append(bosses[: cfg.n_actors])
         meta["group"].append(len(fighters) - 1)
         meta["_classes"].append(args.class_name or "Sram")
-        meta["first_team"].append(0)
+        meta["first_team"].append(first_team_of(spec, len(fighters)))
 
     out = {k: np.stack(v) for k, v in rows.items()}
     out["spell_element"] = out["spell_element"].astype(np.int32)
