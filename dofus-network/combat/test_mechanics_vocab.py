@@ -16,16 +16,13 @@ from combat.encounter.mechanics import (DAMAGE_REDUCTION_EFFECTS, EXECUTE_SPELL_
                                         KINDS, KIND_INDEX, SHIELD_EFFECTS,
                                         MechanicVocabulary, classify_effect,
                                         columns_from_record, crit_probability,
-from combat.encounter.mechanics import (KINDS, KIND_INDEX, MechanicVocabulary,
-                                        mechanic_columns,
-                                        classify_effect, crit_probability,
                                         encode_level, encode_official,
                                         lumped_damage, lumped_damage_by_elem,
                                         mechanic_columns, partition_damage,
                                         partition_damage_by_elem,
                                         resolve_executed_effects,
                                         shield_points_for_effects)
-
+                                        resolve_executed_effects,
 
 def _defn(eid, description):
     return {"id": eid, "descriptionId": description, "category": 2,
@@ -462,7 +459,9 @@ class ExecuteSpellResolutionTests(unittest.TestCase):
         self.resolver = lambda sid: self.levels.get(int(sid)) or []
 
     def test_exec_ids_are_792_and_1160(self):
-        self.assertEqual(frozenset({792, 1160}), EXECUTE_SPELL_EFFECTS)
+        # w36 siblings: 793/2160/2953/1017 expandable, 2873 deferred (symmetry).
+        self.assertTrue({792, 1160, 793, 2160, 2953, 1017, 2873} <= set(EXECUTE_SPELL_EFFECTS))
+        self.assertIn(2873, EXECUTE_DEFERRED_EFFECTS)
 
     def test_rank2_picks_second_level_and_value_is_ignored(self):
         parent = self.levels[7001][0]["effects"]
@@ -885,6 +884,228 @@ class MultiElementPortTests(unittest.TestCase):
              "duration": 0, "triggers": "DP"}])
         self.assertIsNone(partition_damage(bad))
         self.assertIsNone(partition_damage_by_elem(bad))
+
+
+
+    def test_sibling_exec_frames_793_2160_2953_normal(self):
+        # 793 WITH_ANIMATION = 792 frame (target-as-caster) but row lands on
+        # normal list (not inverted); 2160/2953 collapse to 1160 normal frame.
+        levels = {10: [{"level_id": 100, "spell_id": 10,
+                        "effects": [{"effect_id": 99, "dice_num": 7, "dice_side": 0,
+                                     "value": 0, "duration": 0, "raw_zone": ""}],
+                        "critical_effects": []}]}
+        resolver = lambda s: levels.get(int(s)) or []
+        for eid in (793, 2160, 2953):
+            parent = [{"effect_id": eid, "dice_num": 10, "dice_side": 1,
+                       "value": 0, "duration": 0, "raw_zone": ""}]
+            expanded, inv, skipped = resolve_executed_effects_framed(
+                parent, resolver, parent_spell_id=1, parent_level_id=1)
+            self.assertEqual(0, skipped, eid)
+            self.assertEqual([], inv, eid)
+            self.assertEqual([eid, 99], [e["effect_id"] for e in expanded], eid)
+            exp2, sk2 = resolve_executed_effects(parent, resolver)
+            self.assertEqual([eid, 99], [e["effect_id"] for e in exp2], eid)
+            self.assertEqual(0, sk2, eid)
+
+    def test_1017_inverted_self_damage_excluded_from_normal(self):
+        # 1017 exec target = parent caster: subtree goes to inverted list,
+        # NOT into normal expanded (so no double-count as target damage).
+        levels = {10: [{"level_id": 100, "spell_id": 10,
+                        "effects": [{"effect_id": 99, "dice_num": 12, "dice_side": 0,
+                                     "value": 0, "duration": 0, "raw_zone": ""}],
+                        "critical_effects": []}]}
+        resolver = lambda s: levels.get(int(s)) or []
+        parent = [{"effect_id": 1017, "dice_num": 10, "dice_side": 1,
+                   "value": 0, "duration": 0, "raw_zone": ""}]
+        expanded, inv, skipped = resolve_executed_effects_framed(
+            parent, resolver, parent_spell_id=1, parent_level_id=1)
+        self.assertEqual(0, skipped)
+        self.assertEqual([1017], [e["effect_id"] for e in expanded])
+        self.assertEqual([99], [e["effect_id"] for e in inv])
+        # legacy helper must also exclude inverted rows
+        exp2, sk2 = resolve_executed_effects(parent, resolver)
+        self.assertEqual([1017], [e["effect_id"] for e in exp2])
+        self.assertEqual(0, sk2)
+
+    def test_1017_nested_frame_composition(self):
+        # 1017->1160: normal inside inverted stays inverted (victim still caster).
+        # 1017->1017: double invert returns to normal list.
+        levels = {
+            10: [{"level_id": 100, "spell_id": 10,
+                  "effects": [{"effect_id": 99, "dice_num": 5, "dice_side": 0,
+                               "value": 0, "duration": 0, "raw_zone": ""}],
+                  "critical_effects": []}],
+            30: [{"level_id": 300, "spell_id": 30,
+                  "effects": [{"effect_id": 1160, "dice_num": 10, "dice_side": 1,
+                               "value": 0, "duration": 0, "raw_zone": ""}],
+                  "critical_effects": []}],
+            31: [{"level_id": 310, "spell_id": 31,
+                  "effects": [{"effect_id": 1017, "dice_num": 10, "dice_side": 1,
+                               "value": 0, "duration": 0, "raw_zone": ""}],
+                  "critical_effects": []}],
+        }
+        resolver = lambda s: levels.get(int(s)) or []
+        exp, inv, sk = resolve_executed_effects_framed(
+            [{"effect_id": 1017, "dice_num": 30, "dice_side": 1, "value": 0, "duration": 0, "raw_zone": ""}],
+            resolver, parent_spell_id=1, parent_level_id=1)
+        self.assertEqual(0, sk)
+        self.assertEqual([1017], [e["effect_id"] for e in exp])  # only the exec row itself
+        self.assertEqual([1160, 99], [e["effect_id"] for e in inv])  # nested stays inverted
+
+        exp2, inv2, sk2 = resolve_executed_effects_framed(
+            [{"effect_id": 1017, "dice_num": 31, "dice_side": 1, "value": 0, "duration": 0, "raw_zone": ""}],
+            resolver, parent_spell_id=1, parent_level_id=1)
+        self.assertEqual(0, sk2)
+        # double-invert: damage returns to normal list; inner exec marker was
+        # encountered while walking the inverted subtree so it sits in inv.
+        self.assertEqual([1017, 99], [e["effect_id"] for e in exp2])
+        self.assertEqual([1017], [e["effect_id"] for e in inv2])
+
+    def test_2873_deferred_counted_not_expanded(self):
+        levels = {10: [{"level_id": 100, "spell_id": 10,
+                        "effects": [{"effect_id": 99, "dice_num": 7, "dice_side": 0,
+                                     "value": 0, "duration": 0, "raw_zone": ""}],
+                        "critical_effects": []}]}
+        resolver = lambda s: levels.get(int(s)) or []
+        parent = [{"effect_id": 2873, "dice_num": 10, "dice_side": 1,
+                   "value": 0, "duration": 0, "raw_zone": ""}]
+        exp, inv, sk = resolve_executed_effects_framed(parent, resolver)
+        self.assertEqual(1, sk)
+        self.assertEqual([2873], [e["effect_id"] for e in exp])
+        self.assertEqual([], inv)
+        exp2, sk2 = resolve_executed_effects(parent, resolver)
+        self.assertEqual(1, sk2)
+        self.assertEqual([2873], [e["effect_id"] for e in exp2])
+
+    def test_sibling_crit_propagation(self):
+        # Crit flag propagates into exec target (same as 792/1160).
+        levels = {10: [{"level_id": 100, "spell_id": 10,
+                        "effects": [{"effect_id": 99, "dice_num": 5, "dice_side": 0,
+                                     "value": 0, "duration": 0, "raw_zone": ""}],
+                        "critical_effects": [{"effect_id": 99, "dice_num": 50, "dice_side": 0,
+                                              "value": 0, "duration": 0, "raw_zone": ""}]}]}
+        resolver = lambda s: levels.get(int(s)) or []
+        for eid in (793, 2160, 2953, 1017):
+            parent = [{"effect_id": eid, "dice_num": 10, "dice_side": 1,
+                       "value": 0, "duration": 0, "raw_zone": ""}]
+            exp, inv, sk = resolve_executed_effects_framed(
+                parent, resolver, critical=True)
+            # find the damage row
+            rows = inv if eid == 1017 else exp
+            dmg = [e for e in rows if e.get("effect_id") == 99]
+            self.assertEqual(1, len(dmg), eid)
+            self.assertEqual(50, dmg[0]["dice_num"], eid)
+
+
+
+    def test_sibling_exec_frames_793_2160_2953_normal(self):
+        # 793 WITH_ANIMATION = 792 frame (target-as-caster) but row lands on
+        # normal list (not inverted); 2160/2953 collapse to 1160 normal frame.
+        levels = {10: [{"level_id": 100, "spell_id": 10,
+                        "effects": [{"effect_id": 99, "dice_num": 7, "dice_side": 0,
+                                     "value": 0, "duration": 0, "raw_zone": ""}],
+                        "critical_effects": []}]}
+        resolver = lambda s: levels.get(int(s)) or []
+        for eid in (793, 2160, 2953):
+            parent = [{"effect_id": eid, "dice_num": 10, "dice_side": 1,
+                       "value": 0, "duration": 0, "raw_zone": ""}]
+            expanded, inv, skipped = resolve_executed_effects_framed(
+                parent, resolver, parent_spell_id=1, parent_level_id=1)
+            self.assertEqual(0, skipped, eid)
+            self.assertEqual([], inv, eid)
+            self.assertEqual([eid, 99], [e["effect_id"] for e in expanded], eid)
+            exp2, sk2 = resolve_executed_effects(parent, resolver)
+            self.assertEqual([eid, 99], [e["effect_id"] for e in exp2], eid)
+            self.assertEqual(0, sk2, eid)
+
+    def test_1017_inverted_self_damage_excluded_from_normal(self):
+        # 1017 exec target = parent caster: subtree goes to inverted list,
+        # NOT into normal expanded (so no double-count as target damage).
+        levels = {10: [{"level_id": 100, "spell_id": 10,
+                        "effects": [{"effect_id": 99, "dice_num": 12, "dice_side": 0,
+                                     "value": 0, "duration": 0, "raw_zone": ""}],
+                        "critical_effects": []}]}
+        resolver = lambda s: levels.get(int(s)) or []
+        parent = [{"effect_id": 1017, "dice_num": 10, "dice_side": 1,
+                   "value": 0, "duration": 0, "raw_zone": ""}]
+        expanded, inv, skipped = resolve_executed_effects_framed(
+            parent, resolver, parent_spell_id=1, parent_level_id=1)
+        self.assertEqual(0, skipped)
+        self.assertEqual([1017], [e["effect_id"] for e in expanded])
+        self.assertEqual([99], [e["effect_id"] for e in inv])
+        # legacy helper must also exclude inverted rows
+        exp2, sk2 = resolve_executed_effects(parent, resolver)
+        self.assertEqual([1017], [e["effect_id"] for e in exp2])
+        self.assertEqual(0, sk2)
+
+    def test_1017_nested_frame_composition(self):
+        # 1017->1160: normal inside inverted stays inverted (victim still caster).
+        # 1017->1017: double invert returns to normal list.
+        levels = {
+            10: [{"level_id": 100, "spell_id": 10,
+                  "effects": [{"effect_id": 99, "dice_num": 5, "dice_side": 0,
+                               "value": 0, "duration": 0, "raw_zone": ""}],
+                  "critical_effects": []}],
+            30: [{"level_id": 300, "spell_id": 30,
+                  "effects": [{"effect_id": 1160, "dice_num": 10, "dice_side": 1,
+                               "value": 0, "duration": 0, "raw_zone": ""}],
+                  "critical_effects": []}],
+            31: [{"level_id": 310, "spell_id": 31,
+                  "effects": [{"effect_id": 1017, "dice_num": 10, "dice_side": 1,
+                               "value": 0, "duration": 0, "raw_zone": ""}],
+                  "critical_effects": []}],
+        }
+        resolver = lambda s: levels.get(int(s)) or []
+        exp, inv, sk = resolve_executed_effects_framed(
+            [{"effect_id": 1017, "dice_num": 30, "dice_side": 1, "value": 0, "duration": 0, "raw_zone": ""}],
+            resolver, parent_spell_id=1, parent_level_id=1)
+        self.assertEqual(0, sk)
+        self.assertEqual([1017], [e["effect_id"] for e in exp])  # only the exec row itself
+        self.assertEqual([1160, 99], [e["effect_id"] for e in inv])  # nested stays inverted
+
+        exp2, inv2, sk2 = resolve_executed_effects_framed(
+            [{"effect_id": 1017, "dice_num": 31, "dice_side": 1, "value": 0, "duration": 0, "raw_zone": ""}],
+            resolver, parent_spell_id=1, parent_level_id=1)
+        self.assertEqual(0, sk2)
+        # double-invert: damage returns to normal list; inner exec marker was
+        # encountered while walking the inverted subtree so it sits in inv.
+        self.assertEqual([1017, 99], [e["effect_id"] for e in exp2])
+        self.assertEqual([1017], [e["effect_id"] for e in inv2])
+
+    def test_2873_deferred_counted_not_expanded(self):
+        levels = {10: [{"level_id": 100, "spell_id": 10,
+                        "effects": [{"effect_id": 99, "dice_num": 7, "dice_side": 0,
+                                     "value": 0, "duration": 0, "raw_zone": ""}],
+                        "critical_effects": []}]}
+        resolver = lambda s: levels.get(int(s)) or []
+        parent = [{"effect_id": 2873, "dice_num": 10, "dice_side": 1,
+                   "value": 0, "duration": 0, "raw_zone": ""}]
+        exp, inv, sk = resolve_executed_effects_framed(parent, resolver)
+        self.assertEqual(1, sk)
+        self.assertEqual([2873], [e["effect_id"] for e in exp])
+        self.assertEqual([], inv)
+        exp2, sk2 = resolve_executed_effects(parent, resolver)
+        self.assertEqual(1, sk2)
+        self.assertEqual([2873], [e["effect_id"] for e in exp2])
+
+    def test_sibling_crit_propagation(self):
+        # Crit flag propagates into exec target (same as 792/1160).
+        levels = {10: [{"level_id": 100, "spell_id": 10,
+                        "effects": [{"effect_id": 99, "dice_num": 5, "dice_side": 0,
+                                     "value": 0, "duration": 0, "raw_zone": ""}],
+                        "critical_effects": [{"effect_id": 99, "dice_num": 50, "dice_side": 0,
+                                              "value": 0, "duration": 0, "raw_zone": ""}]}]}
+        resolver = lambda s: levels.get(int(s)) or []
+        for eid in (793, 2160, 2953, 1017):
+            parent = [{"effect_id": eid, "dice_num": 10, "dice_side": 1,
+                       "value": 0, "duration": 0, "raw_zone": ""}]
+            exp, inv, sk = resolve_executed_effects_framed(
+                parent, resolver, critical=True)
+            # find the damage row
+            rows = inv if eid == 1017 else exp
+            dmg = [e for e in rows if e.get("effect_id") == 99]
+            self.assertEqual(1, len(dmg), eid)
+            self.assertEqual(50, dmg[0]["dice_num"], eid)
 
 
 if __name__ == "__main__":

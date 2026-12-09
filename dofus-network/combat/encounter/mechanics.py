@@ -278,7 +278,40 @@ def roll_expectation(effect: Dict[str, Any]) -> Tuple[float, bool]:
 # `minPlayerLevel` does not (spells 2429/2519/2532 are non-monotonic in
 # stored order and client order follows stored), so resolvers must return
 # levels in stored/client order, never min-level order.
-EXECUTE_SPELL_EFFECTS = frozenset({792, 1160})
+#
+# Sibling frames (w36, scout-verified client preview paths, script.js):
+#   793 WITH_ANIMATION: SPELL_ON_TARGET_TARGET_IS_CASTER=3 -- frame
+#     identical to 792 (exec caster = parent target, exec target = parent
+#     target).
+#   2160 GLOBAL_LIMITATION: SPELL_ON_FIRST_TARGET=6 -- first-target
+#     tracking lives in the preview handler only; the frame collapses to
+#     caster=parent caster, target=parent target (= 1160 frame).
+#   2953 ON_CELL: SPELL_ON_TARGET=2 (= 1160 frame).
+#   1017 ON_SOURCE: SPELL_ON_CASTER_TARGET_IS_CASTER=1 -- exec caster =
+#     parent target, exec target = parent CASTER (the victim flips).
+#     Exec damage therefore damages the parent caster and exec heals heal
+#     it; its subtree is returned separately by
+#     `resolve_executed_effects_framed` and never enters normal pricing.
+#   2873 SYMMETRICAL: SPELL_ON_SYMMETRY=18 -- exec target cell is
+#     `getCellBySymmetry(casterCell, targetCell)`, which needs board
+#     positions this scalar-distance machinery does not have. DEFERRED to
+#     the grid wave: classified exec-family for retention/counting, its
+#     expansion is skipped and counted, it contributes nothing.
+# Unknown ids 2905/2947/2945/3023 stay `other` (genuinely absent from all
+# client bundles -- ACTION gaps); 666 ACTION_NOOP likewise stays `other`.
+EXECUTE_SPELL_FRAMES = {
+    792: "target_caster",    # exec caster = exec target = parent target
+    793: "target_caster",    # identical frame to 792
+    1160: "normal",          # exec caster = parent caster, target = parent target
+    2160: "normal",          # first-target frame collapses to 1160 in preview
+    2953: "normal",          # SPELL_ON_TARGET
+    1017: "inverted",        # exec caster = parent target, target = parent caster
+    2873: "symmetrical",     # deferred: needs getCellBySymmetry positions
+}
+EXECUTE_DEFERRED_EFFECTS = frozenset({2873})
+EXECUTE_EXPANDABLE_EFFECTS = frozenset(
+    eid for eid in EXECUTE_SPELL_FRAMES if eid not in EXECUTE_DEFERRED_EFFECTS)
+EXECUTE_SPELL_EFFECTS = frozenset(EXECUTE_SPELL_FRAMES)
 
 
 def _int_field(row: Dict[str, Any], *keys: str, default: int = 0) -> int:
@@ -343,18 +376,30 @@ def _select_tier_effects(level: Dict[str, Any], critical: bool):
     return normal, False
 
 
-def resolve_executed_effects(effects: List[Dict[str, Any]], level_resolver: Any,
-                             parent_spell_id: Any = None, parent_level_id: Any = None,
-                             parent_rank: Any = None,
-                             critical: bool = False) -> Tuple[List[Dict[str, Any]], int]:
-    """Inline executed-spell effects (792/1160) into a parent effect list.
+def resolve_executed_effects_framed(
+        effects: List[Dict[str, Any]], level_resolver: Any,
+        parent_spell_id: Any = None, parent_level_id: Any = None,
+        parent_rank: Any = None,
+        critical: bool = False) -> Tuple[List[Dict[str, Any]],
+                                         List[Dict[str, Any]], int]:
+    """Inline executed-spell effects (792/793/1160/2160/2953/1017, plus the
+    deferred 2873) into a parent effect list, frame-aware.
 
-    Returns `(expanded, skipped)`: `expanded` is the parent effects verbatim
-    (execute rows included -- every downstream pricer already ignores ids
-    792/1160) with each executed level's effects APPENDed in encounter
-    order, depth-first; `skipped` counts exec branches that contributed
-    nothing: rank 0, rank past the executed spell's level list, unknown
-    executed spell, and cycle stops. `value` is ignored (see above).
+    Returns `(expanded, inverted, skipped)`: `expanded` is the parent
+    effects verbatim (execute rows included -- every downstream pricer
+    already ignores exec ids) with each executed level's effects APPENDED
+    in encounter order, depth-first, EXCEPT rows whose victim is the
+    parent caster: a 1017 subtree (exec target = parent caster) goes to
+    `inverted` instead, so no normal pricer can double-count it into
+    parent-target damage. Frames compose along the walk by victim
+    identity: crossing a 1017 toggles the victim, crossing a normal or
+    target_caster exec keeps it (792/793 move the exec caster to the
+    current target, never the victim), so a 1160 nested inside a 1017
+    subtree stays inverted while a second 1017 inside it returns to the
+    normal list. `skipped` counts exec branches that contributed nothing:
+    rank 0, rank past the executed spell's level list, unknown executed
+    spell, cycle stops, and every deferred 2873 encounter (grid wave:
+    `getCellBySymmetry` needs positions). `value` is ignored (see above).
 
     `level_resolver` is a callable `spell_id -> [level, ...]` (or a mapping
     spell_id -> levels) returning levels in CLIENT rank order (see the
@@ -405,19 +450,23 @@ def resolve_executed_effects(effects: List[Dict[str, Any]], level_resolver: Any,
 
     Attribution residual (documented, lumped): rows carry one pool per
     spell slot armed by `env` on the PARENT caster's team, so a summon (or
-    caster-framed state) reached through 792 -- whose real exec caster is
-    the parent target, on the opposing team -- is lumped to the parent
+    caster-framed state) reached through 792/793 -- whose real exec caster
+    is the parent target, on the opposing team -- is lumped to the parent
     caster's team. No per-effect team channel exists in the row/tables
     shape. Shipped count over all normal levels: 76 branches (61 parent
     levels) reach a summon through a 792 subtree, vs 35 branches (24
     levels) through 1160, whose exec caster IS the parent caster and whose
-    team attribution is therefore correct as lumped.
+    team attribution is therefore correct as lumped. A 1017 subtree never
+    reaches this lump: its rows go to `inverted` (victim = parent caster)
+    and are priced only into the live self-damage/self-heal/state-self
+    tables; its summons/kills/positional kinds pool nowhere this wave
+    (shipped 1017 subtrees: 1 parent reaches a summon, 1 a kill).
     """
     base = list(effects or [])
     if level_resolver is None or not any(
             _int_field(e, "effectId", "effect_id", default=-1) in EXECUTE_SPELL_EFFECTS
             for e in base if isinstance(e, dict)):
-        return base, 0
+        return base, [], 0
     root_node = None
     spell_block = None
     if parent_spell_id is not None:
@@ -437,15 +486,23 @@ def resolve_executed_effects(effects: List[Dict[str, Any]], level_resolver: Any,
             else:
                 spell_block = psid
     out = list(base)
+    inverted_out: List[Dict[str, Any]] = []
     skipped = 0
 
-    def walk(effs, chain, flag):
+    def walk(effs, chain, flag, victim_is_root_caster):
         nonlocal skipped
         for eff in effs or []:
             if not isinstance(eff, dict):
                 continue
-            if _int_field(eff, "effectId", "effect_id", default=-1) \
-                    not in EXECUTE_SPELL_EFFECTS:
+            eid = _int_field(eff, "effectId", "effect_id", default=-1)
+            if eid not in EXECUTE_SPELL_EFFECTS:
+                continue
+            if eid in EXECUTE_DEFERRED_EFFECTS:
+                # 2873 SYMMETRICAL: exec target cell needs
+                # getCellBySymmetry(casterCell, targetCell) -- positions
+                # the scalar-distance machinery does not carry. Deferred
+                # to the grid wave: counted, contributes nothing.
+                skipped += 1
                 continue
             target = _int_field(eff, "diceNum", "dice_num")
             rank = _int_field(eff, "diceSide", "dice_side")
@@ -458,11 +515,33 @@ def resolve_executed_effects(effects: List[Dict[str, Any]], level_resolver: Any,
                 skipped += 1
                 continue
             level_effects, next_flag = _select_tier_effects(levels[rank - 1], flag)
-            out.extend(level_effects)
-            walk(level_effects, chain | {node}, next_flag)
+            frame_inverted = victim_is_root_caster
+            if EXECUTE_SPELL_FRAMES.get(eid) == "inverted":
+                frame_inverted = not victim_is_root_caster
+            (inverted_out if frame_inverted else out).extend(level_effects)
+            walk(level_effects, chain | {node}, next_flag, frame_inverted)
 
-    walk(base, {root_node} if root_node is not None else set(), bool(critical))
-    return out, skipped
+    walk(base, {root_node} if root_node is not None else set(), bool(critical),
+         False)
+    return out, inverted_out, skipped
+
+
+def resolve_executed_effects(effects: List[Dict[str, Any]], level_resolver: Any,
+                             parent_spell_id: Any = None, parent_level_id: Any = None,
+                             parent_rank: Any = None,
+                             critical: bool = False) -> Tuple[List[Dict[str, Any]], int]:
+    """Normal-frame expansion only: `(expanded, skipped)` (see
+    `resolve_executed_effects_framed` for the full semantics). Inverted
+    1017-subtree rows are routed away from `expanded` -- they land on the
+    parent caster, so pricing them here would double-count them as
+    parent-target damage; live row-building prices them into its
+    self-damage/self-heal tables via the framed helper. Deferred 2873
+    branches count in `skipped` and contribute nothing."""
+    expanded, _inverted, skipped = resolve_executed_effects_framed(
+        effects, level_resolver, parent_spell_id=parent_spell_id,
+        parent_level_id=parent_level_id, parent_rank=parent_rank,
+        critical=critical)
+    return expanded, skipped
 
 
 def _expanded_effects(level: Dict[str, Any], level_resolver: Any,
@@ -470,7 +549,9 @@ def _expanded_effects(level: Dict[str, Any], level_resolver: Any,
     """One tier's effects with execute-spell riders inlined (resolver
     optional): the level's normal list at `critical=False`, its crit list
     at `critical=True` -- the flag the client propagates into exec casts
-    (see `resolve_executed_effects`)."""
+    (see `resolve_executed_effects`). Normal-frame only: 1017-inverted
+    rows are excluded (they land on the caster, not the target) and
+    deferred 2873 rows contribute nothing."""
     normal, crit = _level_tier_lists(level)
     effects = crit if critical else normal
     if level_resolver is None:
@@ -555,9 +636,12 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
                 caster_max_hp: Optional[float] = None) -> Dict[str, Any]:
     """The full typed record of one spell level, before any policy decision is made about it.
 
-    With `level_resolver`, execute-spell riders (792/1160) are inlined first
+    With `level_resolver`, execute-spell riders are inlined first
     (see `resolve_executed_effects`); without one the record is the parent
-    level alone, bit-identical to before the channel existed.
+    level alone, bit-identical to before the channel existed. The
+    1017-inverted subtree is excluded from this record (its kinds/damage
+    land on the caster; live self tables price them, and the feature
+    width has no channel for them this wave).
     """
     kinds = [0.0] * len(KINDS)
     stat = [0.0] * 2                     # [+ on that characteristic, - on it]
