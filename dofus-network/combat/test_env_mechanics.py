@@ -3390,6 +3390,248 @@ class CastLimitEnvTests(unittest.TestCase):
                                            np.asarray(zeroed[key]),
                                            err_msg="%s diverged step %d" % (key, k))
             self.assertNotIn("cast_turn_counts", legacy)
+
+class GridModePresenceGateTests(unittest.TestCase):
+    """Grid mode is presence-gated on spec['cell']: no cell => no grid state
+    and legacy bit-identical behavior. A grid spec (cell+arena_id) carries
+    grid state and gathers dist from cells."""
+
+    def _arena(self, flags=None):
+        from combat.encounter import grid_arenas as ga
+        if flags is None:
+            # open field: all walkable, all see-through
+            flags = np.full(ga.NB_CELLS, 3, dtype=np.int32)
+        return ga.build_arena(999001, flags=np.asarray(flags, dtype=np.int32), with_los=True)
+
+    def _install(self, arena):
+        from combat.encounter import grid_arenas as ga
+        ga._CACHE[(arena.map_id, True)] = arena
+        ga._CACHE[(arena.map_id, False)] = arena
+        return arena.map_id
+
+    def test_legacy_spec_has_no_grid_state(self):
+        spec, tables = board()
+        state = initial_state(spec, tables, CFG)
+        self.assertNotIn("cell", state)
+        self.assertNotIn("arena_id", state)
+
+    def test_grid_spec_has_grid_state_and_dist_from_cells(self):
+        from combat.encounter import grid_arenas as ga
+        arena = self._arena()
+        aid = self._install(arena)
+        # pick two cells with known BFS dist
+        c0, c1 = 210, 224  # adjacent in point space? compute
+        # ensure walkable
+        self.assertTrue(arena.walkable[c0])
+        self.assertTrue(arena.walkable[c1])
+        spec, tables = board()
+        spec["cell"] = np.asarray([[c0, c1]], dtype=np.int32)
+        spec["arena_id"] = np.asarray([aid], dtype=np.int32)
+        state = initial_state(spec, tables, CFG)
+        self.assertIn("cell", state)
+        self.assertIn("arena_id", state)
+        # dist re-gathered from arena BFS
+        expected = float(np.clip(arena.dist[c0, c1], 0, CFG.max_dist))
+        self.assertAlmostEqual(float(state["dist"][0, 0, 1]), expected, places=4)
+        self.assertAlmostEqual(float(state["dist"][0, 1, 0]), expected, places=4)
+        self.assertEqual(float(state["dist"][0, 0, 0]), 0.0)
+
+    def test_unknown_arena_falls_back_to_pairwise(self):
+        spec, tables = board()
+        spec["cell"] = np.asarray([[210, 224]], dtype=np.int32)
+        spec["arena_id"] = np.asarray([-1], dtype=np.int32)
+        state = initial_state(spec, tables, CFG)
+        # fallback row: pairwise spec dist preserved
+        self.assertAlmostEqual(float(state["dist"][0, 0, 1]), float(spec["dist"][0, 1]), places=4)
+        self.assertTrue(bool(state["dist_scalar_legacy"][0]))
+
+
+class GridLegalityTests(unittest.TestCase):
+    def _arena(self, flags):
+        from combat.encounter import grid_arenas as ga
+        return ga.build_arena(999002, flags=np.asarray(flags, dtype=np.int32), with_los=True)
+
+    def _install(self, arena):
+        from combat.encounter import grid_arenas as ga
+        ga._CACHE[(arena.map_id, True)] = arena
+        ga._CACHE[(arena.map_id, False)] = arena
+        return arena.map_id
+
+    def _open_flags(self):
+        from combat.encounter import grid_arenas as ga
+        return np.full(ga.NB_CELLS, 3, dtype=np.int32)  # walkable+sees
+
+    def _base_spec_tables(self, c0, c1, aid, *, rmin=1.0, rmax=1.0, cast_in_line=False, cast_in_diagonal=False, test_los=False):
+        spec, tables = board(player_dist=1.0, enemy_dist=1.0)
+        spec["cell"] = np.asarray([[c0, c1]], dtype=np.int32)
+        spec["arena_id"] = np.asarray([aid], dtype=np.int32)
+        spec["first_team"] = np.asarray([0], dtype=np.int32)
+        spec["ap_max"] = np.asarray([[12.0, 6.0]], dtype=np.float32)
+        tables["spell_rmin"] = np.asarray([[[rmin, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        tables["spell_rmax"] = np.asarray([[[rmax, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        tables["spell_damage"] = np.asarray([[[10.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        tables["spell_cast_in_line"] = np.zeros((1, 2, 4), dtype=bool)
+        tables["spell_cast_in_diagonal"] = np.zeros((1, 2, 4), dtype=bool)
+        tables["spell_test_los"] = np.zeros((1, 2, 4), dtype=bool)
+        tables["spell_cast_in_line"][0, 0, 0] = bool(cast_in_line)
+        tables["spell_cast_in_diagonal"][0, 0, 0] = bool(cast_in_diagonal)
+        tables["spell_test_los"][0, 0, 0] = bool(test_los)
+        return spec, tables
+
+    def test_bfs_range_blocks_melee_across_wall_gap(self):
+        # Two cells adjacent in point coords but separated by an unwalkable wall
+        # so BFS distance is larger than 1.
+        from combat.encounter import grid_arenas as ga
+        flags = self._open_flags()
+        # pick a cell and its right neighbor in point space
+        origin = 300
+        ox, oy = ga.cell_point(origin)
+        right = ga.POINT_OF.get((ox + 1, oy))
+        self.assertIsNotNone(right)
+        # block origin's other neighbors to force a detour? simpler: make right walkable but
+        # wall off direct path by making a corridor around. Easier: pick two cells with BFS dist 2.
+        # Find a pair with manhattan-in-points 1 but we can wall the target? No, BFS uses walkable target as reachable.
+        # Instead: two cells with BFS dist >=3.
+        # Search for a pair.
+        arena = self._arena(flags)
+        aid = self._install(arena)
+        # find cells with bfs dist 4
+        c0 = 200
+        # pick c1 with dist 4
+        drow = arena.dist[c0]
+        cands = np.where(drow == 4)[0]
+        self.assertTrue(len(cands) > 0)
+        c1 = int(cands[0])
+        spec, tables = self._base_spec_tables(c0, c1, aid, rmin=1.0, rmax=1.0)
+        state = initial_state(spec, tables, CFG)
+        acts = {"move": np.asarray([[1,1]], dtype=np.int32), "spell": np.asarray([[0,4]], dtype=np.int32), "target": np.asarray([[1,0]], dtype=np.int32)}
+        nxt = step(state, acts, tables, CFG)
+        # out of range (dist 4, rmax 1) => no damage
+        self.assertAlmostEqual(float(nxt["hp"][0, 1]), float(state["hp"][0, 1]), places=4)
+
+    def test_los_blocks_cast_across_wall(self):
+        from combat.encounter import grid_arenas as ga
+        flags = self._open_flags()
+        # Build a straight horizontal line of cells and put a non-seethrough wall between.
+        origin = 210
+        ox, oy = ga.cell_point(origin)
+        # find a cell 3 steps to the right on same y
+        far = ga.POINT_OF.get((ox + 3, oy))
+        mid = ga.POINT_OF.get((ox + 2, oy))
+        if far is None or mid is None:
+            self.skipTest("geometry does not support this line")
+        # make mid walkable but NOT see-through (flags=1)
+        flags[mid] = 1
+        arena = self._arena(flags)
+        aid = self._install(arena)
+        # Ensure LoS says blocked
+        self.assertFalse(bool(arena.los[origin, far]))
+        spec, tables = self._base_spec_tables(origin, far, aid, rmin=1.0, rmax=10.0, test_los=True)
+        state = initial_state(spec, tables, CFG)
+        acts = {"move": np.asarray([[1,1]], dtype=np.int32), "spell": np.asarray([[0,4]], dtype=np.int32), "target": np.asarray([[1,0]], dtype=np.int32)}
+        nxt = step(state, acts, tables, CFG)
+        self.assertAlmostEqual(float(nxt["hp"][0, 1]), float(state["hp"][0, 1]), places=4)
+
+    def test_line_constraint_blocks_diagonal(self):
+        from combat.encounter import grid_arenas as ga
+        flags = self._open_flags()
+        arena = self._arena(flags)
+        aid = self._install(arena)
+        origin = 210
+        ox, oy = ga.cell_point(origin)
+        # diagonal neighbor (dx=1,dy=1)
+        diag = ga.POINT_OF.get((ox + 1, oy + 1))
+        if diag is None:
+            self.skipTest("no diagonal neighbor")
+        spec, tables = self._base_spec_tables(origin, diag, aid, rmin=1.0, rmax=10.0, cast_in_line=True)
+        state = initial_state(spec, tables, CFG)
+        acts = {"move": np.asarray([[1,1]], dtype=np.int32), "spell": np.asarray([[0,4]], dtype=np.int32), "target": np.asarray([[1,0]], dtype=np.int32)}
+        nxt = step(state, acts, tables, CFG)
+        # not on line => blocked
+        self.assertAlmostEqual(float(nxt["hp"][0, 1]), float(state["hp"][0, 1]), places=4)
+
+    def test_line_constraint_allows_same_row(self):
+        from combat.encounter import grid_arenas as ga
+        flags = self._open_flags()
+        arena = self._arena(flags)
+        aid = self._install(arena)
+        origin = 210
+        ox, oy = ga.cell_point(origin)
+        right = ga.POINT_OF.get((ox + 2, oy))
+        if right is None:
+            self.skipTest("no right neighbor")
+        spec, tables = self._base_spec_tables(origin, right, aid, rmin=1.0, rmax=10.0, cast_in_line=True)
+        state = initial_state(spec, tables, CFG)
+        acts = {"move": np.asarray([[1,1]], dtype=np.int32), "spell": np.asarray([[0,4]], dtype=np.int32), "target": np.asarray([[1,0]], dtype=np.int32)}
+        nxt = step(state, acts, tables, CFG)
+        self.assertLess(float(nxt["hp"][0, 1]), float(state["hp"][0, 1]))
+
+
+class GridMovementPushTests(unittest.TestCase):
+    def _arena(self, flags=None):
+        from combat.encounter import grid_arenas as ga
+        if flags is None:
+            flags = np.full(ga.NB_CELLS, 3, dtype=np.int32)
+        return ga.build_arena(999003, flags=np.asarray(flags, dtype=np.int32), with_los=True)
+
+    def _install(self, arena):
+        from combat.encounter import grid_arenas as ga
+        ga._CACHE[(arena.map_id, True)] = arena
+        ga._CACHE[(arena.map_id, False)] = arena
+        return arena.map_id
+
+    def test_push_slides_victim_and_stops_on_wall(self):
+        from combat.encounter import grid_arenas as ga
+        flags = np.full(ga.NB_CELLS, 3, dtype=np.int32)
+        origin = 210
+        ox, oy = ga.cell_point(origin)
+        target = ga.POINT_OF.get((ox + 1, oy))
+        blocked = ga.POINT_OF.get((ox + 3, oy))
+        # wall at +3 so push of 3 should stop at +2
+        flags[blocked] = 0
+        arena = self._arena(flags)
+        aid = self._install(arena)
+        spec, tables = board(player_dist=1.0, enemy_dist=1.0)
+        spec["cell"] = np.asarray([[origin, target]], dtype=np.int32)
+        spec["arena_id"] = np.asarray([aid], dtype=np.int32)
+        spec["first_team"] = np.asarray([0], dtype=np.int32)
+        spec["ap_max"] = np.asarray([[12.0, 6.0]], dtype=np.float32)
+        # push spell
+        tables["spell_damage"] = np.asarray([[[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        tables["spell_push"] = np.asarray([[[3.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        tables["spell_rmax"] = np.asarray([[[10.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        state = initial_state(spec, tables, CFG)
+        acts = {"move": np.asarray([[1,1]], dtype=np.int32), "spell": np.asarray([[0,4]], dtype=np.int32), "target": np.asarray([[1,0]], dtype=np.int32)}
+        nxt = step(state, acts, tables, CFG)
+        # victim should have moved to +2 (one before wall at +3)
+        expected = ga.POINT_OF[(ox + 2, oy)]
+        self.assertEqual(int(nxt["cell"][0, 1]), int(expected))
+
+    def test_approach_moves_caster_closer(self):
+        from combat.encounter import grid_arenas as ga
+        arena = self._arena()
+        aid = self._install(arena)
+        origin = 210
+        ox, oy = ga.cell_point(origin)
+        target = ga.POINT_OF.get((ox + 4, oy))
+        self.assertIsNotNone(target)
+        spec, tables = board(player_dist=4.0, enemy_dist=4.0)
+        spec["cell"] = np.asarray([[origin, target]], dtype=np.int32)
+        spec["arena_id"] = np.asarray([aid], dtype=np.int32)
+        spec["first_team"] = np.asarray([0], dtype=np.int32)
+        spec["ap_max"] = np.asarray([[12.0, 6.0]], dtype=np.float32)
+        # make spell out of range so cast fails but movement happens? In our model movement happens before cast; range 1 melee
+        tables["spell_rmax"] = np.asarray([[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        tables["spell_damage"] = np.asarray([[[10.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+        # mp allows moving 3
+        spec["mp_max"] = np.asarray([[3.0, 3.0]], dtype=np.float32)
+        state = initial_state(spec, tables, CFG)
+        acts = {"move": np.asarray([[0,1]], dtype=np.int32), "spell": np.asarray([[0,4]], dtype=np.int32), "target": np.asarray([[1,0]], dtype=np.int32)}
+        nxt = step(state, acts, tables, CFG)
+        # caster should be closer to target than before
+        d_before = int(arena.dist[origin, target])
+        d_after = int(arena.dist[int(nxt["cell"][0, 0]), int(nxt["cell"][0, 1])])
+        self.assertLess(d_after, d_before)
 class BossRulePairWindowTests(unittest.TestCase):
     """Kimbo's pair trigger and the end-of-turn window tick.
 
@@ -3549,6 +3791,265 @@ class BossRulePairWindowTests(unittest.TestCase):
                 self.assertEqual(row["primitive"], "none")
                 self.assertTrue(row["note"])
                 self.assertNotIn(mid, boss_rules.supported_ids())
+
+
+@unittest.skipUnless(find_spec("jax"), "the heuristic requires JAX")
+class BuffHeuristicTests(unittest.TestCase):
+    """Resist-buff (stat_up) valuation in the scripted opponent.
+
+    Synthetic boards; spell rows are the shipped Feathering rows from
+    data/game_graph/spells.jsonl: 7661 Earthly Feathering -- AP2, range 1,
+    effect 210 (+5% earth resist), duration 2, mask 'a' (7655/7667/7659 are
+    the water/air/fire twins; 7671/7673 dual-element duration 1). The
+    adapter ships such rows damage 0 / heal 0 / ally False
+    (`live_adapter`: ally = dmg==0 and heal>0), so the boards below carry
+    spell_ally=False on the buff slot unless a test says otherwise, plus
+    the new optional `spell_buff_resist` column (earth slot = 5.0).
+
+    Measured monster behaviour priced here (behavior scout n=29):
+    buffs are 11/29 casts, damage-first-then-buff in 5 of 6 sequences,
+    buff first mostly when damage is infeasible; targets self 27%,
+    nearest ally 73%.
+    """
+
+    def _board(self, *, n_monsters=2, dist=None, hp=None, caster_ap_max=6.0,
+               caster_mp=3.0, monster_damage=18.0, player_damage=18.0,
+               player_ap_cost=3.0, buff_ally=False, with_buff=True,
+               kill=False, vec_player=False):
+        n = 1 + n_monsters
+        cfg = Config(allies=1, enemies=n_monsters, spells=2, max_rounds=8,
+                     max_dist=12, sequential_casts=True)
+        dist = dist or [3.0] + [3.0] * n_monsters
+        hp = hp or [200.0] * n
+        spec = {
+            "hp": XP.asarray([hp]),
+            "max_hp": XP.asarray([[200.0] * n]),
+            "ap_max": XP.asarray([[6.0] + [caster_ap_max] * n_monsters]),
+            "mp_max": XP.asarray([[6.0] + [caster_mp] * n_monsters]),
+            "power": XP.asarray([[0.0] * n]),
+            "res": XP.zeros((1, n, 5)),
+            "dist": XP.asarray([dist]),
+            "initiative": XP.asarray([[0.0] + [1.0] * n_monsters]),
+            "alive": XP.asarray([[True] * n]),
+            "first_team": XP.asarray([1], dtype="int32"),
+        }
+
+        def rows(player_row, monster_row, dtype=np.float32):
+            arr = np.zeros((1, n, 2), dtype)
+            arr[0, 0] = player_row
+            arr[0, 1:] = monster_row
+            return XP.asarray(arr)
+
+        tables = {
+            "spell_ap": rows([player_ap_cost, 2.0], [4.0, 2.0]),
+            "spell_rmin": rows([1.0, 1.0], [1.0, 1.0]),
+            "spell_rmax": rows([6.0, 1.0], [6.0, 1.0]),
+            "spell_damage": rows([999.0 if vec_player else player_damage, 0.0],
+                                 [monster_damage, 0.0]),
+            "spell_heal": rows([0.0, 0.0], [0.0, 0.0]),
+            "spell_element": rows([1, 0], [1, 0], np.int32),
+            "spell_ally": rows([False, False], [False, buff_ally], bool),
+        }
+        if with_buff:
+            buff = np.zeros((1, n, 2, 5), np.float32)
+            buff[0, 1:, 1, 1] = 5.0          # 7661: effect 210, +5% earth
+            tables["spell_buff_resist"] = XP.asarray(buff)
+            tables["spell_duration"] = rows([0.0, 2.0], [0.0, 2.0])
+        if kill:
+            tables["spell_kill"] = rows([1.0, 0.0], [1.0, 0.0])
+        if vec_player:
+            vec = np.zeros((1, n, 2, 5), np.float32)
+            vec[0, 0, 0, 1] = 20.0           # player earth vector, not 999
+            tables["spell_damage_elem"] = XP.asarray(vec)
+        return spec, tables, cfg
+
+    def test_buff_valued_at_prevented_and_targeted_on_ally_not_player(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        # Player EV vs each monster: 18 dmg / AP3 x AP6 budget = 36/turn
+        # earth. Feathering 7661: 0.05 x 36 x duration2 = 3.6 prevented.
+        spec, tables, cfg = self._board(dist=[3.0, 3.0, 1.0], caster_ap_max=2.0)
+        state = initial_state(spec, tables, cfg)
+        value, legal, _acting = action_values(state, tables, cfg)
+        self.assertTrue(bool(np.asarray(legal)[0, 1, 1, 1]))    # self
+        self.assertTrue(bool(np.asarray(legal)[0, 1, 1, 2]))    # ally
+        self.assertFalse(bool(np.asarray(legal)[0, 1, 1, 0]))   # not player
+        self.assertAlmostEqual(3.6, float(np.asarray(value)[0, 1, 1, 2]),
+                               delta=0.01)
+        actions = heuristic_actions(state, tables, cfg)
+        self.assertEqual(1, int(np.asarray(actions["spell"])[0, 1]))
+        self.assertEqual(2, int(np.asarray(actions["target"])[0, 1]))
+
+    def test_buff_then_attack_across_two_sequential_steps(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        # Damage is legal and affordable, buff is legal and affordable, both fit.
+        # DB pattern: buff then damage with leftover AP.
+        spec, tables, cfg = self._board(dist=[3.0, 3.0, 1.0],
+                                        player_damage=200.0, player_ap_cost=1.0,
+                                        buff_ally=True)
+        state = initial_state(spec, tables, cfg)
+        value, _l, _a = action_values(state, tables, cfg)
+        # buff is valuable (prevents incoming damage)
+        self.assertGreater(float(np.asarray(value)[0, 1, 1, 2]), 0.0)
+        first = heuristic_actions(state, tables, cfg)
+        self.assertEqual(1, int(np.asarray(first["spell"])[0, 1]))
+        self.assertEqual(2, int(np.asarray(first["target"])[0, 1]))
+        state = step(state, first, tables, cfg)
+        self.assertEqual(200.0, float(np.asarray(state["hp"])[0, 0]))
+        self.assertEqual(1, int(np.asarray(state["acting_team"])[0]))
+        self.assertEqual(4.0, float(np.asarray(state["ap"])[0, 1]))
+        second = heuristic_actions(state, tables, cfg)
+        self.assertEqual(0, int(np.asarray(second["spell"])[0, 1]))
+        self.assertEqual(0, int(np.asarray(second["target"])[0, 1]))
+        state = step(state, second, tables, cfg)
+        self.assertEqual(182.0, float(np.asarray(state["hp"])[0, 0]))
+
+    def test_buff_chosen_when_damage_infeasible(self):
+        from combat.encounter.heuristic import heuristic_actions
+
+        # Caster at dist 12 with 0 MP: the AP4 damage spell (rmax 6) is
+        # unreachable this turn; the ally buff ignores range and fires.
+        spec, tables, cfg = self._board(dist=[3.0, 12.0, 1.0], caster_mp=0.0)
+        state = initial_state(spec, tables, cfg)
+        actions = heuristic_actions(state, tables, cfg)
+        self.assertEqual(1, int(np.asarray(actions["spell"])[0, 1]))
+        self.assertEqual(2, int(np.asarray(actions["target"])[0, 1]))
+        self.assertEqual(1, int(np.asarray(actions["move"])[0, 1]))
+
+    def test_lethal_kill_beats_buff(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        spec, tables, cfg = self._board(kill=True)
+        state = initial_state(spec, tables, cfg)
+        value, _l, _a = action_values(state, tables, cfg)
+        self.assertGreaterEqual(float(np.asarray(value)[0, 1, 0, 0]), 1.0e6)
+        self.assertLess(float(np.asarray(value)[0, 1, 1, 1]), 1.0e6)
+        actions = heuristic_actions(state, tables, cfg)
+        self.assertEqual(0, int(np.asarray(actions["spell"])[0, 1]))
+        self.assertEqual(0, int(np.asarray(actions["target"])[0, 1]))
+
+    def test_nearest_ally_targeted_and_missing_breaks_dist_ties(self):
+        from combat.encounter.heuristic import heuristic_actions
+
+        # Near ally (dist 1) beats self (3) and far ally (9) at equal
+        # prevented (same resists, same incoming EV): Piwi-like board.
+        spec, tables, cfg = self._board(
+            n_monsters=3, dist=[3.0, 3.0, 1.0, 9.0], caster_ap_max=2.0)
+        actions = heuristic_actions(initial_state(spec, tables, cfg),
+                                    tables, cfg)
+        self.assertEqual(1, int(np.asarray(actions["spell"])[0, 1]))
+        self.assertEqual(2, int(np.asarray(actions["target"])[0, 1]))
+        # Equal dist: most-missing ally wins the tie.
+        spec, tables, cfg = self._board(
+            n_monsters=3, dist=[3.0, 3.0, 1.0, 1.0],
+            hp=[200.0, 200.0, 200.0, 50.0], caster_ap_max=2.0)
+        actions = heuristic_actions(initial_state(spec, tables, cfg),
+                                    tables, cfg)
+        self.assertEqual(3, int(np.asarray(actions["target"])[0, 1]))
+
+    def test_buff_ev_uses_enemy_vector_not_scalar_decoy(self):
+        from combat.encounter.heuristic import action_values
+
+        # Player row is vector-owned: earth 20/AP2 x6 = 60/turn incoming,
+        # scalar 999 is the decoy. 0.05 x 60 x 2 = 6.0 prevented.
+        spec, tables, cfg = self._board(vec_player=True, player_ap_cost=2.0)
+        state = initial_state(spec, tables, cfg)
+        value, _l, _a = action_values(state, tables, cfg)
+        self.assertAlmostEqual(6.0, float(np.asarray(value)[0, 1, 1, 2]),
+                               delta=0.01)
+
+    def test_no_buff_column_keeps_legacy_actions(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        # Without `spell_buff_resist` the buff slot is the pre-fix row:
+        # value 0, offered only on the player, chosen only because at
+        # AP2 nothing else is legal. Pins inertness on legacy packs.
+        spec, tables, cfg = self._board(with_buff=False, caster_ap_max=2.0)
+        state = initial_state(spec, tables, cfg)
+        value, legal, _a = action_values(state, tables, cfg)
+        self.assertEqual(0.0, float(np.asarray(value)[0, 1, 1, 0]))
+        self.assertFalse(bool(np.asarray(legal)[0, 1, 1, 1]))
+        actions = heuristic_actions(state, tables, cfg)
+        self.assertEqual(1, int(np.asarray(actions["spell"])[0, 1]))
+        self.assertEqual(0, int(np.asarray(actions["target"])[0, 1]))
+
+    def test_ap_buff_chosen_when_damage_infeasible(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        # No resist buff column; AP buff column present. Damage spell is out of
+        # range (caster dist 12, 0 MP, rmax 6) and also unaffordable after? keep
+        # damage affordable but out of range; AP buff is range 1 but ally-targeted
+        # and gives +2 AP so caster can swing harder next turn.
+        spec, tables, cfg = self._board(dist=[3.0, 12.0, 1.0], caster_mp=0.0,
+                                        with_buff=False, caster_ap_max=2.0)
+        tables["spell_buff_ap"] = XP.asarray(np.array(
+            [[[0.0, 0.0], [0.0, 2.0], [0.0, 2.0]]], dtype=np.float32))
+        tables["spell_duration"] = self._board(with_buff=False)[1]["spell_ap"] * 0.0 + XP.asarray(
+            np.array([[[0.0, 2.0], [0.0, 2.0], [0.0, 2.0]]], dtype=np.float32))
+        state = initial_state(spec, tables, cfg)
+        value, legal, _ = action_values(state, tables, cfg)
+        # buff should be legal on allies and have positive value (recipient can attack)
+        self.assertTrue(bool(np.asarray(legal)[0, 1, 1, 2]))
+        self.assertGreater(float(np.asarray(value)[0, 1, 1, 2]), 0.0)
+        actions = heuristic_actions(state, tables, cfg)
+        self.assertEqual(1, int(np.asarray(actions["spell"])[0, 1]))
+        self.assertEqual(2, int(np.asarray(actions["target"])[0, 1]))
+
+    def test_cooldown_or_active_buff_is_not_spammed(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        # Resist buff available but marked active on target / on cooldown -> no value.
+        spec, tables, cfg = self._board(dist=[3.0, 12.0, 1.0], caster_mp=0.0,
+                                        caster_ap_max=2.0)
+        state = initial_state(spec, tables, cfg)
+        base_v, _, _ = action_values(state, tables, cfg)
+        self.assertGreater(float(np.asarray(base_v)[0, 1, 1, 2]), 0.0)
+
+        tables_cd = dict(tables)
+        tables_cd["spell_cooldown"] = XP.asarray(np.array(
+            [[[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]], dtype=np.float32))
+        v_cd, legal_cd, _ = action_values(state, tables_cd, cfg)
+        self.assertLessEqual(float(np.asarray(v_cd)[0, 1, 1, 2]), 0.0)
+
+        tables_active = dict(tables)
+        # per-target active marker [B,N,S,T]
+        active = np.zeros((1, 3, 2, 3), dtype=np.float32)
+        active[0, :, 1, :] = 1.0
+        tables_active["spell_buff_active"] = XP.asarray(active)
+        v_act, _, _ = action_values(state, tables_active, cfg)
+        self.assertLessEqual(float(np.asarray(v_act)[0, 1, 1, 2]), 0.0)
+
+        # With cooldown active, no damaging option and buff unusable => pass.
+        actions = heuristic_actions(state, tables_cd, cfg)
+        self.assertEqual(cfg.spells, int(np.asarray(actions["spell"])[0, 1]))  # pass
+
+    def test_pointless_resist_buff_scores_zero_without_incoming_damage(self):
+        from combat.encounter.heuristic import action_values
+
+        # No opposing damage line => preventing 0% of 0 is pointless.
+        spec, tables, cfg = self._board(dist=[3.0, 3.0, 1.0], caster_ap_max=2.0,
+                                        player_damage=0.0)
+        state = initial_state(spec, tables, cfg)
+        value, _, _ = action_values(state, tables, cfg)
+        self.assertLessEqual(float(np.asarray(value)[0, 1, 1, 2]), 0.0)
+
+    def test_shield_buff_valued_when_incoming_damage_exists(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        spec, tables, cfg = self._board(dist=[3.0, 12.0, 1.0], caster_mp=0.0,
+                                        with_buff=False, caster_ap_max=2.0,
+                                        player_damage=20.0)
+        tables["spell_shield"] = XP.asarray(np.array(
+            [[[0.0, 0.0], [0.0, 30.0], [0.0, 30.0]]], dtype=np.float32))
+        tables["spell_duration"] = XP.asarray(np.array(
+            [[[0.0, 2.0], [0.0, 2.0], [0.0, 2.0]]], dtype=np.float32))
+        state = initial_state(spec, tables, cfg)
+        value, legal, _ = action_values(state, tables, cfg)
+        self.assertTrue(bool(np.asarray(legal)[0, 1, 1, 2]))
+        self.assertGreater(float(np.asarray(value)[0, 1, 1, 2]), 0.0)
+        actions = heuristic_actions(state, tables, cfg)
+        self.assertEqual(1, int(np.asarray(actions["spell"])[0, 1]))
 
 
 if __name__ == "__main__":

@@ -61,7 +61,7 @@ MODELLED = frozenset({"damage", "heal", "kill", "push", "pull", "ap_gain", "ap_l
 # different texts with different semantics and stay untyped by this map.
 NAMED_KIND = {
     141: "kill", 181: "summon", 1011: "summon", 1008: "summon", 400: "glyph", 401: "glyph", 1091: "glyph",
-    950: "state_add", 951: "cleanse", 952: "other", 132: "cleanse",
+    950: "state_add", 951: "cleanse", 952: "other", 132: "cleanse", 406: "cleanse",
     4: "teleport", 5: "push", 1041: "push", 6: "pull", 1042: "pull", 8: "swap",
     # 402's shipped template is byte-identical to 401's ("Sets a grade #2
     # glyph"), so it is a glyph here too.
@@ -98,6 +98,27 @@ NAMED_KIND = {
     # no existing kind applies a shield pool).
     1039: "other", 1040: "other", 2849: "other",
 }
+# 406 is the spell-scoped sibling of 132: its shipped template is "Removes the
+# effects of #3" and the client's `dispelSpell` removes every buff whose
+# casting spell id equals that #3 -- a cleanse keyed on origin, which is what
+# the env's `spell_dispel_spell` column prices. 1075/781/782 get no NAMED_KIND
+# row: their templates ("#1 duration of effects", "...effects minimised /
+# maximised") already fall through to "other", and `KINDS` width is a
+# checkpoint contract -- their physics ride physics-only tables instead.
+DURATION_CUT_EFFECT = 1075
+DISPEL_SPELL_EFFECT = 406
+DISPEL_ALL_EFFECTS = (132,)
+UNLUCKY_EFFECT = 781
+MAXIMIZE_EFFECT = 782
+# 1044 `FightTemporarySpellImmunityEffect`: `diceNum` is the ONE immune spell
+# id (the buff stacks keyed by it client-side; the env keeps one slot,
+# residual noted in env). 1035 adds `value` turns to a spell's remaining
+# cooldown, 1036 removes `value`, 1045 sets it -- all keyed by the spell id in
+# `diceNum`, with `value` the turn count (NOT the 406 arrangement).
+IMMUNITY_EFFECT = 1044
+COOLDOWN_ADD_EFFECT = 1035
+COOLDOWN_REMOVE_EFFECT = 1036
+COOLDOWN_SET_EFFECT = 1045
 ELEMENT_DAMAGE = {96: "water", 97: "earth", 98: "air", 99: "fire", 100: "neutral"}
 
 # Steal effects (`class_Effects`): 82 is the fixed Neutral steal, 91-95 the
@@ -106,8 +127,10 @@ ELEMENT_DAMAGE = {96: "water", 97: "earth", 98: "air", 99: "fire", 100: "neutral
 # them `stat_up` -- while `live_adapter.expected_damage` already priced 91-95
 # as damage and the env only simulates the damage component. They therefore
 # classify as "damage" here: the damage component only. The heal-back-to-caster
-# half of a steal is NOT modelled (no new KINDS entry: feature width and
-# checkpoint compatibility), the same residual class as a mixed triggered level.
+# half is priced by the adapters into the physics-only `spell_steal_damage`
+# column and paid by the env (client preview: half the post-resist steal
+# damage, capped at missing HP); no new KINDS entry is added either way,
+# because feature width is a checkpoint contract.
 STEAL_ELEMENTS = {82: "neutral", 91: "water", 92: "earth", 93: "air", 94: "fire",
                   95: "neutral"}
 STEAL_EFFECTS = frozenset(STEAL_ELEMENTS)
@@ -930,6 +953,11 @@ def mechanic_columns(level: Dict[str, Any],
            "shield_points": shield_points_for_effects(
                level.get("effects") or [], caster_level, caster_max_hp)}
     for effect in _expanded_effects(level, level_resolver):
+           "duration_cut": 0.0, "dispel_spell": 0.0, "dispel_all": 0.0,
+           "roll_clamp": 0.0, "roll_clamp_duration": 0.0,
+           "immunity_spell": 0.0, "immunity_duration": 0.0,
+           "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0, "cooldown_set": -1.0}
+    for effect in (level.get("effects") or []):
         eid = int(effect.get("effectId") or -1)
         kind = vocab.kind.get(eid) or classify_effect(
             {"id": eid, "descriptionId": "", "category": 0, "bonusType": 0,
@@ -938,6 +966,45 @@ def mechanic_columns(level: Dict[str, Any],
         duration = int(effect.get("duration") or 0)
         if duration:
             out["duration"] = max(out["duration"], float(duration))
+        # Timer/dispel/clamp families (client `script.js` handlers):
+        # 1075 carries its signed delta in `diceNum` with `diceSide` 0 on every
+        # shipped row (436 instances, only -10..-1 and a few +1/+2), so the
+        # cut is that fixed number, not a roll; last row wins when a level
+        # carries several (spell 49 carries -1 and -2 under different masks --
+        # the env has one target, so one scalar, documented residual).
+        # 406's `value` is the spell id whose effects are removed (client
+        # `dispelSpell`: `e === s.castingSpell.spell.id`). 781 arms roll
+        # minimisation, 782 maximisation, for the row's own duration.
+        if eid == DURATION_CUT_EFFECT:
+            sides = int(effect.get("diceSide") or 0)
+            if sides:
+                cut_amount, _ = roll_expectation(effect)
+            else:
+                cut_amount = (float(effect.get("value") or 0)
+                              + float(effect.get("diceNum") or 0))
+            out["duration_cut"] = cut_amount
+        elif eid == DISPEL_SPELL_EFFECT:
+            out["dispel_spell"] = float(effect.get("value") or 0)
+        elif eid in DISPEL_ALL_EFFECTS:
+            out["dispel_all"] = 1.0
+        elif eid == UNLUCKY_EFFECT:
+            out["roll_clamp"] = -1.0
+            out["roll_clamp_duration"] = float(duration)
+        elif eid == MAXIMIZE_EFFECT:
+            out["roll_clamp"] = 1.0
+            out["roll_clamp_duration"] = float(duration)
+        elif eid == IMMUNITY_EFFECT:
+            out["immunity_spell"] = float(effect.get("diceNum") or 0)
+            out["immunity_duration"] = float(duration)
+        elif eid == COOLDOWN_ADD_EFFECT:
+            out["cooldown_mod_spell"] = float(effect.get("diceNum") or 0)
+            out["cooldown_mod"] = float(effect.get("value") or 0)
+        elif eid == COOLDOWN_REMOVE_EFFECT:
+            out["cooldown_mod_spell"] = float(effect.get("diceNum") or 0)
+            out["cooldown_mod"] = -float(effect.get("value") or 0)
+        elif eid == COOLDOWN_SET_EFFECT:
+            out["cooldown_mod_spell"] = float(effect.get("diceNum") or 0)
+            out["cooldown_set"] = float(effect.get("value") or 0)
         if kind == "kill":
             out["kill"] = 1.0
         elif kind == "push":
@@ -1001,6 +1068,13 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         # Official-prose records price no shield (encode_official sets 0):
         # the encyclopedia sentence carries no caster level/HP to scale %.
         "shield_points": float(rec.get("shield_points") or 0.0),
+        # The encyclopedia path carries prose, not effect ids: no duration-cut,
+        # dispel-by-spell or roll-clamp row can be priced from it, so the
+        # official corpus simply has no such casts (presence-gated env).
+        "duration_cut": 0.0, "dispel_spell": 0.0, "dispel_all": 0.0,
+        "roll_clamp": 0.0, "roll_clamp_duration": 0.0,
+        "immunity_spell": 0.0, "immunity_duration": 0.0,
+        "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0, "cooldown_set": -1.0,
     }
     for key in TRIGGERED_STATE_KEYS:
         value = rec.get(key)

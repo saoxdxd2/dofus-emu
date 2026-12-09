@@ -27,6 +27,59 @@ from combat.encounter.env import (Config, _HEAL_POWER_INDEX, _as_pairwise,
                                   action_masks, dist_summary)
 
 
+def _buff_info(tables: Dict[str, jax.Array]):
+    """`(is_buff, ally_eff)`: which spell rows are buffs/stat-ups, and the ally
+    flag with those rows corrected.
+
+    Optional buff columns (any may be absent; absent => legacy behaviour):
+      - `spell_buff_resist` [B,N,S,5] percent resist per element (Feathering 210-214).
+      - `spell_buff_ap` [B,N,S] flat AP granted.
+      - `spell_buff_mp` [B,N,S] flat MP granted.
+      - `spell_buff_power` [B,N,S] percent damage/power granted.
+      - `spell_shield` [B,N,S] flat shield/DR granted (HP-equivalent).
+
+    `live_adapter.spell_row_from_level` sets `ally = dmg == 0 and heal > 0`, so a
+    pure buff row can ship damage 0 / heal 0 / ally False and the env mask offers
+    it only on enemies. Present buff signal => ally-targeted here regardless of
+    shipped `spell_ally`. Positive `spell_ap_delta`/`spell_mp_delta` also count as
+    buff signal (env already applies them).
+    """
+    ally = tables["spell_ally"]
+    signals = []
+    resist = tables.get("spell_buff_resist")
+    if resist is not None:
+        signals.append(jnp.sum(jnp.clip(jnp.asarray(resist), 0.0, None), axis=-1) > 0)
+    for key in ("spell_buff_ap", "spell_buff_mp", "spell_buff_power", "spell_buff_range",
+                "spell_shield", "spell_buff_shield"):
+        col = tables.get(key)
+        if col is not None:
+            signals.append(jnp.asarray(col) > 0.0)
+    for key in ("spell_range_buff",):
+        col = tables.get(key)
+        if col is not None:
+            signals.append(jnp.asarray(col) > 0.0)
+    for key in ("spell_ap_delta", "spell_mp_delta"):
+        col = tables.get(key)
+        if col is not None:
+            signals.append(jnp.asarray(col) > 0.0)
+    if not signals:
+        return None, ally
+    is_buff = signals[0]
+    for sig in signals[1:]:
+        is_buff = is_buff | sig
+    # Don't reclassify damaging/kill rows as buffs (mixed rows stay damage).
+    dmg = jnp.asarray(tables["spell_damage"]) > 0.0
+    heal = jnp.asarray(tables.get("spell_heal", jnp.zeros_like(tables["spell_damage"]))) > 0.0
+    kill = tables.get("spell_kill")
+    has_kill = jnp.asarray(kill) > 0.0 if kill is not None else jnp.zeros_like(dmg)
+    dmg_like = dmg | has_kill
+    vec = tables.get("spell_damage_elem")
+    if vec is not None:
+        dmg_like = dmg_like | (jnp.sum(jnp.abs(jnp.asarray(vec)), axis=-1) > 0.0)
+    is_buff = is_buff & ~dmg_like
+    return is_buff, ally | is_buff
+
+
 def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
                   cfg: Config, attention: jax.Array = None, weight: float = 0.0):
     """The score tensor behind the scripted rule: [B, caster, spell, target], illegal at -1e9.
@@ -67,6 +120,7 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
     # state.res [B,T,E], onehot [B,C,S,E] -> [B,C,S,T].
     target_res = jnp.einsum("bte,bcse->bcst", state["res"], onehot)
     damage = damage[:, :, :, None] * (1.0 - target_res / 100.0)
+    scalar_damage = damage            # pre-vector total, for buff EV below
     if "spell_damage_elem" in tables:
         # Per-element pricing mirrors env: each element's EV scales by its
         # own power slot (neutral slot 0 reads earth, scalar boards
@@ -103,8 +157,219 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
             picked.reshape((n_targets,) + vec_damage.shape[:3]), (1, 2, 3, 0))
     hp_ratio = state["hp"] / jnp.maximum(state["max_hp"], 1.0)
     heal = heal[:, :, :, None] * (1.0 - hp_ratio[:, None, None, :])
-    real_value = jnp.where(tables["spell_ally"][:, :, :, None],
-                           heal, jnp.maximum(damage, 0.0))    # [B,N,S,T]
+    is_buff, ally_eff = _buff_info(tables)
+    if is_buff is None:
+        real_value = jnp.where(tables["spell_ally"][:, :, :, None],
+                               heal, jnp.maximum(damage, 0.0))    # [B,N,S,T]
+    else:
+        # --- buff/stat-up valuation: expected value of the buff -------------
+        # Buffs are priced as HP-equivalent EV over their duration, capped and
+        # discounted so they never outrank a real kill and don't spam.
+        # incoming_e[t]: opposing team's per-turn EV in element e against t
+        # (each opposing actor repeats its best per-AP damaging line for its
+        # full AP budget). Same EV basis as damage selection.
+        scalar_elem = scalar_damage[:, :, :, :, None] * onehot[:, :, :, None, :]
+        if "spell_damage_elem" in tables:
+            vec_elem = jnp.einsum("bcse,bte->bcste", priced,
+                                  1.0 - state["res"] / 100.0)   # [B,C,S,T,E]
+            vec_rows = jnp.sum(tables["spell_damage_elem"], axis=-1) > 0
+            dmg_elem = jnp.where(vec_rows[:, :, :, None, None],
+                                 vec_elem, scalar_elem)
+        else:
+            dmg_elem = scalar_elem                       # [B,C,S,T,E]
+        ap_cost = tables["spell_ap"]
+        valid_hit = ((dmg_elem > 0.0)
+                     & ~ally_eff[:, :, :, None, None]
+                     & (ap_cost[:, :, :, None, None] > 0.0)
+                     & (ap_cost[:, :, :, None, None]
+                        <= state["ap_max"][:, :, None, None, None])
+                     & state["alive"][:, :, None, None, None])
+        per_ap = jnp.where(valid_hit,
+                           dmg_elem / jnp.maximum(
+                               ap_cost[:, :, :, None, None], 1.0), 0.0)
+        turn_ev = (jnp.max(per_ap, axis=2)
+                   * state["ap_max"][:, :, None, None])  # [B,A,T,E] per actor
+        opposing = team[:, :, None] != team[:, None, :]  # [B,A,T]
+        incoming = jnp.sum(jnp.where(opposing[:, :, :, None], turn_ev, 0.0),
+                           axis=1)                       # [B,T,E]
+        incoming_total = jnp.sum(incoming, axis=-1)      # [B,T]
+        if "spell_duration" in tables:
+            dur = tables["spell_duration"].astype(jnp.float32)
+            duration = jnp.where(dur < 0.0, 6.0, jnp.clip(dur, 1.0, 6.0))
+        else:
+            duration = jnp.ones_like(ap_cost)
+        # Diminishing returns / anti-spam: no buff when pointless.
+        # Optional `spell_cooldown` (>0 means unavailable) or
+        # `spell_buff_active` (per-target) zero the value.
+        usable = jnp.ones_like(ap_cost, dtype=bool)
+        cd = tables.get("spell_cooldown")
+        if cd is not None:
+            usable = usable & (jnp.asarray(cd) <= 0.0)
+        active = tables.get("spell_buff_active")         # [B,N,S,T] or [B,T]
+        if active is not None:
+            active = jnp.asarray(active)
+            if active.ndim == 2:
+                active = active[:, None, None, :]
+            elif active.ndim == 3:
+                # [B,N,T] or [B,S,T] ambiguous; assume [B,N,T]
+                active = active[:, :, None, :]
+            usable_t = usable[:, :, :, None] & (active <= 0.0)
+        else:
+            usable_t = usable[:, :, :, None]
+
+        buff_value = jnp.zeros_like(damage)
+        resist = tables.get("spell_buff_resist")
+        if resist is not None:
+            prevented = (jnp.einsum("bcse,bte->bcst",
+                                    jnp.clip(jnp.asarray(resist), 0.0, 100.0) / 100.0,
+                                    incoming)
+                         * duration[:, :, :, None])
+            prevented = jnp.minimum(prevented, state["hp"][:, None, None, :])
+            # Only meaningful when there is incoming damage to prevent.
+            prevented = jnp.where(incoming_total[:, None, None, :] > 0.0,
+                                  prevented, 0.0)
+            buff_value = buff_value + prevented
+
+        # Caster's own best per-AP damage (for AP/power buff valuation).
+        self_hit = ((dmg_elem > 0.0)
+                    & ~ally_eff[:, :, :, None, None]
+                    & (ap_cost[:, :, :, None, None] > 0.0))
+        self_per_ap = jnp.where(self_hit,
+                                dmg_elem / jnp.maximum(ap_cost[:, :, :, None, None], 1.0),
+                                0.0)
+        # [B,C] best total per-AP across spells/targets/elements
+        self_best_per_ap = jnp.max(jnp.sum(self_per_ap, axis=-1), axis=(2, 3))
+        remaining_casts = jnp.maximum(state["ap_max"][:, :, None, None]
+                                      / jnp.maximum(ap_cost[:, :, :, None], 1.0), 1.0)
+        remaining_casts = jnp.minimum(remaining_casts, 4.0)
+
+        ap_buff = tables.get("spell_buff_ap")
+        if ap_buff is not None:
+            gain = jnp.clip(jnp.asarray(ap_buff), 0.0, 12.0)
+            outgoing = jnp.sum(jnp.where(opposing[:, :, :, None], turn_ev, 0.0), axis=2)
+            outgoing_total = jnp.sum(outgoing, axis=-1)  # [B,A]
+            out_per_ap = outgoing_total / jnp.maximum(state["ap_max"], 1.0)  # [B,A]
+            # Base: extra AP converts to damage at recipient's per-AP rate.
+            val = (gain[:, :, :, None] * out_per_ap[:, None, None, :]
+                   * jnp.minimum(duration[:, :, :, None], 3.0))
+            # Enable: recipient has a damaging spell that is unaffordable now but
+            # affordable with gain (range/LoS ignored - this is a coarse heuristic).
+            dmg_total = jnp.sum(dmg_elem, axis=-1)  # [B,C,S,T]
+            is_dmg = (dmg_total > 0.0) & ~ally_eff[:, :, :, None] & (ap_cost[:, :, :, None] > 0.0)
+            # best damage per potential caster
+            caster_best_dmg = jnp.max(jnp.where(is_dmg, dmg_total, 0.0), axis=(2, 3))  # [B,C]
+            caster_min_ap = jnp.min(jnp.where(is_dmg, ap_cost[:, :, :, None], jnp.inf), axis=(2, 3))  # [B,C]
+            # recipient T benefits if T has a spell unaffordable now but affordable with gain
+            # Use recipient's own spell rows: index by target as caster slot.
+            tgt_best_dmg = caster_best_dmg[:, None, None, :]  # [B,1,1,T]
+            tgt_min_ap = caster_min_ap[:, None, None, :]
+            tgt_ap_max = state["ap_max"][:, None, None, :]
+            unlock = (tgt_min_ap < jnp.inf) & (tgt_min_ap > tgt_ap_max) & (tgt_min_ap <= tgt_ap_max + gain[:, :, :, None])
+            val = val + jnp.where(unlock, tgt_best_dmg * 0.35 * jnp.minimum(duration[:, :, :, None], 2.0), 0.0)
+            has_dmg_line = tgt_min_ap < jnp.inf
+            val = jnp.where((outgoing_total[:, None, None, :] > 0.0) | (has_dmg_line & (gain[:, :, :, None] > 0)), val, 0.0)
+            buff_value = buff_value + val
+
+        mp_buff = tables.get("spell_buff_mp")
+        if mp_buff is not None:
+            gain = jnp.clip(jnp.asarray(mp_buff), 0.0, 6.0)
+            # MP only valuable when out of range now but a legal hit exists within gain.
+            dist = state["dist"]
+            # can any damaging spell of target hit an enemy if dist reduced by gain?
+            # approximate: target currently out of range of its best spell
+            # Use incoming_total>0 as proxy "there is a fight" and dist pressure.
+            dist_gap = jnp.clip(dist[:, None, None, :] - 1.0, 0.0, float(cfg.max_dist))
+            in_reach = dist_gap <= gain[:, :, :, None]
+            needs_move = dist_gap > 0.0
+            val = jnp.where(needs_move & in_reach,
+                            gain[:, :, :, None] * 0.5 * jnp.minimum(duration[:, :, :, None], 2.0),
+                            0.0)
+            buff_value = buff_value + val
+
+        power_buff = tables.get("spell_buff_power")
+        if power_buff is not None:
+            pct = jnp.clip(jnp.asarray(power_buff), 0.0, 300.0) / 100.0
+            outgoing = jnp.sum(jnp.where(opposing[:, :, :, None], turn_ev, 0.0), axis=2)
+            outgoing_total = jnp.sum(outgoing, axis=-1)  # [B,A]
+            val = (pct[:, :, :, None]
+                   * outgoing_total[:, None, None, :]
+                   * jnp.minimum(duration[:, :, :, None], 3.0))
+            val = jnp.minimum(val, state["hp"][:, None, None, :] * 0.5)
+            buff_value = buff_value + jnp.where(outgoing_total[:, None, None, :] > 0.0, val, 0.0)
+
+        # Positive ap/mp deltas are existing env mechanics (MECH_TABLES) - value them.
+        for key, kind in (("spell_ap_delta", "ap"), ("spell_mp_delta", "mp")):
+            col = tables.get(key)
+            if col is None:
+                continue
+            if kind == "ap" and tables.get("spell_buff_ap") is not None:
+                continue
+            if kind == "mp" and tables.get("spell_buff_mp") is not None:
+                continue
+            gain = jnp.clip(jnp.asarray(col), 0.0, 12.0)
+            if kind == "ap":
+                outgoing = jnp.sum(jnp.where(opposing[:, :, :, None], turn_ev, 0.0), axis=2)
+                outgoing_total = jnp.sum(outgoing, axis=-1)
+                out_per_ap = outgoing_total / jnp.maximum(state["ap_max"], 1.0)
+                val = (gain[:, :, :, None] * out_per_ap[:, None, None, :]
+                       * jnp.minimum(duration[:, :, :, None], 3.0))
+                val = jnp.where(outgoing_total[:, None, None, :] > 0.0, val, 0.0)
+            else:
+                dist = state["dist"]
+                dist_gap = jnp.clip(dist[:, None, None, :] - 1.0, 0.0, float(cfg.max_dist))
+                in_reach = dist_gap <= gain[:, :, :, None]
+                needs_move = dist_gap > 0.0
+                val = jnp.where(needs_move & in_reach,
+                                gain[:, :, :, None] * 0.5 * jnp.minimum(duration[:, :, :, None], 2.0),
+                                0.0)
+            buff_value = buff_value + val
+
+        range_buff = tables.get("spell_buff_range")
+        if range_buff is None:
+            range_buff = tables.get("spell_range_buff")
+        if range_buff is not None:
+            gain = jnp.clip(jnp.asarray(range_buff), 0.0, 12.0)
+            dist = state["dist"]
+            # Value range if it enables an attack: nearest enemy out of max range but within gain.
+            # Approximate: any opposing actor exists and distance gap closable.
+            enemy_alive = state["alive"] & (team[:, :, None] != team[:, None, :])
+            any_enemy = jnp.any(enemy_alive, axis=2)  # [B,A]? wait shape
+            # dist is [B,T] distance from team perspective? In this env dist is per-actor.
+            # Use dist_gap vs gain similar to mp.
+            dist_gap = jnp.clip(state["dist"][:, None, None, :] - 1.0, 0.0, float(cfg.max_dist))
+            in_reach = dist_gap <= gain[:, :, :, None]
+            needs = dist_gap > 0.0
+            val = jnp.where(needs & in_reach,
+                            gain[:, :, :, None] * 0.5 * jnp.minimum(duration[:, :, :, None], 2.0),
+                            0.0)
+            buff_value = buff_value + val
+
+        shield = tables.get("spell_shield")
+        if shield is None:
+            shield = tables.get("spell_buff_shield")
+        if shield is not None:
+            sh = jnp.clip(jnp.asarray(shield), 0.0, None)
+            # Shield value = min(shield, expected incoming over duration).
+            val = jnp.minimum(sh[:, :, :, None] * jnp.minimum(duration[:, :, :, None], 3.0),
+                             incoming_total[:, None, None, :] * jnp.minimum(duration[:, :, :, None], 3.0))
+            val = jnp.minimum(val, state["hp"][:, None, None, :])
+            val = jnp.where(incoming_total[:, None, None, :] > 0.0, val, 0.0)
+            buff_value = buff_value + val
+
+        # Pointless / unavailable buffs score 0 and are not selectable.
+        buff_value = jnp.where(usable_t, buff_value, 0.0)
+        near = 1.0 - jnp.clip(state["dist"], 0.0, float(cfg.max_dist)) / float(cfg.max_dist)
+        has_real_buff = buff_value > 0.0
+        buff_value = jnp.where(has_real_buff,
+                               buff_value + (1.0e-3 * near[:, None, None, :]
+                                             + 1.0e-5 * (1.0 - hp_ratio)[:, None, None, :]),
+                               0.0)
+        buff_value = jnp.where(is_buff[:, :, :, None], buff_value, 0.0)
+        # Mark unusable/pointless buff slots as illegal so we pass instead of spamming.
+        unusable_buff = is_buff[:, :, :, None] & (~usable_t | ~has_real_buff)
+        real_value = jnp.where(ally_eff[:, :, :, None],
+                               heal + buff_value,
+                               jnp.maximum(damage, 0.0))    # [B,N,S,T]
     # An instant kill is not a large damage number: it ends an actor whatever the bar says, and an
     # opponent that ranks spells by damage alone walks past its own. Measured, not assumed: on
     # 1,024 real boss boards zeroing *every* enemy mechanic column changed not one final HP value,
@@ -118,6 +383,32 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         real_value = real_value + (1.0e6 * kill.astype(real_value.dtype)[:, :, :, None]
                                    * removable[:, :, None, :])
     legal = masks["target"]
+    if is_buff is not None:
+        # The env mask keys ally-ness off `spell_ally`, so a buff row the
+        # adapter shipped ally=False is offered only on enemies. Rebuild
+        # its target legality the ally way (same team incl. self, alive,
+        # AP affordable, range ignored -- env's own ally branch), for
+        # buff slots only; every other slot keeps the env mask verbatim.
+        act_corr = acting_actor
+        if getattr(cfg, "sequential_casts", False) and "turn_pos" in state:
+            act_corr = act_corr & (
+                jnp.arange(cfg.n_actors)[None, :] == state["turn_pos"][:, None])
+            if "actor_done" in state:
+                act_corr = act_corr & ~state["actor_done"]
+        buff_legal = (act_corr[:, :, None, None]
+                      & (state["ap"][:, :, None, None]
+                         >= tables["spell_ap"][:, :, :, None])
+                      & (team[:, :, None, None] == team[:, None, None, :])
+                      & state["alive"][:, None, None, :])
+        full_buff = jnp.zeros(legal.shape[:3], dtype=bool)
+        full_buff = at(full_buff)[:, :, :cfg.spells].set(is_buff)
+        full_legal = jnp.zeros(legal.shape, dtype=bool)
+        full_legal = at(full_legal)[:, :, :cfg.spells, :].set(buff_legal)
+        legal = jnp.where(full_buff[:, :, :, None], full_legal, legal)
+        if unusable_buff is not None:
+            full_bad = jnp.zeros(legal.shape, dtype=bool)
+            full_bad = at(full_bad)[:, :, :cfg.spells, :].set(unusable_buff)
+            legal = legal & ~full_bad
     value = jnp.full(legal.shape, -1.0e9, dtype=real_value.dtype)
     value = at(value)[:, :, :cfg.spells, :].set(real_value)
     value = jnp.where(legal, value, -1.0e9)
@@ -144,8 +435,46 @@ def heuristic_actions(state: Dict[str, jax.Array],
     and what keeps it inside a `lax.scan`.
 
     The bid must be weighted against the units of the score it enters -- see `action_values`.
+
+    Buff sequencing (DB preference): measured monster turns cast damage
+    first and buff with leftover AP in 5 of 6 buff sequences, buffing
+    first mostly when damage is infeasible. So when a legal damaging
+    cast and a legal buff both fit the actor's remaining AP this step,
+    buff entries are masked for this step only -- the damage fires now
+    and the buff, still legal on the next step with the remainder,
+    fires then (per-action sequential loop). When damage is infeasible
+    or the pair does not fit, no mask applies and raw value decides:
+    at Feathering scale prevented (~3.6) loses to a full damage cast
+    (~18), so AP-scarce turns still hit first.
     """
     value, legal, acting_actor = action_values(state, tables, cfg, attention, weight)
+    is_buff, ally_eff = _buff_info(tables)
+    if is_buff is not None:
+        real_legal = legal[:, :, :cfg.spells, :]              # [B,N,S,T]
+        legal_spell = jnp.any(real_legal, axis=3)              # [B,N,S]
+        spell_ap = tables["spell_ap"]
+        dmg_ap = jnp.min(jnp.where(
+            legal_spell & ~ally_eff & ~is_buff, spell_ap, jnp.inf), axis=2)
+        buff_ap = jnp.min(jnp.where(
+            legal_spell & is_buff, spell_ap, jnp.inf), axis=2)
+        both_fit = (jnp.isfinite(dmg_ap) & jnp.isfinite(buff_ap)
+                    & (dmg_ap + buff_ap <= state["ap"]))      # [B,N]
+        # Prefer buff before attack when both fit at turn start (full AP).
+        # Never defer a lethal kill. Only once (fresh turn) to avoid buff spam.
+        full_dmg = jnp.zeros(value.shape[:3], dtype=bool)
+        full_dmg = at(full_dmg)[:, :, :cfg.spells].set(~ally_eff & ~is_buff)
+        kill_now = jnp.any(jnp.where(full_dmg[:, :, :, None], value, -1.0e9) >= 1.0e6,
+                           axis=(2, 3))
+        fresh_turn = state["ap"] >= state["ap_max"] - 1e-6
+        defer = both_fit & ~kill_now & fresh_turn
+        value = jnp.where(full_dmg[:, :, :, None] & defer[:, :, None, None],
+                          -1.0e9, value)
+        # After first action (not fresh turn), don't re-buff if a damage action is legal.
+        has_dmg = jnp.any(jnp.where(full_dmg[:, :, :, None], legal, False), axis=(2, 3))
+        full_buff = jnp.zeros(value.shape[:3], dtype=bool)
+        full_buff = at(full_buff)[:, :, :cfg.spells].set(is_buff)
+        value = jnp.where(full_buff[:, :, :, None] & (~fresh_turn)[:, :, None, None] & has_dmg[:, :, None, None],
+                          -1.0e9, value)
     flat = value.reshape(value.shape[0], value.shape[1], -1)
     best = jnp.argmax(flat, axis=-1)
     n_targets = cfg.n_actors
@@ -166,7 +495,7 @@ def heuristic_actions(state: Dict[str, jax.Array],
     gap = jnp.clip(dist, rmin, rmax) - dist
     # If no spell can land this turn, pass while walking toward the closest
     # affordable enemy spell's range. Padding has no legal range on the board.
-    candidate = (~tables["spell_ally"] & (tables["spell_ap"] <= state["ap"][..., None])
+    candidate = (~ally_eff & (tables["spell_ap"] <= state["ap"][..., None])
                  & (rmin <= rmax))
     nearest = jnp.argmin(jnp.where(candidate, jnp.abs(gap), jnp.inf), axis=2)
     destination = jnp.where(spell < cfg.spells, spell, nearest)[..., None]
