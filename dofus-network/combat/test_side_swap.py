@@ -229,6 +229,26 @@ class PairedCorpusTests(unittest.TestCase):
                            % (meta.get("built", 0), meta))
         self.assertGreater(meta.get("pairs", 0), 0, meta)
 
+    def test_the_encounter_table_carries_the_fields_the_builder_reads(self):
+        """Fail loudly if the data default changes schema again.
+
+        `generate_paired` reads its table through `load_data` and
+        `duelist_from_row`: a table missing one of these columns used to
+        surface only as an empty corpus (or a `KeyError` deep in a worker),
+        never as a named schema failure.
+        """
+        from combat.duel import DEFAULT_DATA
+
+        data = np.load(DEFAULT_DATA, allow_pickle=True)
+        needed = {"level", "initiative", "max_hp", "ap_max", "mp_max", "res",
+                  "spell_damage", "spell_heal", "spell_ap", "spell_rmin",
+                  "spell_rmax", "spell_element", "spell_ally"}
+        self.assertEqual(needed - set(data.files), set(),
+                         "encounter table %s is missing %s"
+                         % (DEFAULT_DATA, sorted(needed - set(data.files))))
+        rows = int(data["level"].shape[0])
+        self.assertEqual(int(data["initiative"].shape[0]), rows)
+
     def test_every_pair_holds_exactly_one_row_set_per_seat(self):
         _, X, groups, returns, seats, pairs, _meta = self.rows
         self.assertGreater(len(X), 0, "cannot check a pairing that is empty")

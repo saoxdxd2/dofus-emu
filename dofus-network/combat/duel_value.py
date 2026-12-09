@@ -616,11 +616,29 @@ def _paired_chunk(job: Tuple[int, int, int, int, int, int, int, int]
         # reversed puts build B in seat 1 on the same board -- while passing
         # them the same way twice (the first version of this loop) rebuilds an
         # identical fight and both halves are seat 1.
+        lead_row: Optional[int] = None
         for first, second in ((row_a, row_b), (row_b, row_a)):
             walk = make_duel(data, first, second, cells,
                              random.Random(board_seed), max_rounds=max_rounds)
             if walk is None:
                 break
+            # The pairing below needs the *same build* to lead both halves, so
+            # its seat flips when the builds swap. Unequal initiative does that
+            # on its own (it travels with the build). Equal initiative does
+            # not: `make_duel` breaks the tie with a coin tied to the board
+            # seed, and both halves re-read the same coin, so seat 1 leads in
+            # both halves -- with a different build behind it -- and every
+            # shared turn is one seat paired with itself. The kept encounter
+            # tables are exactly this case (every row at initiative 100), so
+            # the corpus came back empty. Reversing the second half's order
+            # puts the first half's leading build first again, now from the
+            # other seat; the cells, spells and HP are untouched because the
+            # swap is of who acts first, not of the board.
+            lead = walk.by_id(walk.order[0])
+            if lead_row is None:
+                lead_row = lead.row
+            elif lead.row != lead_row:
+                walk.order = (walk.order[1], walk.order[0])
             taken: List[Tuple[Any, int, List[Any]]] = []
             while not walk.done:
                 walk.turns += 1

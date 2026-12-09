@@ -215,10 +215,17 @@ class DofusDamageCalculator:
         target: TargetStats,
     ) -> SpellDamageResult:
         """Compute exact min, max, average, and crit damage for a spell."""
+        # The crit bonuses are optional add-ons with a 0 default on
+        # `CharacterStats` (and therefore on `enemy_character` /
+        # `Board.character_stats()`, which build one), so a char-like object
+        # that carries the core stats but not the bonuses prices as +0
+        # rather than raising. Core stats (`agility`, `intelligence`, ...)
+        # stay required: they are what `CharacterStats` is.
+        crit_bonus = getattr(char, "critical_hit", 0)
         if spell.crit_rate_percent is not None:
-            crit_rate = cls.calculate_crit_probability(spell.crit_rate_percent, char.critical_hit)
+            crit_rate = cls.calculate_crit_probability(spell.crit_rate_percent, crit_bonus)
         else:
-            crit_rate = cls.calculate_crit_rate(spell.crit_rate_base, char.agility, char.critical_hit)
+            crit_rate = cls.calculate_crit_rate(spell.crit_rate_base, char.agility, crit_bonus)
 
         breakdowns: List[DamageBreakdown] = []
         tot_min, tot_max, tot_avg = 0, 0, 0.0
@@ -268,8 +275,9 @@ class DofusDamageCalculator:
             # Critical roll
             c_base_min = eff.crit_min_roll if eff.crit_min_roll > 0 else eff.min_roll
             c_base_max = eff.crit_max_roll if eff.crit_max_roll > 0 else eff.max_roll
-            c_raw_min = (c_base_min * stat_percent) // 100 + flat + char.damage_critical
-            c_raw_max = (c_base_max * stat_percent) // 100 + flat + char.damage_critical
+            crit_flat = getattr(char, "damage_critical", 0)
+            c_raw_min = (c_base_min * stat_percent) // 100 + flat + crit_flat
+            c_raw_max = (c_base_max * stat_percent) // 100 + flat + crit_flat
             c_res_fix = res_fix + target.res_fixed_critical
             cf_min = max(0, (max(0, c_raw_min - c_res_fix) * resistance_percent) // 100 - armor)
             cf_max = max(0, (max(0, c_raw_max - c_res_fix) * resistance_percent) // 100 - armor)
