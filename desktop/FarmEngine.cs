@@ -34,6 +34,8 @@ namespace DofusFarm.Engine
             }
         }
 
+        private readonly ProcessManager _processManager;
+
         // Provisioning contract: Engine runtime binaries and disk image paths.
         // Modern standalone mode uses native WebView2, while legacy Android emulator backend
         // (AdbPath, EmulatorPath, QemuImgPath, GoldenMasterPath) is opt-in via --include-legacy-emulator.
@@ -44,31 +46,15 @@ namespace DofusFarm.Engine
         public string AvdHome { get; private set; }
         public string AppBaseDir { get; private set; }
         public string ProxyExePath { get; private set; }
-        public string GoldenMasterPath { get; private set; }
+        public string GoldenMasterPath { get; internal set; }
         public string GoldenOverlayPath { get; private set; }
 
         public event Action<string> OnLog;
 
-        private readonly Dictionary<string, CancellationTokenSource> _cdpSessions = new Dictionary<string, CancellationTokenSource>();
-        private readonly object _cdpLock = new object();
-        private static readonly ConcurrentDictionary<int, int> _cachedPortToPid = new ConcurrentDictionary<int, int>();
-        private static readonly object _pidCacheLock = new object();
-        private static readonly object _qemuScanLock = new object();
-        private static Dictionary<int, int> _qemuScanCache;
-        private static DateTime _qemuScanCacheUtc = DateTime.MinValue;
         private static readonly Dictionary<int, Process> _proxyProcesses = new Dictionary<int, Process>();
         private static readonly Dictionary<int, InProcessProxyServer> _inProcProxies = new Dictionary<int, InProcessProxyServer>();
         private static readonly Dictionary<int, string> _proxyCurrentUpstream = new Dictionary<int, string>();
         private static readonly object _proxyLock = new object();
-        private readonly object _launchGenLock = new object();
-        private readonly ConcurrentDictionary<int, int> _launchGen = new ConcurrentDictionary<int, int>();
-        // Per-socket send locks so one stalled slot's SendAsync(5s) cannot block
-        // every other slot's CDP sends behind it. Keyed by ClientWebSocket instance.
-        private static readonly ConcurrentDictionary<ClientWebSocket, object> _wsSendLocks =
-            new ConcurrentDictionary<ClientWebSocket, object>();
-        // A single CDP frame larger than this is treated as a runaway payload and the
-        // receive buffer is reset back to 8 KB so one large frame cannot pin RAM.
-        private const int MaxCdpFrameBytes = 1 << 20; // 1 MB
 
         private static readonly Regex RxQemuPort = new Regex(@"-port\s+(\d+)", RegexOptions.Compiled);
         private static readonly Regex RxDisguiseToken = new Regex(
@@ -120,6 +106,7 @@ namespace DofusFarm.Engine
             Environment.SetEnvironmentVariable("PATH", PlatformPaths.PrependToPath(
                 PlatformPaths.PrependToPath(Environment.GetEnvironmentVariable("PATH"), Path.Combine(SdkRoot, "platform-tools")),
                 Path.Combine(SdkRoot, "emulator")));
+            _processManager = new ProcessManager(this);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -175,7 +162,7 @@ namespace DofusFarm.Engine
             androidId = Guid.NewGuid().ToString("N").Substring(0, 16).ToLowerInvariant();
         }
 
-        private void RebaseAndCheckQcow2(string workDir, string backingFile, string qcow2File) {
+        internal void RebaseAndCheckQcow2(string workDir, string backingFile, string qcow2File) {
             if (!File.Exists(QemuImgPath)) return;
             RunCommand(QemuImgPath, string.Format("rebase -u -b \"{0}\" -F {1} \"{2}\"", backingFile, DetectDiskFormat(backingFile), qcow2File), 30000, workDir);
             RunCommand(QemuImgPath, string.Format("check \"{0}\"", Path.GetFileName(qcow2File)), 30000, workDir);
@@ -216,7 +203,7 @@ namespace DofusFarm.Engine
             }
         }
 
-        private void ReadIdentity(string avdDir, ref string customName, ref string serialNo, ref string androidId, ref string mac, ref string proxy, ref string phoneModel) {
+        internal void ReadIdentity(string avdDir, ref string customName, ref string serialNo, ref string androidId, ref string mac, ref string proxy, ref string phoneModel) {
             string identFile = Path.Combine(avdDir, "identity.json");
             if (!File.Exists(identFile)) return;
             try {
@@ -293,7 +280,7 @@ namespace DofusFarm.Engine
             });
         }
 
-        private void Log(string message) {
+        internal void Log(string message) {
             var handler = OnLog;
             if (handler != null) { try { handler(string.Format("[{0:HH:mm:ss}] {1}", DateTime.Now, message)); } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); } }
         }
@@ -429,11 +416,7 @@ namespace DofusFarm.Engine
         }
 
         public void InvalidateWarmSnapshot(string name) {
-            if (string.IsNullOrEmpty(name)) return;
-            string avdDir = Path.Combine(AvdHome, name + ".avd");
-            if (!Directory.Exists(avdDir)) return;
-            SafeDeleteFile(Path.Combine(avdDir, "cold_run_completed.flag"));
-            ForceDeleteDirectory(Path.Combine(avdDir, "snapshots"));
+            _processManager.InvalidateWarmSnapshot(name);
         }
 
 
@@ -515,25 +498,7 @@ namespace DofusFarm.Engine
         public string AdbShell(string serial, string shellCommand) { return Adb(serial, "shell " + shellCommand); }
 
         public HashSet<string> GetLiveSerials() {
-            bool ignored;
-            return GetLiveSerials(out ignored);
-        }
-
-        private HashSet<string> GetLiveSerials(out bool anyEmulator) {
-            var live = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            anyEmulator = HasRunningProcess("qemu-system-x86_64", "emulator");
-            if (!anyEmulator) return live;
-            using (var sr = new StringReader(Adb("", "devices") ?? "")) {
-                for (string line; (line = sr.ReadLine()) != null;) {
-                    string[] p = line.Trim().Split(new[] { '\t', ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                    if (p.Length >= 2 && p[0].StartsWith("emulator-") &&
-                        (p[1].Equals("device", StringComparison.OrdinalIgnoreCase) ||
-                         p[1].Equals("offline", StringComparison.OrdinalIgnoreCase) ||
-                         p[1].Equals("connecting", StringComparison.OrdinalIgnoreCase)))
-                        live.Add(p[0].Trim());
-                }
-            }
-            return live;
+            return _processManager.GetLiveSerials();
         }
 
         public static bool HasManualProxy(string raw) {
@@ -1373,7 +1338,7 @@ namespace DofusFarm.Engine
             }
         }
 
-        private static void ReadConfigRamCores(string cfgFile, ref int ramMb, ref int cores) {
+        internal static void ReadConfigRamCores(string cfgFile, ref int ramMb, ref int cores) {
             if (string.IsNullOrEmpty(cfgFile) || !File.Exists(cfgFile)) return;
             try {
                 using (var fs = new FileStream(cfgFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
@@ -1389,15 +1354,7 @@ namespace DofusFarm.Engine
         }
 
         public int ActiveInstanceCount() {
-            try {
-                if (!HasRunningProcess("qemu-system-x86_64")) return 1;
-                int farm = 0, total = 0;
-                Platform.Host.QueryWmiProcesses("Name='qemu-system-x86_64.exe'", (pid, cmd) => {
-                    total++;
-                    if (cmd.IndexOf("-avd dofus-", StringComparison.OrdinalIgnoreCase) >= 0) farm++;
-                });
-                return Math.Max(1, farm > 0 ? farm : total);
-            } catch { return 1; }
+            return _processManager.ActiveInstanceCount();
         }
 
         public int GetDynamicCores() { return 1; }
@@ -1449,136 +1406,10 @@ namespace DofusFarm.Engine
         // query; the dashboard's 4 s tick paid both every time even when no
         // instance changed. The periodic grid may reuse a recent answer;
         // start/stop, the watchdog and the backend always ask fresh.
-        private static readonly int LiveScanCacheMs = int.TryParse(Environment.GetEnvironmentVariable("DOFUS_LIVE_SCAN_CACHE_MS") ?? "", out var _lscm) && _lscm > 0 ? _lscm : 12000;
-        private readonly object _liveCacheLock = new object();
-        private HashSet<string> _liveSerialsCache;
-        private bool _liveSerialsHadQemu;
-        private DateTime _liveSerialsCacheUtc = DateTime.MinValue;
 
-        private HashSet<string> LiveSerialsFor(bool allowCachedLive, out bool anyEmulator) {
-            if (allowCachedLive) {
-                lock (_liveCacheLock) {
-                    if (_liveSerialsCache != null
-                        && (DateTime.UtcNow - _liveSerialsCacheUtc).TotalMilliseconds < LiveScanCacheMs) {
-                        anyEmulator = _liveSerialsHadQemu;
-                        return new HashSet<string>(_liveSerialsCache, StringComparer.OrdinalIgnoreCase);
-                    }
-                }
-            }
-            HashSet<string> live = GetLiveSerials(out anyEmulator);
-            lock (_liveCacheLock) {
-                _liveSerialsCache = new HashSet<string>(live, StringComparer.OrdinalIgnoreCase);
-                _liveSerialsHadQemu = anyEmulator;
-                _liveSerialsCacheUtc = DateTime.UtcNow;
-            }
-            return live;
-        }
-
-        // RAM/cores, identity and the warm flag only change on explicit edits
-        // or a boot. The periodic grid used to reopen and re-parse every
-        // config.ini/identity.json each tick; cache the facts on the same
-        // window as the live scan. Forced refreshes (start/stop/edit) read
-        // them fresh and refresh the cache.
-        private sealed class InstanceFacts {
-            public int RamMb, Cores;
-            public string CustomName, Proxy, PhoneModelId, PhoneModelName;
-            public bool Warm;
-            public DateTime At;
-        }
-
-        private readonly object _factsLock = new object();
-        private readonly Dictionary<string, InstanceFacts> _factsCache =
-            new Dictionary<string, InstanceFacts>(StringComparer.OrdinalIgnoreCase);
-
-        private InstanceFacts FactsFor(string dir, string name, int idx, bool allowCachedLive) {
-            if (allowCachedLive) {
-                lock (_factsLock) {
-                    InstanceFacts cached;
-                    if (_factsCache.TryGetValue(dir, out cached)
-                        && (DateTime.UtcNow - cached.At).TotalMilliseconds < LiveScanCacheMs)
-                        return cached;
-                }
-            }
-            int ram = 0, cores = 0;
-            ReadConfigRamCores(Path.Combine(dir, "config.ini"), ref ram, ref cores);
-            string customName = "Instance #" + idx, sNo = null, aId = null, mac = null, proxy = null, model = "";
-            ReadIdentity(dir, ref customName, ref sNo, ref aId, ref mac, ref proxy, ref model);
-            DeviceProfile prof = string.IsNullOrEmpty(model)
-                ? DeviceCatalog.GetDefaultProfileForIndex(idx) : DeviceCatalog.GetProfile(model);
-            var facts = new InstanceFacts {
-                RamMb = ram, Cores = cores, CustomName = customName, Proxy = proxy,
-                PhoneModelId = string.IsNullOrEmpty(model) ? prof.Id : model,
-                PhoneModelName = prof.DisplayName, Warm = IsInstanceWarmReady(name),
-                At = DateTime.UtcNow,
-            };
-            lock (_factsLock) {
-                if (_factsCache.Count > 256) _factsCache.Clear();
-                _factsCache[dir] = facts;
-            }
-            return facts;
-        }
 
         public List<InstanceModel> GetInstances(bool allowCachedLive = false) {
-            var list = new List<InstanceModel>();
-            if (!Directory.Exists(AvdHome)) return list;
-            bool anyEmulator;
-            HashSet<string> live = LiveSerialsFor(allowCachedLive, out anyEmulator);
-            Dictionary<int, int> portToPid = null;
-            if (anyEmulator || live.Count > 0) {
-                Dictionary<int, int> scan = null;
-                double scanTtl = allowCachedLive ? LiveScanCacheMs : 2000;
-                lock (_qemuScanLock) {
-                    if (_qemuScanCache != null && (DateTime.UtcNow - _qemuScanCacheUtc).TotalMilliseconds < scanTtl) scan = _qemuScanCache;
-                }
-                if (scan == null) {
-                    var fresh = new Dictionary<int, int>();
-                    Platform.Host.QueryWmiProcesses("Name='qemu-system-x86_64.exe'", (qPid, cmd) => {
-                        if (cmd.IndexOf("-avd dofus-", StringComparison.OrdinalIgnoreCase) < 0) return;
-                        Match mp = RxQemuPort.Match(cmd);
-                        if (mp.Success) fresh[int.Parse(mp.Groups[1].Value)] = qPid;
-                    });
-                    scan = fresh;
-                    lock (_qemuScanLock) { _qemuScanCache = fresh; _qemuScanCacheUtc = DateTime.UtcNow; }
-                }
-                portToPid = scan;
-                foreach (var kv in scan) {
-                    live.Add("emulator-" + kv.Key);
-                    lock (_pidCacheLock) _cachedPortToPid[kv.Key] = kv.Value;
-                    PriorityGovernor.RegisterInstancePid(kv.Value, Math.Max(0, (kv.Key - NetworkSettings.AdbBasePort) / 2), 1);
-                }
-            } else {
-                lock (_pidCacheLock) _cachedPortToPid.Clear();
-                lock (_qemuScanLock) { _qemuScanCache = null; }
-            }
-            int poolCount = GetProxyPoolCount();
-            foreach (string d in Directory.GetDirectories(AvdHome, "dofus-*.avd").OrderBy(x => x, StringComparer.Ordinal)) {
-                string name = Path.GetFileNameWithoutExtension(d);
-                if (name.Equals("dofus-template", StringComparison.OrdinalIgnoreCase)) continue;
-                // 0 means "size it at launch"; inventing 1024 MB / 1 core made
-                // the dashboard show an allocation no instance actually had.
-                int idx = ParseSlotIdx(name), port = NetworkSettings.AdbBasePort + 2 * (idx - 1), pid = 0;
-                string serial = "emulator-" + port;
-                InstanceFacts facts = FactsFor(d, name, idx, allowCachedLive);
-                bool isRunning = live.Contains(serial);
-                if (isRunning) { if (portToPid != null) portToPid.TryGetValue(port, out pid); if (pid > 0) PriorityGovernor.RegisterInstancePid(pid, idx - 1, facts.Cores); }
-                string proxyDisplay;
-                if (HasManualProxy(facts.Proxy)) {
-                    proxyDisplay = facts.Proxy.StartsWith("[") ? facts.Proxy : ("[🌐] " + facts.Proxy);
-                } else {
-                    if (poolCount > 0)
-                        proxyDisplay = string.Format("[🎲 Auto-Random] ({0} in pool)", poolCount);
-                    else
-                        proxyDisplay = "[⚡] Accelerator (Direct / proxies.txt empty)";
-                }
-                list.Add(new InstanceModel {
-                    Name = name, CustomName = facts.CustomName, DisplayName = facts.CustomName,
-                    Port = port, RamMb = facts.RamMb, Cores = facts.Cores,
-                    IsRunning = isRunning, Pid = pid, Proxy = proxyDisplay,
-                    PhoneModelId = facts.PhoneModelId, PhoneModelName = facts.PhoneModelName,
-                    IsWarmReady = facts.Warm
-                });
-            }
-            return list;
+            return _processManager.GetInstances(allowCachedLive);
         }
 
         private static string EscapeJson(string s) {
@@ -1716,7 +1547,7 @@ namespace DofusFarm.Engine
             Log(string.Format("Provisioned {0} with {1} Core(s), spoofing {2} ({3}) [Shared Dynamic Memory].", name, cores, activeProfile.DisplayName, activeProfile.Model));
         }
 
-        private void UpdateConfigIni(string cfgFile, string name, int ramMb, int cores, DeviceProfile profile = null) {
+        internal void UpdateConfigIni(string cfgFile, string name, int ramMb, int cores, DeviceProfile profile = null) {
             profile = profile ?? DeviceCatalog.GetProfile("galaxy-a51");
             int safeRam = ramMb > 0 ? Math.Max(768, ramMb) : GetDynamicRamMb(0), safeCores = cores > 0 ? Math.Max(1, cores) : GetDynamicCores();
             var existing = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -1772,7 +1603,7 @@ namespace DofusFarm.Engine
             }
         }
 
-        private void PurgeIncompleteSnapshots(string avdDir) {
+        internal void PurgeIncompleteSnapshots(string avdDir) {
             try {
                 string snapDir = Path.Combine(avdDir, "snapshots"), defaultBoot = Path.Combine(snapDir, "default_boot");
                 if (Directory.Exists(defaultBoot) && !File.Exists(Path.Combine(defaultBoot, "snapshot.pb"))) {
@@ -1783,7 +1614,7 @@ namespace DofusFarm.Engine
             } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); }
         }
 
-        private void CreateQcow2Overlay(string avdDir, string backingFile, string qcow2Name, int timeoutMs = 30000, bool fallbackAlt = false) {
+        internal void CreateQcow2Overlay(string avdDir, string backingFile, string qcow2Name, int timeoutMs = 30000, bool fallbackAlt = false) {
             string fmt = DetectDiskFormat(backingFile), rel = GetRelativePath(avdDir, backingFile);
             RunCommand(QemuImgPath, string.Format("create -f qcow2 -b \"{0}\" -F {1} \"{2}\"", rel, fmt, qcow2Name), timeoutMs, avdDir);
             if (fallbackAlt) {
@@ -1975,7 +1806,7 @@ namespace DofusFarm.Engine
             bool alive = false;
             Platform.Host.QueryWmiProcesses("Name='qemu-system-x86_64.exe'", (pid, cl) => {
                 if (!alive && MatchesInstanceCmdLine(cl, name, port)) {
-                    lock (_pidCacheLock) _cachedPortToPid[port] = pid;
+                    lock (ProcessManager._pidCacheLock) ProcessManager._cachedPortToPid[port] = pid;
                     alive = true;
                 }
             });
@@ -2065,8 +1896,8 @@ namespace DofusFarm.Engine
             }
         }
 
-        private int BumpLaunchGen(int port) { lock (_launchGenLock) return _launchGen.AddOrUpdate(port, 1, (k, v) => v + 1); }
-        private int GetLaunchGen(int port) { int g; lock (_launchGenLock) _launchGen.TryGetValue(port, out g); return g; }
+        internal int BumpLaunchGen(int port) { lock (_processManager._launchGenLock) return _processManager._launchGen.AddOrUpdate(port, 1, (k, v) => v + 1); }
+        internal int GetLaunchGen(int port) { int g; lock (_processManager._launchGenLock) _processManager._launchGen.TryGetValue(port, out g); return g; }
 
         public void LaunchInstance(string name, int port, int ramMb, int cores, string proxy = null) {
             int safeRam = GetDynamicRamMb(ramMb), safeCores = Math.Min(cores > 0 ? cores : GetDynamicCores(), Math.Max(1, GetHostPhysicalCores()));
@@ -2375,11 +2206,11 @@ namespace DofusFarm.Engine
         }
 
         public void InjectDisguiseViaCdp(string serial, int port, string name) {
-            lock (_cdpLock) {
+            lock (_processManager._cdpLock) {
                 CancellationTokenSource oldCts;
-                if (_cdpSessions.TryGetValue(serial, out oldCts)) { try { oldCts.Cancel(); } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); } _cdpSessions.Remove(serial); }
+                if (_processManager._cdpSessions.TryGetValue(serial, out oldCts)) { try { oldCts.Cancel(); } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); } _processManager._cdpSessions.Remove(serial); }
                 var cts = new CancellationTokenSource();
-                _cdpSessions[serial] = cts;
+                _processManager._cdpSessions[serial] = cts;
                 ThreadPool.QueueUserWorkItem(delegate { MaintainCdpSession(serial, port, name, cts.Token); });
             }
         }
@@ -2455,7 +2286,7 @@ namespace DofusFarm.Engine
                                         if (res.MessageType == WebSocketMessageType.Close) break;
                                         ms.Write(seg.Array, 0, res.Count);
                                         if (res.EndOfMessage) {
-                                            if (ms.Length > MaxCdpFrameBytes) {
+                                            if (ms.Length > ProcessManager.MaxCdpFrameBytes) {
                                                 // Oversized frame: drop it and reset the buffer back to 8 KB
                                                 // so a runaway payload cannot pin RAM indefinitely.
                                                 ms.SetLength(0);
@@ -2472,7 +2303,7 @@ namespace DofusFarm.Engine
                             }
                             }
                             finally {
-                                _wsSendLocks.TryRemove(ws, out _);
+                                ProcessManager._wsSendLocks.TryRemove(ws, out _);
                             }
                         }
                     } catch (OperationCanceledException) { break; } catch { token.WaitHandle.WaitOne(1500); }
@@ -2483,7 +2314,7 @@ namespace DofusFarm.Engine
         private static void SendWsJson(ClientWebSocket ws, string json) {
             if (ws == null || ws.State != WebSocketState.Open) return;
             try {
-                object slotLock = _wsSendLocks.GetOrAdd(ws, _ => new object());
+                object slotLock = ProcessManager._wsSendLocks.GetOrAdd(ws, _ => new object());
                 lock (slotLock) {
                     if (ws.State != WebSocketState.Open) return;
                     byte[] bytes = Encoding.UTF8.GetBytes(json);
@@ -2493,30 +2324,7 @@ namespace DofusFarm.Engine
         }
 
         public void StopInstance(string serial, string name) {
-            Log(string.Format("Stopping {0} ({1})...", name, serial));
-            int pNum = portFromSerial(serial);
-            if (pNum > 0) BumpLaunchGen(pNum);
-            lock (_cdpLock) {
-                CancellationTokenSource cts;
-                if (_cdpSessions.TryGetValue(serial, out cts)) { try { cts.Cancel(); cts.Dispose(); } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); } _cdpSessions.Remove(serial); }
-            }
-            if (pNum > 0) {
-                StopProxy(NetworkSettings.For(AppBaseDir).BasePort + Math.Max(0, (pNum - NetworkSettings.AdbBasePort) / 2));
-                try { Adb(serial, string.Format("forward --remove tcp:{0}", pNum + 4000)); } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); }
-            }
-            try { AdbShell(serial, "sync"); } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); }
-            try { Adb(serial, "emu kill"); } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); }
-            int qemuPid = FindEmuPidForInstance(name, pNum);
-            if (qemuPid > 0) {
-                try {
-                    using (Process p = Process.GetProcessById(qemuPid)) {
-                        if (!p.WaitForExit(12000)) { KillProcessForInstanceFast(name, pNum); }
-                    }
-                } catch { KillProcessForInstanceFast(name, pNum); }
-            } else {
-                KillProcessForInstanceFast(name, pNum);
-            }
-            CleanLocks(Path.Combine(AvdHome, name + ".avd"));
+            _processManager.StopInstance(serial, name);
         }
 
         private int portFromSerial(string serial) {
@@ -2543,15 +2351,15 @@ namespace DofusFarm.Engine
             });
             if (found <= 0) {
                 int cachedVal;
-                lock (_pidCacheLock) { if (_cachedPortToPid.TryGetValue(port, out cachedVal)) found = cachedVal; }
+                lock (ProcessManager._pidCacheLock) { if (ProcessManager._cachedPortToPid.TryGetValue(port, out cachedVal)) found = cachedVal; }
             }
             return found;
         }
 
         public void StopAll() {
-            lock (_cdpLock) {
-                foreach (var cts in _cdpSessions.Values) { try { cts.Cancel(); cts.Dispose(); } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); } }
-                _cdpSessions.Clear();
+            lock (_processManager._cdpLock) {
+                foreach (var cts in _processManager._cdpSessions.Values) { try { cts.Cancel(); cts.Dispose(); } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); } }
+                _processManager._cdpSessions.Clear();
             }
             StopAllProxies();
             try { Adb("", "forward --remove-all"); } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); }
@@ -2599,7 +2407,7 @@ namespace DofusFarm.Engine
             return "dofus-" + DateTime.UtcNow.Ticks.ToString();
         }
 
-        private static void LinkOrCopyFile(string src, string dst) {
+        internal static void LinkOrCopyFile(string src, string dst) {
             SafeDeleteFile(dst);
             if (!Platform.Host.CreateHardLink(dst, src)) File.Copy(src, dst, true);
         }
@@ -2753,7 +2561,7 @@ namespace DofusFarm.Engine
             StopInstance(serial, name);
             KillProcessForInstance(name, port);
             int removedPid;
-            lock (_pidCacheLock) _cachedPortToPid.TryRemove(port, out removedPid);
+            lock (ProcessManager._pidCacheLock) ProcessManager._cachedPortToPid.TryRemove(port, out removedPid);
             for (int wait = 0; wait < 12; wait++) {
                 if (!GetLiveSerials().Contains(serial)) break;
                 Thread.Sleep(100);
@@ -2787,9 +2595,9 @@ namespace DofusFarm.Engine
 
         public void FocusInstance(int port) {
             int pid = 0;
-            lock (_pidCacheLock) {
+            lock (ProcessManager._pidCacheLock) {
                 int cachedPid;
-                if (_cachedPortToPid.TryGetValue(port, out cachedPid) && cachedPid > 0) {
+                if (ProcessManager._cachedPortToPid.TryGetValue(port, out cachedPid) && cachedPid > 0) {
                     try { using (Process p = Process.GetProcessById(cachedPid)) { if (!p.HasExited) pid = cachedPid; } } catch (Exception ex) { Debug.WriteLine("[WARN] farmengine: " + ex.Message); }
                 }
             }

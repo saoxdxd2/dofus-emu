@@ -62,6 +62,7 @@
     <Compile Include="DeviceProfile.cs" />
     <Compile Include="InstanceModel.cs" />
     <Compile Include="FarmEngine.cs" />
+    <Compile Include="ProcessManager.cs" />
     <Compile Include="proxysupervisor.cs" />
     <Compile Include="watchdog.cs" />
     <Compile Include="prioritygovernor.cs" />
@@ -111,6 +112,7 @@
     <Compile Include="DeviceProfile.cs" />
     <Compile Include="InstanceModel.cs" />
     <Compile Include="FarmEngine.cs" />
+    <Compile Include="ProcessManager.cs" />
     <Compile Include="hardware.cs" />
     <Compile Include="IClientBackend.cs" />
     <Compile Include="Ini.cs" />
