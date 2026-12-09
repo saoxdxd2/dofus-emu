@@ -63,6 +63,39 @@ NAMED_KIND = {
     141: "kill", 181: "summon", 1011: "summon", 1008: "summon", 400: "glyph", 401: "glyph", 1091: "glyph",
     950: "state_add", 951: "cleanse", 952: "other", 132: "cleanse",
     4: "teleport", 5: "push", 1041: "push", 6: "pull", 1042: "pull", 8: "swap",
+    # 402's shipped template is byte-identical to 401's ("Sets a grade #2
+    # glyph"), so it is a glyph here too.
+    402: "glyph",
+    # 1103 "Pushes back #1 cell(s)" is byte-identical to 5 (the client's
+    # ACTION_FIGHT_PUSH_NO_DAMAGE); 3029 "Attracts by #1 cell(s)" is 6's pull
+    # with damage (ACTION_CHARACTER_PULL_WITH_DAMAGE) -- the pull half prices
+    # here, the damage half does not (see `live_adapter` module notes: the
+    # client's push-damage formula needs the runtime displaced-cell count).
+    1103: "push", 3029: "pull",
+    # Teleport variants, templates unambiguous: 1106 symmetric, 1105 to the
+    # other side of the caster, 1100 to the previous position, 1099 to the
+    # turn-start cell, 2949 to a specific cell. Retention + label only --
+    # the scalar-distance env cannot express landing cells.
+    1106: "teleport", 1105: "teleport", 1100: "teleport", 1099: "teleport",
+    2949: "teleport",
+    # Damage *reduction* on the recipient (105/265/164 "Reduces damage by
+    # ...", 1163 "x#1% damage sustained") used to fall through the generic
+    # `"damage" in body` rule and price as outgoing damage in `encode_level`
+    # (1163's shipped 95/63 roll reads 3,040 EV). Wrong direction: honest
+    # `other` (unmodelled) beats wrong-direction damage until a DR kind is
+    # sanctioned. 2850 "Shield Splash (#1% of damage inflicted)" is a
+    # damage-outcome-scaled shield, not an instant amount, so it is `other`
+    # here and priced nowhere. 164 joins the set on its identical sentence
+    # (battle_solver.PROTECTION_EFFECT_KINDS groups it the same way).
+    105: "other", 164: "other", 265: "other", 1163: "other", 2850: "other",
+    # Shield grants (1040 flat, 1039 % of HP, 2849 % of level): no KINDS
+    # entry fits without lying (`stat_up` would apply a % modifier, `heal`
+    # would land on HP), so the kind label is `other` and the amount rides
+    # the explicit `SHIELD_EFFECTS` id set below, checked before any
+    # fallthrough in the adapters -- the STEAL_EFFECTS precedent, in mirror
+    # image (steals borrow `damage` because env applies their damage half;
+    # no existing kind applies a shield pool).
+    1039: "other", 1040: "other", 2849: "other",
 }
 ELEMENT_DAMAGE = {96: "water", 97: "earth", 98: "air", 99: "fire", 100: "neutral"}
 
@@ -77,6 +110,24 @@ ELEMENT_DAMAGE = {96: "water", 97: "earth", 98: "air", 99: "fire", 100: "neutral
 STEAL_ELEMENTS = {82: "neutral", 91: "water", 92: "earth", 93: "air", 94: "fire",
                   95: "neutral"}
 STEAL_EFFECTS = frozenset(STEAL_ELEMENTS)
+
+# Damage-reduction ids settled as `other` in NAMED_KIND above (recipient-side
+# reduction, not outgoing damage). Exported so adapters/tests can pin the set
+# without re-deriving it from sentences.
+DAMAGE_REDUCTION_EFFECTS = frozenset({105, 164, 265, 1163, 2850})
+
+# Shield-grant ids (see the NAMED_KIND note): explicit id set checked before
+# fallthrough by the adapters, kind label `other`, amount in `shield_points`.
+# 1040 flat points, 1039 percent of the caster's max HP (the client's
+# ACTION_CHARACTER_BOOST_SHIELD_BASED_ON_CASTER_LIFE; battle_solver's
+# ProtectionProfile prices the same fraction on max HP), 2849 percent of the
+# caster's level. Every shipped row of all three carries diceSide/dice_side
+# 0 (verified over class_SpellLevels and spells.jsonl: 332+152+83 raw rows),
+# so the base roll is the fixed `diceNum` (+ `value`, always 0 shipped).
+SHIELD_FLAT_EFFECTS = frozenset({1040})
+SHIELD_PCT_HP_EFFECTS = frozenset({1039})
+SHIELD_PCT_LEVEL_EFFECTS = frozenset({2849})
+SHIELD_EFFECTS = SHIELD_FLAT_EFFECTS | SHIELD_PCT_HP_EFFECTS | SHIELD_PCT_LEVEL_EFFECTS
 
 # Effect 1200 "(best element)" is deliberately in neither set above: its element
 # depends on the caster's own stats, and row-building carries none (see
@@ -192,6 +243,59 @@ def roll_expectation(effect: Dict[str, Any]) -> Tuple[float, bool]:
     return 0.0, False
 
 
+def _shield_base_roll(effect: Dict[str, Any]) -> float:
+    """Base roll of one shield effect, in either key convention.
+
+    The three shield builders carry `forceMinMax` and every shipped row has
+    side 0 (the fixed amount): `value + diceNum`. A hypothetical ranged row
+    reads min/max the same way `live_adapter._roll_mean` does --
+    `value + (lo + hi) / 2`, `hi == lo` when the side is 0. Sentinel rows
+    (lo >= 10000 or hi >= 100000) price 0, mirroring `_price_effects`.
+    Accepts raw D2O (`diceNum`/`diceSide`) and jsonl snake_case keys alike.
+    """
+    lo = effect.get("dice_num")
+    if lo is None:
+        lo = effect.get("diceNum") or 0
+    hi = effect.get("dice_side")
+    if hi is None:
+        hi = effect.get("diceSide") or 0
+    lo, hi = float(lo or 0), float(hi or 0)
+    if lo >= 10000 or hi >= 100000:
+        return 0.0
+    return float(effect.get("value") or 0.0) + (lo + (hi if hi > 0 else lo)) / 2.0 \
+        if hi > 0 else float(effect.get("value") or 0.0) + lo
+
+
+def shield_points_for_effects(effects, caster_level=None, caster_max_hp=None) -> float:
+    """Shield points one cast grants, at build time (normal effects only).
+
+    Amounts are computed where the caster's level/max HP are known -- the
+    row builders pass them (enemy grade level/life_points, player actor
+    level-or-min_player_level and fighter hp); a `%` family without its
+    caster input prices 0 rather than guessing a unit. Multiple shield
+    rows sum, as battle_solver's ProtectionProfile sums them. Crit lines
+    are not blended: like heal, the shield stays the normal line's EV.
+    """
+    total = 0.0
+    for effect in effects or []:
+        eid = effect.get("effectId")
+        if eid is None:
+            eid = effect.get("effect_id")
+        eid = int(eid or -1)
+        if eid not in SHIELD_EFFECTS:
+            continue
+        base = _shield_base_roll(effect)
+        if eid in SHIELD_FLAT_EFFECTS:
+            total += base
+        elif eid in SHIELD_PCT_HP_EFFECTS:
+            if caster_max_hp:
+                total += base * float(caster_max_hp) / 100.0
+        elif eid in SHIELD_PCT_LEVEL_EFFECTS:
+            if caster_level:
+                total += base * float(caster_level) / 100.0
+    return total
+
+
 MASK_CODES = 32          # opaque target-mask categories, hashed into this many buckets
 
 
@@ -201,7 +305,9 @@ def mask_code(target_mask: Any) -> int:
 
 def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
                 elements: Tuple[str, ...] = ("neutral", "earth", "fire", "water",
-                                             "air")) -> Dict[str, Any]:
+                                             "air"),
+                caster_level: Optional[float] = None,
+                caster_max_hp: Optional[float] = None) -> Dict[str, Any]:
     """The full typed record of one spell level, before any policy decision is made about it."""
     kinds = [0.0] * len(KINDS)
     stat = [0.0] * 2                     # [+ on that characteristic, - on it]
@@ -244,6 +350,10 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
         "rmax": float(level.get("range") or 0),
         "damage": damage,
         "heal": heal,
+        # Shield points on the recipient side (kind `other`, amount explicit):
+        # flat rows price without ctx, %level/%HP rows need the caster inputs.
+        "shield_points": shield_points_for_effects(
+            level.get("effects") or [], caster_level, caster_max_hp),
         "element": dominant,
         "per_element": per_element,
         "kinds": kinds,
@@ -414,7 +524,8 @@ def encode_official(spell: Dict[str, Any]) -> Dict[str, Any]:
     rec = {"ap": float(spell.get("ap_cost") or spell.get("actionPoints") or 0),
            "rmin": float(spell.get("min_range") or 0),
            "rmax": float(spell.get("max_range") or 0),
-           "damage": damage, "heal": heal, "element": dominant,
+           "damage": damage, "heal": heal, "shield_points": 0.0,
+           "element": dominant,
            "per_element": per_element, "kinds": kinds, "kind_total": sum(kinds),
            "amounts": amounts,
            "stat": [0.0, 0.0], "stat_characteristic": [0, 0], "duration": duration,
@@ -437,7 +548,9 @@ ELEMENT_INDEX_LIST = ELEMENTS
 
 
 def mechanic_columns(level: Dict[str, Any],
-                     vocab: Optional[MechanicVocabulary] = None) -> Dict[str, float]:
+                     vocab: Optional[MechanicVocabulary] = None,
+                     caster_level: Optional[float] = None,
+                     caster_max_hp: Optional[float] = None) -> Dict[str, float]:
     """The five numbers the environment needs to *apply* a mechanic, not just describe it.
 
     This is the single place that decides which effect ids drain action points, which push, and
@@ -447,7 +560,9 @@ def mechanic_columns(level: Dict[str, Any],
     typing a mechanic and simulating it.
     """
     vocab = vocab or MechanicVocabulary({})
-    out = {"kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0}
+    out = {"kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
+           "shield_points": shield_points_for_effects(
+               level.get("effects") or [], caster_level, caster_max_hp)}
     for effect in (level.get("effects") or []):
         eid = int(effect.get("effectId") or -1)
         kind = vocab.kind.get(eid) or classify_effect(
@@ -495,6 +610,9 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         "ap_delta": count("ap_gain") - count("ap_loss"),
         "mp_delta": count("mp_gain") - count("mp_loss"),
         "duration": float(rec.get("duration") or 0.0),
+        # Official-prose records price no shield (encode_official sets 0):
+        # the encyclopedia sentence carries no caster level/HP to scale %.
+        "shield_points": float(rec.get("shield_points") or 0.0),
     }
 
 

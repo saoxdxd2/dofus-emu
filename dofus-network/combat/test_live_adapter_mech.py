@@ -111,7 +111,8 @@ class MechanicColumnsJsonlTests(unittest.TestCase):
             self.adapter_levels_vocab())
         self.assertEqual({"kill": 0.0, "push": 0.0, "ap_delta": 0.0,
                           "mp_delta": 0.0, "duration": 0.0, "state_add_id": 0.0,
-                          "state_add_duration": 0.0, "state_remove_id": 0.0}, got)
+                          "state_add_duration": 0.0, "state_remove_id": 0.0,
+                          "shield_points": 0.0}, got)
 
 
 class FightAdapterMechEmissionTests(unittest.TestCase):
@@ -815,7 +816,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 2.0,
              "triggered_start_of_turn": 0.85 * 3.5 + 0.15 * 5.5, "triggered_end_of_turn": 0.0,  # cp15 tick
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0, "summon_bodies": 0.0,
+             "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0},
             adapter._rows_for_spell_ids([66], 1)[0])
         self.assertEqual(
@@ -825,7 +826,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 3.0,
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.95 * 3.0 + 0.05 * 6.0,  # cp5 tick
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0, "summon_bodies": 0.0,
+             "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0},
             adapter._rows_for_spell_ids([282], 1)[0])
         self.assertEqual(
@@ -836,7 +837,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0, "summon_bodies": 0.0,
+             "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0},
             adapter._rows_for_spell_ids([202], 1)[0])
         # Mixed picked rows (ref_level 1 picks levels 2343 / 5536).
@@ -848,7 +849,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 1.0,
              "triggered_start_of_turn": 10.0, "triggered_end_of_turn": 0.0,
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0, "summon_bodies": 0.0,
+             "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0},
             adapter._rows_for_spell_ids([469], 1)[0])
         self.assertEqual(
@@ -859,7 +860,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 2.0,
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.95 * 23.0 + 0.05 * 45.5,  # cp5 tick
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0, "summon_bodies": 0.0,
+             "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0},
             adapter._rows_for_spell_ids([1014], 1)[0])
 
@@ -1464,6 +1465,7 @@ class PositionalConditionRetentionTests(unittest.TestCase):
                          [r["spell_id"] for r in on_rows])
         extra = {"triggered_start_of_turn", "triggered_end_of_turn",
                  "state_add_id", "state_add_duration", "state_remove_id",
+                 "shield_points",
                  "summon_bodies", "summon_hp", "summon_damage"}
         for on_row, off_row in zip(on_rows, off_rows):
             self.assertEqual(off_row,
@@ -1666,6 +1668,7 @@ class SummonEmissionTests(unittest.TestCase):
                                  [r["spell_id"] for r in on_rows])
                 extra = {"triggered_start_of_turn", "triggered_end_of_turn",
                          "state_add_id", "state_add_duration", "state_remove_id",
+                         "shield_points",
                          "summon_bodies", "summon_hp", "summon_damage"}
                 for on_row, off_row in zip(on_rows, off_rows):
                     self.assertEqual(
@@ -2009,6 +2012,85 @@ class ReplayInstrumentationTests(unittest.TestCase):
         self.assertIn("unresolved_comparisons", report)
         self.assertEqual("fight_3173.json", report["per_fight"][0]["file"])
         self.assertIsNone(report["per_fight"][0]["winner"])
+
+
+class ShieldPricingTests(unittest.TestCase):
+    """Shield amounts at row-build (normal lines only, like heal):
+    2849 % of caster level (spell 2048 level 11297: 100% -> level 54 = 54),
+    1039 % of caster max HP (spell 2908 level 18953: 10%), 1040 flat
+    (spell 16 level 76: 5000). Enemy ctx is the grade level/life_points;
+    player ctx is actor-level-or-min_player_level and fighter hp."""
+
+    def _player_tables(self, spell_id, level_id, hp=200, mech_tables=True):
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=mech_tables)
+        lv = adapter.levels[level_id]
+        sp = {"id": spell_id, "spell_level_id": level_id,
+              "ap_cost": lv.get("ap_cost"), "min_range": lv.get("min_range"),
+              "range": lv.get("range")}
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": hp,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        _spec, tables, slots, _g = adapter.build(fighters, [sp], pins={0: [spell_id]})
+        self.assertEqual([spell_id], slots[0])
+        return tables, lv
+
+    def test_pct_level_prices_from_caster_level(self):
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        lv = adapter.levels[11297]
+        self.assertEqual(2048, lv["spell_id"])
+        row = adapter._rows_for_spell_ids([2048], 54)[0]
+        self.assertEqual(54.0, row["shield_points"])   # 100% of level 54
+        self.assertFalse(row["ally"])                  # mixed damage+shield stays hostile
+        cols = mechanic_columns_jsonl(lv, _mechanic_vocab(), caster_level=54)
+        self.assertEqual(54.0, cols["shield_points"])
+        self.assertEqual(0.0, mechanic_columns_jsonl(lv, _mechanic_vocab())["shield_points"],
+                         "%level without a caster level must not guess")
+
+    def test_pct_hp_prices_from_caster_max_hp(self):
+        tables, lv = self._player_tables(2908, 18953, hp=200)
+        self.assertIn("spell_shield", tables)
+        self.assertEqual(20.0, float(tables["spell_shield"][0, 0, 0]))  # 10% of 200
+        self.assertTrue(bool(tables["spell_ally"][0, 0, 0]),
+                        "a pure shield row must be castable on self/allies")
+        cols = mechanic_columns_jsonl(lv, _mechanic_vocab(), caster_max_hp=1000)
+        self.assertEqual(100.0, cols["shield_points"])
+
+    def test_flat_1040_needs_no_ctx(self):
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        row = adapter._rows_for_spell_ids([16], 85)[0]
+        self.assertEqual(5000.0, row["shield_points"])  # shipped spell 16 level 76
+        self.assertTrue(row["ally"])
+
+    def test_mech_tables_off_carries_no_shield(self):
+        tables, _lv = self._player_tables(2908, 18953, mech_tables=False)
+        self.assertNotIn("spell_shield", tables)
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=False)
+        self.assertNotIn("shield_points", adapter._rows_for_spell_ids([2908], 9)[0])
+
+    def test_reduction_level_prices_zero_damage_in_live_path(self):
+        # Spell 216 level 1076 carries only 105 ("Reduces damage by 4~4",
+        # duration 2). 105 is not in EFFECT_ELEMENT, so the live instant
+        # pricing was already 0 pre-fix -- pin it stays 0 (the mispricing
+        # lived in encode_level's kind-based EV sum, mechanics-side).
+        adapter = FightAdapter(Config())
+        lv = adapter.levels[1076]
+        self.assertEqual((0.0, 0, 0.0, 0.0, 0.0), expected_damage(lv))
+        self.assertIsNone(_partition_damage(lv))
+
+    def test_push_no_damage_and_pull_with_damage_classify_in_columns(self):
+        adapter = FightAdapter(Config())
+        vocab = _mechanic_vocab()
+        # Spell 310 level 1546: 1103 dice 1/0 -> push +1 cell, no damage line.
+        self.assertEqual(1.0, mechanic_columns_jsonl(adapter.levels[1546], vocab)["push"])
+        # Spell 11473 level 41182: 3029 dice 3/4 -> pull -(3+4)/2 cells.
+        self.assertEqual(-3.5, mechanic_columns_jsonl(adapter.levels[41182], vocab)["push"])
+
+    def test_teleport_variant_and_glyph402_are_retained_conditions(self):
+        adapter = FightAdapter(Config())
+        vocab = _mechanic_vocab()
+        # Spell 2077 level 11471: 1106 symmetric teleportation only.
+        self.assertTrue(_spell_conditions(adapter.levels[11471], vocab))
+        # Spell 476 level 2378: 402 glyph only.
+        self.assertTrue(_spell_conditions(adapter.levels[2378], vocab))
 
 
 if __name__ == "__main__":

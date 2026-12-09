@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import unittest
 
-from combat.encounter.mechanics import (KINDS, KIND_INDEX, MechanicVocabulary,
-                                        classify_effect, crit_probability,
-                                        encode_level, encode_official,
-                                        lumped_damage, partition_damage)
+from combat.encounter.mechanics import (DAMAGE_REDUCTION_EFFECTS, KINDS,
+                                        KIND_INDEX, SHIELD_EFFECTS,
+                                        MechanicVocabulary, classify_effect,
+                                        crit_probability, encode_level,
+                                        encode_official, lumped_damage,
+                                        mechanic_columns, partition_damage,
+                                        shield_points_for_effects)
 
 
 def _defn(eid, description):
@@ -217,6 +220,170 @@ class CritProbabilitySeamTests(unittest.TestCase):
         # Lumped dominant blends per element across tiers: fire normal
         # tier 20, crit tier 30 -> 25.
         self.assertEqual((25.0, 2, 25.0, 25.0), lumped_damage(lv))
+
+
+class DamageReductionReclassTests(unittest.TestCase):
+    """105/265/164/1163 reduce damage the RECIPIENT takes; 2850 is a
+    damage-scaled shield splash. All five fell through `"damage" in body`
+    and priced as outgoing damage in `encode_level`: shipped spell 7
+    level 31 (1163, dice 95/63) read 3,040 damage EV pre-fix. No KINDS
+    entry exists for recipient-side reduction, so they are `other`
+    (honest unmodelled) -- width/order unchanged.
+    """
+
+    # Shipped class_Effects rows (descriptionId/category/characteristic).
+    DEFNS = {
+        105: {"id": 105, "descriptionId": "Reduces damage by #1{~1~2 to }#2",
+              "category": 0, "characteristic": 16, "bonusType": 0},
+        265: {"id": 265, "descriptionId": "Reduces damage by #1{~1~2 to }#2",
+              "category": 0, "characteristic": 16, "bonusType": 0},
+        164: {"id": 164, "descriptionId": "Reduces damage by #1%",
+              "category": 0, "characteristic": 0, "bonusType": 0},
+        1163: {"id": 1163, "descriptionId": "x#1% damage sustained",
+               "category": 0, "characteristic": 0, "bonusType": 0},
+        2850: {"id": 2850, "descriptionId": "Shield Splash (#1% of damage inflicted)",
+               "category": 0, "characteristic": 0, "bonusType": 0},
+    }
+
+    def test_reduction_ids_are_other_not_damage(self):
+        self.assertEqual(frozenset(self.DEFNS), DAMAGE_REDUCTION_EFFECTS)
+        for eid, defn in self.DEFNS.items():
+            with self.subTest(effect_id=eid):
+                self.assertEqual("other", classify_effect(defn))
+
+    def test_kinds_width_and_order_unchanged_by_reclass(self):
+        self.assertEqual(18, len(KINDS))
+        self.assertEqual(("damage", "heal", "kill", "summon", "glyph",
+                          "state_add", "cleanse", "push", "pull", "swap",
+                          "teleport", "ap_gain", "ap_loss", "mp_gain",
+                          "mp_loss", "stat_up", "stat_down", "other"), KINDS)
+
+
+class PushPullTeleportGlyphReclassTests(unittest.TestCase):
+    """1103 (byte-identical template to 5), 3029 pull-with-damage, the five
+    teleport variants, and 402 (byte-identical to 401's glyph) were `other`
+    despite unambiguous shipped templates."""
+
+    @staticmethod
+    def _defn(eid, description):
+        return {"id": eid, "descriptionId": description, "category": 0,
+                "characteristic": 0, "bonusType": 0}
+
+    def test_named_variants(self):
+        cases = {
+            1103: ("Pushes back #1 cell(s)", "push"),
+            3029: ("Attracts by #1 cell(s)", "pull"),
+            1106: ("Symmetric teleportation relative to the target", "teleport"),
+            1105: ("Teleports the target to the other side of the caster", "teleport"),
+            1100: ("Teleports to previous position", "teleport"),
+            1099: ("Teleports the target to the cell where they started their turn",
+                    "teleport"),
+            2949: ("Teleports to a specific cell", "teleport"),
+            402: ("Sets a grade #2 glyph", "glyph"),
+        }
+        for eid, (text, kind) in cases.items():
+            with self.subTest(effect_id=eid):
+                self.assertEqual(kind, classify_effect(self._defn(eid, text)))
+
+    def test_kinds_indices_for_reclassified_kinds(self):
+        self.assertEqual(7, KIND_INDEX["push"])
+        self.assertEqual(8, KIND_INDEX["pull"])
+        self.assertEqual(10, KIND_INDEX["teleport"])
+        self.assertEqual(4, KIND_INDEX["glyph"])
+
+
+class ShieldKindAndAmountTests(unittest.TestCase):
+    """Shield grants: kind `other` (no KINDS entry fits: stat_up would apply
+    a % modifier, heal would land on HP), amount via the explicit
+    SHIELD_EFFECTS id set -- the STEAL_EFFECTS precedent in mirror image."""
+
+    DEFNS = {
+        1040: {"id": 1040, "descriptionId": "#1{~1~2 to }#2 Shield",
+               "category": 0, "characteristic": 0, "bonusType": 0},
+        1039: {"id": 1039, "descriptionId": "#1{~1~2 to }#2% of HP to shield",
+               "category": 0, "characteristic": 0, "bonusType": 0},
+        2849: {"id": 2849, "descriptionId": "#1{~1~2 to }#2% of level to shield",
+               "category": 0, "characteristic": 0, "bonusType": 0},
+    }
+
+    def test_shield_ids_are_other_not_stat_up_or_heal(self):
+        self.assertEqual(frozenset(self.DEFNS), SHIELD_EFFECTS)
+        for eid, defn in self.DEFNS.items():
+            with self.subTest(effect_id=eid):
+                self.assertEqual("other", classify_effect(defn))
+
+    def test_amounts_per_family(self):
+        flat = [{"effectId": 1040, "diceNum": 150, "diceSide": 0, "value": 0}]
+        self.assertEqual(150.0, shield_points_for_effects(flat))
+        pct_level = [{"effectId": 2849, "diceNum": 100, "diceSide": 0, "value": 0}]
+        self.assertEqual(54.0, shield_points_for_effects(pct_level, caster_level=54))
+        self.assertEqual(0.0, shield_points_for_effects(pct_level),
+                         "%level without a caster level must not guess a unit")
+        pct_hp = [{"effectId": 1039, "diceNum": 10, "diceSide": 0, "value": 0}]
+        self.assertEqual(100.0, shield_points_for_effects(pct_hp, caster_max_hp=1000))
+        self.assertEqual(0.0, shield_points_for_effects(pct_hp))
+
+    def test_amount_accepts_jsonl_keys_and_rejects_sentinels(self):
+        row = [{"effect_id": 1040, "dice_num": 150, "dice_side": 0, "value": 0}]
+        self.assertEqual(150.0, shield_points_for_effects(row))
+        sentinel = [{"effect_id": 1040, "dice_num": 10000, "dice_side": 0, "value": 0}]
+        self.assertEqual(0.0, shield_points_for_effects(sentinel))
+
+    def test_encode_level_record_carries_shield_points_not_damage(self):
+        vocab = MechanicVocabulary({str(eid): d for eid, d in self.DEFNS.items()})
+        level = {"apCost": 3, "minRange": 4, "range": 5, "effects": [
+            {"effectId": 1039, "diceNum": 10, "diceSide": 0, "value": 0,
+             "duration": 3, "delay": 0, "targetMask": "a"}]}
+        rec = encode_level(level, vocab, caster_max_hp=1000)
+        self.assertEqual(100.0, rec["shield_points"])
+        self.assertEqual(0.0, rec["damage"])
+        self.assertEqual(1.0, rec["kinds"][KIND_INDEX["other"]])
+        self.assertEqual(0.0, rec["kinds"][KIND_INDEX["stat_up"]])
+        cols = mechanic_columns(level, vocab, caster_max_hp=1000)
+        self.assertEqual(100.0, cols["shield_points"])
+
+
+class DamageReductionShippedWitnessTests(unittest.TestCase):
+    """Pre/post pricing on shipped raw levels (recon class_SpellLevels):
+    spell 7 level 31 carries 1163 dice 95/63 -- pre-fix encode_level priced
+    it 3,040.0 damage (95 NdS 63); post-fix the reduction is `other` and
+    the damage EV drops by the full reduction amount. Spell 216 level 1076
+    carries 105 dice 4/0 (kind count was `damage`, amount 0 under NdS)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import json as _json
+        from pathlib import Path as _Path
+        root = _Path(__file__).resolve().parent.parent.parent / "recon" / "static" / "raw"
+        if not (root / "class_SpellLevels.json").is_file():
+            raise unittest.SkipTest("raw shipped tables not present")
+        cls.levels = _json.loads((root / "class_SpellLevels.json").read_text(encoding="utf-8"))
+        cls.vocab = MechanicVocabulary(
+            _json.loads((root / "class_Effects.json").read_text(encoding="utf-8")))
+
+    def test_spell7_level31_damage_ev_excludes_reduction(self):
+        lv = self.levels["31"]
+        self.assertEqual(7, lv["spellId"])
+        self.assertIn(1163, [int(e["effectId"]) for e in lv["effects"]])
+        rec = encode_level(lv, self.vocab)
+        self.assertEqual(0.0, rec["damage"])          # pre-fix: 3040.0
+        # Both effects are `other` now: 1163 (reduction) and 406.
+        self.assertEqual(2.0, rec["kinds"][KIND_INDEX["other"]])
+        self.assertEqual(0.0, rec["kinds"][KIND_INDEX["damage"]])
+
+    def test_spell216_level1076_reduction_is_other(self):
+        lv = self.levels["1076"]
+        self.assertEqual([105], [int(e["effectId"]) for e in lv["effects"]])
+        rec = encode_level(lv, self.vocab)
+        self.assertEqual(0.0, rec["damage"])
+        self.assertEqual(1.0, rec["kinds"][KIND_INDEX["other"]])
+
+    def test_shield_witness_spell2048_level11297(self):
+        lv = self.levels["11297"]
+        self.assertEqual(2048, lv["spellId"])
+        # 2849 dice 100/0 = 100% of caster level; no ctx -> 0, level 54 -> 54.
+        self.assertEqual(0.0, encode_level(lv, self.vocab)["shield_points"])
+        self.assertEqual(54.0, encode_level(lv, self.vocab, caster_level=54)["shield_points"])
 
 
 if __name__ == "__main__":
