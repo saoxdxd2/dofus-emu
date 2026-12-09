@@ -34,7 +34,12 @@ OPTIONAL_MECH_COLUMNS = (
     "spell_duration", "spell_triggered_start_of_turn",
     "spell_triggered_end_of_turn", "spell_state_add", "spell_state_remove",
     "spell_state_duration", "spell_summon_bodies", "spell_summon_hp",
-    "spell_summon_damage", "spell_shield")
+    "spell_summon_damage", "spell_shield",
+    "spell_damage_elem",
+    "spell_triggered_start_of_turn_elem", "spell_triggered_end_of_turn_elem")
+
+ELEM_COLUMNS = ("spell_damage_elem", "spell_triggered_start_of_turn_elem",
+                "spell_triggered_end_of_turn_elem")
 
 # The npz key set legacy mode (no --mech-tables) produced before the
 # triggered/state/summon registration existed, read off a pre-fix pack.
@@ -87,8 +92,10 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
         for pack in (self.sram_mech, self.sadida_mech):
             for col in OPTIONAL_MECH_COLUMNS:
                 self.assertIn(col, pack, col)
-                self.assertEqual((pack["hp"].shape[0], cfg.n_actors, cfg.spells),
-                                 pack[col].shape, col)
+                want = (pack["hp"].shape[0], cfg.n_actors, cfg.spells, 5) \
+                    if col in ELEM_COLUMNS else \
+                    (pack["hp"].shape[0], cfg.n_actors, cfg.spells)
+                self.assertEqual(want, pack[col].shape, col)
 
     def test_mech_tables_carry_nonzero_triggered_state_and_summon(self):
         pack = self.sram_mech
@@ -115,6 +122,30 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
         self.assertGreater(
             int(np.count_nonzero(self.feca_mech["spell_shield"])), 0,
             "seed-11 Feca pack must carry priced shield rows")
+    def test_mech_pack_carries_per_element_vectors_summed(self):
+        # Sadida pack (seed 11, 62 encounters): enemy kits carry real
+        # multi-element spells -- Muddy Pecking 7675 (earth+water 9+9=18)
+        # appears verbatim -- and every slot's scalar damage is its
+        # vector sum under mech gating.
+        sadida = self.sadida_mech
+        vec = sadida["spell_damage_elem"]
+        self.assertGreater(int(np.count_nonzero(vec)), 0)
+        multi = (vec != 0).sum(axis=-1) >= 2
+        self.assertGreater(int(multi.sum()), 0,
+                           "no multi-element slot reached the sadida pack")
+        np.testing.assert_allclose(sadida["spell_damage"], vec.sum(axis=-1))
+        pecking = np.argwhere(multi & (sadida["spell_ids"] == 7675))
+        self.assertGreater(len(pecking), 0, "spell 7675 absent from pack")
+        for b, a, s in pecking[:3]:
+            self.assertAlmostEqual(18.0, float(sadida["spell_damage"][b, a, s]),
+                                   places=3)
+            row = vec[b, a, s]
+            self.assertAlmostEqual(9.0, float(row[1]), places=3)   # earth
+            self.assertAlmostEqual(9.0, float(row[3]), places=3)   # water
+        # Tick vectors are registered and consistent with their scalars.
+        tb = sadida["spell_triggered_start_of_turn_elem"]
+        np.testing.assert_allclose(
+            sadida["spell_triggered_start_of_turn"], tb.sum(axis=-1))
 
     def test_legacy_mode_key_set_is_the_pre_fix_set(self):
         self.assertEqual(LEGACY_KEYS, frozenset(self.sram_legacy))
@@ -274,9 +305,16 @@ class BuildDatasetColumnRegistrationTests(unittest.TestCase):
         # emitted the five MECH columns and the summon columns but no
         # TB/TE/state keys. Its current row sources type none of those, so
         # this pins keys+shape, not values.
+        # The per-element vectors are NOT here: emitting spell_damage_elem
+        # from build_dataset (reading touch `damage_elem` / class rows)
+        # is outside this change's write-set -- pinned absent so the gap
+        # is explicit, not silent (see handoff Needs-from-others).
         data = build_dataset_build(8, 5)
         cfg = Config()
         for col in OPTIONAL_MECH_COLUMNS:
+            if col in ELEM_COLUMNS:
+                self.assertNotIn(col, data, col)
+                continue
             self.assertIn(col, data, col)
             self.assertEqual((8, cfg.n_actors, cfg.spells), data[col].shape, col)
 

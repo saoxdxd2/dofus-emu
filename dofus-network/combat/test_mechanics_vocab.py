@@ -17,8 +17,10 @@ from combat.encounter.mechanics import (DAMAGE_REDUCTION_EFFECTS, EXECUTE_SPELL_
                                         MechanicVocabulary, classify_effect,
                                         columns_from_record, crit_probability,
                                         encode_level, encode_official,
-                                        lumped_damage, mechanic_columns,
-                                        partition_damage, resolve_executed_effects,
+                                        lumped_damage, lumped_damage_by_elem,
+                                        mechanic_columns, partition_damage,
+                                        partition_damage_by_elem,
+                                        resolve_executed_effects,
                                         shield_points_for_effects)
 
 
@@ -816,6 +818,70 @@ class DamageReductionShippedWitnessTests(unittest.TestCase):
         self.assertEqual(0.0, encode_level(lv, self.vocab)["shield_points"])
         self.assertEqual(54.0, encode_level(lv, self.vocab, caster_level=54)["shield_points"])
 
+class MultiElementPortTests(unittest.TestCase):
+    """By-element twins (w27): same maps/guards, every element kept. The
+    synthetic levels mirror shipped spell 7669 (fire+air 8-10, critp 5,
+    crit dice identical) and spell 1786's TB shape."""
+
+    def test_steamy_shape_fire_plus_air(self):
+        lv = {"crit_probability": 5, "effects": [
+            {"effect_id": 99, "dice_num": 8, "dice_side": 10, "value": 0,
+             "duration": 0, "triggers": "I"},
+            {"effect_id": 98, "dice_num": 8, "dice_side": 10, "value": 0,
+             "duration": 0, "triggers": "I"}],
+            "critical_effects": [
+            {"effect_id": 99, "dice_num": 8, "dice_side": 10, "value": 0,
+             "duration": 0, "triggers": "I"},
+            {"effect_id": 98, "dice_num": 8, "dice_side": 10, "value": 0,
+             "duration": 0, "triggers": "I"}]}
+        vec, elem, dmin, dmax = lumped_damage_by_elem(lv)
+        self.assertAlmostEqual(9.0, vec[2])
+        self.assertAlmostEqual(9.0, vec[4])
+        self.assertAlmostEqual(18.0, sum(vec))
+        self.assertEqual((8.0, 10.0), (dmin[2], dmax[2]))
+        self.assertEqual(2, elem)
+        # Dominant legacy port unchanged: 9.0.
+        self.assertAlmostEqual(9.0, lumped_damage(lv)[0])
+        # Partition twins agree on the instant vector.
+        self.assertEqual((vec, elem, dmin, dmax),
+                         partition_damage_by_elem(lv)[0])
+
+    def test_crit_bonus_per_crit_element(self):
+        # Bonus 10 at cp5: each element .95*9 + .05*(9+10) = 9.5 (client
+        # adds criticalDamageBonus per elementary damage, script.js:87096).
+        lv = {"crit_probability": 5, "effects": [
+            {"effect_id": 99, "dice_num": 8, "dice_side": 10, "value": 0,
+             "duration": 0, "triggers": "I"},
+            {"effect_id": 98, "dice_num": 8, "dice_side": 10, "value": 0,
+             "duration": 0, "triggers": "I"}],
+            "critical_effects": [
+            {"effect_id": 99, "dice_num": 8, "dice_side": 10, "value": 0,
+             "duration": 0, "triggers": "I"},
+            {"effect_id": 98, "dice_num": 8, "dice_side": 10, "value": 0,
+             "duration": 0, "triggers": "I"}]}
+        vec = lumped_damage_by_elem(lv, {"damage_critical": 10})[0]
+        self.assertAlmostEqual(9.5, vec[2])
+        self.assertAlmostEqual(9.5, vec[4])
+        self.assertAlmostEqual(19.0, sum(vec))
+
+    def test_multi_element_tb_partition_and_fallback_parity(self):
+        lv = {"crit_probability": 0, "effects": [
+            {"effect_id": 97, "dice_num": 10, "dice_side": 10, "value": 0,
+             "duration": 0, "triggers": "I"},
+            {"effect_id": 99, "dice_num": 6, "dice_side": 6, "value": 0,
+             "duration": 2, "triggers": "TB"},
+            {"effect_id": 96, "dice_num": 4, "dice_side": 4, "value": 0,
+             "duration": 2, "triggers": "TB"}]}
+        instant, tb, te = partition_damage_by_elem(lv)
+        self.assertEqual((0.0, 10.0, 0.0, 0.0, 0.0), instant[0])
+        self.assertEqual(((0.0, 0.0, 6.0, 4.0, 0.0), 2, 2), tb)
+        self.assertIsNone(te)
+        # Fallback (trigger outside I/TB/TE): both ports refuse together.
+        bad = dict(lv, effects=lv["effects"] + [
+            {"effect_id": 97, "dice_num": 7, "dice_side": 7, "value": 0,
+             "duration": 0, "triggers": "DP"}])
+        self.assertIsNone(partition_damage(bad))
+        self.assertIsNone(partition_damage_by_elem(bad))
 
 
 if __name__ == "__main__":

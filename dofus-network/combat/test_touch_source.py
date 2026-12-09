@@ -163,6 +163,36 @@ class ShieldCorpusRegistrationTests(unittest.TestCase):
         data = build_dataset.build(8, 11, touch=_StubTouch(0.0), stats={})
         self.assertEqual((8, 5, 4), data["spell_shield"].shape)
         self.assertEqual(0, int(np.count_nonzero(data["spell_shield"])))
+class MultiElementSlotTests(unittest.TestCase):
+    """w27: the Touch slot's `damage` already summed every damage row;
+    `damage_elem` splits that same sum by element (env order) so a corpus
+    builder can price each element at its own resistance. Kit ordering
+    reads `damage` and is unchanged."""
+
+    def _slot(self, level):
+        data = TouchData.__new__(TouchData)
+        data.monsters = {}
+        return data.slot(level)
+
+    def test_two_element_level_splits_the_summed_damage(self):
+        # NdS convention: fire 2d6 (EV 7) + water 1d4 (EV 2.5), duration 0.
+        level = {"spellId": 1, "apCost": 4, "minRange": 1, "range": 3, "effects": [
+            {"effectId": 99, "diceNum": 2, "diceSide": 6, "duration": 0, "value": 0},
+            {"effectId": 96, "diceNum": 1, "diceSide": 4, "duration": 0, "value": 0}]}
+        row = self._slot(level)
+        self.assertEqual(9.5, row["damage"])
+        self.assertEqual([0.0, 0.0, 7.0, 2.5, 0.0], row["damage_elem"])
+        self.assertEqual(sum(row["damage_elem"]), row["damage"])
+        self.assertEqual(2, row["element"])   # dominant fire, unchanged
+
+    def test_padding_rows_carry_a_zero_vector(self):
+        data = TouchData.__new__(TouchData)
+        data.monsters = {999: {"spells": []}}
+        data.by_spell = {}
+        kit = data.kit(999, 2)
+        for row in kit:
+            self.assertEqual([0.0] * 5, row["damage_elem"])
+            self.assertEqual(0.0, row["damage"])
 
 
 class PositionalRetentionSyntheticTests(unittest.TestCase):
@@ -601,6 +631,7 @@ class SourceTests(unittest.TestCase):
     def test_slot_uses_only_the_immediate_damage_effects(self):
         slot = self.touch.slot(dict(REAL_LEVEL))
         self.assertEqual(slot["damage"], 5 * 7 / 2.0)
+        self.assertEqual([0.0, 0.0, 0.0, 5 * 7 / 2.0, 0.0], slot["damage_elem"])
         self.assertEqual(slot["heal"], 0.0)
         self.assertEqual(slot["rmax"], 2.0)
         self.assertFalse(slot["ally"])

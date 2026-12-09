@@ -41,7 +41,10 @@ def _load(path: Path, samples: int):
     data = np.load(path)
     n = int(data["hp"].shape[0])
     take = min(samples, n)
-    tables = {k: jnp.asarray(data[k][:take]) for k in TABLE_KEYS}
+    keys = list(TABLE_KEYS)
+    if "spell_damage_elem" in data.files:
+        keys.append("spell_damage_elem")
+    tables = {k: jnp.asarray(data[k][:take]) for k in keys}
     spec = {k: jnp.asarray(data[k][:take]) for k in SPEC_KEYS if k in data.files}
     return data, tables, spec, take
 
@@ -73,10 +76,28 @@ def _player_facts(spec: Dict[str, np.ndarray], tables: Dict[str, np.ndarray],
         heal = float(tables["spell_heal"][b, 0, s]) * heal_mult
         if bool(tables["spell_ally"][b, 0, s]) and heal > 0:
             heal_turn = max(heal_turn, heal / ap * ap_max)
-        elif damage > 0:
-            element = ELEMENTS[int(tables["spell_element"][b, 0, s]) % len(ELEMENTS)]
-            per_turn = damage / ap * ap_max
-            dpt[element] = max(dpt.get(element, 0.0), per_turn)
+        elif damage > 0 or tables.get("spell_damage_elem") is not None:
+            vec = tables.get("spell_damage_elem")
+            if vec is not None:
+                # Per-element: each element's EV is credited to its own
+                # DPT line at its own power slot (neutral -> earth),
+                # mirroring env's sum over elements. Scalar packs never
+                # reach here (no vector key) and keep the branch below.
+                for e in range(len(ELEMENTS)):
+                    ev = float(np.asarray(vec[b, 0, s])[e])
+                    if ev <= 0:
+                        continue
+                    if power_vec:
+                        idx = 1 if e == 0 else e
+                        mult = (100.0 + float(np.asarray(power)[idx])) / 100.0
+                    else:
+                        mult = damage_mult
+                    per_turn = ev * mult / ap * ap_max
+                    dpt[ELEMENTS[e]] = max(dpt.get(ELEMENTS[e], 0.0), per_turn)
+            else:
+                element = ELEMENTS[int(tables["spell_element"][b, 0, s]) % len(ELEMENTS)]
+                per_turn = damage / ap * ap_max
+                dpt[element] = max(dpt.get(element, 0.0), per_turn)
     res = {
         name: float(spec["res"][b, 0, i]) for i, name in enumerate(ELEMENTS)
     }

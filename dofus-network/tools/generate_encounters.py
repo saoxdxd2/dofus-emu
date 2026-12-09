@@ -181,10 +181,12 @@ def main() -> int:
                          "(max->high->mid->low->real). Empty = random per-encounter sampling.")
     ap.add_argument("--mech-tables", action="store_true",
                     help="emit spell_kill/push/ap_delta/mp_delta/duration so observe() "
-                         "widens, plus the physics-only triggered/state columns and the "
-                         "summon columns the adapter computes under the same flag; "
-                         "matching checkpoints must have the wider observation "
-                         "(train.py zero-pads on --init)")
+                         "widens, plus the physics-only triggered/state columns, the "
+                         "summon columns and the per-element damage vectors "
+                         "(spell_damage_elem + tick vectors; spell_damage then "
+                         "carries the summed EV) the adapter computes under the "
+                         "same flag; matching checkpoints must have the wider "
+                         "observation (train.py zero-pads on --init)")
     ap.add_argument("--boss-pack", action="store_true",
                     help="every board carries a boss from the papycha rule table at its own "
                          "real grade, with its mechanic in the rule columns")
@@ -325,7 +327,10 @@ def main() -> int:
                     "spell_triggered_end_of_turn", "spell_state_add",
                     "spell_state_remove", "spell_state_duration",
                     "spell_summon_bodies", "spell_summon_hp",
-                    "spell_summon_damage", "spell_shield"):
+                    "spell_summon_damage", "spell_shield",
+                    "spell_damage_elem",
+                    "spell_triggered_start_of_turn_elem",
+                    "spell_triggered_end_of_turn_elem"):
             rows[_mk] = []
     meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [], "first_team": []}
     band_lo, band_hi = args.player_level - 5, args.player_level + 15
@@ -431,7 +436,9 @@ def main() -> int:
                 if k in boss_rules.RULE_COLUMNS:
                     continue
                 src = (tables[k] if k in tables else spec[k] if k in spec
-                       else np.zeros((1, cfg.n_actors, cfg.spells), dtype=np.float32))
+                       else np.zeros((1, cfg.n_actors, cfg.spells, 5)
+                                     if k.endswith("_elem") else
+                                     (1, cfg.n_actors, cfg.spells), dtype=np.float32))
                 rows[k].append(np.asarray(src)[0])
             rule_cols = boss_rules.columns_for(mids + [0] * (cfg.n_actors - len(mids)),
                                                cfg.n_actors)
@@ -517,7 +524,9 @@ def main() -> int:
         spec["max_hp"][0, 0] *= _hp_mult
         for k in rows:
             src = (tables[k] if k in tables else spec[k] if k in spec
-                   else np.zeros((1, cfg.n_actors, cfg.spells), dtype=np.float32))
+                   else np.zeros((1, cfg.n_actors, cfg.spells, 5)
+                                 if k.endswith("_elem") else
+                                 (1, cfg.n_actors, cfg.spells), dtype=np.float32))
             rows[k].append(np.asarray(src)[0])
         levels += [0] * (cfg.n_actors - len(levels))
         mids += [0] * (cfg.n_actors - len(mids))

@@ -23,7 +23,9 @@ from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
                                            _expanded_level_row,
                                            _level_resolver_for, _levels_by_spell,
                                            _mechanic_vocab, _partition_damage,
+                                           _partition_damage_by_elem,
                                            _spell_conditions, expected_damage,
+                                           expected_damage_by_elem,
                                            mechanic_columns_jsonl, replay_segment,
                                            spell_row_from_level,
                                            triggered_end_of_turn,
@@ -31,6 +33,9 @@ from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
 from combat.encounter.env import Config
 from combat.encounter.mechanics import (KINDS, lumped_damage, partition_damage,
                                         resolve_executed_effects)
+from combat.encounter.mechanics import (KINDS, lumped_damage,
+                                        lumped_damage_by_elem, partition_damage,
+                                        partition_damage_by_elem)
 
 KILL_SPELL = 186      # kill id 141
 PUSH_SPELL = 63       # push id 5
@@ -571,13 +576,19 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
     def test_mech_tables_true_kit_order_matches_the_off_order(self):
         # With mech tables on, instant+tick reproduces the averaged damage, so
         # slot ranking (Klime kit, 282 host kit) is the pre-TE order.
+        # w27 exception, quantified: exactly one swap in the Klime kit.
+        # Spell 3491's instant partition is fire+air (21-30 each, blended
+        # 27.75 per element): summed rank 55.5 passes 3490's TE-tick rank
+        # 30.0, where dominant-only ranked it below (27.75 < 30.0).
         on = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
         off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
-        for spell_ids in (KLIME_KIT, [282, 283, 213]):
-            with self.subTest(spell_ids=spell_ids):
-                self.assertEqual(
-                    [r["spell_id"] for r in off._rows_for_spell_ids(spell_ids, 1)],
-                    [r["spell_id"] for r in on._rows_for_spell_ids(spell_ids, 1)])
+        self.assertEqual([3490, 3491, 3489],
+                         [r["spell_id"] for r in off._rows_for_spell_ids(KLIME_KIT, 1)])
+        self.assertEqual([3491, 3490, 3489],
+                         [r["spell_id"] for r in on._rows_for_spell_ids(KLIME_KIT, 1)])
+        self.assertEqual(
+            [r["spell_id"] for r in off._rows_for_spell_ids([282, 283, 213], 1)],
+            [r["spell_id"] for r in on._rows_for_spell_ids([282, 283, 213], 1)])
 
     def test_mech_tables_false_keeps_the_pre_patch_instant_damage(self):
         tables, _lv = self.build_tables(TE_SPELL, TE_LEVEL, mech_tables=False)
@@ -744,7 +755,14 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         return max(picked, key=lambda t: t[0])
 
     def _pre_split_mech_row(self, lv, vocab):
-        """Pre-split mech-tables row: lumped instant, pure-only tick zeroing."""
+        """Pre-split mech-tables row: lumped instant, pure-only tick zeroing.
+
+        Updated for w27 summed semantics: under mech gating the scalar
+        columns carry vector sums and the row gains the elem keys. The
+        sums here are rebuilt from the by-element pricing API, not from
+        `_apply_triggered_split`, so the sweep still checks the wiring
+        (partition instant vs lumped, tick zeroing, duration) rather
+        than comparing the function to itself."""
         row = spell_row_from_level(lv)
         mech = mechanic_columns_jsonl(lv, vocab)
         row.update({"kill": mech["kill"], "push": mech["push"],
@@ -762,6 +780,25 @@ class MixedTriggeredSplitTests(unittest.TestCase):
             row["dmg_max"] = 0.0
             row["element"] = tick[1]
             row["duration"] = float(tick[2])
+        vec_split = _partition_damage_by_elem(lv)
+        if vec_split is None:
+            vec, _heal, dmin_vec, dmax_vec = expected_damage_by_elem(lv)
+            row["damage_elem"] = vec
+            row["triggered_start_of_turn_elem"] = (0.0,) * 5
+            row["triggered_end_of_turn_elem"] = (0.0,) * 5
+            row["damage"] = sum(vec)
+            row["dmg_min"] = sum(dmin_vec)
+            row["dmg_max"] = sum(dmax_vec)
+        else:
+            (ivec, _elem, dmin_vec, dmax_vec), itb, ite = vec_split
+            row["damage_elem"] = ivec
+            row["triggered_start_of_turn_elem"] = itb[0] if itb else (0.0,) * 5
+            row["triggered_end_of_turn_elem"] = ite[0] if ite else (0.0,) * 5
+            row["triggered_start_of_turn"] = sum(row["triggered_start_of_turn_elem"])
+            row["triggered_end_of_turn"] = sum(row["triggered_end_of_turn_elem"])
+            row["damage"] = sum(ivec)
+            row["dmg_min"] = sum(dmin_vec)
+            row["dmg_max"] = sum(dmax_vec)
         return row
 
     def _new_mech_row(self, lv, vocab):
@@ -818,6 +855,9 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "element": 4, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 2.0,
              "triggered_start_of_turn": 0.85 * 3.5 + 0.15 * 5.5, "triggered_end_of_turn": 0.0,  # cp15 tick
+             "damage_elem": (0.0,) * 5,
+             "triggered_start_of_turn_elem": (0.0, 0.0, 0.0, 0.0, 0.85 * 3.5 + 0.15 * 5.5),
+             "triggered_end_of_turn_elem": (0.0,) * 5,
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0},
@@ -828,6 +868,9 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "element": 0, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 3.0,
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.95 * 3.0 + 0.05 * 6.0,  # cp5 tick
+             "damage_elem": (0.0,) * 5,
+             "triggered_start_of_turn_elem": (0.0,) * 5,
+             "triggered_end_of_turn_elem": (0.95 * 3.0 + 0.05 * 6.0, 0.0, 0.0, 0.0, 0.0),
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0},
@@ -839,6 +882,9 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "element": 0, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
+             "damage_elem": (0.95 * 20.5 + 0.05 * 27.5, 0.0, 0.0, 0.0, 0.0),
+             "triggered_start_of_turn_elem": (0.0,) * 5,
+             "triggered_end_of_turn_elem": (0.0,) * 5,
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0},
@@ -851,6 +897,9 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "element": 2, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 1.0,
              "triggered_start_of_turn": 10.0, "triggered_end_of_turn": 0.0,
+             "damage_elem": (0.0, 0.0, 0.85 * 18.0 + 0.15 * 28.0, 0.0, 0.0),
+             "triggered_start_of_turn_elem": (0.0, 0.0, 10.0, 0.0, 0.0),
+             "triggered_end_of_turn_elem": (0.0,) * 5,
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0},
@@ -862,6 +911,9 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "element": 1, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 2.0,
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.95 * 23.0 + 0.05 * 45.5,  # cp5 tick
+             "damage_elem": (0.0, 0.95 * 30.5 + 0.05 * 60.5, 0.0, 0.0, 0.0),
+             "triggered_start_of_turn_elem": (0.0,) * 5,
+             "triggered_end_of_turn_elem": (0.0, 0.95 * 23.0 + 0.05 * 45.5, 0.0, 0.0, 0.0),
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0},
@@ -998,10 +1050,16 @@ class MixedTriggeredSplitTests(unittest.TestCase):
                 self.assertIsNone(triggered_start_of_turn(lv))
                 self.assertIsNone(triggered_end_of_turn(lv))
                 lumped = spell_row_from_level(lv)
-                self.assertEqual(lumped["damage"], row["damage"])
-                self.assertEqual(lumped["dmg_min"], row["dmg_min"])
-                self.assertEqual(lumped["dmg_max"], row["dmg_max"])
+                # w27: under mech gating the fallback lumped instant is the
+                # summed per-element EV (mono cases below coincide with the
+                # dominant lumped row; the tb_te_distinct_durations case is
+                # neutral10+earth5+fire6 = 21 summed vs 10 dominant).
+                vec, _h, dmin_vec, dmax_vec = expected_damage_by_elem(lv)
+                self.assertEqual(sum(vec), row["damage"])
+                self.assertEqual(sum(dmin_vec), row["dmg_min"])
+                self.assertEqual(sum(dmax_vec), row["dmg_max"])
                 self.assertEqual(lumped["element"], row["element"])
+                self.assertEqual(vec, row["damage_elem"])
                 self.assertEqual(0.0, row["triggered_start_of_turn"])
                 self.assertEqual(0.0, row["triggered_end_of_turn"])
                 self.assertEqual(mechanic_columns_jsonl(lv, vocab)["duration"],
@@ -1199,7 +1257,18 @@ class StateCarriageTests(unittest.TestCase):
         for key in STATE_TABLES:
             self.assertNotIn(key, off)
             self.assertIn(key, on)
+        # w27: the summed scalar columns legitimately differ on/off for
+        # multi-element rows in this pair (13->16 and 9->12: a +3 second
+        # element in each picked level) -- on carries their vector sum.
+        self.assertNotIn("spell_damage_elem", off)
+        self.assertIn("spell_damage_elem", on)
+        self.assertEqual([13.0, 9.0], off["spell_damage"][0, 0].tolist())
+        import numpy as _np
+        _np.testing.assert_allclose(
+            on["spell_damage"], on["spell_damage_elem"].sum(axis=-1))
         for key, value in off.items():
+            if key in ("spell_damage", "spell_dmg_min", "spell_dmg_max"):
+                continue
             self.assertEqual(value.tolist(), on[key].tolist(), key)
 
     def test_enemy_rows_carry_state_only_under_mech_tables(self):
@@ -1469,7 +1538,9 @@ class PositionalConditionRetentionTests(unittest.TestCase):
         extra = {"triggered_start_of_turn", "triggered_end_of_turn",
                  "state_add_id", "state_add_duration", "state_remove_id",
                  "shield_points",
-                 "summon_bodies", "summon_hp", "summon_damage"}
+                 "summon_bodies", "summon_hp", "summon_damage",
+                 "damage_elem", "triggered_start_of_turn_elem",
+                 "triggered_end_of_turn_elem"}
         for on_row, off_row in zip(on_rows, off_rows):
             self.assertEqual(off_row,
                              {k: v for k, v in on_row.items() if k not in extra})
@@ -1672,7 +1743,9 @@ class SummonEmissionTests(unittest.TestCase):
                 extra = {"triggered_start_of_turn", "triggered_end_of_turn",
                          "state_add_id", "state_add_duration", "state_remove_id",
                          "shield_points",
-                         "summon_bodies", "summon_hp", "summon_damage"}
+                         "summon_bodies", "summon_hp", "summon_damage",
+                         "damage_elem", "triggered_start_of_turn_elem",
+                         "triggered_end_of_turn_elem"}
                 for on_row, off_row in zip(on_rows, off_rows):
                     self.assertEqual(
                         off_row,
@@ -2628,6 +2701,159 @@ class ShieldPricingTests(unittest.TestCase):
         self.assertTrue(_spell_conditions(adapter.levels[11471], vocab))
         # Spell 476 level 2378: 402 glyph only.
         self.assertTrue(_spell_conditions(adapter.levels[2378], vocab))
+class MultiElementPricingTests(unittest.TestCase):
+    """w27: a multi-element cast pays every element (capture proof: Pink
+    Piwi's Steamy Pecking priced 9.0 dominant-only, true EV 18). The
+    dominant-element functions stay legacy; the by-element vectors sum."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
+        cls.off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+
+    def _lv(self, spell_id):
+        return level_for(self.adapter, spell_id, 1)
+
+    def test_steamy_pecking_7669_sums_fire_and_air(self):
+        # Shipped witness: spell 7669 "Steamy Pecking" (Pink Piwi), level
+        # 32741: effect 99 fire 8-10 + effect 98 air 8-10, critp 5 with
+        # identical crit dice. Old dominant-only price: 9.0 (0.95*9+0.05*9).
+        lv = self._lv(7669)
+        self.assertEqual(32741, lv["level_id"])
+        vec, _heal, _dmin, _dmax = expected_damage_by_elem(lv)
+        self.assertAlmostEqual(9.0, vec[2])    # fire
+        self.assertAlmostEqual(9.0, vec[4])    # air
+        self.assertAlmostEqual(18.0, sum(vec))
+        # Dominant legacy pricing is unchanged (documented old value 9.0).
+        self.assertAlmostEqual(9.0, expected_damage(lv)[0])
+        self.assertEqual(2, expected_damage(lv)[1])
+        # Mechanics port identical.
+        mvec, melem, _mdn, _mdx = lumped_damage_by_elem(lv)
+        self.assertEqual(vec, mvec)
+        self.assertEqual((vec, _partition_damage_by_elem(lv)[0][1],
+                          _partition_damage_by_elem(lv)[0][2],
+                          _partition_damage_by_elem(lv)[0][3]),
+                         partition_damage_by_elem(lv)[0])
+        self.assertEqual(melem, 2)
+        # Mech row: summed scalar + vector; legacy row: dominant, no keys.
+        row = self.adapter._rows_for_spell_ids([7669], 1)[0]
+        self.assertAlmostEqual(18.0, row["damage"])
+        self.assertEqual(vec, row["damage_elem"])
+        self.assertEqual(2, row["element"])    # dominant unchanged
+        off = self.off._rows_for_spell_ids([7669], 1)[0]
+        self.assertAlmostEqual(9.0, off["damage"])
+        self.assertNotIn("damage_elem", off)
+
+    def test_muddy_pecking_7675_sums_water_and_earth(self):
+        # Spell 7675 "Muddy Pecking" (Purple Piwi), level 32747: water
+        # 8-10 + earth 8-10. Same 9 + 9 = 18 shape as 7669.
+        lv = self._lv(7675)
+        self.assertEqual(32747, lv["level_id"])
+        vec, _h, _dn, _dx = expected_damage_by_elem(lv)
+        self.assertAlmostEqual(9.0, vec[3])    # water
+        self.assertAlmostEqual(9.0, vec[1])    # earth
+        self.assertAlmostEqual(18.0, sum(vec))
+        self.assertEqual(vec, lumped_damage_by_elem(lv)[0])
+        row = self.adapter._rows_for_spell_ids([7675], 1)[0]
+        self.assertAlmostEqual(18.0, row["damage"])
+
+    def test_pecking_kit_ranking_no_longer_prefers_blue(self):
+        # Behavior-scout witness: with dominant pricing Pink/Purple kits
+        # ranked the mono Blue spell 7653 (EV 18.1 blended) above their
+        # own 9.0-dominant Pecking. Summed, 7669/7675 rank at ~18 too.
+        rows = {sid: self.adapter._rows_for_spell_ids([sid], 1)[0]
+                for sid in (7653, 7669, 7675)}
+        self.assertGreaterEqual(rows[7669]["damage"], rows[7653]["damage"] - 0.2)
+        self.assertGreaterEqual(rows[7675]["damage"], rows[7653]["damage"] - 0.2)
+        self.assertGreater(rows[7669]["damage"], 17.0)
+
+    def test_crit_bonus_lands_on_each_crit_element(self):
+        # 7669 critp 5, crit dice identical to normal (8-10 both elements).
+        # Client `_computeDamage` (script.js:87044) adds criticalDamageBonus
+        # per elementary damage (w += h, script.js:87096), so with bonus 10
+        # each element blends .95*9 + .05*(9+10) = 9.5; summed EV 19.0 --
+        # NOT 18.5 (bonus-once) and NOT dominant-only 9.5.
+        lv = self._lv(7669)
+        ctx = {"damage_critical": 10}
+        vec, _h, _dn, _dx = expected_damage_by_elem(lv, ctx)
+        self.assertAlmostEqual(9.5, vec[2])
+        self.assertAlmostEqual(9.5, vec[4])
+        self.assertAlmostEqual(19.0, sum(vec))
+        self.assertEqual(vec, lumped_damage_by_elem(lv, ctx)[0])
+        self.assertAlmostEqual(9.5, expected_damage(lv, ctx)[0])
+
+    def test_synthetic_multi_element_tb_partition(self):
+        # Synthetic (labelled): I earth 10 + TB fire 6 / water 4, duration 2.
+        # (The shipped multi-element TB witness is spell 1786, below.)
+        lv = {"crit_probability": 0, "effects": [
+            {"effect_id": 97, "dice_num": 10, "dice_side": 10, "value": 0,
+             "duration": 0, "triggers": "I"},
+            {"effect_id": 99, "dice_num": 6, "dice_side": 6, "value": 0,
+             "duration": 2, "triggers": "TB"},
+            {"effect_id": 96, "dice_num": 4, "dice_side": 4, "value": 0,
+             "duration": 2, "triggers": "TB"}]}
+        instant, tb, te = _partition_damage_by_elem(lv)
+        self.assertEqual(((0.0, 10.0, 0.0, 0.0, 0.0), 1,
+                          (0.0, 10.0, 0.0, 0.0, 0.0),
+                          (0.0, 10.0, 0.0, 0.0, 0.0)), instant)
+        self.assertEqual(((0.0, 0.0, 6.0, 4.0, 0.0), 2, 2), tb)
+        self.assertIsNone(te)
+        self.assertEqual((instant, tb, te), partition_damage_by_elem(lv))
+
+    def test_shipped_multi_element_tb_witness_spell_1786(self):
+        # Counted over the shipped graph: exactly 6 levels (spell 1786,
+        # levels 9396-9400 + 12112) carry a multi-element tick partition:
+        # TB earth/fire/water/air 31-35 each, critp 25 with crit 36-40, so
+        # per element .75*33 + .25*38 = 34.25 and the summed tick is 137.0
+        # where dominant-only priced 34.25.
+        found = []
+        for level_id, lv in sorted(self.adapter.levels.items()):
+            split = _partition_damage_by_elem(lv)
+            if split is None:
+                continue
+            for part in split[1:]:
+                if part is not None and sum(1 for v in part[0] if v > 0) > 1:
+                    found.append(level_id)
+        self.assertEqual([9396, 9397, 9398, 9399, 9400, 12112], found)
+        lv = self.adapter.levels[9396]
+        self.assertEqual(1786, lv["spell_id"])
+        _instant, tb, _te = _partition_damage_by_elem(lv)
+        self.assertEqual(((0.0, 34.25, 34.25, 34.25, 34.25), 4, 2), tb)
+        self.assertEqual(tb, partition_damage_by_elem(lv)[1])
+        self.assertEqual((34.25, 4, 2), _partition_damage(lv)[1])
+        row = self.adapter._rows_for_spell_ids([1786], 1)[0]
+        self.assertAlmostEqual(137.0, row["triggered_start_of_turn"])
+        self.assertEqual((0.0, 34.25, 34.25, 34.25, 34.25),
+                         row["triggered_start_of_turn_elem"])
+
+    def test_live_mechanics_parity_sweep_first_64_multi_levels(self):
+        # Deterministic subset: the first 64 shipped levels (by level_id)
+        # whose normal damage pricing keeps >= 2 elements. 382 such
+        # levels exist over the whole graph (pinned below).
+        from combat.encounter.live_adapter import _price_effects
+
+        multi = []
+        for level_id, lv in sorted(self.adapter.levels.items()):
+            by, _heal = _price_effects(lv.get("effects") or [])
+            if len(by) >= 2:
+                multi.append(level_id)
+        self.assertEqual(382, len(multi))
+        for level_id in multi[:64]:
+            lv = self.adapter.levels[level_id]
+            with self.subTest(level_id=level_id):
+                self.assertEqual(expected_damage_by_elem(lv)[0],
+                                 lumped_damage_by_elem(lv)[0])
+                live_part = _partition_damage_by_elem(lv)
+                mech_part = partition_damage_by_elem(lv)
+                self.assertEqual(live_part is None, mech_part is None)
+                if live_part is not None:
+                    self.assertEqual(live_part[0], mech_part[0])
+                    for t in (1, 2):
+                        self.assertEqual(live_part[t] is None,
+                                         mech_part[t] is None)
+                        if live_part[t] is not None:
+                            self.assertEqual(live_part[t][0], mech_part[t][0])
+                            self.assertEqual(live_part[t][2], mech_part[t][2])
 
 
 if __name__ == "__main__":

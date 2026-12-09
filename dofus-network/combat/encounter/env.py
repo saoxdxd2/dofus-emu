@@ -97,6 +97,28 @@ STATE_TABLES = ("spell_state_add", "spell_state_remove", "spell_state_duration")
 # depleted; buff-duration expiry subtraction is not modelled (one scalar
 # pool per actor cannot track per-buff remainders -- see the cast sites).
 SHIELD_TABLES = ("spell_shield",)
+# Per-element damage vectors, physics-only like the TB/TE/state tables:
+# `spell_damage_elem` [B, N, S, 5] is the instant cast's expected value in
+# each element (env order neutral/earth/fire/water/air), and the two
+# triggered twins carry the per-tick vectors for TB/TE. Deliberately NOT
+# part of `MECH_TABLES`, so `observe` never emits them and the observation
+# width is unchanged; the observed `spell_damage` column itself carries
+# the summed EV exactly when this table is present (see `live_adapter`:
+# builders emit the sum only under the same mech gating that emits these
+# vectors, so a legacy pack's `spell_damage` stays the dominant-element
+# EV and the scalar path below stays bit-identical). When present, the
+# vectors are authoritative for physics: total =
+# sum_e floor(dmg_e * (100 + power_e) / 100 * (100 - res_e) / 100), with
+# power_e read through the per-element picker (neutral -> earth slot).
+# That mirrors the client, which computes each elementary damage
+# separately (`_computeDamage`, beautified/script.js:87044), applies that
+# element's resistance and truncates per element (script.js:87160-87163;
+# `applyResistanceAndReduction` script.js:86777-86782), then sums the
+# components (`getSpellDamage` script.js:86997, `updateFromEffectDamage`
+# script.js:66731) -- per-element floor, then sum, never floor-of-sum.
+DAMAGE_ELEM_TABLES = ("spell_damage_elem",
+                      "spell_triggered_start_of_turn_elem",
+                      "spell_triggered_end_of_turn_elem")
 
 # Boss-rule vocabulary, append-only, index == the `rule_kind` column value. `notes/boss_rules_contract.md`
 # is the source of truth; these tuples are the only copy of the codes in code so the corpus compiler
@@ -188,6 +210,12 @@ def initial_state(spec: Dict[str, jax.Array],
         # extra state and plays bit-for-bit like the pre-poison fight.
         state["dot_rounds"] = jnp.zeros((batch, cfg.n_actors))
         state["dot_damage"] = jnp.zeros((batch, cfg.n_actors))
+        if "spell_triggered_start_of_turn_elem" in tables:
+            # Per-element armed tick (already power/resist-priced at arm
+            # time, like the scalar tick beside it): [B, N, 5]. The scalar
+            # `dot_damage` above stays the stored sum, so existing readers
+            # see the same total; the vector is what each element priced.
+            state["dot_damage_elem"] = jnp.zeros((batch, cfg.n_actors, 5))
     if "spell_triggered_end_of_turn" in tables:
         # End-of-turn twin (`triggers="TE"`), kept as its own timer rather than a
         # flag on the TB slot: the two fire at opposite boundaries, and one
@@ -196,6 +224,8 @@ def initial_state(spec: Dict[str, jax.Array],
         # bit-for-bit like the pre-TE fight, TB column included.
         state["dot_eot_rounds"] = jnp.zeros((batch, cfg.n_actors))
         state["dot_eot_damage"] = jnp.zeros((batch, cfg.n_actors))
+        if "spell_triggered_end_of_turn_elem" in tables:
+            state["dot_eot_damage_elem"] = jnp.zeros((batch, cfg.n_actors, 5))
     if any(key in tables for key in STATE_TABLES):
         # Presence-gated like the dot timers: a corpus without the columns
         # has no state arrays and plays bit-for-bit like the pre-state fight.
@@ -261,6 +291,15 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             out[out_key] = tables[table_key][b, i, idx]
         else:
             out[out_key] = jnp.full((b.shape[0],), default)
+    # Per-element vectors [B, 5]: gathered only when the corpus carries
+    # them, else None -- the `is not None` checks at the cast sites are
+    # Python branches on table presence (like every `has_*` gate), and
+    # None selects the legacy scalar arithmetic bit for bit.
+    for out_key, table_key in (
+            ("damage_elem", "spell_damage_elem"),
+            ("triggered_start_of_turn_elem", "spell_triggered_start_of_turn_elem"),
+            ("triggered_end_of_turn_elem", "spell_triggered_end_of_turn_elem")):
+        out[out_key] = tables[table_key][b, i, idx] if table_key in tables else None
     return out
 
 
@@ -318,6 +357,35 @@ def _heal_power(power: jax.Array, i: int) -> jax.Array:
     return row[:, _HEAL_POWER_INDEX]
 
 
+def _power_row_elems(power_row: jax.Array) -> jax.Array:
+    """One actor's power (%) per element, [B, 5]. ``power_row`` is [B]
+    (scalar, broadcast to every element) or [B, 5] (per-element, with the
+    neutral slot 0 replaced by the earth slot 1 -- `_power_row_pick`'s
+    rule applied to all five slots at once)."""
+    if power_row.ndim == 1:
+        return jnp.broadcast_to(power_row[:, None], (power_row.shape[0], 5))
+    return jnp.concatenate([power_row[:, 1:2], power_row[:, 1:]], axis=1)
+
+
+def _power_for_elems(power: jax.Array, i: int) -> jax.Array:
+    """Actor ``i``'s per-element power vector [B, 5] (see `_power_row_elems`)."""
+    return _power_row_elems(power[:, i])
+
+
+def _elem_priced(dmg_vec: jax.Array, power_vec: jax.Array,
+                 res_vec: jax.Array) -> jax.Array:
+    """Per-element priced damage [B, 5]: power then resistance then floor,
+    element by element -- the scalar expression's association, per element."""
+    return jnp.floor(dmg_vec * (100.0 + power_vec) / 100.0
+                     * (100.0 - res_vec) / 100.0)
+
+
+def _elem_total(dmg_vec: jax.Array, power_vec: jax.Array,
+                res_vec: jax.Array) -> jax.Array:
+    """Summed per-element damage [B] (floor per element, then sum)."""
+    return jnp.sum(_elem_priced(dmg_vec, power_vec, res_vec), axis=1)
+
+
 def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
                rule_kind, rule_p1, rule_p2, rule_p3, rule_window, res_strip,
                strip_rounds, boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
@@ -360,9 +428,29 @@ def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
     dmg_power = _power_row_pick(power_i, f["element"])
     heal_power = (power_i if power_i.ndim == 1
                   else power_i[:, _HEAL_POWER_INDEX])
-    raw = f["damage"] * (100.0 + dmg_power) / 100.0
-    raw = jnp.where(kind_t == _R_FLAT, jnp.maximum(raw - p1t, 0.0), raw)
-    damage = jnp.floor(raw * (100.0 - resist) / 100.0)
+    if f.get("damage_elem") is not None:
+        # Per-element twin of the scalar below: each element's raw damage
+        # scales by its own power slot, takes its own (stripped) resistance
+        # -- a vulnerable window zeroes every element's resistance -- and
+        # floors; the cast pays the sum. The flat reduction is a cast-level
+        # number, so it is distributed over the elements in proportion to
+        # their raw damage (`raw_e - p1 * raw_e / total`, clamped at 0):
+        # a mono-element cast then reduces by exactly p1 before resistance,
+        # bit-identical to the scalar line. Rule triggers below still key
+        # on the dominant `spell_element` column, as before.
+        res_vec = _gather_target(res, tgt) - strip_row
+        res_vec = jnp.where(vulnerable[:, None], 0.0, res_vec)
+        raw_vec = f["damage_elem"] * (100.0 + _power_row_elems(power_i)) / 100.0
+        total_raw = jnp.sum(raw_vec, axis=1)
+        share = raw_vec / jnp.where(total_raw > 0.0, total_raw, 1.0)[:, None]
+        raw_vec = jnp.where(
+            (kind_t == _R_FLAT)[:, None],
+            jnp.maximum(raw_vec - share * p1t[:, None], 0.0), raw_vec)
+        damage = jnp.sum(jnp.floor(raw_vec * (100.0 - res_vec) / 100.0), axis=1)
+    else:
+        raw = f["damage"] * (100.0 + dmg_power) / 100.0
+        raw = jnp.where(kind_t == _R_FLAT, jnp.maximum(raw - p1t, 0.0), raw)
+        damage = jnp.floor(raw * (100.0 - resist) / 100.0)
 
     # Phase damage is the caster's own outgoing multiplier while its life is low.
     kind_c = rule_kind[:, caster]
@@ -628,13 +716,21 @@ def step(state: Dict[str, jax.Array],
     # Start-of-turn damage ("TB") is presence-gated on its optional table, exactly like the
     # summon columns: no table, no state, no tick, and the pre-poison fight is bit-identical.
     has_dot = "spell_triggered_start_of_turn" in tables
+    has_dot_elem = has_dot and "spell_triggered_start_of_turn_elem" in tables
     if has_dot:
         dot_rounds = state.get("dot_rounds", jnp.zeros((batch, cfg.n_actors)))
         dot_damage = state.get("dot_damage", jnp.zeros((batch, cfg.n_actors)))
+        if has_dot_elem:
+            dot_damage_elem = state.get(
+                "dot_damage_elem", jnp.zeros((batch, cfg.n_actors, 5)))
     has_dot_eot = "spell_triggered_end_of_turn" in tables
+    has_dot_eot_elem = has_dot_eot and "spell_triggered_end_of_turn_elem" in tables
     if has_dot_eot:
         dot_eot_rounds = state.get("dot_eot_rounds", jnp.zeros((batch, cfg.n_actors)))
         dot_eot_damage = state.get("dot_eot_damage", jnp.zeros((batch, cfg.n_actors)))
+        if has_dot_eot_elem:
+            dot_eot_damage_elem = state.get(
+                "dot_eot_damage_elem", jnp.zeros((batch, cfg.n_actors, 5)))
     has_state = any(key in tables for key in STATE_TABLES)
     if has_state:
         state_id = state.get("state_id", jnp.zeros((batch, cfg.n_actors)))
@@ -732,8 +828,16 @@ def step(state: Dict[str, jax.Array],
         # board both pickers return the legacy scalar, unchanged.
         spell_power = _power_for(power, i, f["element"])
         heal_power = _heal_power(power, i)
-        damage = jnp.floor(f["damage"] * (100.0 + spell_power) / 100.0
-                           * (100.0 - resist) / 100.0)
+        if f["damage_elem"] is not None:
+            # Per-element pricing (see DAMAGE_ELEM_TABLES): each nonzero
+            # element floors against its own resistance and power slot,
+            # then the cast pays the sum. A mono-element vector takes
+            # exactly the scalar line's arithmetic on its one element.
+            damage = _elem_total(f["damage_elem"], _power_for_elems(power, i),
+                                 _gather_target(res, tgt))
+        else:
+            damage = jnp.floor(f["damage"] * (100.0 + spell_power) / 100.0
+                               * (100.0 - resist) / 100.0)
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
 
         for _ in range(cfg.casts_per_turn):
@@ -799,12 +903,26 @@ def step(state: Dict[str, jax.Array],
                 # target instead of hitting now. A second cast refreshes it rather
                 # than stacking. Each tick is the shipped dice expectation scaled
                 # once by caster power and target resistance, like the instant hit.
-                tick = jnp.floor(f["triggered_start_of_turn"]
-                                 * (100.0 + spell_power) / 100.0
-                                 * (100.0 - resist) / 100.0)
                 armed = landed & (f["triggered_start_of_turn"] > 0.0) & (f["duration"] > 0.0)
                 dot_rounds = at(dot_rounds)[rows, tgt].set(
                     jnp.where(armed, f["duration"], dot_rounds[rows, tgt]))
+                if has_dot_elem and f["triggered_start_of_turn_elem"] is not None:
+                    # Armed per element, priced at cast time (power and
+                    # resistance as they stand now), stored as a vector so
+                    # each tick pays its own element against the resistance
+                    # the cast saw -- exactly the scalar tick's contract,
+                    # per element. `dot_damage` keeps the stored sum.
+                    tick_vec = _elem_priced(f["triggered_start_of_turn_elem"],
+                                            _power_for_elems(power, i),
+                                            _gather_target(res, tgt))
+                    tick = jnp.sum(tick_vec, axis=1)
+                    dot_damage_elem = at(dot_damage_elem)[rows, tgt].set(
+                        jnp.where(armed[:, None], tick_vec,
+                                  dot_damage_elem[rows, tgt]))
+                else:
+                    tick = jnp.floor(f["triggered_start_of_turn"]
+                                     * (100.0 + spell_power) / 100.0
+                                     * (100.0 - resist) / 100.0)
                 dot_damage = at(dot_damage)[rows, tgt].set(
                     jnp.where(armed, tick, dot_damage[rows, tgt]))
             if has_dot_eot:
@@ -812,12 +930,21 @@ def step(state: Dict[str, jax.Array],
                 # own timer on the target, overwriting (never stacking) like
                 # TB. It pays nothing now -- `spell_damage` is already zeroed
                 # for pure-TE rows -- and ticks at the victim's turn end.
-                tick_eot = jnp.floor(f["triggered_end_of_turn"]
-                                     * (100.0 + spell_power) / 100.0
-                                     * (100.0 - resist) / 100.0)
                 armed_eot = landed & (f["triggered_end_of_turn"] > 0.0) & (f["duration"] > 0.0)
                 dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(
                     jnp.where(armed_eot, f["duration"], dot_eot_rounds[rows, tgt]))
+                if has_dot_eot_elem and f["triggered_end_of_turn_elem"] is not None:
+                    tick_vec_eot = _elem_priced(
+                        f["triggered_end_of_turn_elem"],
+                        _power_for_elems(power, i), _gather_target(res, tgt))
+                    tick_eot = jnp.sum(tick_vec_eot, axis=1)
+                    dot_eot_damage_elem = at(dot_eot_damage_elem)[rows, tgt].set(
+                        jnp.where(armed_eot[:, None], tick_vec_eot,
+                                  dot_eot_damage_elem[rows, tgt]))
+                else:
+                    tick_eot = jnp.floor(f["triggered_end_of_turn"]
+                                         * (100.0 + spell_power) / 100.0
+                                         * (100.0 - resist) / 100.0)
                 dot_eot_damage = at(dot_eot_damage)[rows, tgt].set(
                     jnp.where(armed_eot, tick_eot, dot_eot_damage[rows, tgt]))
             if has_state:
@@ -993,8 +1120,14 @@ def step(state: Dict[str, jax.Array],
             tick_amt = tick_amt - s_abs
             shield = shield - s_abs
         hp = hp - tick_amt
+        eot_amt = (jnp.sum(dot_eot_damage_elem, axis=-1) if has_dot_eot_elem
+                   else dot_eot_damage)
+        hp = hp - jnp.where(tick_eot_now, eot_amt, 0.0)
         dot_eot_rounds = jnp.where(tick_eot_now, dot_eot_rounds - 1.0, dot_eot_rounds)
         dot_eot_damage = jnp.where(dot_eot_rounds > 0.0, dot_eot_damage, 0.0)
+        if has_dot_eot_elem:
+            dot_eot_damage_elem = jnp.where((dot_eot_rounds > 0.0)[:, :, None],
+                                            dot_eot_damage_elem, 0.0)
 
     if has_dot:
         # The incoming team's turn start: a poisoned actor takes its tick exactly
@@ -1012,8 +1145,14 @@ def step(state: Dict[str, jax.Array],
             tick_amt = tick_amt - s_abs
             shield = shield - s_abs
         hp = hp - tick_amt
+        tick_amt = (jnp.sum(dot_damage_elem, axis=-1) if has_dot_elem
+                    else dot_damage)
+        hp = hp - jnp.where(tick_now, tick_amt, 0.0)
         dot_rounds = jnp.where(tick_now, dot_rounds - 1.0, dot_rounds)
         dot_damage = jnp.where(dot_rounds > 0.0, dot_damage, 0.0)
+        if has_dot_elem:
+            dot_damage_elem = jnp.where((dot_rounds > 0.0)[:, :, None],
+                                        dot_damage_elem, 0.0)
 
     if has_state:
         # The victim's own turn-start, the same boundary the TB tick spends
@@ -1087,9 +1226,13 @@ def step(state: Dict[str, jax.Array],
     if has_dot:
         out["dot_rounds"] = dot_rounds
         out["dot_damage"] = dot_damage
+        if has_dot_elem:
+            out["dot_damage_elem"] = dot_damage_elem
     if has_dot_eot:
         out["dot_eot_rounds"] = dot_eot_rounds
         out["dot_eot_damage"] = dot_eot_damage
+        if has_dot_eot_elem:
+            out["dot_eot_damage_elem"] = dot_eot_damage_elem
     if has_state:
         out["state_id"] = state_id
         out["state_rounds"] = state_rounds
@@ -1147,13 +1290,21 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             pool_bodies = None
             pool_cap = None
     has_dot = "spell_triggered_start_of_turn" in tables
+    has_dot_elem = has_dot and "spell_triggered_start_of_turn_elem" in tables
     if has_dot:
         dot_rounds = state.get("dot_rounds", jnp.zeros((batch, n)))
         dot_damage = state.get("dot_damage", jnp.zeros((batch, n)))
+        if has_dot_elem:
+            dot_damage_elem = state.get(
+                "dot_damage_elem", jnp.zeros((batch, n, 5)))
     has_dot_eot = "spell_triggered_end_of_turn" in tables
+    has_dot_eot_elem = has_dot_eot and "spell_triggered_end_of_turn_elem" in tables
     if has_dot_eot:
         dot_eot_rounds = state.get("dot_eot_rounds", jnp.zeros((batch, n)))
         dot_eot_damage = state.get("dot_eot_damage", jnp.zeros((batch, n)))
+        if has_dot_eot_elem:
+            dot_eot_damage_elem = state.get(
+                "dot_eot_damage_elem", jnp.zeros((batch, n, 5)))
     has_state = any(key in tables for key in STATE_TABLES)
     if has_state:
         state_id = state.get("state_id", jnp.zeros((batch, n)))
@@ -1210,6 +1361,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _dmax)
             damage = jnp.floor(_roll * (100.0 + spell_power) / 100.0
                                * (100.0 - resist) / 100.0)
+        elif f["damage_elem"] is not None:
+            # Same per-element pricing as the legacy body. The stochastic
+            # branch above keeps the scalar summed-bounds roll at the
+            # dominant element (one roll cannot price five elements);
+            # that residual is unchanged from the dominant-only bounds.
+            damage = _elem_total(f["damage_elem"], _power_for_elems(power, i),
+                                 _gather_target(res, tgt))
         else:
             damage = jnp.floor(f["damage"] * (100.0 + spell_power) / 100.0
                                * (100.0 - resist) / 100.0)
@@ -1254,21 +1412,39 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 hp = at(hp)[rows, tgt].add(s_abs)
                 shield = at(shield)[rows, tgt].set(s_stand - s_abs)
         if has_dot:
-            tick = jnp.floor(f["triggered_start_of_turn"]
-                             * (100.0 + spell_power) / 100.0
-                             * (100.0 - resist) / 100.0)
             armed = landed & (f["triggered_start_of_turn"] > 0.0) & (f["duration"] > 0.0)
             dot_rounds = at(dot_rounds)[rows, tgt].set(
                 jnp.where(armed, f["duration"], dot_rounds[rows, tgt]))
+            if has_dot_elem and f["triggered_start_of_turn_elem"] is not None:
+                tick_vec = _elem_priced(f["triggered_start_of_turn_elem"],
+                                        _power_for_elems(power, i),
+                                        _gather_target(res, tgt))
+                tick = jnp.sum(tick_vec, axis=1)
+                dot_damage_elem = at(dot_damage_elem)[rows, tgt].set(
+                    jnp.where(armed[:, None], tick_vec,
+                              dot_damage_elem[rows, tgt]))
+            else:
+                tick = jnp.floor(f["triggered_start_of_turn"]
+                                 * (100.0 + spell_power) / 100.0
+                                 * (100.0 - resist) / 100.0)
             dot_damage = at(dot_damage)[rows, tgt].set(
                 jnp.where(armed, tick, dot_damage[rows, tgt]))
         if has_dot_eot:
-            tick_eot = jnp.floor(f["triggered_end_of_turn"]
-                                 * (100.0 + spell_power) / 100.0
-                                 * (100.0 - resist) / 100.0)
             armed_eot = landed & (f["triggered_end_of_turn"] > 0.0) & (f["duration"] > 0.0)
             dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(
                 jnp.where(armed_eot, f["duration"], dot_eot_rounds[rows, tgt]))
+            if has_dot_eot_elem and f["triggered_end_of_turn_elem"] is not None:
+                tick_vec_eot = _elem_priced(
+                    f["triggered_end_of_turn_elem"],
+                    _power_for_elems(power, i), _gather_target(res, tgt))
+                tick_eot = jnp.sum(tick_vec_eot, axis=1)
+                dot_eot_damage_elem = at(dot_eot_damage_elem)[rows, tgt].set(
+                    jnp.where(armed_eot[:, None], tick_vec_eot,
+                              dot_eot_damage_elem[rows, tgt]))
+            else:
+                tick_eot = jnp.floor(f["triggered_end_of_turn"]
+                                     * (100.0 + spell_power) / 100.0
+                                     * (100.0 - resist) / 100.0)
             dot_eot_damage = at(dot_eot_damage)[rows, tgt].set(
                 jnp.where(armed_eot, tick_eot, dot_eot_damage[rows, tgt]))
         if has_state:
@@ -1411,8 +1587,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             tick_amt = tick_amt - s_abs
             shield = shield - s_abs
         hp = hp - tick_amt
+        eot_amt = (jnp.sum(dot_eot_damage_elem, axis=-1) if has_dot_eot_elem
+                   else dot_eot_damage)
+        hp = hp - jnp.where(tick_eot_now, eot_amt, 0.0)
         dot_eot_rounds = jnp.where(tick_eot_now, dot_eot_rounds - 1.0, dot_eot_rounds)
         dot_eot_damage = jnp.where(dot_eot_rounds > 0.0, dot_eot_damage, 0.0)
+        if has_dot_eot_elem:
+            dot_eot_damage_elem = jnp.where((dot_eot_rounds > 0.0)[:, :, None],
+                                            dot_eot_damage_elem, 0.0)
 
     if has_dot:
         # A team flip is the incoming team's turn start, exactly like the legacy
@@ -1426,8 +1608,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             tick_amt = tick_amt - s_abs
             shield = shield - s_abs
         hp = hp - tick_amt
+        tick_amt = (jnp.sum(dot_damage_elem, axis=-1) if has_dot_elem
+                    else dot_damage)
+        hp = hp - jnp.where(tick_now, tick_amt, 0.0)
         dot_rounds = jnp.where(tick_now, dot_rounds - 1.0, dot_rounds)
         dot_damage = jnp.where(dot_rounds > 0.0, dot_damage, 0.0)
+        if has_dot_elem:
+            dot_damage_elem = jnp.where((dot_rounds > 0.0)[:, :, None],
+                                        dot_damage_elem, 0.0)
 
     if has_state:
         # A flip is the incoming team's turn start, exactly like the legacy
@@ -1488,9 +1676,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_dot:
         out["dot_rounds"] = dot_rounds
         out["dot_damage"] = dot_damage
+        if has_dot_elem:
+            out["dot_damage_elem"] = dot_damage_elem
     if has_dot_eot:
         out["dot_eot_rounds"] = dot_eot_rounds
         out["dot_eot_damage"] = dot_eot_damage
+        if has_dot_eot_elem:
+            out["dot_eot_damage_elem"] = dot_eot_damage_elem
     if has_state:
         out["state_id"] = state_id
         out["state_rounds"] = state_rounds

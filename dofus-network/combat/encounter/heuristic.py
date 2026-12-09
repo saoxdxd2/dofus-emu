@@ -65,6 +65,24 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
     # state.res [B,T,E], onehot [B,C,S,E] -> [B,C,S,T].
     target_res = jnp.einsum("bte,bcse->bcst", state["res"], onehot)
     damage = damage[:, :, :, None] * (1.0 - target_res / 100.0)
+    if "spell_damage_elem" in tables:
+        # Per-element pricing mirrors env: each element's EV scales by its
+        # own power slot (neutral slot 0 reads earth, scalar boards
+        # broadcast) and takes the *target's* resistance for that element,
+        # summed over elements. No floor here -- the scalar branch above
+        # never floored either; this is expected value in the same units.
+        # `damage` (scalar above) is only the fallback for tables without
+        # the vector, where this block cannot run.
+        vec = tables["spell_damage_elem"]                    # [B,C,S,5]
+        if state["power"].ndim == 2:
+            pf = (100.0 + state["power"]) / 100.0            # [B,C]
+            priced = vec * pf[:, :, None, None]              # [B,C,S,5]
+        else:
+            pw = state["power"]                              # [B,C,5]
+            pw = jnp.concatenate([pw[:, :, 1:2], pw[:, :, 1:]], axis=2)
+            priced = vec * ((100.0 + pw) / 100.0)[:, :, None, :]
+        damage = jnp.einsum("bcse,bte->bcst", priced,
+                            1.0 - state["res"] / 100.0)
     hp_ratio = state["hp"] / jnp.maximum(state["max_hp"], 1.0)
     heal = heal[:, :, :, None] * (1.0 - hp_ratio[:, None, None, :])
     real_value = jnp.where(tables["spell_ally"][:, :, :, None],
