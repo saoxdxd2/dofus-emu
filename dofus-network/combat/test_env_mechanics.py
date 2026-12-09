@@ -1562,9 +1562,12 @@ class StateCarriageEnvTests(unittest.TestCase):
         self.assertIn("state_id", state)
         self.assertEqual((0.0, 0.0), victim_state(state))
         # Cast the add (spell 851, dist 1 = its rmax): stores state 12.
+        # w27 recompute: 851's level is a partition fallback (an 'm'-trigger
+        # row), so its lumped instant is now the summed vector earth 13 +
+        # air 3 = 16 (was dominant-only 13): 300 - 16 = 284.
         state = step(state, state_acts(0), tables, STATE_CFG)
         self.assertEqual((12.0, 1.0), victim_state(state))
-        self.assertEqual(287.0, float(np.asarray(state["hp"])[0, 1]))
+        self.assertEqual(284.0, float(np.asarray(state["hp"])[0, 1]))
         # Enemy passes; the boundary is the caster's turn-start, so the
         # victim's timer does not move -- still stored, verbatim id.
         state = step(state, state_acts(2), tables, STATE_CFG)
@@ -1573,7 +1576,8 @@ class StateCarriageEnvTests(unittest.TestCase):
         # its 2-4 window, 951 value 12 matches, slot clears.
         state = step(state, state_acts(1, player_move=2), tables, STATE_CFG)
         self.assertEqual((0.0, 0.0), victim_state(state))
-        self.assertEqual(278.0, float(np.asarray(state["hp"])[0, 1]))
+        # 852's summed instant is likewise dominant 9 + 3 = 12: 284 - 12.
+        self.assertEqual(272.0, float(np.asarray(state["hp"])[0, 1]))
         self.assertEqual(0.0, float(np.asarray(state["state_id"])[0, 0]),
                          "the state landed on its own caster")
 
@@ -1700,7 +1704,8 @@ class StateCarriageEnvTests(unittest.TestCase):
         # victim's pass flips back without spending; the caster's pass flips
         # to the victim again: 1 -> 0 and the id clears.
         self.assertEqual([(12.0, 1.0), (12.0, 1.0), (0.0, 0.0), (0.0, 0.0)], seen)
-        self.assertEqual(287.0, float(np.asarray(state["hp"])[0, 1]))
+        # 851 summed instant 16 (w27, see the add/remove test): 300 - 16.
+        self.assertEqual(284.0, float(np.asarray(state["hp"])[0, 1]))
         self.assertEqual(300.0, float(np.asarray(state["hp"])[0, 0]))
 
 
