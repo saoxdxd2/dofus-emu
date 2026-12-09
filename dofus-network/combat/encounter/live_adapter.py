@@ -1602,7 +1602,6 @@ class FightAdapter:
                 power[0, idx] = 10.0
         if len(actors) > 1 and actors[0].get("cell") is not None and actors[1].get("cell") is not None:
             base_dist = manhattan(actors[0]["cell"], actors[1]["cell"])
-<<<<<<< HEAD
         # Pairwise Manhattan from the recorded cells, exact for every pair
         # whose cells are both known; pairs touching a cell-less or padding
         # slot fall back to the player<->first-foe base distance, diagonal 0.
@@ -1618,21 +1617,7 @@ class FightAdapter:
                     dist[0, i, j] = float(base_dist)
         spec = {
             "hp": hp, "max_hp": max_hp, "ap_max": ap_max, "mp_max": mp_max,
-            # Scalar power alloc: the adapter carries no per-element stats
-            # (monsters have none; the player's are a documented default), so
-            # the env's scalar picker broadcasts this zero to every element.
-            "power": np.zeros((1, n), dtype=np.float32), "res": res, "dist": dist,
-=======
-        for idx in range(n):
-            dist[0, idx] = base_dist if idx > 0 else base_dist
-        # first_team stays 0 in the adapter (the pre-existing contract live
-        # boards are built on); initiative values themselves never reorder
-        # slots in env, so the generators derive first_team from them --
-        # tools/generate_encounters.py and build_dataset both do.
-        spec = {
-            "hp": hp, "max_hp": max_hp, "ap_max": ap_max, "mp_max": mp_max,
             "power": power, "res": res, "dist": dist,
->>>>>>> agent/w29-initiative-realism
             "initiative": initiative, "alive": alive,
             "first_team": np.zeros((1,), dtype=np.int32),
         }

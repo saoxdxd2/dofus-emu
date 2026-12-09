@@ -2725,5 +2725,133 @@ class MultiElementLabelTests(unittest.TestCase):
         self.assertEqual(2, facts.damage_lines)
 
 
+@unittest.skipUnless(find_spec("jax"), "the heuristic requires JAX")
+class HeuristicScalarFallbackTests(unittest.TestCase):
+    """Elem-present packs price each row by env's `_vec_or_scalar` rule
+    (env.py:376-383): a raw vector summing to > 0 owns the row, a zero raw
+    vector is a scalar-only row -- as every official player row is in a
+    Touch pack, where `spell_damage_elem` is present but zero."""
+
+    def test_scalar_only_row_in_elem_present_pack_valued_and_chosen(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        # Slot 0: neutral scalar 100, zero vector. Neutral reads the earth
+        # slot (150 here, not the decoy 900 in slot 0), so the scalar total
+        # is 250. Slot 1: mono air vector 15, which owns its row.
+        spells = [(100.0, 0.0, 0, False, 3.0), (15.0, 0.0, 4, False, 3.0)]
+        spec, tables, cfg = powervec_board([900.0, 150.0, 0.0, 0.0, 0.0], spells)
+        vec = np.zeros((1, 2, 2, 5), np.float32)
+        vec[0, :, 1, 4] = 15.0
+        tables["spell_damage_elem"] = XP.asarray(vec)
+        state = initial_state(spec, tables, cfg)
+        value, _legal, _acting = action_values(state, tables, cfg)
+        self.assertEqual(250.0, float(np.asarray(value)[0, 0, 0, 1]))
+        self.assertEqual(15.0, float(np.asarray(value)[0, 0, 1, 1]))
+        actions = heuristic_actions(state, tables, cfg)
+        self.assertEqual(int(np.asarray(actions["spell"])[0, 0]), 0)
+        self.assertEqual(int(np.asarray(actions["target"])[0, 0]), 1)
+
+    def test_multi_element_row_valued_by_vector_sum_not_scalar(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        # The scalar column (999 at earth) is a decoy: the nonzero vector
+        # owns the row, so slot 0 is earth 10 x2 + fire 10 x2 = 40 -- not
+        # the dominant scalar (1998) and not dominant-only (20).
+        spells = [(999.0, 0.0, 1, False, 3.0), (15.0, 0.0, 4, False, 3.0)]
+        spec, tables, cfg = powervec_board([0.0, 100.0, 100.0, 0.0, 0.0], spells)
+        vec = np.zeros((1, 2, 2, 5), np.float32)
+        vec[0, :, 0, 1] = 10.0
+        vec[0, :, 0, 2] = 10.0
+        vec[0, :, 1, 4] = 15.0
+        tables["spell_damage_elem"] = XP.asarray(vec)
+        state = initial_state(spec, tables, cfg)
+        value, _legal, _acting = action_values(state, tables, cfg)
+        self.assertEqual(40.0, float(np.asarray(value)[0, 0, 0, 1]))
+        self.assertEqual(15.0, float(np.asarray(value)[0, 0, 1, 1]))
+        actions = heuristic_actions(state, tables, cfg)
+        self.assertEqual(int(np.asarray(actions["spell"])[0, 0]), 0)
+
+    def test_zero_vector_heal_row_credited_by_scalar_heal(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        # Elem tables present but zero everywhere: the heal row keeps its
+        # scalar `spell_heal` at the fire slot (150: 100 x2.5, weighted by
+        # the target's missing HP 1 - 50/200 = 187.5), and the damage row
+        # falls back to its scalar 100.
+        spells = [(100.0, 0.0, 4, False, 3.0), (0.0, 100.0, 1, True, 3.0)]
+        spec, tables, cfg = powervec_board([0.0, 0.0, 150.0, 0.0, 0.0], spells,
+                                           player_hp=50.0)
+        tables["spell_damage_elem"] = XP.zeros((1, 2, 2, 5))
+        state = initial_state(spec, tables, cfg)
+        value, _legal, _acting = action_values(state, tables, cfg)
+        self.assertEqual(100.0, float(np.asarray(value)[0, 0, 0, 1]))
+        self.assertEqual(187.5, float(np.asarray(value)[0, 0, 1, 0]))
+        actions = heuristic_actions(state, tables, cfg)
+        self.assertEqual(int(np.asarray(actions["spell"])[0, 0]), 1)
+        self.assertEqual(int(np.asarray(actions["target"])[0, 0]), 0)
+
+
+@unittest.skipUnless(find_spec("jax"), "labels imports jax directly")
+class LabelsScalarFallbackTests(unittest.TestCase):
+    """`_player_facts` mirrors env's `_vec_or_scalar` (env.py:376-383) on
+    the numpy side: zero raw vectors in an elem-present pack fall back to
+    the scalar column at the spell element."""
+
+    def _facts(self, spells, power, vec_rows):
+        from combat.encounter.labels import _player_facts
+
+        def column(index, dtype=np.float32):
+            arr = np.zeros((1, 1, len(spells)), dtype)
+            for s, spell in enumerate(spells):
+                arr[0, 0, s] = spell[index]
+            return arr
+
+        tables = {
+            "spell_ap": column(4), "spell_damage": column(0),
+            "spell_heal": column(1), "spell_element": column(2, np.int32),
+            "spell_ally": column(3, bool),
+            "spell_damage_elem": np.asarray(vec_rows, dtype=np.float32).reshape(
+                1, 1, len(spells), 5),
+        }
+        spec = {
+            "hp": np.asarray([[200.0]]), "max_hp": np.asarray([[200.0]]),
+            "power": np.asarray([[list(power)]], dtype=np.float32),
+            "res": np.zeros((1, 1, 5)), "level": np.asarray([[10]]),
+        }
+        return _player_facts(spec, tables, 0, 12)
+
+    def test_scalar_only_rows_in_elem_present_pack_credited(self):
+        # Earth scalar 100 at earth x2 = 800/turn; neutral scalar 100 also
+        # reads the earth slot (decoy 900 in slot 0), credited to neutral.
+        facts = self._facts(
+            [(100.0, 0.0, 1, False, 3.0), (100.0, 0.0, 0, False, 3.0)],
+            [900.0, 100.0, 0.0, 0.0, 0.0],
+            [[0.0] * 5, [0.0] * 5])
+        self.assertAlmostEqual(800.0, facts.dpt_by_element["earth"])
+        self.assertAlmostEqual(800.0, facts.dpt_by_element["neutral"])
+        self.assertEqual(2, facts.damage_lines)
+
+    def test_multi_element_row_credited_by_vector_not_scalar(self):
+        # Scalar 999 at earth is a decoy: the nonzero vector owns the row.
+        facts = self._facts(
+            [(999.0, 0.0, 1, False, 3.0)],
+            [0.0, 100.0, 0.0, 0.0, 0.0],
+            [[0.0, 50.0, 50.0, 0.0, 0.0]])
+        self.assertAlmostEqual(400.0, facts.dpt_by_element["earth"])
+        self.assertAlmostEqual(200.0, facts.dpt_by_element["fire"])
+        self.assertEqual(2, facts.damage_lines)
+
+    def test_zero_vector_heal_row_credited_by_scalar_heal(self):
+        # Heal row (earth element column is a decoy; heals read the fire
+        # slot 50): 100 x1.5 /4*12 = 450. Damage row, also zero-vector,
+        # falls back to scalar earth 100 x2.5 /3*12 = 1000.
+        facts = self._facts(
+            [(0.0, 100.0, 1, True, 4.0), (100.0, 0.0, 1, False, 3.0)],
+            [0.0, 150.0, 50.0, 0.0, 0.0],
+            [[0.0] * 5, [0.0] * 5])
+        self.assertAlmostEqual(450.0, facts.heal_per_turn)
+        self.assertAlmostEqual(1000.0, facts.dpt_by_element["earth"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -78,13 +78,15 @@ def _player_facts(spec: Dict[str, np.ndarray], tables: Dict[str, np.ndarray],
             heal_turn = max(heal_turn, heal / ap * ap_max)
         elif damage > 0 or tables.get("spell_damage_elem") is not None:
             vec = tables.get("spell_damage_elem")
-            if vec is not None:
-                # Per-element: each element's EV is credited to its own
-                # DPT line at its own power slot (neutral -> earth),
-                # mirroring env's sum over elements. Scalar packs never
-                # reach here (no vector key) and keep the branch below.
+            vec_row = None if vec is None else np.asarray(vec[b, 0, s])
+            if vec_row is not None and float(np.sum(vec_row)) > 0.0:
+                # Per-element, mirroring env's `_vec_or_scalar`
+                # (env.py:376-383) on the numpy side: a raw vector summing
+                # to > 0 owns the row, each element's EV credited to its
+                # own DPT line at its own power slot (neutral -> earth),
+                # mirroring env's sum over elements.
                 for e in range(len(ELEMENTS)):
-                    ev = float(np.asarray(vec[b, 0, s])[e])
+                    ev = float(vec_row[e])
                     if ev <= 0:
                         continue
                     if power_vec:
@@ -94,7 +96,12 @@ def _player_facts(spec: Dict[str, np.ndarray], tables: Dict[str, np.ndarray],
                         mult = damage_mult
                     per_turn = ev * mult / ap * ap_max
                     dpt[ELEMENTS[e]] = max(dpt.get(ELEMENTS[e], 0.0), per_turn)
-            else:
+            elif damage > 0:
+                # Scalar-only row: no vector key (legacy packs), or a zero
+                # raw vector in an elem-present pack (every official
+                # player row in Touch packs). The scalar column at the
+                # spell element is the credit -- `damage` already carries
+                # that element's power pick (neutral -> earth above).
                 element = ELEMENTS[int(tables["spell_element"][b, 0, s]) % len(ELEMENTS)]
                 per_turn = damage / ap * ap_max
                 dpt[element] = max(dpt.get(element, 0.0), per_turn)
