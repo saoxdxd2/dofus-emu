@@ -108,6 +108,147 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
             np.testing.assert_array_equal(self.sram_mech_a[key], self.sram_mech_b[key])
 
 
+def _generate_build(out: Path, build: str, element: str = "", samples: int = 8) -> dict:
+    """A Sadida pack at the fixed `max` tier (budget B=150) with a --build archetype."""
+    cmd = [sys.executable, str(GENERATOR), "--samples", str(samples), "--seed", "11",
+           "--class-name", "Sadida", "--stats-preset", "max", "--build", build,
+           "--out", str(out)]
+    if element:
+        cmd += ["--build-element", element]
+    subprocess.run(cmd, cwd=str(DN), check=True, capture_output=True, text=True)
+    with np.load(out) as data:
+        return {k: data[k] for k in data.files}
+
+
+class GeneratedPackBuildArchetypeTests(unittest.TestCase):
+    """`--build` splits the tier budget across the class's elements (Sadida:
+    earth/fire/water). Budget B is the TOTAL across the chosen elements;
+    enemy power stays the broadcast scalar zero vector in the [B,N,5] pack."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not (GG / "spawn_pools.jsonl").is_file() or not GG.joinpath("live_fights").is_dir():
+            raise unittest.SkipTest("game-graph data not present")
+        cls.tmp = tempfile.TemporaryDirectory(prefix="w20_gen_")
+        tmp = Path(cls.tmp.name)
+        cls.mono = _generate_build(tmp / "mono.npz", "mono")
+        cls.mono_fire = _generate_build(tmp / "mono_fire.npz", "mono", "fire")
+        cls.hybrid = _generate_build(tmp / "hybrid.npz", "hybrid")
+        cls.hybrid_pair = _generate_build(tmp / "hybrid_pair.npz", "hybrid", "fire,water")
+        cls.omni = _generate_build(tmp / "omni.npz", "omni")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _check(self, pack, want_row, elements):
+        self.assertEqual(3, pack["power"].ndim)
+        self.assertEqual(5, pack["power"].shape[2])
+        np.testing.assert_allclose(
+            pack["power"][:, 0, :], np.broadcast_to(want_row, pack["power"][:, 0, :].shape))
+        np.testing.assert_allclose(pack["power"][:, 0, :].sum(axis=1), 150.0)
+        # Monsters carry no per-element stats: broadcast scalar zeros.
+        np.testing.assert_allclose(pack["power"][:, 1:, :], 0.0)
+        self.assertEqual(elements, str(pack["power_build_elements"]))
+
+    def test_mono_defaults_to_first_class_element_in_env_order(self):
+        # Sadida set {earth, fire, water}; env order earth < fire < water.
+        self._check(self.mono, [0, 150, 0, 0, 0], "earth")
+
+    def test_mono_named_element_gets_the_whole_budget(self):
+        self._check(self.mono_fire, [0, 0, 150, 0, 0], "fire")
+
+    def test_hybrid_defaults_to_first_two_class_elements(self):
+        self._check(self.hybrid, [0, 75, 75, 0, 0], "earth,fire")
+
+    def test_hybrid_named_pair_splits_half_half(self):
+        self._check(self.hybrid_pair, [0, 0, 75, 75, 0], "fire,water")
+
+    def test_omni_splits_the_budget_three_ways(self):
+        self._check(self.omni, [0, 50, 50, 50, 0], "earth,fire,water")
+
+    def test_mono_outside_the_class_set_refuses(self):
+        out = Path(self.tmp.name) / "bad.npz"
+        proc = subprocess.run(
+            [sys.executable, str(GENERATOR), "--samples", "4", "--seed", "11",
+             "--class-name", "Sadida", "--build", "mono", "--build-element", "air",
+             "--out", str(out)],
+            cwd=str(DN), capture_output=True, text=True)
+        self.assertNotEqual(0, proc.returncode)
+        self.assertIn("air", proc.stderr)
+        self.assertFalse(out.exists())
+
+    def test_build_without_class_refuses(self):
+        proc = subprocess.run(
+            [sys.executable, str(GENERATOR), "--samples", "4", "--seed", "11",
+             "--build", "omni", "--out", str(Path(self.tmp.name) / "noclass.npz")],
+            cwd=str(DN), capture_output=True, text=True)
+        self.assertNotEqual(0, proc.returncode)
+        self.assertIn("--class-name", proc.stderr)
+
+    def test_legacy_scalar_pack_loads_and_plays(self):
+        # The no-flag corpus shape (scalar [B,N] power) still loads through
+        # train.load_encounters and steps in the env at the legacy width.
+        from combat.encounter import train as enc_train
+        from combat.encounter.env import initial_state, observe, step
+        path = Path(self.tmp.name) / "legacy.npz"
+        subprocess.run(
+            [sys.executable, str(GENERATOR), "--samples", "4", "--seed", "11",
+             "--class-name", "Sadida", "--out", str(path)],
+            cwd=str(DN), check=True, capture_output=True, text=True)
+        tables, spec = enc_train.load_encounters(path)
+        self.assertEqual(2, np.asarray(spec["power"]).ndim)
+        cfg = Config()
+        state = initial_state(spec, tables, cfg)
+        obs, _glob, _mask = observe(state, tables, cfg)
+        self.assertEqual(49, np.asarray(obs).shape[-1])  # legacy 13 + 4*9
+        acts = {"move": np.ones((np.asarray(spec["hp"]).shape[0], cfg.n_actors), np.int32),
+                "spell": np.full((np.asarray(spec["hp"]).shape[0], cfg.n_actors),
+                                 cfg.spells, np.int32),
+                "target": np.zeros((np.asarray(spec["hp"]).shape[0], cfg.n_actors), np.int32)}
+        state = step(state, acts, tables, cfg)
+        self.assertIn("hp", state)
+
+
+class BuildSharesHelperTests(unittest.TestCase):
+    """The budget-split table itself, without a subprocess pack."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "w20_generate_encounters", DN / "tools" / "generate_encounters.py")
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+
+    def test_class_elements_env_order_and_substring_trap(self):
+        self.assertEqual(("earth", "fire", "water"),
+                         self.mod._class_elements("Sadida"))
+        # "cra" is a substring of "sacrier": longest token must win.
+        self.assertEqual(("earth", "water", "air"),
+                         self.mod._class_elements("Sacrier"))
+        self.assertEqual(("earth", "fire", "air"),
+                         self.mod._class_elements("Sram's Shadow"))
+
+    def test_shares_sum_and_neutral_slot_is_zero(self):
+        for build, picked in (("mono", ("earth",)), ("hybrid", ("earth", "fire")),
+                              ("omni", ("earth", "fire", "water"))):
+            chosen, shares = self.mod.build_shares(build, "Sadida")
+            self.assertEqual(picked, chosen)
+            self.assertAlmostEqual(1.0, float(shares.sum()))
+            self.assertEqual(0.0, float(shares[0]))
+
+    def test_outside_set_and_misuse_refuse(self):
+        with self.assertRaises(ValueError):
+            self.mod.build_shares("mono", "Sadida", "air")
+        with self.assertRaises(ValueError):
+            self.mod.build_shares("hybrid", "Sadida", "earth,air")
+        with self.assertRaises(ValueError):
+            self.mod.build_shares("omni", "Sadida", "earth")
+        with self.assertRaises(ValueError):
+            self.mod.build_shares("mono", "Sadida", "neutral")
+
+
 class BuildDatasetColumnRegistrationTests(unittest.TestCase):
     def test_triggered_and_state_columns_registered(self):
         # Registration parity with the generator: build_dataset previously

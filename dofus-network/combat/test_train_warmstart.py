@@ -79,13 +79,15 @@ def _blocks(layout, spells=4):
     """`(feat_spans, glob_spans)` for a layout, keyed by block name.
 
     Written straight from `env.observe` (not from train's segment helpers, so a padder bug
-    cannot bless itself): actor base 13 (1367-1376), boss block 16 one-hot + 2 numbers at 13
-    (1384-1389), per spell 9 base (1395-1405) then 5 mech (1411-1419) then 3 summon
-    (1424-1430), spells after the base/rule prefix (1432-1433); globals 9 base (1441-1451),
-    4 pool (1452-1460), 4 rules (1493) -- pool before rules.
+    cannot bless itself): actor base = 7 status + power (1 scalar slot at offset 7, or 5
+    per-element slots with powervec) + 5 resists, boss block 16 one-hot + 2 numbers after
+    the base, per spell 9 base then 5 mech then 3 summon, spells after the base/rule
+    prefix; globals 9 base, 4 pool, 4 rules -- pool before rules.
     """
-    rules, mech, summons = layout
-    feat_blocks = [("base", 13)]
+    layout = tuple(layout) + (False,) * (4 - len(layout))
+    rules, mech, summons, powervec = layout
+    feat_blocks = [("actor_pre", 7), ("power", 5 if powervec else 1),
+                   ("actor_res", 5)]
     if rules:
         feat_blocks.append(("rules", 18))
     for s in range(spells):
@@ -135,6 +137,9 @@ _WIDE_LAYOUTS = (
     ((True, False, True), 79, 17),    # boss + summon
     ((False, True, True), 81, 13),    # mech + summon
     ((True, True, True), 99, 17),     # boss + mech + summon
+    ((False, False, False, True), 53, 9),   # powervec (power slot 1 -> 5)
+    ((False, False, True, True), 65, 13),   # summon + powervec
+    ((True, True, True, True), 103, 17),    # boss + mech + summon + powervec
 )
 
 
@@ -234,7 +239,11 @@ class PadObservationTest(unittest.TestCase):
                 want_enc1 = np.zeros((feat_dim, 4), dtype=np.float32)
                 for key, (a, b) in leg_feat.items():
                     c, d = wide_feat[key]
-                    want_enc1[c:d] = old_enc1[a:b]
+                    # The power block alone changes width (1 -> 5): the
+                    # scalar row lands in the first slot, the rest stay zero
+                    # (replicating it would count it five times downstream).
+                    n = min(b - a, d - c)
+                    want_enc1[c:c + n] = old_enc1[a:a + n]
                 np.testing.assert_array_equal(enc1_w, want_enc1)
                 want_glob = np.zeros((glob_dim, 4), dtype=np.float32)
                 for key, (a, b) in leg_glob.items():
@@ -362,6 +371,60 @@ class PadObservationTest(unittest.TestCase):
         self.assertFalse(np.any(glob_w[9:13]))                               # pool, new
         np.testing.assert_array_equal(glob_w[13:17, 0],
                                       1000 + np.arange(9, 13, dtype=np.float32))
+
+    def test_pad_powervec_scatters_power_slot_and_shifts_resists(self):
+        # Legacy 49/9 -> powervec 53/9 at 4 spells, inferred from widths
+        # alone: the one power row (source 7) lands in the first of the five
+        # per-element slots, slots 8..11 stay zero, the resists (source
+        # 8..12) shift +4 to 12..16, and spell 0's base starts at 17.
+        payload = _sentinel(feat=49, glob=9)
+        padded = train._pad_init_observation(payload, 53, 9)
+        enc1_w = padded["params"]["enc1"][0]
+        self.assertEqual(enc1_w.shape, (53, 4))
+        np.testing.assert_array_equal(enc1_w[:8, 0],
+                                      np.arange(8, dtype=np.float32))
+        self.assertFalse(np.any(enc1_w[8:12]))                      # new power slots
+        np.testing.assert_array_equal(enc1_w[12:17, 0],
+                                      np.arange(8, 13, dtype=np.float32))
+        np.testing.assert_array_equal(enc1_w[17:26, 0],
+                                      np.arange(13, 22, dtype=np.float32))
+        np.testing.assert_array_equal(padded["params"]["glob"][0],
+                                      payload["params"]["glob"][0])
+
+    def test_powervec_widths_can_be_ambiguous_and_refuse(self):
+        # At 6 spells, boss+powervec and mech+summon+powervec are both
+        # 89/13 (17+18+54 == 17+54+18, globals 13 either way), so a powervec
+        # checkpoint of that width must refuse until the layout is named.
+        payload = _sentinel(feat=89, glob=13, hidden=4, spells=6)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            train._pad_init_observation(payload, 137, 17)
+        padded = train._pad_init_observation(
+            payload, 137, 17, spells=6,
+            source_layout=(True, False, False, True),
+            target_layout=(True, True, True, True))
+        enc1_w = padded["params"]["enc1"][0]
+        self.assertEqual(enc1_w.shape, (137, 4))
+        np.testing.assert_array_equal(enc1_w[17:35, 0],
+                                      np.arange(17, 35, dtype=np.float32))   # boss block
+        np.testing.assert_array_equal(enc1_w[35:44, 0],
+                                      np.arange(35, 44, dtype=np.float32))   # spell 0 base
+        self.assertFalse(np.any(enc1_w[44:52]))      # spell 0 mech+summon, new
+
+    def test_layout_normalization_keeps_three_tuple_legacy(self):
+        self.assertEqual((True, False, False, False),
+                         train._normalize_layout((True, False, False)))
+        self.assertEqual((False, True, False, True), train._normalize_layout(
+            {"mech": True, "powervec": True, "rules": False, "summons": False}))
+        with self.assertRaises(ValueError):
+            train._normalize_layout((True, False))
+
+    def test_observe_layout_reads_powervec_gate(self):
+        scalar = {"power": np.zeros((1, 2), dtype=np.float32)}
+        vector = {"power": np.zeros((1, 2, 5), dtype=np.float32)}
+        self.assertEqual((False, False, False, False),
+                         train._observe_layout({}, scalar))
+        self.assertEqual((False, False, False, True),
+                         train._observe_layout({}, vector))
 
 
 class GeometryTest(unittest.TestCase):
