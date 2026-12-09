@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+import numpy as np
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 EVIDENCE = pathlib.Path(os.environ.get(
@@ -40,6 +42,129 @@ class ExpectedTests(unittest.TestCase):
         self.assertTrue(TouchData.__dict__["slot"](TouchData.__new__(TouchData), data) is None)
 
 
+class ShieldSlotTests(unittest.TestCase):
+    """Shield rows price through mechanics' explicit SHIELD_EFFECTS set:
+    flat 1040 needs no caster ctx, %level (2849) reads caster_level (bare
+    slot() falls back to the level's minPlayerLevel), %HP (1039) reads
+    caster_max_hp. A pure shield row is retained and ally-targeted; a
+    damage+shield row stays hostile. Synthetic labelled levels."""
+
+    @staticmethod
+    def _data():
+        data = TouchData.__new__(TouchData)
+        data.monsters = {}
+        return data
+
+    @staticmethod
+    def _level(effect_id, dice_num, duration=1, min_player_level=None):
+        lvl = {"spellId": 1, "apCost": 3, "minRange": 0, "range": 3, "effects": [
+            {"effectId": effect_id, "diceNum": dice_num, "diceSide": 0,
+             "duration": duration, "triggers": "I", "value": 0}]}
+        if min_player_level is not None:
+            lvl["minPlayerLevel"] = min_player_level
+        return lvl
+
+    def test_flat_shield_retained_ally_and_priced(self):
+        row = self._data().slot(self._level(1040, 150))
+        self.assertIsNotNone(row)
+        self.assertEqual(150.0, row["shield_points"])
+        self.assertEqual((0.0, 0.0), (row["damage"], row["heal"]))
+        self.assertTrue(row["ally"])
+
+    def test_pct_level_shield_uses_caster_level_then_min_player_level(self):
+        lvl = self._level(2849, 100)
+        self.assertEqual(54.0, self._data().slot(lvl, caster_level=54)["shield_points"])
+        self.assertIsNone(self._data().slot(lvl),
+                          "%level without a caster level prices 0 and drops")
+        lvl2 = self._level(2849, 100, min_player_level=54)
+        self.assertEqual(54.0, self._data().slot(lvl2)["shield_points"])
+
+    def test_pct_hp_shield_uses_caster_max_hp(self):
+        lvl = self._level(1039, 10)
+        row = self._data().slot(lvl, caster_max_hp=1000)
+        self.assertEqual(100.0, row["shield_points"])
+        self.assertIsNone(self._data().slot(lvl),
+                          "%HP without a caster max HP prices 0 and drops")
+
+    def test_damage_reduction_only_level_still_drops(self):
+        # 105 was never in DAMAGE_KINDS: Touch slot damage never priced it
+        # (the mispricing was encode_level's kind sum). A reduction-only
+        # level stays dropped -- honest unmodelled, not a hit.
+        self.assertIsNone(self._data().slot(self._level(105, 4, duration=2)))
+
+    def test_push_pull_labels(self):
+        self.assertEqual("push", MECHANIC_BY_EFFECT[1103])
+        self.assertEqual("pull", MECHANIC_BY_EFFECT[3029])
+        data = self._data()
+        self.assertEqual({"push"}, data._mechanics(self._level(1103, 1, duration=0)))
+        self.assertEqual({"pull"}, data._mechanics(self._level(3029, 3, duration=0)))
+
+    def test_kit_resolves_shield_ctx_from_the_grade_row(self):
+        data = TouchData.__new__(TouchData)
+        data.monsters = {"7": {"id": 7, "spells": [2908], "grades": [
+            {"grade": 1, "level": 54, "lifePoints": 1000,
+             "actionPoints": 6, "movementPoints": 3}]}}
+        data.levels = {}
+        data.by_spell = {2908: [self._level(1039, 10, duration=3)]}
+        data.vocab = None
+        kit = data.kit(7, 4, 1)
+        shield_rows = [r for r in kit if r.get("shield_points")]
+        self.assertEqual(1, len(shield_rows))
+        self.assertEqual(100.0, shield_rows[0]["shield_points"])  # 10% of grade HP
+
+
+class _StubTouch:
+    """One-species fake Touch source for `build_dataset.build(touch=...)`:
+    a damage row plus a shield row whose `shield_points` the corpus write
+    loop must carry into `spell_shield` at the same slot."""
+
+    def __init__(self, shield_points):
+        self._rows = [
+            {"ap": 3.0, "rmin": 1.0, "rmax": 3.0, "damage": 12.0, "heal": 0.0,
+             "element": 0, "ally": False, "shield_points": 0.0, "summon_ids": []},
+            {"ap": 3.0, "rmin": 0.0, "rmax": 0.0, "damage": 0.0, "heal": 0.0,
+             "element": 0, "ally": True, "shield_points": shield_points,
+             "summon_ids": []}]
+
+    def monster_rows(self):
+        return [{"id": 7, "name_en": "Stub", "name_fr": "Stub", "is_boss": False,
+                 "spells": [1, 2], "grades": [
+                     {"grade": 1, "level": 10, "life_points": 100,
+                      "action_points": 6, "movement_points": 3,
+                      "neutral_res": 0, "earth_res": 0, "fire_res": 0,
+                      "water_res": 0, "air_res": 0, "fixed_res": 0}]}]
+
+    def kit(self, monster_id, slots, grade=1):
+        return [dict(r) for r in self._rows]
+
+    def summon_line(self, ids, level):
+        return (0, 0.0, 0.0)
+
+    def boss_levels(self):
+        return {}
+
+
+class ShieldCorpusRegistrationTests(unittest.TestCase):
+    """build_dataset registers `spell_shield` and writes each Touch row's
+    `shield_points` into it (enemy loop); official ally rows default 0."""
+
+    def test_shield_points_reach_the_corpus_at_their_slot(self):
+        data = build_dataset.build(8, 11, touch=_StubTouch(150.0), stats={})
+        self.assertIn("spell_shield", data)
+        self.assertEqual((8, 5, 4), data["spell_shield"].shape)
+        hits = [(int(b), int(a), int(s))
+                for b, a, s in zip(*np.where(data["spell_shield"] == 150.0))]
+        self.assertTrue(hits, "shield_points>0 never reached the corpus tables")
+        for b, a, s in hits:
+            self.assertEqual(1, s)          # the stub's shield row is slot 1
+            self.assertGreaterEqual(a, 1)   # enemy side, not the player slot
+
+    def test_zero_shield_corpus_is_all_zero_same_shape(self):
+        data = build_dataset.build(8, 11, touch=_StubTouch(0.0), stats={})
+        self.assertEqual((8, 5, 4), data["spell_shield"].shape)
+        self.assertEqual(0, int(np.count_nonzero(data["spell_shield"])))
+
+
 class PositionalRetentionSyntheticTests(unittest.TestCase):
     """Synthetic (labelled) slot rows: the retention predicate is data-independent.
 
@@ -49,8 +174,10 @@ class PositionalRetentionSyntheticTests(unittest.TestCase):
     witnesses are in `PositionalRetentionRawTableTests` below.
     """
 
-    CASES = ((400, "glyph"), (401, "glyph"), (1091, "glyph"),
-             (4, "teleport"), (8, "swap"), (50, "carry"))
+    CASES = ((400, "glyph"), (401, "glyph"), (1091, "glyph"), (402, "glyph"),
+             (4, "teleport"), (8, "swap"), (50, "carry"),
+             (1106, "teleport"), (1105, "teleport"), (1100, "teleport"),
+             (1099, "teleport"), (2949, "teleport"))
 
     @staticmethod
     def _slot(effect_id):

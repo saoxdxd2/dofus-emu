@@ -40,6 +40,19 @@ MECHANIC_BY_EFFECT = {
     4: "teleport", 5: "push", 6: "pull", 1041: "pushed", 1042: "pulled", 8: "swap",
     50: "carry", 84: "ap_steal", 101: "ap_loss", 133: "ap_loss", 168: "ap_loss",
     111: "ap_gain", 120: "ap_gain", 128: "mp_gain", 169: "mp_loss", 104: "tackled",
+    # Same-sentence variants (mechanics.NAMED_KIND): 402's template is
+    # byte-identical to 401's glyph; 1103 to 5's push (no-damage push);
+    # 3029 pull-with-damage (pull priced, damage not -- push-damage needs
+    # the runtime displaced count); teleport variants 1106/1105/1100/1099/
+    # 2949 templates name unambiguous landings. Damage-reduction ids
+    # (105/164/265/1163) and shield ids carry NO entry here on purpose:
+    # slot() prices shields via mechanics' explicit SHIELD_EFFECTS set, and
+    # DR ids are `other` in the shared vocabulary -- neither is a Touch
+    # mechanic label, and 105 was never in DAMAGE_KINDS (slot damage was
+    # never its mispricing path; encode_level's kind-based EV sum was).
+    402: "glyph", 1103: "push", 3029: "pull",
+    1106: "teleport", 1105: "teleport", 1100: "teleport", 1099: "teleport",
+    2949: "teleport",
 }
 # The environment cannot spawn an actor, place a glyph or hold a state yet
 # (`battle_solver`: "Traps, glyphs, swap, carry, states and area zones are still not
@@ -176,21 +189,31 @@ class TouchData:
         the caller reports how many were.
         """
         monster = self.monster(monster_id) or {}
+        # Shield %level/%HP scale on this grade's level/lifePoints -- the
+        # grade row the tier number selects (first grade when the tier is
+        # not published, the same fallback the spec() index clamp uses).
+        grades = self.grades(monster)
+        grade_row = next((g for g in grades
+                          if int(g.get("grade") or 1) == int(grade)),
+                         grades[0] if grades else {})
+        shield_ctx = {"caster_level": float(grade_row.get("level") or 0) or None,
+                      "caster_max_hp": float(grade_row.get("lifePoints") or 0) or None}
         rows = []
         for spell_id in (monster.get("spells") or []):
             level = self._level_for(spell_id, grade)
             if level is None:
                 continue
-            row = self.slot(level)
+            row = self.slot(level, **shield_ctx)
             if row is not None:
                 rows.append(row)
         rows.sort(key=lambda r: (-r["damage"], -r["heal"],
                                  -any(r.get(k) for k in ("kill", "push", "ap_delta",
-                                                         "mp_delta", "summon_ids"))))
+                                                         "mp_delta", "summon_ids"))
+                                 or -(r.get("shield_points", 0.0) > 0)))
         empty = {"ap": 6.0, "rmin": 0.0, "rmax": 0.0, "damage": 0.0,
                  "heal": 0.0, "element": 0, "ally": False,
                  "kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0,
-                 "duration": 0.0, "summon_ids": [],
+                 "duration": 0.0, "shield_points": 0.0, "summon_ids": [],
                  "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
                  "state_add": 0.0, "state_remove": 0.0, "state_duration": 0.0}
         while len(rows) < slots:
@@ -243,7 +266,8 @@ class TouchData:
         rows = self.by_spell.get(int(spell_id)) or []
         return rows[0] if rows else None
 
-    def slot(self, level: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def slot(self, level: Dict[str, Any], caster_level: Optional[float] = None,
+             caster_max_hp: Optional[float] = None) -> Optional[Dict[str, Any]]:
         # Execute-spell riders (792/1160) inline first; everything below --
         # sums, mechanic columns, summon ids, retention -- prices the
         # expanded effect list exactly as a flat level.
@@ -284,7 +308,19 @@ class TouchData:
         # purity of the row builder is what is under test), and `mechanic_columns` classifies an
         # unknown effect id from the client's own fields when it has no vocabulary, which is the
         # same answer -- just not the cached one.
-        columns = mechanic_columns(level, getattr(self, "vocab", None))
+        # Shield points ride the shared mechanics pricing (explicit
+        # SHIELD_EFFECTS ids; flat 1040 needs no ctx, %level/%HP read the
+        # caster inputs -- `kit()` resolves them from the monster's grade,
+        # a bare slot() falls back to the level's own minPlayerLevel for
+        # %level and prices %HP at 0 rather than guessing an HP). Timed
+        # shield effects price here even though the loop above skips
+        # duration != 0 rows for damage/heal: a 1-turn shield is still the
+        # cast's shield.
+        columns = mechanic_columns(
+            level, getattr(self, "vocab", None),
+            caster_level=(caster_level if caster_level is not None
+                          else level.get("minPlayerLevel")),
+            caster_max_hp=caster_max_hp)
         # A summon writes its species id into `diceNum` and one entry per body into `diceSide`, so
         # five entries with the same id is five of the same creature. Carrying the ids here (and not
         # a resolved stat line) is deliberate: the grade that decides the creature's HP belongs to
@@ -333,7 +369,8 @@ class TouchData:
                         or bool(columns.get("triggered_start_of_turn")
                                 or columns.get("triggered_end_of_turn"))
                         or bool(columns.get("state_add") or columns.get("state_remove"))
-                        or bool(mechanics & {"state_add", "state_remove"}))
+                        or bool(mechanics & {"state_add", "state_remove"})
+                        or columns.get("shield_points", 0.0) > 0)
         if damage <= 0.0 and heal <= 0.0 and not has_mechanic:
             return None
         if triggered_element is not None:
@@ -354,7 +391,14 @@ class TouchData:
                 # and lands on the caster's own side, which is what `env.step` then spends as
                 # bodies. Left hostile instead, a 0-0 range summon would be uncastable, and the
                 # mechanic would be typed, priced and never applied.
-                "ally": (heal > damage) or bool(summoned), **columns}
+                # A pure shield row is caster-side (shipped masks 'a'/'C'):
+                # ally-True makes it castable on self/allies in the env,
+                # where the shield lands on the chosen target. Mixed
+                # damage+shield rows stay hostile; env grants that shield
+                # half to the caster.
+                "ally": (heal > damage) or bool(summoned)
+                        or (columns.get("shield_points", 0.0) > 0
+                            and damage == 0.0 and heal == 0.0), **columns}
 
     def spec(self, monster_id: int, grade_index: int = 0) -> Optional[Dict[str, Any]]:
         monster = self.monster(monster_id)

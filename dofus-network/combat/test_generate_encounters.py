@@ -34,7 +34,7 @@ OPTIONAL_MECH_COLUMNS = (
     "spell_duration", "spell_triggered_start_of_turn",
     "spell_triggered_end_of_turn", "spell_state_add", "spell_state_remove",
     "spell_state_duration", "spell_summon_bodies", "spell_summon_hp",
-    "spell_summon_damage")
+    "spell_summon_damage", "spell_shield")
 
 # The npz key set legacy mode (no --mech-tables) produced before the
 # triggered/state/summon registration existed, read off a pre-fix pack.
@@ -70,6 +70,10 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
         # in their top-4 slots.
         cls.sram_mech = _generate(tmp / "sram_mech.npz", "Sram", 64, mech=True)
         cls.sadida_mech = _generate(tmp / "sadida_mech.npz", "Sadida", 64, mech=True)
+        # Feca is a 1040/2849 host class (spell 16 flat 5000 at min level 85;
+        # enemy kits in the same pack carry mixed/pure shield rows) -- the
+        # seed-11 pack carries nonzero spell_shield (verified: 9 cells).
+        cls.feca_mech = _generate(tmp / "feca_mech.npz", "Feca", 64, mech=True)
         cls.sram_legacy = _generate(tmp / "sram_legacy.npz", "Sram", 16, mech=False)
         cls.sram_mech_a = _generate(tmp / "sram_mech_a.npz", "Sram", 16, mech=True)
         cls.sram_mech_b = _generate(tmp / "sram_mech_b.npz", "Sram", 16, mech=True)
@@ -96,6 +100,21 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
                            "summon bodies must reach generated packs")
         sadida = self.sadida_mech
         self.assertGreater(int(np.count_nonzero(sadida["spell_state_add"])), 0)
+
+    def test_shield_column_registered_under_mech_tables_only(self):
+        # spell_shield is physics-only (env.SHIELD_TABLES, not MECH_TABLES):
+        # registered under --mech-tables like TB/TE/state, absent in legacy
+        # packs, and in OPTIONAL_MECH_COLUMNS (shared with the build_dataset
+        # registration pin, which now emits it too).
+        cfg = Config()
+        for pack in (self.sram_mech, self.sadida_mech, self.feca_mech):
+            self.assertIn("spell_shield", pack)
+            self.assertEqual((pack["hp"].shape[0], cfg.n_actors, cfg.spells),
+                             pack["spell_shield"].shape)
+        self.assertNotIn("spell_shield", self.sram_legacy)
+        self.assertGreater(
+            int(np.count_nonzero(self.feca_mech["spell_shield"])), 0,
+            "seed-11 Feca pack must carry priced shield rows")
 
     def test_legacy_mode_key_set_is_the_pre_fix_set(self):
         self.assertEqual(LEGACY_KEYS, frozenset(self.sram_legacy))

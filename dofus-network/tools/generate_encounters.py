@@ -314,8 +314,9 @@ def main() -> int:
     if args.mech_tables:
         # Every optional column the adapter emits under mech_tables=True
         # (live_adapter.FightAdapter.build): the five MECH_TABLES observe()
-        # widens on, the TB/TE tick columns, the state-id columns, and the
-        # summon columns. Registering only the five left generated packs
+        # widens on, the TB/TE tick columns, the state-id columns, the
+        # summon columns, and the physics-only shield column. Registering
+        # only the five left generated packs
         # without ticks/state/summons even though the adapter computed them.
         # Gated on the flag exactly like the adapter, so legacy packs keep
         # the pre-fix key set and values byte for byte.
@@ -324,7 +325,7 @@ def main() -> int:
                     "spell_triggered_end_of_turn", "spell_state_add",
                     "spell_state_remove", "spell_state_duration",
                     "spell_summon_bodies", "spell_summon_hp",
-                    "spell_summon_damage"):
+                    "spell_summon_damage", "spell_shield"):
             rows[_mk] = []
     meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [], "first_team": []}
     band_lo, band_hi = args.player_level - 5, args.player_level + 15

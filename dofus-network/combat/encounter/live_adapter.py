@@ -34,7 +34,9 @@ sys.path.insert(0, str(ROOT))
 from combat.encounter import env as enc_env  # noqa: E402
 from combat.encounter.env import Config  # noqa: E402
 from combat.encounter.mechanics import (EXECUTE_SPELL_EFFECTS,  # noqa: E402
-                                        resolve_executed_effects)
+                                        SHIELD_EFFECTS,
+                                        resolve_executed_effects,
+                                        shield_points_for_effects)  # noqa: E402
 
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 # effect_id -> element index, per combat/duel.py EFFECT_BY_ELEMENT order
@@ -790,16 +792,30 @@ def _rank_damage(row: dict) -> float:
 # displaces or summons. Without it a four-damage kit crowds out the one boss spell that
 # carries a mechanic; measured on the shipped monster table, 61 of 357 condition-carrying
 # boss species lose at least one condition spell to plain top-4 damage truncation.
-# Classification ids come from `mechanic.NAMED_KIND` (kill 141; push 5/1041; pull 6/1042;
-# summon 181/1011); AP/MP variations cannot be typed without the effects vocabulary.
+# Classification ids come from `mechanic.NAMED_KIND` (kill 141; push 5/1041/1103;
+# pull 6/1042/3029; summon 181/1011); AP/MP variations cannot be typed without
+# the effects vocabulary.
 _KILL_IDS = {141}
-_PUSH_IDS = {5, 1041}
-_PULL_IDS = {6, 1042}
+# 1103 is ACTION_FIGHT_PUSH_NO_DAMAGE ("Pushes back #1 cell(s)", byte-identical
+# template to 5); 3029 is ACTION_CHARACTER_PULL_WITH_DAMAGE ("Attracts by #1
+# cell(s)"). Both classify in mechanics.NAMED_KIND too; the explicit sets keep
+# the columns_jsonl branches correct even on a vocabulary miss. 3029's damage
+# half is NOT priced (0-damage pull, negative push column): the client does
+# compute it (script.js:86688 push-damage formula, gated by the doesDamage
+# flag the pull branch sets from 3029 at :88372), but the amount needs the
+# runtime displaced-cell count, the obstacle index, and caster level/push
+# bonuses -- none of which a row-build has. Normal pushes (5/1041) are
+# unpriced for the same reason; consistency wins over inventing a force.
+_PUSH_IDS = {5, 1041, 1103}
+_PULL_IDS = {6, 1042, 3029}
 # 1008 joins 181/1011: its shipped `class_Effects` text is "Summons #1",
 # byte-identical to both (see `mechanics.NAMED_KIND`). 180/405 are not here:
 # different shipped texts, different semantics, and no species payload priced.
 _SUMMON_IDS = {181, 1011, 1008}
-_CONDITION_IDS = _KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS
+# Shield grants (kind `other` in mechanics; amount rides the explicit id
+# set) compete for kit slots like summons: a priced shield is a real cast,
+# not a zero row. Retention only -- ranking stays damage/heal-first.
+_CONDITION_IDS = _KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS | set(SHIELD_EFFECTS)
 # State identity by effect id, not by kind: 950's `value` is the state id it
 # adds and 951's `value` the id it removes. 952 ("#3 state deactivated", a
 # notification -- see mechanics.NAMED_KIND) carries neither.
@@ -865,7 +881,8 @@ def _mechanic_vocab():
 
 
 def mechanic_columns_jsonl(level_row: dict, vocab=None,
-                           level_resolver=None) -> Dict[str, float]:
+                           level_resolver=None, caster_level=None,
+                           caster_max_hp=None) -> Dict[str, float]:
     """kill/push/ap_delta/mp_delta/duration for one `spells.jsonl` level.
 
     Same five physics columns `mechanic_columns` produces for raw D2O; only the
@@ -887,7 +904,13 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
     vocab = vocab if vocab is not None else _mechanic_vocab()
     kinds = getattr(vocab, "kind", {}) or {}
     out = {"kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
-           "state_add_id": 0.0, "state_add_duration": 0.0, "state_remove_id": 0.0}
+           "state_add_id": 0.0, "state_add_duration": 0.0, "state_remove_id": 0.0,
+           # Shield points at build: flat 1040 needs no ctx; %level (2849)
+           # reads `caster_level`, %HP (1039) reads `caster_max_hp` -- both
+           # resolved by the row builders where the grade/fighter is known.
+           # No ctx -> the % families price 0, never a guessed unit.
+           "shield_points": shield_points_for_effects(
+               level_row.get("effects") or [], caster_level, caster_max_hp)}
     for effect in _expand_effects(level_row, level_row.get("effects") or [],
                                   level_resolver):
         eid = int(effect.get("effect_id") or -1)
@@ -928,6 +951,24 @@ def _apply_state_columns(row: dict, mech: dict) -> dict:
     row["state_add_id"] = mech.get("state_add_id", 0.0)
     row["state_add_duration"] = mech.get("state_add_duration", 0.0)
     row["state_remove_id"] = mech.get("state_remove_id", 0.0)
+    return row
+
+
+def _apply_shield_columns(row: dict, mech: dict) -> dict:
+    """Copy the shield amount onto a build row, in place.
+
+    Callers gate this on `mech_tables=True` only, exactly like the state
+    keys: off, rows carry no shield key and stay bit-identical. A pure
+    shield row (no damage, no heal) becomes an ally row -- shipped shield
+    masks are caster-side, and a hostile flag would make the cast
+    uncastable on the caster's own side in the env. Mixed damage+shield
+    rows keep their hostile flag; the env grants that shield half to the
+    caster (see env's shield-gain site).
+    """
+    row["shield_points"] = mech.get("shield_points", 0.0)
+    if row["shield_points"] > 0 and row.get("damage", 0.0) == 0 \
+            and row.get("heal", 0.0) == 0:
+        row["ally"] = True
     return row
 
 
@@ -1074,7 +1115,7 @@ class FightAdapter:
                                   self.names_to_ids, self.monsters)
 
     def _rows_for_spell_ids(self, spell_ids: List[int], ref_level: int,
-                            caster_ctx=None) -> List[dict]:
+                            caster_ctx=None, caster_max_hp=None) -> List[dict]:
         rows = []
         picked = []   # (row, has_condition)
         vocab = _mechanic_vocab()
@@ -1091,7 +1132,9 @@ class FightAdapter:
                 continue
             lvx = _expanded_level_row(lv, level_resolver)
             row = spell_row_from_level(lvx, caster_ctx)
-            mech = mechanic_columns_jsonl(lvx, vocab)
+            mech = mechanic_columns_jsonl(lvx, vocab,
+                                          caster_level=ref_level,
+                                          caster_max_hp=caster_max_hp)
             row.update({"kill": mech["kill"], "push": mech["push"],
                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
                         "duration": mech["duration"]})
@@ -1101,6 +1144,7 @@ class FightAdapter:
                 # included, without tick/state/summon keys.
                 _apply_triggered_split(row, lvx, caster_ctx)
                 _apply_state_columns(row, mech)
+                _apply_shield_columns(row, mech)
                 # Summoner level on this path is the `ref_level` the caller
                 # passed: for enemies, the selected grade's level.
                 _apply_summon_columns(row, lvx, ref_level, self.monsters, self.levels)
@@ -1152,7 +1196,15 @@ class FightAdapter:
                         lvx = _expanded_level_row(lv, level_resolver)
                         row = spell_row_from_level(lvx, crit_ctx)
                         if self.mech_tables:
-                            mech = mechanic_columns_jsonl(lvx, _mechanic_vocab())
+                            # Shield ctx: caster level from the actor or the
+                            # picked level's min_player_level, caster max HP
+                            # from the fighter's hp.
+                            _shield_level = int(actor.get("level")
+                                                or lv.get("min_player_level") or 1)
+                            mech = mechanic_columns_jsonl(
+                                lvx, _mechanic_vocab(),
+                                caster_level=_shield_level,
+                                caster_max_hp=float(actor.get("hp") or 0))
                             row.update({"kill": mech["kill"], "push": mech["push"],
                                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
                                         "duration": mech["duration"]})
@@ -1160,6 +1212,7 @@ class FightAdapter:
                             # only under mech_tables -- off keeps the lumped row.
                             _apply_triggered_split(row, lvx, crit_ctx)
                             _apply_state_columns(row, mech)
+                            _apply_shield_columns(row, mech)
                             # The player path has no grade and no `ref_level`.
                             # Capture/live fighters do NOT carry `level`
                             # (verified: fight_capture player fighters 26/26
@@ -1197,9 +1250,13 @@ class FightAdapter:
             # damage_critical field, so this is 0 on every shipped enemy
             # (read defensively in `_crit_ctx_from_grade`).
             crit_ctx = _crit_ctx_from_grade(grade, actor)
-            return apply_pins(self._rows_for_spell_ids(kit,
-                                                       grade.get("level") or 1,
-                                                       caster_ctx=crit_ctx), pin_ids)
+            # Shield %HP scales on the grade's life_points (the same source
+            # build() writes into the enemy max_hp slot below); %level on
+            # the grade level via `ref_level`.
+            return apply_pins(self._rows_for_spell_ids(
+                kit, grade.get("level") or 1, caster_ctx=crit_ctx,
+                caster_max_hp=float(grade.get("life_points")
+                                    or actor.get("hp") or 0)), pin_ids)
 
         slots: Dict[int, List[dict]] = {}
         for idx, actor in enumerate(actors):
@@ -1257,6 +1314,11 @@ class FightAdapter:
                 "state_remove_id", lambda r: r.get("state_remove_id", 0.0))
             tables["spell_state_duration"] = table(
                 "state_add_duration", lambda r: r.get("state_add_duration", 0.0))
+            # Shield points per cast (physics-only like TB/TE/state: env
+            # absorbs before HP, `observe` never emits it). Zero on every
+            # non-shield row; absent entirely with mech_tables=False.
+            tables["spell_shield"] = table(
+                "shield_points", lambda r: r.get("shield_points", 0.0))
             # Summon pool columns (`env.SUMMON_TABLES`): bodies / HP each /
             # damage each, priced in `_summon_line` from the graph grades.
             # Physics AND input off the same presence gate, like every column
@@ -1724,7 +1786,7 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
             ],
             "unsupported_fields": ["cells/LoS/placement (env is 1-D distance)",
                                    "dice variance (env damage is crit-blended expected value)",
-                                   "effects/shields/durations beyond mech-table columns",
+                                   "effects/durations beyond mech-table columns",
                                    "multiple spells per actor-turn beyond env AP-loop repeats"],
         }
 
@@ -1852,7 +1914,7 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
         ],
         "unsupported_fields": ["cells/LoS/placement (env is 1-D distance)",
                                "dice variance (env damage is crit-blended expected value)",
-                               "effects/shields/durations beyond mech-table columns",
+                               "effects/durations beyond mech-table columns",
                                "multiple casts per turn beyond the first"]
     }
 

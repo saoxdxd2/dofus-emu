@@ -1960,5 +1960,203 @@ class PerElementPowerTests(unittest.TestCase):
         np.testing.assert_allclose(obs[0, 0, 12:17], [0.1, 0.2, 0.3, 0.4, 0.5])
 
 
+def with_shield(board_pair, amount=25.0, actor=1, slot=1, ally=True,
+                damage=0.0, ap=12.0):
+    """One actor's shield slot (the `with_summons` mutator pattern): the
+    shared-kit `board()` cannot give the enemy a self-shield and the player
+    a plain hit in the same fixture otherwise."""
+    spec, tables = board_pair
+    out = dict(tables)
+    arr = np.zeros((1, CFG.n_actors, CFG.spells), np.float32)
+    arr[0, actor, slot] = amount
+    out["spell_shield"] = XP.asarray(arr)
+    mask = np.asarray(tables["spell_ally"]).copy()
+    mask[0, actor, slot] = ally
+    out["spell_ally"] = XP.asarray(mask)
+    dmg = np.asarray(tables["spell_damage"]).copy()
+    dmg[0, actor, slot] = damage
+    out["spell_damage"] = XP.asarray(dmg)
+    ap_arr = np.asarray(tables["spell_ap"]).copy()
+    ap_arr[0, actor, slot] = ap
+    out["spell_ap"] = XP.asarray(ap_arr)
+    return spec, out
+
+
+def _hp_shield(state, actor):
+    return (float(np.asarray(state["hp"])[0, actor]),
+            float(np.asarray(state["shield"])[0, actor]))
+
+
+class ShieldAbsorbTests(unittest.TestCase):
+    """Shield points absorb before HP, deplete, and ADD on recast (the
+    client's incrementStats adds; no refresh-to-max, no cap). Enemy opens
+    (first_team=1 in `board()`): 25-point shield, then 10-damage hits."""
+
+    def _board(self, amount=25.0, shield_ap=12.0):
+        pair = board(player_hp=100.0, enemy_hp=100.0, player_ap=12.0,
+                     enemy_ap=12.0, spell_damage=10.0, spell_ap=12.0)
+        return with_shield(pair, amount=amount, actor=1, slot=1, ally=True,
+                           damage=0.0, ap=shield_ap)
+
+    def test_shield_absorbs_before_hp_until_depleted(self):
+        # Legacy step = one whole team turn: enemy shields, player hits,
+        # enemy passes, player hits, ... (no extra pass step).
+        spec, tables = self._board()
+        state = initial_state(spec, tables, CFG)
+        self.assertIn("shield", state)
+        state = step(state, act(spell=1, target=1), tables, CFG)   # enemy shields
+        self.assertEqual((100.0, 25.0), _hp_shield(state, 1))
+        for want_shield, want_hp in ((15.0, 100.0), (5.0, 100.0), (0.0, 95.0)):
+            state = step(state, act(spell=0, target=1), tables, CFG)           # player hits
+            self.assertEqual((want_hp, want_shield), _hp_shield(state, 1),
+                             "shield must deplete before HP moves")
+            state = step(state, act(spell=CFG.spells, target=0), tables, CFG)  # enemy pass
+
+    def test_zero_shield_column_is_the_opposite_arm(self):
+        spec, tables = self._board(amount=0.0)
+        state = initial_state(spec, tables, CFG)
+        state = step(state, act(spell=1, target=1), tables, CFG)
+        state = step(state, act(spell=0, target=1), tables, CFG)
+        self.assertEqual((90.0, 0.0), _hp_shield(state, 1),
+                         "with the column zeroed the same hit must land on HP")
+
+    def test_repeated_casts_add_not_refresh(self):
+        # 25 points at 6 AP with 12 AP: two legal casts in the turn grant
+        # 50 -- the pool adds (client incrementStats), it does not refresh
+        # to the single-cast amount.
+        spec, tables = self._board(shield_ap=6.0)
+        state = initial_state(spec, tables, CFG)
+        state = step(state, act(spell=1, target=1), tables, CFG)
+        self.assertEqual((100.0, 50.0), _hp_shield(state, 1))
+
+    def test_hostile_mixed_row_grants_the_shield_to_the_caster(self):
+        pair = board(player_hp=100.0, enemy_hp=100.0, player_ap=12.0,
+                     enemy_ap=12.0, spell_damage=10.0, spell_ap=12.0)
+        spec, tables = with_shield(pair, amount=20.0, actor=0, slot=0,
+                                   ally=False, damage=10.0, ap=12.0)
+        state = initial_state(spec, tables, CFG)
+        state = step(state, act(spell=CFG.spells, target=0), tables, CFG)  # enemy pass
+        state = step(state, act(spell=0, target=1), tables, CFG)           # player mixed cast
+        self.assertEqual((90.0, 0.0), _hp_shield(state, 1))   # damage half on the enemy
+        self.assertEqual((100.0, 20.0), _hp_shield(state, 0))  # shield half on the caster
+
+    def test_dead_actor_shield_is_zeroed(self):
+        spec, tables = board(player_hp=100.0, enemy_hp=100.0, spell_damage=10.0,
+                             kill=True, shield=30.0)
+        state = initial_state(spec, tables, CFG)
+        state = dict(state)
+        state["shield"] = XP.asarray([[30.0, 0.0]])
+        state = step(state, act(spell=0, target=0), tables, CFG)
+        self.assertEqual((0.0, 0.0), _hp_shield(state, 0))
+
+
+class ShieldTickAbsorbTests(unittest.TestCase):
+    """Ticks meet the same shield pool as a hit (uniform damage pipeline).
+    Player shields on their own turn between the two TB ticks; the TE twin
+    ticks at the player's own turn close, the step it shields."""
+
+    def test_tb_ticks_are_absorbed_by_shield(self):
+        pair = board(player_hp=100.0, enemy_hp=100.0, player_ap=12.0,
+                     enemy_ap=12.0, spell_damage=0.0, spell_ap=12.0,
+                     triggered_start_of_turn=10.0, duration=2.0)
+        spec, tables = with_shield(pair, amount=15.0, actor=0, slot=1,
+                                   ally=True, damage=0.0, ap=12.0)
+        state = initial_state(spec, tables, CFG)
+        state = step(state, act(spell=0, target=0), tables, CFG)  # enemy poisons; tick 1 unshielded
+        self.assertEqual((90.0, 0.0), _hp_shield(state, 0))
+        state = step(state, act(spell=1, target=0), tables, CFG)  # player shields self (+15)
+        self.assertEqual((90.0, 15.0), _hp_shield(state, 0))
+        state = step(state, act(spell=CFG.spells, target=0), tables, CFG)  # enemy pass; tick 2 absorbed
+        self.assertEqual((90.0, 5.0), _hp_shield(state, 0))
+        state = step(state, act(spell=CFG.spells, target=0), tables, CFG)  # player pass
+        state = step(state, act(spell=CFG.spells, target=0), tables, CFG)  # enemy pass; poison spent
+        self.assertEqual((90.0, 5.0), _hp_shield(state, 0))
+
+    def test_te_tick_is_absorbed_at_the_victims_turn_close(self):
+        pair = board(player_hp=100.0, enemy_hp=100.0, player_ap=12.0,
+                     enemy_ap=12.0, spell_damage=0.0, spell_ap=12.0,
+                     triggered_end_of_turn=10.0, duration=1.0)
+        spec, tables = with_shield(pair, amount=15.0, actor=0, slot=1,
+                                   ally=True, damage=0.0, ap=12.0)
+        state = initial_state(spec, tables, CFG)
+        state = step(state, act(spell=0, target=0), tables, CFG)  # enemy arms TE on player
+        self.assertEqual((100.0, 0.0), _hp_shield(state, 0))     # no tick at the caster's close
+        state = step(state, act(spell=1, target=0), tables, CFG)  # player shields; TE tick at own close
+        self.assertEqual((100.0, 5.0), _hp_shield(state, 0))
+
+
+class ShieldSequentialTests(unittest.TestCase):
+    def test_sequential_casts_absorb_like_the_legacy_body(self):
+        pair = board(player_hp=100.0, enemy_hp=100.0, player_ap=12.0,
+                     enemy_ap=12.0, spell_damage=10.0, spell_ap=12.0)
+        spec, tables = with_shield(pair, amount=25.0, actor=1, slot=1,
+                                   ally=True, damage=0.0, ap=12.0)
+        cfg = replace(CFG, sequential_casts=True)
+        state = initial_state(spec, tables, cfg)
+        self.assertIn("shield", state)
+        shield_done = hit_done = False
+        for _k in range(6):
+            turn_pos = int(np.asarray(state["turn_pos"])[0])
+            acting = int(np.asarray(state["acting_team"])[0])
+            spell = np.full((1, 2), cfg.spells, dtype=np.int32)
+            target = np.zeros((1, 2), dtype=np.int32)
+            event = None
+            if acting == 1 and turn_pos == 1 and not shield_done:
+                spell[0, 1] = 1
+                target[0, 1] = 1
+                event = "shield"
+            elif acting == 0 and turn_pos == 0 and shield_done and not hit_done:
+                spell[0, 0] = 0
+                target[0, 0] = 1
+                event = "hit"
+            acts = {"move": XP.asarray([[1, 1]], dtype="int32"),
+                    "spell": XP.asarray(spell, dtype="int32"),
+                    "target": XP.asarray(target, dtype="int32")}
+            state = step(state, acts, tables, cfg)
+            if event == "shield":
+                shield_done = True
+                self.assertEqual((100.0, 25.0), _hp_shield(state, 1))
+            elif event == "hit":
+                hit_done = True
+                break
+        self.assertTrue(shield_done and hit_done)
+        self.assertEqual((100.0, 15.0), _hp_shield(state, 1),
+                         "sequential hit must absorb into shield before HP")
+
+
+class ShieldParityTests(unittest.TestCase):
+    """Physics-only: no `spell_shield` table -> no `shield` state, same
+    fight; explicit zeros play identically; observe width never changes."""
+
+    def test_board_without_the_column_has_no_shield_state_and_same_fight(self):
+        spec, tables = board(player_hp=300.0, spell_damage=10.0)
+        self.assertNotIn("spell_shield", tables)
+        without = initial_state(spec, tables, CFG)
+        self.assertNotIn("shield", without)
+        zed = dict(tables)
+        zed["spell_shield"] = XP.zeros((1, 2, CFG.spells))
+        with_zero = initial_state(spec, zed, CFG)
+        self.assertIn("shield", with_zero)
+        for k in range(4):
+            acts = act(spell=0, target=0) if k % 2 == 0 else act(spell=0, target=1)
+            without = step(without, acts, tables, CFG)
+            with_zero = step(with_zero, acts, zed, CFG)
+            for key in ("hp", "ap", "mp", "dist", "alive"):
+                np.testing.assert_allclose(np.asarray(without[key]),
+                                           np.asarray(with_zero[key]), err_msg=key)
+            self.assertNotIn("shield", without)
+
+    def test_observe_width_is_unchanged_by_the_shield_table(self):
+        spec, tables = board(player_hp=300.0, spell_damage=10.0)
+        plain_state = initial_state(spec, tables, CFG)
+        plain_obs, _, _ = observe(plain_state, tables, CFG)
+        zed = dict(tables)
+        zed["spell_shield"] = XP.zeros((1, 2, CFG.spells))
+        shield_state = initial_state(spec, zed, CFG)
+        shield_obs, _, _ = observe(shield_state, zed, CFG)
+        self.assertEqual(np.asarray(plain_obs).shape, np.asarray(shield_obs).shape)
+        np.testing.assert_allclose(np.asarray(plain_obs), np.asarray(shield_obs))
+
+
 if __name__ == "__main__":
     unittest.main()

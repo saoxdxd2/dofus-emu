@@ -86,6 +86,18 @@ SUMMON_TABLES = ("spell_summon_bodies", "spell_summon_hp", "spell_summon_damage"
 # simultaneous states, so a new add overwrites the stored one, dot-style.
 STATE_TABLES = ("spell_state_add", "spell_state_remove", "spell_state_duration")
 
+# Shield points a cast grants its recipient (mechanics.SHIELD_EFFECTS:
+# 1040 flat, 1039 % of caster max HP, 2849 % of caster level -- amounts
+# already resolved at row-build). Physics-only like the TB/TE/state tables:
+# NOT in MECH_TABLES, so `observe` never emits them and the width is
+# unchanged. Presence-gated: no `spell_shield` table, no `shield` state, and
+# the fight plays bit-for-bit as before. The client's shieldPoints stat
+# ADDS on grant (script.js:61382 `o[stat] = max(o + e, 0)`, server-set
+# absolute thereafter at :62065) and absorbs damage before HP until
+# depleted; buff-duration expiry subtraction is not modelled (one scalar
+# pool per actor cannot track per-buff remainders -- see the cast sites).
+SHIELD_TABLES = ("spell_shield",)
+
 # Boss-rule vocabulary, append-only, index == the `rule_kind` column value. `notes/boss_rules_contract.md`
 # is the source of truth; these tuples are the only copy of the codes in code so the corpus compiler
 # and the environment cannot disagree about what rule 6 means.
@@ -189,6 +201,10 @@ def initial_state(spec: Dict[str, jax.Array],
         # has no state arrays and plays bit-for-bit like the pre-state fight.
         state["state_id"] = jnp.zeros((batch, cfg.n_actors))
         state["state_rounds"] = jnp.zeros((batch, cfg.n_actors))
+    if "spell_shield" in tables:
+        # Presence-gated like the timers above: one shield pool per actor,
+        # absorbing damage before HP until depleted (no expiry).
+        state["shield"] = jnp.zeros((batch, cfg.n_actors))
     if "rule_kind" in spec:
         # Rule columns are corpus-level, not per-spell: one boss rule per actor slot.
         state["rule_kind"] = spec["rule_kind"].astype(jnp.int32)
@@ -239,6 +255,7 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("state_duration", "spell_state_duration", 0.0),
             ("bodies", "spell_summon_bodies", 0.0), ("summon_hp", "spell_summon_hp", 0.0),
             ("summon_damage", "spell_summon_damage", 0.0),
+            ("shield", "spell_shield", 0.0),
             ("kill", "spell_kill", False)):
         if table_key in tables:
             out[out_key] = tables[table_key][b, i, idx]
@@ -304,7 +321,8 @@ def _heal_power(power: jax.Array, i: int) -> jax.Array:
 def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
                rule_kind, rule_p1, rule_p2, rule_p3, rule_window, res_strip,
                strip_rounds, boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
-               pool_bodies, pool_cap, caster, tgt, f, legal, has_summons):
+               pool_bodies, pool_cap, caster, tgt, f, legal, has_summons,
+               shield=None):
     """One landed cast's boss-rule physics, applied at the point of the event.
 
     Only called when the state carries `rule_kind`; the no-rule path keeps the
@@ -391,6 +409,16 @@ def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
     else:
         hp = at(hp)[rows, tgt].add(mend - hit)
         dealt = hit
+    if shield is not None:
+        # The target's own shield pool absorbs what the swarm let through,
+        # before HP: restore the absorbed share and deplete the pool.
+        # `dealt` below is therefore HP-bound damage only (reflect and the
+        # no-damage bookkeeping read it, as they read pool-filtered damage).
+        s_stand = _gather_target(shield, tgt)
+        s_abs = jnp.minimum(jnp.maximum(dealt, 0.0), s_stand)
+        hp = at(hp)[rows, tgt].add(s_abs)
+        shield = at(shield)[rows, tgt].set(s_stand - s_abs)
+        dealt = dealt - s_abs
     hp = at(hp)[rows, guard_idx].add(-redir)
 
     # Reflect the damage actually taken back to the caster, while the window and parity hold.
@@ -463,7 +491,8 @@ def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
     return {"hp": hp, "rule_window": rule_window, "res_strip": res_strip,
             "strip_rounds": strip_rounds, "boss_dmg_taken": boss_dmg_taken,
             "elem_mask": elem_mask, "pool_hp": pool_hp, "pool_dmg": pool_dmg,
-            "pool_bodies": pool_bodies, "landed": landed, "dealt": dealt}
+            "pool_bodies": pool_bodies, "landed": landed, "dealt": dealt,
+            "shield": shield}
 
 
 def _rule_end_of_turn(hp, alive, team, dist, ap_spent, round_b, ending,
@@ -610,6 +639,9 @@ def step(state: Dict[str, jax.Array],
     if has_state:
         state_id = state.get("state_id", jnp.zeros((batch, cfg.n_actors)))
         state_rounds = state.get("state_rounds", jnp.zeros((batch, cfg.n_actors)))
+    has_shield = "spell_shield" in tables
+    if has_shield:
+        shield = state.get("shield", jnp.zeros((batch, cfg.n_actors)))
     # Boss-rule physics is presence-gated on the corpus column. With no `rule_kind` every
     # block below is skipped and the old fight is reproduced bit for bit.
     has_rules = "rule_kind" in state
@@ -716,7 +748,8 @@ def step(state: Dict[str, jax.Array],
                                  state["round"], acting, rule_kind, rule_p1, rule_p2,
                                  rule_p3, rule_window, res_strip, strip_rounds,
                                  boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
-                                 pool_bodies, pool_cap, i, tgt, f, legal, has_summons)
+                                 pool_bodies, pool_cap, i, tgt, f, legal, has_summons,
+                                 shield if has_shield else None)
                 hp = out["hp"]
                 rule_window = out["rule_window"]
                 res_strip = out["res_strip"]
@@ -725,6 +758,8 @@ def step(state: Dict[str, jax.Array],
                 elem_mask = out["elem_mask"]
                 pool_hp = out["pool_hp"]
                 pool_dmg = out["pool_dmg"]
+                if has_shield:
+                    shield = out["shield"]
                 if has_summons:
                     pool_bodies = out["pool_bodies"]
             else:
@@ -733,6 +768,7 @@ def step(state: Dict[str, jax.Array],
                 mend = jnp.where(legal & f["ally"], heal, 0.0)
                 # A single scatter per cast: valid hits can overkill; healing caps
                 # below. The next repetition sees the target's updated life.
+                pool_absorb = jnp.zeros_like(hit)
                 if has_summons:
                     # The swarm stands in front of the fighter it was summoned for, so the hit lands on
                     # bodies before it lands on the boss. `absorb` is 0 wherever there is no pool, and
@@ -741,6 +777,7 @@ def step(state: Dict[str, jax.Array],
                     standing = _gather_target(pool_hp, tgt_pool)
                     striking = _gather_target(pool_dmg, tgt_pool)
                     absorb = jnp.minimum(hit, standing)
+                    pool_absorb = absorb
                     hp = at(hp)[rows, tgt].add(mend - (hit - absorb))
                     pool_hp = at(pool_hp)[rows, tgt_pool].add(-absorb)
                     # Half a swarm hits for half: output travels with surviving bodies instead of
@@ -749,6 +786,14 @@ def step(state: Dict[str, jax.Array],
                         striking * ((standing - absorb) / jnp.maximum(standing, 1.0)))
                 else:
                     hp = at(hp)[rows, tgt].add(mend - hit)
+                if has_shield:
+                    # What the swarm let through meets the target's own shield
+                    # pool before HP; `hit - pool_absorb` is 0 on an ally cast,
+                    # so heals never deplete it here.
+                    s_stand = _gather_target(shield, tgt)
+                    s_abs = jnp.minimum(jnp.maximum(hit - pool_absorb, 0.0), s_stand)
+                    hp = at(hp)[rows, tgt].add(s_abs)
+                    shield = at(shield)[rows, tgt].set(s_stand - s_abs)
             if has_dot:
                 # A pure start-of-turn damage effect (poison) arms a timer on the
                 # target instead of hitting now. A second cast refreshes it rather
@@ -800,6 +845,21 @@ def step(state: Dict[str, jax.Array],
                     jnp.where(add, f["state_add"], state_id[rows, tgt]))
                 state_rounds = at(state_rounds)[rows, tgt].set(
                     jnp.where(add, f["state_duration"], state_rounds[rows, tgt]))
+            if has_shield:
+                # Shield points ADD to the recipient's pool on every legal
+                # cast (the client's incrementStats adds; no refresh, no
+                # cap -- a 5,000-point Barricade stays 5,000). Recipient:
+                # the cast target on an ally spell, the caster on a hostile
+                # one -- shipped shield masks are overwhelmingly caster-side
+                # ('a'/'C'; measured over spells.jsonl shield rows), while
+                # the damage half of a mixed cast aims at the enemy, and the
+                # env has one target
+                # per cast. Pure-shield rows are ally rows (the adapters set
+                # `ally`), so their recipient is the chosen ally/self.
+                recip = jnp.where(f["ally"], tgt, jnp.full_like(tgt, i))
+                gained = legal & (f["shield"] > 0.0)
+                shield = at(shield)[rows, recip].add(
+                    jnp.where(gained, f["shield"], 0.0))
             if has_summons:
                 # The bodies arrive on every legal repetition of the cast, which is what the AP
                 # economy already does for damage: a summoner that can afford the spell four times
@@ -927,7 +987,12 @@ def step(state: Dict[str, jax.Array],
         # both columns cannot cross-fire at one boundary.
         ending = (team == acting[:, None]) & alive & still_running[:, None]
         tick_eot_now = ending & (dot_eot_rounds > 0.0)
-        hp = hp - jnp.where(tick_eot_now, dot_eot_damage, 0.0)
+        tick_amt = jnp.where(tick_eot_now, dot_eot_damage, 0.0)
+        if has_shield:
+            s_abs = jnp.minimum(shield, tick_amt)
+            tick_amt = tick_amt - s_abs
+            shield = shield - s_abs
+        hp = hp - tick_amt
         dot_eot_rounds = jnp.where(tick_eot_now, dot_eot_rounds - 1.0, dot_eot_rounds)
         dot_eot_damage = jnp.where(dot_eot_rounds > 0.0, dot_eot_damage, 0.0)
 
@@ -938,7 +1003,15 @@ def step(state: Dict[str, jax.Array],
         # is gone, with no tick before the first one and none after expiry.
         incoming = (team == (1 - acting)[:, None]) & alive & still_running[:, None]
         tick_now = incoming & (dot_rounds > 0.0)
-        hp = hp - jnp.where(tick_now, dot_damage, 0.0)
+        tick_amt = jnp.where(tick_now, dot_damage, 0.0)
+        if has_shield:
+            # Ticks meet the same shield pool as a hit (uniform damage
+            # pipeline; battle_solver absorbs shield before HP for every
+            # damage source in its reply ledger).
+            s_abs = jnp.minimum(shield, tick_amt)
+            tick_amt = tick_amt - s_abs
+            shield = shield - s_abs
+        hp = hp - tick_amt
         dot_rounds = jnp.where(tick_now, dot_rounds - 1.0, dot_rounds)
         dot_damage = jnp.where(dot_rounds > 0.0, dot_damage, 0.0)
 
@@ -954,6 +1027,8 @@ def step(state: Dict[str, jax.Array],
 
     hp = jnp.clip(hp, 0.0, max_hp)
     alive = hp > 0.0
+    if has_shield:
+        shield = jnp.where(alive, shield, 0.0)
 
     team_alive = jnp.stack([
         jnp.any(alive & (team == t), axis=1) for t in range(2)
@@ -1018,6 +1093,8 @@ def step(state: Dict[str, jax.Array],
     if has_state:
         out["state_id"] = state_id
         out["state_rounds"] = state_rounds
+    if has_shield:
+        out["shield"] = shield
     if has_rules:
         out["rule_window"] = rule_window
         out["rule_progress"] = rule_progress
@@ -1081,6 +1158,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_state:
         state_id = state.get("state_id", jnp.zeros((batch, n)))
         state_rounds = state.get("state_rounds", jnp.zeros((batch, n)))
+    has_shield = "spell_shield" in tables
+    if has_shield:
+        shield = state.get("shield", jnp.zeros((batch, n)))
     move_a = actions["move"].astype(jnp.int32)
     spell_a = actions["spell"].astype(jnp.int32)
     target_a = actions["target"].astype(jnp.int32)
@@ -1142,27 +1222,37 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                              state["round"], acting, rule_kind, rule_p1, rule_p2,
                              rule_p3, rule_window, res_strip, strip_rounds,
                              boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
-                             pool_bodies, pool_cap, i, tgt, f, legal, has_summons)
+                             pool_bodies, pool_cap, i, tgt, f, legal, has_summons,
+                             shield if has_shield else None)
             hp = out["hp"]; rule_window = out["rule_window"]
             res_strip = out["res_strip"]; strip_rounds = out["strip_rounds"]
             boss_dmg_taken = out["boss_dmg_taken"]; elem_mask = out["elem_mask"]
             pool_hp = out["pool_hp"]; pool_dmg = out["pool_dmg"]
+            if has_shield:
+                shield = out["shield"]
             if has_summons:
                 pool_bodies = out["pool_bodies"]
         else:
             hit = jnp.where(legal & ~f["ally"], jnp.maximum(damage, 0.0), 0.0)
             mend = jnp.where(legal & f["ally"], heal, 0.0)
+            pool_absorb = jnp.zeros_like(hit)
             if has_summons:
                 tgt_pool = _gather_target(team, tgt)
                 standing = _gather_target(pool_hp, tgt_pool)
                 striking = _gather_target(pool_dmg, tgt_pool)
                 absorb = jnp.minimum(hit, standing)
+                pool_absorb = absorb
                 hp = at(hp)[rows, tgt].add(mend - (hit - absorb))
                 pool_hp = at(pool_hp)[rows, tgt_pool].add(-absorb)
                 pool_dmg = at(pool_dmg)[rows, tgt_pool].set(
                     striking * ((standing - absorb) / jnp.maximum(standing, 1.0)))
             else:
                 hp = at(hp)[rows, tgt].add(mend - hit)
+            if has_shield:
+                s_stand = _gather_target(shield, tgt)
+                s_abs = jnp.minimum(jnp.maximum(hit - pool_absorb, 0.0), s_stand)
+                hp = at(hp)[rows, tgt].add(s_abs)
+                shield = at(shield)[rows, tgt].set(s_stand - s_abs)
         if has_dot:
             tick = jnp.floor(f["triggered_start_of_turn"]
                              * (100.0 + spell_power) / 100.0
@@ -1197,6 +1287,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.where(add, f["state_add"], state_id[rows, tgt]))
             state_rounds = at(state_rounds)[rows, tgt].set(
                 jnp.where(add, f["state_duration"], state_rounds[rows, tgt]))
+        if has_shield:
+            # Same add-to-recipient rule as the legacy body (ally -> target,
+            # hostile -> caster; masks are caster-side for shield effects).
+            recip = jnp.where(f["ally"], tgt, jnp.full_like(tgt, i))
+            gained = legal & (f["shield"] > 0.0)
+            shield = at(shield)[rows, recip].add(
+                jnp.where(gained, f["shield"], 0.0))
         if has_summons:
             called = legal & (f["bodies"] > 0)
             own = team[:, i]
@@ -1308,7 +1405,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         ending = ((team == acting[:, None]) & alive
                   & (flip & still_running)[:, None])
         tick_eot_now = ending & (dot_eot_rounds > 0.0)
-        hp = hp - jnp.where(tick_eot_now, dot_eot_damage, 0.0)
+        tick_amt = jnp.where(tick_eot_now, dot_eot_damage, 0.0)
+        if has_shield:
+            s_abs = jnp.minimum(shield, tick_amt)
+            tick_amt = tick_amt - s_abs
+            shield = shield - s_abs
+        hp = hp - tick_amt
         dot_eot_rounds = jnp.where(tick_eot_now, dot_eot_rounds - 1.0, dot_eot_rounds)
         dot_eot_damage = jnp.where(dot_eot_rounds > 0.0, dot_eot_damage, 0.0)
 
@@ -1318,7 +1420,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         incoming = ((team == (1 - acting)[:, None]) & alive
                     & (flip & still_running)[:, None])
         tick_now = incoming & (dot_rounds > 0.0)
-        hp = hp - jnp.where(tick_now, dot_damage, 0.0)
+        tick_amt = jnp.where(tick_now, dot_damage, 0.0)
+        if has_shield:
+            s_abs = jnp.minimum(shield, tick_amt)
+            tick_amt = tick_amt - s_abs
+            shield = shield - s_abs
+        hp = hp - tick_amt
         dot_rounds = jnp.where(tick_now, dot_rounds - 1.0, dot_rounds)
         dot_damage = jnp.where(dot_rounds > 0.0, dot_damage, 0.0)
 
@@ -1333,6 +1440,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
 
     hp = jnp.clip(hp, 0.0, max_hp)
     alive = hp > 0.0
+    if has_shield:
+        shield = jnp.where(alive, shield, 0.0)
     acted = (team == acting[:, None])
     expired = flip[:, None] & acted & (mod_rounds <= 0)
     ap_mod = jnp.where(expired, 0.0, ap_mod)
@@ -1385,6 +1494,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_state:
         out["state_id"] = state_id
         out["state_rounds"] = state_rounds
+    if has_shield:
+        out["shield"] = shield
     if has_rules:
         out["rule_window"] = rule_window
         out["rule_progress"] = rule_progress
