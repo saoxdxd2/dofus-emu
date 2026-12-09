@@ -173,6 +173,44 @@ def load_graph(monsters_full_path=None):
     return levels, monsters, name_to_id, names_to_ids
 
 
+def resolve_monster_id(name, hp, name_to_id, names_to_ids, monsters) -> Optional[int]:
+    """Monster id for an actor display name, or `None` if unresolved.
+
+    The shared logic behind `FightAdapter.resolve_actor`, usable without a
+    `Config` or adapter instance (the offline kit tools call it directly
+    with the maps returned by `load_graph`): the English dataset map
+    (`name_to_id`, last-row-wins) is consulted first, so every name resolving
+    there keeps its exact current id. Only on a miss does the fr/en/es
+    multimap (`names_to_ids`) apply. With multiple fallback candidates the
+    winner is the one whose closest graph grade `life_points` is nearest
+    `hp` (the `grade_for_hp` notion), ties to the lowest id; a single
+    candidate ignores `hp`, and `hp=None` picks the lowest candidate id.
+
+    `hp=0` is not `hp=None`: it picks the candidate whose closest grade is
+    nearest 0 (e.g. "Arakne" -> 246, whose grades start at 29, over 52,
+    whose start at 480). Callers with no per-actor hp in scope (the kit
+    tools) pass 0, matching `FightAdapter.build`'s `actor.get("hp") or 0`.
+    """
+    if not name:
+        return None
+    mid = (name_to_id or {}).get(name)
+    if mid is not None:
+        return mid
+    candidates = (names_to_ids or {}).get(name) or []
+    if not candidates:
+        return None
+    if len(candidates) == 1 or hp is None:
+        return min(candidates)
+
+    def distance(candidate):
+        grades = ((monsters or {}).get(candidate) or {}).get("grades") or []
+        if not grades:
+            return float("inf")
+        return min(abs((g.get("life_points") or 0) - hp) for g in grades)
+
+    return min(candidates, key=lambda candidate: (distance(candidate), candidate))
+
+
 def expected_damage(level_row: dict) -> Tuple[float, int, float, float, float]:
     """(damage, element_idx, heal, dmg_min, dmg_max) — dominant-element
     expected value with its roll bounds, mirroring
@@ -681,26 +719,11 @@ class FightAdapter:
         `__init__`) apply. With multiple fallback candidates the winner is
         the one whose closest graph grade `life_points` is nearest `hp`
         (the `grade_for_hp` notion), ties to the lowest id; a single
-        candidate ignores `hp`.
+        candidate ignores `hp`. Delegates to the module-level
+        `resolve_monster_id`, which the offline kit tools share.
         """
-        if not name:
-            return None
-        mid = self.name_to_id.get(name)
-        if mid is not None:
-            return mid
-        candidates = self.names_to_ids.get(name) or []
-        if not candidates:
-            return None
-        if len(candidates) == 1 or hp is None:
-            return min(candidates)
-
-        def distance(mid):
-            grades = (self.monsters.get(mid) or {}).get("grades") or []
-            if not grades:
-                return float("inf")
-            return min(abs((g.get("life_points") or 0) - hp) for g in grades)
-
-        return min(candidates, key=lambda mid: (distance(mid), mid))
+        return resolve_monster_id(name, hp, self.name_to_id,
+                                  self.names_to_ids, self.monsters)
 
     def _rows_for_spell_ids(self, spell_ids: List[int], ref_level: int) -> List[dict]:
         rows = []
