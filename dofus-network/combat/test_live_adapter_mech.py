@@ -1975,13 +1975,16 @@ class ReplayInstrumentationTests(unittest.TestCase):
     def test_death_steps_alive_agreement_and_aggregates(self):
         rep = replay_segment(self._segment(), self.adapter)
         self.assertEqual({"env_first_death_step": None,
-                          "recorded_first_death_step": 3, "exact": False},
+                          "recorded_first_death_step": 3, "exact": False,
+                          "seen": True},
                          rep["death_steps"]["20"])
         self.assertEqual({"env_first_death_step": None,
-                          "recorded_first_death_step": None, "exact": True},
+                          "recorded_first_death_step": None, "exact": True,
+                          "seen": True},
                          rep["death_steps"]["10"])
         self.assertEqual(1, rep["death_step_exact"])
         self.assertEqual(2, rep["death_step_total"])
+        self.assertEqual(2, rep["death_step_seen"])
         self.assertEqual(8, rep["alive_total"])
         self.assertEqual(7, rep["alive_agree"])
         self.assertAlmostEqual(0.875, rep["alive_agreement"])
@@ -1990,6 +1993,49 @@ class ReplayInstrumentationTests(unittest.TestCase):
         self.assertGreaterEqual(rep["clean_delta_comparisons"], 2)
         self.assertIsNotNone(rep["ap_abs_err_mean"])
         self.assertIsNotNone(rep["mp_abs_err_mean"])
+
+    def test_unseen_actor_env_death_is_not_an_exact_match(self):
+        # Reviewer blocker (synthetic, labelled): the enemy is absent from
+        # every poll after fight_start, so recorded_alive is never observed
+        # for it. Its env death must still be recorded, but exact=None and
+        # it must leave the exact numerator AND denominator -- the old code
+        # counted env=rec=None as exact (2/2) while unresolved. The player
+        # is recorded throughout, alive in both, exact=True (None==None).
+        # Team path shares `_summarize_steps`, so this sequential arm covers
+        # the helper both call sites use.
+        P, E = 10, 20
+        def tick(rnd, php, pap, log):
+            return {"event": "fight_tick", "round": rnd,
+                    "fighters": [self._f(P, "me", php, pap, 3, 0, True)],
+                    "new_log": log}
+        def cast(src, spell, tgt):
+            return {"type": "GameActionFightSpellCastMessage",
+                    "source": src, "spell": spell, "target": tgt}
+        segment = [
+            {"event": "fight_start", "fight_id": 999002, "map_id": 1,
+             # Enemy cell 14 is manhattan 1 from cell 0: spell 202's range.
+            "fighters": [self._f(P, "me", 100, 6, 3, 0, True),
+                          self._f(E, "Purple Piwi", 10, 6, 3, 14, False)],
+             "spells": [{"id": 202, "spell_level_id": IMMEDIATE_LEVEL,
+                         "ap_cost": 4, "min_range": 1, "range": 1}],
+             "new_log": []},
+            tick(1, 100, 2, [cast(P, 202, E)]),   # env enemy 10-20.85 -> dead
+            tick(2, 100, 2, [cast(P, 202, E)]),   # extra cast vs dead enemy
+        ]
+        rep = replay_segment(segment, self.adapter)
+        self.assertEqual([E], rep["unresolved_actors"])
+        enemy = rep["death_steps"]["20"]
+        self.assertIsNotNone(enemy["env_first_death_step"])
+        self.assertIsNone(enemy["recorded_first_death_step"])
+        self.assertIsNone(enemy["exact"])
+        self.assertFalse(enemy["seen"])
+        self.assertEqual({"env_first_death_step": None,
+                          "recorded_first_death_step": None,
+                          "exact": True, "seen": True},
+                         rep["death_steps"]["10"])
+        self.assertEqual(1, rep["death_step_exact"])   # player only
+        self.assertEqual(1, rep["death_step_total"])   # seen denominator
+        self.assertEqual(1, rep["death_step_seen"])
 
     def test_sim_parity_batch_out_to_tmp_path(self):
         import json as _json

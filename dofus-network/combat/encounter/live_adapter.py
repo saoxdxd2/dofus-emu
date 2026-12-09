@@ -1383,13 +1383,17 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
                     ap_errs.append(entry["ap_abs_err"])
                 if entry.get("mp_abs_err") is not None:
                     mp_errs.append(entry["mp_abs_err"])
+                # Env death is recorded whether or not a poll ever recorded
+                # this actor: gating it on `recorded_alive` left an unseen
+                # actor with env=rec=None, which then counted as an exact
+                # death-step match it never earned.
+                if entry.get("env_alive") is False and aid not in env_death:
+                    env_death[aid] = step_idx
                 if entry.get("recorded_alive") is not None:
                     alive_total += 1
                     seen_rec.add(aid)
                     if entry.get("env_alive") == entry.get("recorded_alive"):
                         alive_agree += 1
-                    if aid not in env_death and not entry.get("env_alive"):
-                        env_death[aid] = step_idx
                     if aid not in rec_death and entry.get("recorded_alive") is False:
                         rec_death[aid] = step_idx
                 else:
@@ -1422,13 +1426,22 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
         mp_mean, mp_max = _mean_max(mp_errs)
         d_mean, d_max = _mean_max(delta_errs)
         cd_mean, cd_max = _mean_max(clean_delta_errs)
+        # Exactness is defined only for actors a poll actually recorded
+        # (`seen_rec`): an unseen actor's missing recorded step is not a
+        # match, so its `exact` is None and it leaves both the exact
+        # numerator and the seen denominator below. `death_step_total`
+        # therefore counts seen actors only; `death_step_seen` names that
+        # denominator explicitly for consumers summing exact/total.
         death_steps = {}
         for f in _slot_actors_all:
             aid = str(f.get("id"))
             e_step, r_step = env_death.get(aid), rec_death.get(aid)
+            seen = aid in seen_rec
             death_steps[aid] = {"env_first_death_step": e_step,
                                 "recorded_first_death_step": r_step,
-                                "exact": e_step == r_step}
+                                "exact": (e_step == r_step) if seen else None,
+                                "seen": seen}
+        death_seen = sum(1 for d in death_steps.values() if d["seen"])
         unresolved_actors = [f.get("id") for f in _slot_actors_all
                              if str(f.get("id")) not in seen_rec]
         return {
@@ -1445,8 +1458,10 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
             "alive_agreement": (alive_agree / alive_total) if alive_total else None,
             "alive_agree": alive_agree, "alive_total": alive_total,
             "death_steps": death_steps,
-            "death_step_exact": sum(1 for d in death_steps.values() if d["exact"]),
-            "death_step_total": len(death_steps),
+            "death_step_exact": sum(1 for d in death_steps.values()
+                                     if d["exact"] is True),
+            "death_step_total": death_seen,
+            "death_step_seen": death_seen,
             "unresolved_comparisons": unresolved,
             "unresolved_actors": unresolved_actors,
             "winner": _winner_of(),
