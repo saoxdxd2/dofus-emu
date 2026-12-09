@@ -31,7 +31,7 @@ DAMAGE_KINDS = {96: "WATER", 97: "EARTH", 98: "AIR", 99: "FIRE", 100: "NEUTRAL"}
 # 950 "Etat #3" / 951 "Enleve l'etat #3", 104 "Faire perdre un PA (esquive)",
 # 112 "#1 Dommages" with characteristic 16, 792/950/951 carry a state id.
 MECHANIC_BY_EFFECT = {
-    181: "invoke", 141: "kill", 401: "glyph", 1091: "glyph",
+    181: "invoke", 141: "kill", 400: "glyph", 401: "glyph", 1091: "glyph",
     950: "state_add", 951: "state_remove", 132: "cleanse",
     4: "teleport", 5: "push", 6: "pull", 1041: "pushed", 1042: "pulled", 8: "swap",
     50: "carry", 84: "ap_steal", 101: "ap_loss", 133: "ap_loss", 168: "ap_loss",
@@ -41,7 +41,11 @@ MECHANIC_BY_EFFECT = {
 # (`battle_solver`: "Traps, glyphs, swap, carry, states and area zones are still not
 # planned"), so these are counted and reported instead of being priced as if they were
 # ordinary damage. Faking them would teach the policy that a summon is a hit.
-UNMODELLED = frozenset({"invoke", "glyph", "state_add", "state_remove", "swap", "carry"})
+# Teleport is in the same class: the scalar distance env cannot express where a
+# cast lands, so a retained teleport-only spell is labelled unmodelled exactly
+# like glyph/swap/carry rather than reading as a modelled zero-damage hit.
+UNMODELLED = frozenset({"invoke", "glyph", "state_add", "state_remove", "swap",
+                        "carry", "teleport"})
 LETHAL = 9999.0          # retired: an instakill is the `kill` column now, see TouchData.slot
 FEATURE_DAMAGE_CEILING = 301.0   # env.py observes log1p(damage)/log(301)
 
@@ -224,8 +228,14 @@ class TouchData:
         columns["summon_ids"] = [int(e.get("diceNum") or 0) for e in (level.get("effects") or [])
                                  if int(e.get("effectId") or 0) in SUMMON_EFFECTS]
         summoned = [i for i in columns["summon_ids"] if i > 0 and self.monster(i)]
+        # Positional kinds (glyph/trap 400/401/1091, teleport 4, swap 8, carry 50)
+        # retain the slot too, via this module's own effect-id map: they get no
+        # damage/heal line and no env physics (scalar-dist obs cannot express a
+        # position or a zone), but the spell occupies its kit slot labelled
+        # unmodelled instead of vanishing -- the summon pattern before physics.
         has_mechanic = (any(columns[k] for k in ("kill", "push", "ap_delta", "mp_delta"))
-                        or bool(summoned))
+                        or bool(summoned)
+                        or bool(mechanics & {"glyph", "teleport", "swap", "carry"}))
         if damage <= 0.0 and heal <= 0.0 and not has_mechanic:
             return None
         dominant = max(counts, key=counts.get) if counts else "NEUTRAL"

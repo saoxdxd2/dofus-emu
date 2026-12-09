@@ -437,8 +437,15 @@ _STATE_ADD_IDS = {950}
 _STATE_REMOVE_IDS = {951}
 
 
+# Positional kinds compete for kit slots on retention alone: glyph (400/401/1091),
+# teleport (4) and swap (8) already exist in `mechanics.KINDS`, but the env's
+# scalar-distance physics cannot express positions/zones, so a retained
+# positional spell carries zero damage/heal rows and gains no new table --
+# condition ranking is its only effect. Carry (50) is deliberately absent: it
+# has no KINDS entry (adding one would widen features), so live retention for
+# carry stays with `touch_source`'s own id map only.
 _CONDITION_KINDS = {"kill", "push", "pull", "summon", "ap_gain", "ap_loss",
-                     "mp_gain", "mp_loss"}
+                     "mp_gain", "mp_loss", "glyph", "teleport", "swap"}
 
 
 def _spell_conditions(level_row: dict, vocab=None) -> bool:
