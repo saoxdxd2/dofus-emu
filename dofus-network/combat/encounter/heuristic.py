@@ -22,7 +22,8 @@ from typing import Dict
 # invisible because the training box always has jax.
 from combat.encounter.backend import XP as jnp, at, jax
 
-from combat.encounter.env import Config, _HEAL_POWER_INDEX, _power_row_pick, action_masks
+from combat.encounter.env import (Config, _HEAL_POWER_INDEX, _power_row_pick,
+                                  _vec_or_scalar, action_masks)
 
 
 def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
@@ -71,8 +72,14 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         # broadcast) and takes the *target's* resistance for that element,
         # summed over elements. No floor here -- the scalar branch above
         # never floored either; this is expected value in the same units.
-        # `damage` (scalar above) is only the fallback for tables without
-        # the vector, where this block cannot run.
+        # Per-row authority mirrors env's `_vec_or_scalar` (env.py:376-383):
+        # a row whose RAW vector sums to > 0 is priced by the vector even
+        # when resistance zeroes it, while a zero raw vector is a legacy
+        # scalar-only row (every official player row in an elem-present
+        # Touch pack) and keeps the scalar total above -- spell-element
+        # power pick (neutral -> earth) and resistance already applied
+        # there. Heals never enter this block: they keep the scalar
+        # `spell_heal` at the fire slot above, vector or no vector.
         vec = tables["spell_damage_elem"]                    # [B,C,S,5]
         if state["power"].ndim == 2:
             pf = (100.0 + state["power"]) / 100.0            # [B,C]
@@ -81,8 +88,18 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
             pw = state["power"]                              # [B,C,5]
             pw = jnp.concatenate([pw[:, :, 1:2], pw[:, :, 1:]], axis=2)
             priced = vec * ((100.0 + pw) / 100.0)[:, :, None, :]
-        damage = jnp.einsum("bcse,bte->bcst", priced,
-                            1.0 - state["res"] / 100.0)
+        vec_damage = jnp.einsum("bcse,bte->bcst", priced,
+                                1.0 - state["res"] / 100.0)  # [B,C,S,T]
+        # env's helper decides [rows] totals from a [rows,5] raw vector.
+        # Transposing targets first puts the [B*C*S] row axis last, where
+        # its condition broadcasts, so one helper call decides every
+        # target for a (batch, caster, spell) row.
+        n_targets = vec_damage.shape[3]
+        vec_t = jnp.transpose(vec_damage, (3, 0, 1, 2)).reshape(n_targets, -1)
+        scalar_t = jnp.transpose(damage, (3, 0, 1, 2)).reshape(n_targets, -1)
+        picked = _vec_or_scalar(vec_t, scalar_t, vec.reshape(-1, vec.shape[-1]))
+        damage = jnp.transpose(
+            picked.reshape((n_targets,) + vec_damage.shape[:3]), (1, 2, 3, 0))
     hp_ratio = state["hp"] / jnp.maximum(state["max_hp"], 1.0)
     heal = heal[:, :, :, None] * (1.0 - hp_ratio[:, None, None, :])
     real_value = jnp.where(tables["spell_ally"][:, :, :, None],
