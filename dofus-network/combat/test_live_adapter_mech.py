@@ -779,7 +779,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 2.0,
              "triggered_start_of_turn": 3.5, "triggered_end_of_turn": 0.0,
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0},
+             "state_remove_id": 0.0, "summon_bodies": 0.0,
+             "summon_hp": 0.0, "summon_damage": 0.0},
             adapter._rows_for_spell_ids([66], 1)[0])
         self.assertEqual(
             {"spell_id": 282, "ap": 6.0, "rmin": 1.0, "rmax": 7.0,
@@ -788,7 +789,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 3.0,
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 3.0,
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0},
+             "state_remove_id": 0.0, "summon_bodies": 0.0,
+             "summon_hp": 0.0, "summon_damage": 0.0},
             adapter._rows_for_spell_ids([282], 1)[0])
         self.assertEqual(
             {"spell_id": 202, "ap": 4.0, "rmin": 1.0, "rmax": 1.0,
@@ -797,7 +799,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0},
+             "state_remove_id": 0.0, "summon_bodies": 0.0,
+             "summon_hp": 0.0, "summon_damage": 0.0},
             adapter._rows_for_spell_ids([202], 1)[0])
         # Mixed picked rows (ref_level 1 picks levels 2343 / 5536).
         self.assertEqual(
@@ -807,7 +810,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 1.0,
              "triggered_start_of_turn": 10.0, "triggered_end_of_turn": 0.0,
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0},
+             "state_remove_id": 0.0, "summon_bodies": 0.0,
+             "summon_hp": 0.0, "summon_damage": 0.0},
             adapter._rows_for_spell_ids([469], 1)[0])
         self.assertEqual(
             {"spell_id": 1014, "ap": 5.0, "rmin": 1.0, "rmax": 1.0,
@@ -816,7 +820,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 2.0,
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 23.0,
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0},
+             "state_remove_id": 0.0, "summon_bodies": 0.0,
+             "summon_hp": 0.0, "summon_damage": 0.0},
             adapter._rows_for_spell_ids([1014], 1)[0])
 
     def test_mech_tables_false_mixed_rows_are_identical_to_pre_split(self):
@@ -1392,7 +1397,8 @@ class PositionalConditionRetentionTests(unittest.TestCase):
         self.assertEqual([r["spell_id"] for r in off_rows],
                          [r["spell_id"] for r in on_rows])
         extra = {"triggered_start_of_turn", "triggered_end_of_turn",
-                 "state_add_id", "state_add_duration", "state_remove_id"}
+                 "state_add_id", "state_add_duration", "state_remove_id",
+                 "summon_bodies", "summon_hp", "summon_damage"}
         for on_row, off_row in zip(on_rows, off_rows):
             self.assertEqual(off_row,
                              {k: v for k, v in on_row.items() if k not in extra})
@@ -1416,6 +1422,224 @@ class PositionalConditionRetentionTests(unittest.TestCase):
                 on = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
                 self.assertEqual([r["spell_id"] for r in off._rows_for_spell_ids(kit, 1)],
                                  [r["spell_id"] for r in on._rows_for_spell_ids(kit, 1)])
+
+
+SUMMON_TABLES = ("spell_summon_bodies", "spell_summon_hp", "spell_summon_damage")
+
+
+class SummonEmissionTests(unittest.TestCase):
+    """Live summon pricing under `mech_tables=True` (w9): the graph mirror of
+    `touch_source.summon_line`, which `build_dataset` already emitted for the
+    Touch corpus while `live_adapter` emitted nothing -- so live fights never
+    summoned. Expected values below are recomputed in-test from the graph
+    grades/spell levels (nearest grade by absolute level distance, first-min
+    tie-break; kit damage via the pre-existing `expected_damage`), never by
+    calling the pricing helper under test.
+
+    Shipped witnesses: Royal Blue Jelly (monster 58) spell 218 "Summoning of
+    Blue Jelly" level 1086 summons species 55; Summoning Branch (monster 258)
+    spell 318 "Call of the Forest" level 1586 carries five species rows;
+    spell 41 "Living Bag" level 201 summons species 237, whose kit is the
+    sentinel id 4294967297 (HP, no attack); spell 2796 level 18253 carries
+    effect 1008 (shipped text "Summons #1", as 181/1011).
+    """
+
+    def _expected_summon(self, adapter, level_row, summoner_level):
+        ids = [int(e["dice_num"]) for e in (level_row["effects"] or [])
+               if e["effect_id"] in (181, 1011, 1008)
+               and int(e["dice_num"] or 0) > 0 and int(e["dice_num"]) in adapter.monsters]
+        if not ids:
+            return (0.0, 0.0, 0.0)
+        grades = adapter.monsters[ids[0]]["grades"]
+        nearest = min(grades, key=lambda g: abs(g["level"] - summoner_level))
+        damage = 0.0
+        for sid in adapter.monsters[ids[0]]["spell_ids"]:
+            lv = level_for(adapter, sid, nearest["level"])
+            if lv is not None:
+                damage = max(damage, expected_damage(lv)[0])
+        return (float(len(ids)), float(nearest["life_points"]), float(damage))
+
+    def _jelly_build(self, mech_tables):
+        adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=mech_tables)
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0},
+                    {"id": 2, "is_me": False, "name": "Royal Blue Jelly",
+                     "hp": 1400, "ap": 10, "mp": 5, "cell": 1}]
+        _spec, tables, slots, grades = adapter.build(
+            fighters, [{"id": 202, "spell_level_id": IMMEDIATE_LEVEL}],
+            pins={0: [202], 1: [218]})
+        self.assertEqual([218], slots[1][:1])
+        return adapter, tables, grades
+
+    def test_shipped_jelly_spell_218_prices_from_graph_grades(self):
+        adapter, tables, grades = self._jelly_build(True)
+        # Summoner grade: hp 1400 is monster 58 grade 1 (level 60).
+        self.assertEqual(60, grades["Royal Blue Jelly"]["level"])
+        lv = level_for(adapter, 218, 60)
+        self.assertEqual(1086, lv["level_id"])
+        self.assertEqual([(181, 55, 1)],
+                         [(e["effect_id"], e["dice_num"], e["dice_side"])
+                          for e in lv["effects"]])
+        # Species 55 grades are levels 46/50/54/58/62: nearest to 60 ties
+        # 58 and 62, first-minimum wins (grade 4, 730 HP). Kit spells 321
+        # (dice 12-20 -> 16) and 664 (dice 16-20 -> 18): max plain damage 18.
+        want = self._expected_summon(adapter, lv, 60)
+        self.assertEqual((1.0, 730.0, 18.0), want)
+        got = tuple(float(tables[k][0, 1, 0]) for k in SUMMON_TABLES)
+        self.assertEqual(want, got)
+        # The player's plain damage spell summons nothing but the columns exist.
+        for key in SUMMON_TABLES:
+            self.assertEqual((1, 2, 4), tables[key].shape)
+            self.assertEqual(0.0, float(tables[key][0, 0, 0]), key)
+
+    def test_multi_species_spell_318_counts_five_bodies_priced_as_first_species(self):
+        adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
+        lv = level_for(adapter, 318, 136)
+        self.assertEqual(1586, lv["level_id"])
+        self.assertEqual([992, 991, 254, 917, 259],
+                         [e["dice_num"] for e in lv["effects"]
+                          if e["effect_id"] == 181])
+        # Homogenisation residual (inherited from touch_source): all five
+        # bodies price as species[0]=992 -- nearest grade to summoner level
+        # 136 is level 137 (3600 HP); its kit's strongest plain line is
+        # spell 5098 dice 27-33 -> 30.
+        want = self._expected_summon(adapter, lv, 136)
+        self.assertEqual((5.0, 3600.0, 30.0), want)
+        row = adapter._rows_for_spell_ids([318], 136)[0]
+        self.assertEqual((want[0], want[1], want[2]),
+                         (row["summon_bodies"], row["summon_hp"],
+                          row["summon_damage"]))
+
+    def test_species_with_no_kit_damage_keeps_its_hp(self):
+        # Spell 41 level 201 summons species 237 "Living Bag": grades levels
+        # 1..6, and its only spell id is the sentinel 4294967297, which has
+        # no level in the graph -- damage 0, HP still priced.
+        adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
+        self.assertEqual([4294967297], adapter.monsters[237]["spell_ids"])
+        lv = level_for(adapter, 41, 1)
+        self.assertEqual(201, lv["level_id"])
+        want = self._expected_summon(adapter, lv, 1)
+        self.assertEqual((1.0, 79.0, 0.0), want)
+        row = adapter._rows_for_spell_ids([41], 1)[0]
+        self.assertEqual(want, (row["summon_bodies"], row["summon_hp"],
+                                row["summon_damage"]))
+
+    def _player_tables(self, spell_id, level_id, actor_level=None):
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        lv = adapter.levels[level_id]
+        self.assertEqual(spell_id, lv["spell_id"])
+        fighter = {"id": 1, "is_me": True, "name": "me", "hp": 200,
+                   "ap": 6, "mp": 3, "cell": 0}
+        if actor_level is not None:
+            fighter["level"] = actor_level
+        sp = {"id": spell_id, "spell_level_id": level_id,
+              "ap_cost": lv.get("ap_cost"), "min_range": lv.get("min_range"),
+              "range": lv.get("range")}
+        _spec, tables, slots, _g = adapter.build(
+            [fighter], [sp], pins={0: [spell_id]})
+        self.assertEqual([spell_id], slots[0])
+        return adapter, tables, lv
+
+    def test_player_path_real_summon_spell_41_uses_actor_level(self):
+        # Real player spell (spell 41, levels 201-205). NO real caller
+        # supplies a fighter `level` (capture/live fighters lack it), so the
+        # picked level's `min_player_level` is the source: level 205 has
+        # min 51. Independently recomputed from the graph grades: species
+        # 237's nearest grade to 51 is level 6 (220 HP).
+        adapter, tables, lv = self._player_tables(41, 205)
+        self.assertEqual(51, lv["min_player_level"])
+        nearest = min(adapter.monsters[237]["grades"],
+                      key=lambda g: abs(g["level"] - 51))
+        self.assertEqual((6, 220), (nearest["level"], nearest["life_points"]))
+        self.assertEqual(self._expected_summon(adapter, lv, 51),
+                         tuple(float(tables[k][0, 0, 0]) for k in SUMMON_TABLES))
+        self.assertEqual((1.0, 220.0, 0.0),
+                         tuple(float(tables[k][0, 0, 0]) for k in SUMMON_TABLES))
+        # An explicit actor level still wins over min_player_level: level 1
+        # on the same picked row prices at species 237's grade level 1.
+        _ad, tables, _lv = self._player_tables(41, 205, actor_level=1)
+        self.assertEqual((79.0,), (float(tables["spell_summon_hp"][0, 0, 0]),))
+        # Level 201 (min 1) with no actor level prices at grade level 1.
+        adapter, tables, lv = self._player_tables(41, 201)
+        self.assertEqual((79.0,), (float(tables["spell_summon_hp"][0, 0, 0]),))
+        self.assertEqual(self._expected_summon(adapter, lv, 1)[1],
+                         float(tables["spell_summon_hp"][0, 0, 0]))
+
+    def test_effect_1008_emits_as_summon(self):
+        # Spell 2796 level 18253: effect 1008 diceNum 3113 (species in graph).
+        _ad, tables, lv = self._player_tables(2796, 18253, actor_level=1)
+        self.assertIn((1008, 3113), [(e["effect_id"], e["dice_num"])
+                                     for e in lv["effects"]])
+        self.assertTrue(_spell_conditions(lv))
+        want = self._expected_summon(_ad, lv, 1)
+        self.assertEqual((1.0, 1.0), want[:2])   # species 3113 grade 1: 1 HP
+        self.assertEqual(want, tuple(float(tables[k][0, 0, 0])
+                                     for k in SUMMON_TABLES))
+
+    def test_mech_tables_false_has_no_summon_keys_and_unchanged_ranking(self):
+        _ad_on, on, _g = self._jelly_build(True)
+        _ad_off, off, _g = self._jelly_build(False)
+        for key in SUMMON_TABLES:
+            self.assertNotIn(key, off)
+            self.assertIn(key, on)
+        for key, value in off.items():
+            self.assertEqual(value.tolist(), on[key].tolist(), key)
+        on_adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
+        off_adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+        for kit, ref in (([218, 217, 664], 60), ([318, 261], 136), ([41], 1)):
+            with self.subTest(kit=kit):
+                on_rows = on_adapter._rows_for_spell_ids(kit, ref)
+                off_rows = off_adapter._rows_for_spell_ids(kit, ref)
+                # Summon value never enters _rank_damage: order identical,
+                # and off rows are the on rows minus the mech-only keys.
+                self.assertEqual([r["spell_id"] for r in off_rows],
+                                 [r["spell_id"] for r in on_rows])
+                extra = {"triggered_start_of_turn", "triggered_end_of_turn",
+                         "state_add_id", "state_add_duration", "state_remove_id",
+                         "summon_bodies", "summon_hp", "summon_damage"}
+                for on_row, off_row in zip(on_rows, off_rows):
+                    self.assertEqual(
+                        off_row,
+                        {k: v for k, v in on_row.items() if k not in extra})
+                    self.assertNotIn("summon_bodies", off_row)
+
+    def test_summon_pricing_does_not_recurse_into_the_species_kit(self):
+        # Synthetic (labelled): species A summons-capable kit summons B,
+        # whose kit summons A. Pricing A's summons via plain rows only must
+        # terminate (a recursive implementation loops on this cycle) and
+        # price B's body from B's plain kit damage (5), not B's summons.
+        adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
+
+        def eff(eid, lo, hi):
+            return {"effect_id": eid, "dice_num": lo, "dice_side": hi,
+                    "value": 0, "duration": 0, "triggers": "I"}
+
+        def level(level_id, spell_id, effects):
+            adapter.levels[level_id] = {
+                "level_id": level_id, "spell_id": spell_id,
+                "min_player_level": 0, "ap_cost": 3, "min_range": 1,
+                "range": 4, "effects": effects}
+
+        A, B = 990001, 990002
+        adapter.monsters[A] = {"grades": [{"grade": 1, "level": 10,
+                                           "life_points": 111}],
+                               "spell_ids": [990101, 990102]}
+        adapter.monsters[B] = {"grades": [{"grade": 1, "level": 12,
+                                           "life_points": 222}],
+                               "spell_ids": [990103, 990104]}
+        level(990201, 990100, [eff(181, A, 1)])          # caller: summons A
+        level(990202, 990101, [eff(100, 8, 12)])         # A damage: 10
+        level(990203, 990102, [eff(181, B, 1)])          # A summons B
+        level(990204, 990103, [eff(181, A, 1)])          # B summons A
+        level(990205, 990104, [eff(100, 4, 6)])          # B damage: 5
+        row = adapter._rows_for_spell_ids([990100], 10)[0]
+        self.assertEqual((1.0, 111.0, 10.0),
+                         (row["summon_bodies"], row["summon_hp"],
+                          row["summon_damage"]))
+        row_b = adapter._rows_for_spell_ids([990102], 10)[0]
+        self.assertEqual((1.0, 222.0, 5.0),
+                         (row_b["summon_bodies"], row_b["summon_hp"],
+                          row_b["summon_damage"]))
 
 
 if __name__ == "__main__":

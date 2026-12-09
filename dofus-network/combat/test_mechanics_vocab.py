@@ -135,5 +135,40 @@ class StealEncodeLevelTests(unittest.TestCase):
         self.assertEqual(0, rec["element"])
 
 
+class Summon1008ClassifyTests(unittest.TestCase):
+    """Effect 1008's shipped `class_Effects` text is "Summons #1" -- identical
+    to 181 and 1011 -- so it classifies as `summon` via `NAMED_KIND`, at the
+    existing `summon` slot (`KINDS` width/order unchanged). Its shipped rows
+    carry a species id in `diceNum` (e.g. spell 2796 level 18253: 1008,
+    diceNum 3113), which `encode_level` collects into `summon_ids` exactly as
+    it does for 181/1011. 180 ("Creates a double of the caster") and 405
+    ("Kills and replaces with a summon") are different texts and stay out.
+    """
+
+    @staticmethod
+    def _summon_defn(eid):
+        return {"id": eid, "descriptionId": "Summons #1", "category": 0,
+                "characteristic": 0, "bonusType": 0}
+
+    def test_1008_classifies_as_summon_like_181_and_1011(self):
+        for eid in (181, 1011, 1008):
+            with self.subTest(effect_id=eid):
+                self.assertEqual("summon", classify_effect(self._summon_defn(eid)))
+
+    def test_kinds_layout_unchanged_by_1008(self):
+        self.assertEqual(18, len(KINDS))
+        self.assertEqual(3, KIND_INDEX["summon"])
+
+    def test_encode_level_collects_1008_species_into_summon_ids(self):
+        vocab = MechanicVocabulary(
+            {str(eid): self._summon_defn(eid) for eid in (181, 1011, 1008)})
+        level = {"apCost": 3, "minRange": 1, "range": 1, "effects": [
+            {"effectId": 1008, "diceNum": 3113, "diceSide": 1, "value": 0,
+             "duration": 0, "delay": 0, "targetMask": "a,A"}]}
+        rec = encode_level(level, vocab)
+        self.assertEqual(1.0, rec["kinds"][KIND_INDEX["summon"]])
+        self.assertEqual([3113], rec["summon_ids"])
+
+
 if __name__ == "__main__":
     unittest.main()

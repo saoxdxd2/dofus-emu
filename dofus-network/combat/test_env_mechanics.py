@@ -391,6 +391,113 @@ class SummonTests(unittest.TestCase):
         self.assertIn("pool_hp", with_zero)
 
 
+class LiveSummonWiringTests(unittest.TestCase):
+    """w9 e2e: `live_adapter` (`mech_tables=True`) emits the summon tables the
+    env pool consumes -- before this wiring the Touch corpus path emitted
+    them (`build_dataset` via `touch_source.summon_line`) and the live path
+    emitted none, so live fights never summoned.
+
+    Shipped board: player pins spell 202 (Gobball Bite, level 1006, dice
+    18-23 neutral, 4 AP, range 1) against Royal Blue Jelly (monster 58,
+    grade 1 by its 1400 HP) pinning spell 218 (level 1086: effect 181,
+    species 55; 4 AP, range 1). Priced from the graph, one cast is 1 body of
+    730 HP dealing 18 (species 55 nearest grade to the summoner's level 60;
+    kit spell 664 dice 16-20). Current env semantics, asserted as built:
+    bodies arrive on the caster's team pool, the defending pool absorbs hits
+    aimed at the boss behind it, and the pool strikes at the end of its
+    master's turn. The `mech_tables=False` arm is the mutation control: no
+    summon keys, no pool, the same casts damage the boss directly.
+    """
+
+    LIVE_CFG = Config(allies=1, enemies=1, spells=2, max_rounds=8, max_dist=12,
+                      casts_per_turn=4)
+    PASS = LIVE_CFG.spells
+
+    def _live_board(self, mech_tables):
+        from combat.encounter.live_adapter import FightAdapter
+
+        adapter = FightAdapter(self.LIVE_CFG, mech_tables=mech_tables)
+        fighters = [
+            {"id": 1, "is_me": True, "name": "me", "hp": 500, "ap": 8,
+             "mp": 3, "cell": 0},
+            {"id": 2, "is_me": False, "name": "Royal Blue Jelly", "hp": 1400,
+             "ap": 4, "mp": 5, "cell": 1},
+        ]
+        spec, tables, slots, _grades = adapter.build(
+            fighters, [{"id": 202, "spell_level_id": IMMEDIATE_LEVEL}],
+            pins={0: [202], 1: [218]})
+        self.assertEqual([202], slots[0])
+        self.assertEqual(218, slots[1][0])
+        # Both bars at 500 HP; resistances zeroed (the bite then pays its
+        # dice expectation floored: 20 per cast). The jelly keeps its shipped
+        # 1400 max HP: the pool cap is the team's own max-HP sum, and a 500
+        # cap would clip the 730 HP body the test is pricing.
+        spec["hp"][0] = [500.0, 500.0]
+        spec["max_hp"][0] = [500.0, 1400.0]
+        spec["res"][0] = 0.0
+        spec["power"][0] = 0.0
+        # Both shipped spells are range 1; the capture cells manhattan to 2,
+        # which would leave both casts illegal in-step. Pin the distance the
+        # fixture means, as `poison_board` does from its spell's rmax.
+        spec["dist"][0] = [1.0, 1.0]
+        to_xp = lambda m: {k: XP.asarray(np.asarray(v)) for k, v in m.items()}
+        return to_xp(spec), to_xp(tables)
+
+    def _acts(self, player_spell, enemy_spell):
+        return {"move": XP.asarray([[1, 1]], dtype="int32"),
+                "spell": XP.asarray([[player_spell, enemy_spell]], dtype="int32"),
+                "target": XP.asarray([[1, 0]], dtype="int32")}
+
+    def test_live_summon_cast_pools_absorbs_and_strikes(self):
+        spec, tables = self._live_board(mech_tables=True)
+        for key in ("spell_summon_bodies", "spell_summon_hp", "spell_summon_damage"):
+            self.assertIn(key, tables)
+        self.assertEqual(218, int(np.asarray(tables["spell_ids"])[0, 1, 0]))
+        self.assertEqual(1.0, float(np.asarray(tables["spell_summon_bodies"])[0, 1, 0]))
+        self.assertEqual(730.0, float(np.asarray(tables["spell_summon_hp"])[0, 1, 0]))
+        self.assertEqual(18.0, float(np.asarray(tables["spell_summon_damage"])[0, 1, 0]))
+        cfg = self.LIVE_CFG
+        state = initial_state(spec, tables, cfg)
+        self.assertIn("pool_hp", state)
+        self.assertEqual(0.0, float(np.asarray(state["pool_hp"])[0, 1]))
+        # Player acts first (build's first_team) and passes.
+        state = step(state, self._acts(self.PASS, self.PASS), tables, cfg)
+        self.assertEqual([500.0, 500.0],
+                         [float(v) for v in np.asarray(state["hp"])[0]])
+        # Enemy turn: one 4-AP summon cast -> 1 body x 730 HP, 18 damage, and
+        # the pool strikes the player at the end of the summoner's turn.
+        state = step(state, self._acts(self.PASS, 0), tables, cfg)
+        self.assertAlmostEqual(730.0, float(np.asarray(state["pool_hp"])[0, 1]),
+                               places=4)
+        self.assertAlmostEqual(18.0, float(np.asarray(state["pool_dmg"])[0, 1]),
+                               places=4)
+        self.assertEqual(482.0, float(np.asarray(state["hp"])[0, 0]),
+                         "the summoned body did not strike at its master's turn end")
+        self.assertEqual(500.0, float(np.asarray(state["hp"])[0, 1]))
+        # Player turn: two bites (8 AP) x floor(20.5) = 40 damage, absorbed by
+        # the pool before the boss HP behind it.
+        state = step(state, self._acts(0, self.PASS), tables, cfg)
+        self.assertAlmostEqual(690.0, float(np.asarray(state["pool_hp"])[0, 1]),
+                               places=4)
+        self.assertEqual(500.0, float(np.asarray(state["hp"])[0, 1]),
+                         "damage went through the summoned body to the boss")
+
+    def test_the_same_live_board_with_mech_tables_off_never_summons(self):
+        spec, tables = self._live_board(mech_tables=False)
+        for key in ("spell_summon_bodies", "spell_summon_hp", "spell_summon_damage"):
+            self.assertNotIn(key, tables)
+        cfg = self.LIVE_CFG
+        state = initial_state(spec, tables, cfg)
+        self.assertNotIn("pool_hp", state)
+        state = step(state, self._acts(self.PASS, self.PASS), tables, cfg)
+        state = step(state, self._acts(self.PASS, 0), tables, cfg)
+        self.assertEqual(500.0, float(np.asarray(state["hp"])[0, 0]),
+                         "a strike arrived with no summon columns emitted")
+        state = step(state, self._acts(0, self.PASS), tables, cfg)
+        self.assertEqual(460.0, float(np.asarray(state["hp"])[0, 1]),
+                         "the control bites did not land on the unshielded boss")
+
+
 class ObservationTests(unittest.TestCase):
     """The head can only route on a mechanic it is told about, so the token is a second contract.
 
