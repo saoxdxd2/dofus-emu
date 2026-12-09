@@ -219,7 +219,7 @@ still waits on Kaggle v2 RUNNING.
 
 ## 2026-12-08 — mech emission reverted to OPT-IN (caught regression!) + replay-and-vary
 Regression found & fixed: my unconditional FightAdapter mech emission widened observe()
-49->69 for every consumer; a 49-wide checkpoint hits ValueError matmul mismatch. 
+49->69 for every consumer; a 49-wide checkpoint hits ValueError matmul mismatch.
 FightAdapter(mech_tables=False) default; generate_encounters --mech-tables; verified
 both modes (mech keys present iff flag; rule_* boss packs always; parity restored).
 Verified claim correction: mech emission verified in OPT-IN mode, not unconditional.
@@ -229,10 +229,10 @@ NO movement frames; won=None in repo, session only HP-ticks; `record_fights.py`
 session not repo). Outcome inference recovered: repo losses fight_3642, fight_3646
 (+1 win? fight_3644); session 22W/7L trivial Piwi fights. Session can't rebuild
 opening board (no fighters/spells in fight_start). Repo `opening_board` restored
-recorded hp (was max() bug). 
+recorded hp (was max() bug).
 TOOL tools/replay_losses.py: replay lost + K variations + learned-vs-scripted + per-
 variation result + honest scope prints. Variations incl start_adjacent, start_close,
-hp +/- /full, ap/mp +/-, enemy hp -/+, weakest_enemy_only, fewer_enemies. 
+hp +/- /full, ap/mp +/-, enemy hp -/+, weakest_enemy_only, fewer_enemies.
 VERIFIED RESULT (2 inferred repo losses, 15 variations, learned checkpoint arm):
   fight_3642 (recorded loss; 3 Piwi; recorded start hp 194/205): original replay
      LOSE; scripted LOSE; variants won: weakest_enemy_only, fewer_enemies.
@@ -256,7 +256,7 @@ BOSS stage live results (first 10 classes, 12 iters): mobs_beaten ~0-4 but mobs_
   (boss + generated adds) in a winning board; can never fire; `all_mobs_beaten` misleading.
   Per-rule win rates (mean over classes present): phase_damage ~0.25, melee_death ~0.03
   (best class 0.30), reflect cra 0.72 (n=1 class; mean across classes dilutes),
-  none ~0.03; all other kinds ~0 at 12 iters. 
+  none ~0.03; all other kinds ~0 at 12 iters.
 FIX committed: boss stage drops `--stop-all-mobs-beaten`, adds `boss_total`/`boss_beaten`
   (rule-bearing monster ids from `rule_kind` slots in corpus ∩ per_mob beaten),
   `undecided`,`losses`, `rules`; rebuild kaggle_entry. (This fix is for v3; v2 already
@@ -268,16 +268,16 @@ LFS INCIDENT: repo uses git-lfs. `git add -A` sweeps had committed probe stubs o
   dangerous; stage explicitly.
 
 ## 2026-12-08 — KAGGLE V2 COMPLETE; per-class policy rebuilt from v2 paired results
-V2 ladder full outputs harvested + `tools/harvest_ladder.py`. 
+V2 ladder full outputs harvested + `tools/harvest_ladder.py`.
 max tier best: masqueraider 98 cra 97 sadida 93 feca 92 ecaflip 92 rogue 92 sram 92
 sacrier 91 xelor 91 iop 91 pandawa 91 eniripsa 92 osamodas 87 bellaphone 87
 foggernaut 89 enutrof 84 (/103; NO class cleared any tier; v1-vs-v2 not valid paired compare;
 note `max` printed was attempt-1 line; ladder saved best_eval checkpoint).
-Persistent trash blockers incl 296,372,2637,388,655,654,653 + others. 
+Persistent trash blockers incl 296,372,2637,388,655,654,653 + others.
 CORRECTION: my v1 "5 unbeatable mobs" inference was premature; v2 per-mob losses/undecided
 shows real splits; can't conclude stalls vs losses without per-mob breakdown (available!).
 BOSS stage v2 per-kind = win_rate only; per-rule conditions NOT learned at 12 iters except
-  phase_damage 0.26; reflect cra 0.72; melee_death partial; revive partial. 
+  phase_damage 0.26; reflect cra 0.72; melee_death partial; revive partial.
 CONDITION ABLATION (sram v2 boss checkpoint, real sram boss pack, per kind, filtered):
   baseline 0.0234; removing phase_damage on phase_damage boards 0.279->0.186 (-9.3pp,
   i.e. condition helps, not a learned counter); every other kind no change at current win=0.
@@ -296,7 +296,7 @@ LIVE ACCEPTANCE spot-check (real recorded payload + synthetic per-class payloads
   sram recorded fight -> class sram, measured_veto -> generalist, legal action emitted,
     contract actionable, emitted spell in kit.
   feca kit -> class feca, served_by specialist, checkpoint encounter_policy_feca.pkl,
-    kit-overlap 10/10. 
+    kit-overlap 10/10.
 Conservative alt policy rule (not applied): serve only when ci95_lower>0 => sram... only
    feca iop masqueraider +borderline. Whether serve=no_measured_regression vs proven-
    positive is a user call.
@@ -321,7 +321,7 @@ V3 BOSS (48 rule-bearing per class, 12 iters; boss packs v3 + mech + retention; 
 HARVEST `tools/harvest_ladder.py` extended + tested.
 PAIRED v3 re-measure launched (fresh seed 991 eval + mech; v3 checkpoints; 512; then
   `tools/build_class_model_policy.py v3compare_*`; `class_model_policy` currently
-  holds v2!). 
+  holds v2!).
 
 ## 2026-12-09 — DofusFarm prompt routing investigation (user `kamas`/`level up`)
 Goal mode `_goal_mode` (agent/planner_utils.py) returns `order` on user prompt!
@@ -332,7 +332,7 @@ Goal mode `_goal_mode` (agent/planner_utils.py) returns `order` on user prompt!
 Tools (agent.schema + ai policy schema + actual): no kamas/level-up; `farm.start`
  args monster/resource/zone/map_id/kill_count/duration_min/loot_filter/auto_sell;
  no kamas/XP scoring in farm targeting; no objective-type `kamas`+`level_up`;
- order/farm/auto/quest paths. 
+ order/farm/auto/quest paths.
 **Planner verified weak spot!** BattleSolver `_templates` includes condition spells
  (PLANNED_MECHANIC_KINDS push/pull/ap/mp/summon/glyph/trap/shield/teleport/swap...),
  BUT `_stratify` per bucket reservation can't recover pruned plans; inside
@@ -354,3 +354,183 @@ Tools (agent.schema + ai policy schema + actual): no kamas/level-up; `farm.start
  **Recommendation:** replace `_goal_mode` ambiguity with decision model + regex
  fallback + implement `kamas`/`level_up`/`kamas_and_level_up` + scoring + tool
  args + model registry; controller-of-models orchestration pattern; test measured.
+
+## 2026-12-09 — v3 paired re-measure COMPLETE (matching v3 checkpoint + mech packs)
+Runs: 16 classes, 512 fresh-seed seed=991 boards `eval_v3` `--mech-tables`, paired vs
+generalist padded 49->69 from `models/encounter_selfplay.pkl`, specialist Kaggle v3
+`encounter_policy_<class>.pkl` (69/9); both player vs heuristic; greedy+sequential;
+max_rounds=24; deterministic numpy. Outputs `/tmp/opencode/v3compare_<class>.json`.
+GREEDY RESULTS vs generalist:
+  class       gap     CI95             McNemar S/G   p_exact   verdict
+  bellaphone +6.25 +3.91 +8.98        39/7     .000002  proven+
+  cra        +9.18 +6.64 +11.91       49/2     .000000  proven+
+  ecaflip    +3.71 +1.76 +5.66        22/3     .000157  proven+
+  eniripsa   +9.18 +6.25 +12.11       56/9     .000000  proven+
+  enutrof    +4.69 +2.34 +7.04        32/8     .000182  proven+
+  feca       +2.54 +0.98 +4.10        15/2     .002350  proven+
+  foggernaut +1.76 +0.00 +3.71        17/8     .107752  not proven
+  iop        +3.32 +1.37 +5.47        24/7     .003327  proven+
+  masqueraider +10.16 +7.62 +12.89    52/0     .000000  proven+
+  osamodas   +2.54 +0.39 +4.69        23/10    .035082  proven+
+  pandawa    +1.17 -0.98 +3.32        19/13    .377086  not proven
+  rogue      +0.98 -0.78 +2.93        14/9     .404873  not proven
+  sacrier    -0.98 -3.12 +1.17        14/19    .486850  negative-not-significant
+  sadida     +2.34 +0.39 +4.49        21/9     .042774  proven+
+  sram        +0.00 -1.17 +1.17       4/4      1.000000  parity
+  xelor      +9.77 +7.23 +12.50       51/1     .000000  proven+
+mean gap +4.16pp; 14 point-positive; 11 CI+; 11 CI+&McNemar+; no vetoed regressions.
+CAUTION vs Kaggle `max`: v3 `max` per class ~no clearing; paired v3 vs padded
+generalist on *v3 `max`-trained checkpoint evaluated on per-class trash packs* vs
+earlier `max` which checkpoint/pack seed not paired. "no meaningful improvement"
+cannot override this measured paired v3 result; but no boss/live/in-game improvement.
+CANDIDATE `build_class_model_policy`: slug currently removes inner `compare_`, so
+  v3compare_cra.json becomes class key `v3cra`; only v2compare_/compare_ are handled.
+  `v3compare_` needs explicit replacement. Build policy only against matching checkpoint.
+  Shipped rule serves unless measured regression; strict proven-positive alternative
+  serves 11 proven + generalist for 5; user call. Candidate greedy-only at
+  `/tmp/opencode/v3_class_model_policy_greedy.json`.
+SERVING BLOCKER: `class_registry.checkpoint_for` serves `models/encounter_policy_<class>.pkl`;
+  on disk these are 49/9; evaluated checkpoints are Kaggle v3 69/9 in
+  /tmp/opencode/kout3_v3_manual; live `board_encounter` outputs 49/9; width guard
+  refuses; can't `build_class_model_policy` output alone serve v3. Sampled +
+  stochastic arms launched + running.
+PER-KIND v3 BOSS saved `rules`, `per_mob`, `losses`,`undecided`, not just printed;
+  `rules_detail` only Kaggle printed. Full conditions ~not learned. `mp_inversion`
+  `RULE_KINDS` but not emitted. supported=false Katamashii Ul'Khan Skeunk `none`
+  scaffold, actual condition not simulated. `invuln_trigger` triggers emitted:
+  heal_ally push_hit summon_bodies kill_body ap_at_least mp_drain multi_element
+  element_hit weapon_hit; not emitted none no_damage_round. `no_damage_round`
+  `TRIGGERS` available but no current pack row.
+
+## 2026-12-09 — arms expansion + verification failures (not verdicts)
+CPU verified nproc=8; prior load ~2.3; sampled ~1 core; `DofusFarm` + desktop using
+other cores. Launched concurrently. Sampled shipped arm currently running; separate
+stochastic launched. Sampled `4/16` at check; `feca osamodas enutrof sram`; then `xelor`.
+Preliminary sampled vs greedy: feca proven+->not; osamodas enutrof proven+->proven+;
+sram non->non. Flip not evidence.
+CONCRETE `compare_policies` SAMPLED BUG: comments promise per-board/arm CRN shared across
+policies, but call uses seed=args.seed + i (policy index); sampled policies don't share
+output-sampling random streams. Board pairing + individual CIs/McNemar still valid, but
+not full CRN. Corrected `feca` test `sampled_crn`, reset same seed per policy. No source
+patch applied.
+CONDITION ABLATION `cra` `_boss` matching checkpoint + fresh `cra_boss_eval` `_boss` +
+`_mech`; `_boss` checkpoint 87/13; `_eval` output verified 87. Initial failed because
+raw NumPy passed to `rollout`; `initial_state` passes `dist` unchanged; `compare_policies`
+normally `XP.asarray`. Restarted `as_xp(sc_on/sc_off/tables)`; not a condition result.
+Initial backend diagnosis corrected: failed `at` means JAX chosen but NumPy arrays, not
+`DOFUS_FIGHT_BACKEND=numpy`.
+STOCHASTIC test `cra` 8 board passed; smoke took 128s under contention; output backed up;
+removed smoke `_stochastic`; full 512 `_stochastic` outputs separate; don't count
+boards!=512 or smoke in verdicts.
+
+CORRECTED `feca` sampled_crn COMPLETE 512 matching checkpoint + eval + seed=991:
+  shipped sampled +1.17 CI[-.59,+2.93] Mc13/7 p=.263 not proven
+  corrected CRN +2.15 +.58 +3.91 Mc15/4 p=.0192 proven+
+  greedy +2.54 +.98 +4.10 Mc15/2 p=.0023 proven+
+  shipped sampled generalist/specialist loss=.46094/.45117 undecided=.05469/.05273
+  corrected CRN generalist/specialist loss=.46094/.44922 undecided=.05469/.04492
+  shipped + corrected sampled outputs saved separately; no merged policy rebuild.
+
+## 2026-12-09 — server restart recovery + verified player-mech root cause
+Recovered outputs, did not repeat completed: greedy 16, stochastic 16, sampled 15/16;
+sampled restarted ONLY bellaphone. Stochastic already complete.
+Per-kind `cra` PARTIAL 8 kinds saved (invuln_trigger flat_reduction reflect heal_on_hit
+ap_spend_death res_strip_push res_strip_element phase_damage); per-trigger output ABSENT;
+cancelled server restart not condition failure. `phase_damage` `n=26` no output changes,
+HP `without-with=-.0076`. `invuln_trigger` FULL `n=177` removing kind +5.08pp creates9
+no regression loss + CI+ .0226,.0847 McNemar created9 lost0; don't infer which trigger.
+Root `ai_settings.ini` at REPO ROOT external/user modification goals `do all the quests`
+-> `level up and get as much kamas possible`; not mine not revert. Actual + variants all
+`_goal_mode=order`; only tested `farm kamas`->farm. No kamas/XP + level objective.
+**VERIFIED FIXABLE ROOT CAUSE `FightAdapter` player mechanic emission:**
+ `mech_tables=true` `tables` includes `spell_kill`,`spell_push`,`spell_ap_delta`,
+ `spell_mp_delta`,`spell_duration`, BUT `row_for(is_player)` returns
+ `spell_row_from_level` only; `_rows_for_spell_ids` fills mech only for enemies.
+ Source comment says player kit carries no mechanic columns. `table` uses `.get(...,0)`.
+ Player `spell_*` mechanic columns all zero in generated `cra_boss_eval`, all 16 scans.
+ Correction to Klime inference: no generated player pushed hit does NOT prove kit lacks
+ pushed spells. Cra class kit includes `spell_id=5755`, raw `mechanic_columns_jsonl`
+ `push=2`, plus `5799`,`5827`, etc. Generated player `spell_push` zero because emission
+ drops it. Synthetic Klime `_templates` recall WAS possible once `spell_push` inserted.
+ `apply_pins` does not use `_condition-only` retention for player, separate finding; don't
+ expand scope.
+**Dispatched `w1-player-mech-emission` worker:** only `live_adapter.py` + test; gated
+ `mechanic_columns_jsonl` for player `lv` when `mech_tables`; `kill`,`push`,`ap_delta`,
+ `mp_delta`,`duration`; preserve mech_tables=false + old packs + checkpoints; tests;
+ no `_stratify` scoring changes. Existing v3 cannot prove fix; re-gen + retrain + paired
+ + per-kind/per-boss + live required.
+
+## all shipped arms complete 16 classes (v3 greedy + sampled + custom stochastic)
+greedy proven+ 11; shipped sampled proven+ 10; custom stochastic proven+ 11;
+mean gaps +4.163/+3.198/+4.175pp; no-regression 16/16 all arms.
+ALL3 shipped: bellaphone cra ecaflip eniripsa enutrof masqueraider osamodas sadida xelor
+GREEDY+STOCHASTIC 11 adds feca iop
+sampled proven classes: bellaphone cra ecaflip eniripsa enutrof foggernaut
+  masqueraider osamodas sadida xelor
+  output `proven+ all three` + lists `/tmp/opencode/v3_all_arms_summary.json`.
+flip greedy->sampled feca foggernaut iop; no flip greedy->stochastic.
+Sampled CRN bug applies shipped sampled; corrected `feca` sampled_crn separate +.
+Shipped `build_class_model_policy.decision` on shipped sampled+greedy+stochastic would
+ serve all because no regression; NOT written production.
+
+## 2026-12-09 — w1-player-mech-emission PASS + corrected v4 Kaggle packs + remote launch prep
+Source `agent/w1-player-mech-emission @ c8dbd92`; base `2f121f...`.
+Reviewer re-review VERDICT PASS. Only `live_adapter.py` + test. Player kill/pushed/
+pulled/AP/MP/duration `spell_*` emitted iff `mech_tables`. Pushed `63` +2, pulled `288`
+-2. mech_tables=false bit-identical; monster/fallback/kit unchanged. Tests `19`,
+`52+9`,`20`, excluded known base test_env_rules float32 parity + separately honestly
+full combat base one pre-existing / branch many sparse-worktree non-apples.
+No `apply_pins`, `_stratify`, scoring, `_boss`, checkpoint, policy, live changes.
+PACKS `/tmp/opencode/v4_dataset` 96 `.npz` + `init_params.pkl`: 16 classes * max high
+mid low real boss, `_mech`, `_boss` rule; `_max=69/9`, `_boss=87/13`; `_boss`
+48 rule-bearing + generated adds, kinds14 emitted incl none + `mp_inversion` absent;
+no FAIL. `_max` exact A/B corrected v4 vs v3 + re-emitted `spell_*` true.
+22 already corrected +74 cloned+patched `_mech`; `_max` shortcut verified. `_boss`
+output verified `rule_*`,`_mech`, no match to v3 required.
+Player `spell_*` per class not all kinds; verified printed. No `apply_pins` retention.
+KAGGLE separate `tajdinenizar/dofusfarm-encounters-v4`, kernel
+`tajdinenizar/dofusfarm-encounter-v4`; `/tmp`. v3 untouched. dataset upload in progress.
+kernel runs corrected `_mech` + `_boss`, per-class 12 + per-boss 12, stops, warm start
+`models/encounter_selfplay.pkl`. Next `/tmp/opencode/kout4`, matching paired `v4compare`
+fresh `eval_v4`, build policy only matching, per kind per mob per trigger, in-game.
+
+## 2026-12-09 — Kaggle v4 COMPLETE + verified per-kind + per-boss + matching paired launched
+Remote `tajdinenizar/dofusfarm-encounter-v4` version1 `COMPLETE`. outputs `/tmp/opencode/kout4`.
+Kaggle actual **32 reports =16 `_max` +16 `_boss`, 48 checkpoint files incl tiered;
+NO `_high`,`_mid`,`_low`,`_real`,`_boss` extras**. But remote dataset contains all 96 + init +
+metadata. `_find_ladder` source correct. Separate read-only `_v4-recall-debug` actual
+source shows `CLASS_TOTAL=96`, `LADDER` + `_high`,`_mid`,`_low`,`_real`,`_max`;
+but actual v4 outputs only `_max`,`_boss`. Concrete cause not found; no re-push.
+**`harvest_ladder`** fails v4 Kaggle `_boss` `_data` because remap only
+`dofusfarm-encounters-gen`; temp remap `dofusfarm-encounters-v4` +
+`/tmp/opencode/v4_dataset` produces `harvest_v4`. Known output shape must not read
+harvest scope `0/0` as no improvement.
+Checkpoint `_max=69/9`, `_boss=87/13`. Real v4 verdicts not cross-run improvement.
+CLASS `_max`,`_boss`, per kind + per mob corrected table `/tmp/opencode/v4_boss_analysis.txt`.
+max per class printed. `boss_total=48` per class. **Total `boss_beaten` across classes=16/768**.
+Classes `boss_beaten>0`: bellaphone cra enutrof masqueraider pandawa sadida sram xelor.
+`sadida` **9/48**, kinds `invuln_trigger`,`reflect`,`ap_spend_death`,`res_strip_element`,
+`heal_punish`,`melee_death`, `none`, won mobs:
+  Dragon Pig 4/10 ap_spend_death
+  Lord Crow 5/5 reflect
+  Father Kwismas 7/7 + Father Kwismas 14/14 melee_death
+  Black Rat 10/19 heal_punish
+  White Rat 9/21 res_strip_element
+  Royal Mastogob 8/8 push_hit
+  Buck Anear 2/11 +1/6 mp_drain
+  `Father Kwismas` id872 + id4189; no invented names.
+Others `melee_death` Minotot etc. **Correct earlier accidental `masqueraider=9`,`masqueraider`;
+actual `masqueraider=1`, `sadida=9`.**
+Aggregate `melee_death` win ~6.9, `heal_punish` ~3.1, `invuln_trigger` ~.4,
+`reflect`,`ap_spend_death`,`res_strip_element`, etc output; `flat_reduction`,`res_strip_push`,
+`phase_damage`,`bodyguard`,`revive`,`summon_vuln`,`damage_aura`,`heal_on_hit`,
+`mp_inversion`, etc no win. `loss`,`undecided`,`boards` per kind + per mob saved.
+Per-trigger `sadida` re-run launched matching `_boss` + `_mech`; `invuln_trigger`
+condition removing matching `rule_p1`; shipped per-kind + per-mob can't recover per-trigger.
+Paired matching `eval_v4`, checkpoint `_max`, `_mech`, `_boss`, padded 49->69, seed991:
+`v4compare_greedy`, `_sampled_crn`, `_stochastic`, per class launched.
+Shipped sampled bug not used; corrected sampled `sampled_crn`. **No rebuild production**
+class_model_policy; no checkpoint replacement; no in-game; `fight_calibrator.json` absent;
+sim not live; source `FightAdapter` reviewer PASS `c8dbd92`.
+**Automation `aut_259dc4cfc001cLigOPzopYKEMN` paused.**
+Root `git diff --check`.
