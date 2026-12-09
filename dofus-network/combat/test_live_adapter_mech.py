@@ -20,6 +20,8 @@ from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
                                            _apply_triggered_split,
                                            _crit_ctx_from_grade,
                                            _crit_probability,
+                                           _expanded_level_row,
+                                           _level_resolver_for, _levels_by_spell,
                                            _mechanic_vocab, _partition_damage,
                                            _spell_conditions, expected_damage,
                                            mechanic_columns_jsonl, replay_segment,
@@ -27,7 +29,8 @@ from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
                                            triggered_end_of_turn,
                                            triggered_start_of_turn)
 from combat.encounter.env import Config
-from combat.encounter.mechanics import KINDS, lumped_damage, partition_damage
+from combat.encounter.mechanics import (KINDS, lumped_damage, partition_damage,
+                                        resolve_executed_effects)
 
 KILL_SPELL = 186      # kill id 141
 PUSH_SPELL = 63       # push id 5
@@ -1894,6 +1897,494 @@ class CritBlendTests(unittest.TestCase):
         self.assertAlmostEqual(0.0473, sum(uplifts) / len(uplifts), places=4)
 
 
+class ExecuteSpellTests(unittest.TestCase):
+    """792/1160 execute-spell riders inline at row-build (w18).
+
+    Client semantics (scout, script.js preview paths): `dice_num` = executed
+    spell id, `dice_side` = 1-based rank into its levels in stored/client
+    order, `value` unused; 1160's exec caster is the parent caster, 792's
+    is the parent TARGET. Witness arithmetic below is recomputed from raw
+    shipped dice in-test, never by calling the expansion helper to price
+    itself. Parent-only prices are the module functions with no resolver.
+    """
+
+    # (level, spell, exec effect, exec spell, rank, exec level) shipped rows
+    WITNESS_1741 = (9171, 1741, 792, 1742, 1, 9176)   # sole effect is the rider
+    WITNESS_46 = (226, 46, 1160, 9741, 1, 38093)      # scout's 1160 witness
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
+        # staticmethod: a plain lambda class attribute would bind `self`
+        # when read through an instance and break every resolver call.
+        cls.resolver = staticmethod(_level_resolver_for(cls.adapter.levels))
+        cls.vocab = _mechanic_vocab()
+
+    def _expected_summon(self, level_id, summoner_level):
+        lv = self.adapter.levels[level_id]
+        expanded, _sk = resolve_executed_effects(
+            lv["effects"], self.resolver, parent_spell_id=lv["spell_id"],
+            parent_level_id=level_id)
+        ids = [int(e["dice_num"]) for e in expanded
+               if e["effect_id"] in (181, 1011, 1008)
+               and int(e["dice_num"] or 0) > 0
+               and int(e["dice_num"]) in self.adapter.monsters]
+        if not ids:
+            return (0.0, 0.0, 0.0)
+        grades = self.adapter.monsters[ids[0]]["grades"]
+        nearest = min(grades, key=lambda g: abs(g["level"] - summoner_level))
+        damage = 0.0
+        for sid in self.adapter.monsters[ids[0]]["spell_ids"]:
+            kit_lv = level_for(self.adapter, sid, nearest["level"])
+            if kit_lv is not None:
+                damage = max(damage, expected_damage(kit_lv)[0])
+        return (float(len(ids)), float(nearest["life_points"]), float(damage))
+
+    def test_parent_only_row_misses_exec_damage_1741(self):
+        # Reproduce: spell 1741 level 9171 carries ONLY 792 -> 1742 rank 1.
+        # Parent-only pricing is zero damage; the executed level 9176 holds
+        # four steals (93/94/91/92) at dice 13-18: avg (13+18)/2 = 15.5 each,
+        # one per element, dominant tier 15.5 (cp0, no blend).
+        lv = self.adapter.levels[self.WITNESS_1741[0]]
+        self.assertEqual(
+            [(792, 1742, 1)],
+            [(e["effect_id"], e["dice_num"], e["dice_side"]) for e in lv["effects"]])
+        self.assertEqual((0.0, 0, 0.0, 0.0, 0.0), expected_damage(lv))
+        self.assertIsNone(_partition_damage(lv))
+        exec_lv = self.adapter.levels[9176]
+        self.assertEqual([(93, 13, 18), (94, 13, 18), (91, 13, 18), (92, 13, 18)],
+                         [(e["effect_id"], e["dice_num"], e["dice_side"])
+                          for e in exec_lv["effects"][:4]])
+        self.assertEqual((15.5, 4, 13.0, 18.0),
+                         _partition_damage(lv, level_resolver=self.resolver)[0])
+        self.assertEqual((15.5, 4, 0.0, 13.0, 18.0),
+                         expected_damage(lv, level_resolver=self.resolver))
+        row = self.adapter._rows_for_spell_ids([1741], 1)[0]
+        self.assertEqual(15.5, row["damage"])
+        self.assertEqual(4, row["element"])          # Air: first 15.5 tier
+        self.assertEqual(6.0, row["ap"])             # parent AP, unchanged
+        self.assertFalse(row["ally"])
+
+    def test_rank_selection_2332_tb_tick(self):
+        # Spell 2332 levels 16066/16067: 792 -> 2337 rank 1/2 (value=1 row,
+        # ignored). Exec levels 16091/16092 carry effect 91 TB dice 5/6
+        # duration 1 (plus depth-2 792s into 2533, effect 216, unpriced).
+        for level_id, rank, tick in ((16066, 1, 5.0), (16067, 2, 6.0)):
+            with self.subTest(level_id=level_id):
+                lv = self.adapter.levels[level_id]
+                self.assertEqual((792, 2337, rank, 1),
+                                 [(e["effect_id"], e["dice_num"],
+                                   e["dice_side"], e["value"])
+                                  for e in lv["effects"]
+                                  if e["effect_id"] == 792][0])
+                self.assertIsNone(_partition_damage(lv))  # parent-only: no damage
+                split = _partition_damage(lv, level_resolver=self.resolver)
+                self.assertEqual(((0.0, 0, 0.0, 0.0), (tick, 3, 1), None), split)
+                self.assertEqual(split[1],
+                                 triggered_start_of_turn(lv, level_resolver=self.resolver))
+                exec_lv = self.adapter.levels[16091 if rank == 1 else 16092]
+                eff91 = [e for e in exec_lv["effects"] if e["effect_id"] == 91][0]
+                self.assertEqual((float(rank + 4), "TB", 1),
+                                 (float(eff91["dice_num"]), eff91["triggers"],
+                                  eff91["duration"]))
+                # Recursion depth 2 reaches spell 2533's effect 216 rows.
+                expanded, skipped = resolve_executed_effects(
+                    lv["effects"], self.resolver, parent_spell_id=2332,
+                    parent_level_id=level_id)
+                self.assertEqual(0, skipped)
+                self.assertEqual(2, sum(1 for e in expanded if e["effect_id"] == 216))
+        row = self.adapter._rows_for_spell_ids([2332], 1)[0]
+        self.assertEqual(16066, level_for(self.adapter, 2332, 1)["level_id"])
+        self.assertEqual((0.0, 5.0, 1.0),
+                         (row["damage"], row["triggered_start_of_turn"],
+                          row["duration"]))
+
+    def test_scout_witness_46_state_columns_and_rank2_dice(self):
+        # Spell 46 level 226: 792 -> 9739 r1 (950 state 1080 dur 1) and
+        # 1160 -> 9741 r1 (99 fire 21-24 + 951 remove 1080). Damage tiers
+        # tie the parent's own fire 21-24, so the instant price is
+        # unchanged by expansion; the state columns are the visible diff.
+        lv = self.adapter.levels[226]
+        parent_mech = mechanic_columns_jsonl(lv, self.vocab)
+        self.assertEqual((0.0, 0.0, 0.0), (parent_mech["state_add_id"],
+                                           parent_mech["state_add_duration"],
+                                           parent_mech["state_remove_id"]))
+        mech = mechanic_columns_jsonl(lv, self.vocab, level_resolver=self.resolver)
+        self.assertEqual((1080.0, 1.0, 1080.0), (mech["state_add_id"],
+                                                  mech["state_add_duration"],
+                                                  mech["state_remove_id"]))
+        self.assertEqual(expected_damage(lv),
+                         expected_damage(lv, level_resolver=self.resolver))
+        # Rank selection at helper level: level 227's rider is rank 2, whose
+        # 9741 dice are 22-25, not rank 1's 21-24.
+        lv227 = self.adapter.levels[227]
+        expanded, _sk = resolve_executed_effects(
+            lv227["effects"], self.resolver, parent_spell_id=46,
+            parent_level_id=227)
+        self.assertIn((99, 22, 25),
+                      {(e["effect_id"], e["dice_num"], e["dice_side"])
+                       for e in expanded if e["effect_id"] == 99})
+        self.assertNotIn((99, 21, 24),
+                         {(e["effect_id"], e["dice_num"], e["dice_side"])
+                          for e in expanded if e["effect_id"] == 99
+                          and e["target_mask"] == "a,A"})
+
+    def test_self_exec_distinct_rank_vs_same_level_shipped(self):
+        # Spell 630 level 2698: 792 -> 630 rank 2. Rank 2 (level 2699) is a
+        # single effect 93 dice 25 -- the spell's whole damage line, absent
+        # parent-only. A spellId-only cycle rule would drop it; level-node
+        # identity keeps it. Spell 2534 level 17101 executes itself rank 1
+        # (same level): expansion adds nothing and counts the stop.
+        lv = self.adapter.levels[2698]
+        self.assertEqual((0.0, 0, 0.0, 0.0, 0.0), expected_damage(lv))
+        # Crit tier (cp5): parent crit exec rank3 crit list empty ->
+        # normal fallback dice 50; blend 0.95*25 + 0.05*50 = 26.25.
+        self.assertEqual((26.25, 4, 0.0, 26.25, 26.25),
+                         expected_damage(lv, level_resolver=self.resolver))
+        lv_same = self.adapter.levels[17101]
+        expanded, skipped = resolve_executed_effects(
+            lv_same["effects"], self.resolver, parent_spell_id=2534,
+            parent_level_id=17101)
+        self.assertEqual(1, skipped)
+        self.assertEqual(lv_same["effects"], expanded)
+
+    def test_crit_tier_exec_selection_4005(self):
+        # Reviewer witness (client _computeSpell tier rule, script.js
+        # 86215): spell 4005 level 21547 cp35. Raw shipped dice: parent
+        # normal 96 water 41-50, parent crit 96 51-60 (avg 55.5); normal
+        # rider 792 -> 4004 rank1 = level 21545 normal 96 81-100 (90.5);
+        # crit rider 792 -> 4004 rank2 = level 21546, normal EMPTY, crit
+        # 96 101-120 (110.5). Crit-tier selection therefore blends
+        # 0.65*90.5 + 0.35*110.5 = 97.5 (bounds 88.0/107.0) -- not the
+        # parent-only blend 49.0, and not normal-expansion-only 78.25.
+        lv = self.adapter.levels[21547]
+        self.assertEqual(35, lv["crit_probability"])
+        self.assertEqual([(96, 41, 50), (792, 4004, 1)],
+                         [(e["effect_id"], e["dice_num"], e["dice_side"])
+                          for e in lv["effects"]])
+        self.assertEqual([(96, 51, 60), (792, 4004, 2)],
+                         [(e["effect_id"], e["dice_num"], e["dice_side"])
+                          for e in lv.get("critical_effects") or []])
+        rank1, rank2 = self.resolver(4004)
+        self.assertEqual([], rank2["effects"])
+        self.assertEqual([(96, 101, 120)],
+                         [(e["effect_id"], e["dice_num"], e["dice_side"])
+                          for e in rank2["critical_effects"]
+                          if e["effect_id"] == 96])
+        normal_exp, _ = resolve_executed_effects(
+            lv["effects"], self.resolver, parent_spell_id=4005,
+            parent_level_id=21547)
+        self.assertIn((96, 81, 100), {(e["effect_id"], e["dice_num"],
+                                       e["dice_side"]) for e in normal_exp})
+        crit_exp, _ = resolve_executed_effects(
+            lv["critical_effects"], self.resolver, parent_spell_id=4005,
+            parent_level_id=21547, critical=True)
+        self.assertIn((96, 101, 120), {(e["effect_id"], e["dice_num"],
+                                        e["dice_side"]) for e in crit_exp})
+        self.assertEqual((49.0, 3, 0.0, 44.5, 53.5), expected_damage(lv))
+        self.assertEqual((97.5, 3, 0.0, 88.0, 107.0),
+                         expected_damage(lv, level_resolver=self.resolver))
+        self.assertEqual(((97.5, 3, 88.0, 107.0), None, None),
+                         _partition_damage(lv, level_resolver=self.resolver))
+        row = self.adapter._rows_for_spell_ids([4005], 1)[0]
+        self.assertEqual((97.5, 88.0, 107.0, 3),
+                         (row["damage"], row["dmg_min"], row["dmg_max"],
+                          row["element"]))
+
+    def test_empty_normal_fallback_6063_both_tiers(self):
+        # Spell 6063 level 26721 (cp0): sole effect 1160 -> 6061 rank1
+        # (value 63, ignored). Target level 26709: normal EMPTY, crit
+        # 98 air 17-19 (avg 18) + 1080. Client rule (normal empty ->
+        # crit list) prices 18 in the NORMAL tier; the crit flag selects
+        # the same crit list in the crit tier. Rank2 = 19-21 (20).
+        lv = self.adapter.levels[26721]
+        self.assertEqual([(1160, 6061, 1, 63)],
+                         [(e["effect_id"], e["dice_num"], e["dice_side"],
+                           e["value"]) for e in lv["effects"]])
+        target = self.resolver(6061)[0]
+        self.assertEqual([], target["effects"])
+        self.assertEqual((18.0, 4, 17.0, 19.0),
+                         _partition_damage(lv, level_resolver=self.resolver)[0])
+        self.assertEqual((18.0, 4, 0.0, 17.0, 19.0),
+                         expected_damage(lv, level_resolver=self.resolver))
+        self.assertEqual((0.0, 0, 0.0, 0.0, 0.0), expected_damage(lv))
+        for critical in (False, True):
+            with self.subTest(critical=critical):
+                expanded, skipped = resolve_executed_effects(
+                    lv["effects"], self.resolver, parent_spell_id=6063,
+                    parent_level_id=26721, critical=critical)
+                self.assertEqual(0, skipped)
+                self.assertIn((98, 17, 19),
+                              {(e["effect_id"], e["dice_num"], e["dice_side"])
+                               for e in expanded})
+        lv2 = self.adapter.levels[26723]
+        self.assertEqual((20.0, 4, 0.0, 19.0, 21.0),
+                         expected_damage(lv2, level_resolver=self.resolver))
+        row = self.adapter._rows_for_spell_ids([6063], 1)[0]
+        self.assertEqual(18.0, row["damage"])
+
+    def test_crit_tier_anomalies_still_skip(self):
+        # Tier-independent anomaly rules: the 3 shipped crit-list
+        # over-rank rows still skip at flag True, and total crit-tier
+        # skipped branches over all shipped crit lists is 10.
+        total = 0
+        for lv in self.adapter.levels.values():
+            crit = lv.get("critical_effects") or []
+            if crit:
+                _exp, sk = resolve_executed_effects(
+                    crit, self.resolver, parent_spell_id=lv["spell_id"],
+                    parent_level_id=lv["level_id"], critical=True)
+                total += sk
+        self.assertEqual(10, total)
+        for level_id, _sid, tgt, rank in ((41782, 11979, 12513, 2),
+                                          (42051, 12143, 12147, 2),
+                                          (42056, 12147, 12143, 2)):
+            with self.subTest(level_id=level_id):
+                lv = self.adapter.levels[level_id]
+                eff = [e for e in (lv.get("critical_effects") or [])
+                       if e["effect_id"] in (792, 1160)
+                       and e["dice_num"] == tgt and e["dice_side"] == rank][0]
+                expanded, skipped = resolve_executed_effects(
+                    [eff], self.resolver, critical=True)
+                self.assertEqual(([eff], 1), (expanded, skipped))
+                self.assertGreaterEqual(
+                    resolve_executed_effects(
+                        lv.get("critical_effects") or [], self.resolver,
+                        parent_spell_id=lv["spell_id"],
+                        parent_level_id=level_id, critical=True)[1], 1)
+
+    def test_summon_bearing_execs_1160_and_792(self):
+        # 1160 witness: spell 426 level 2128 -- 1160 -> 3932 r1 summons
+        # species 3613 and kills (141); 1160 -> 4501 r1 grants AP (111).
+        # Parent-only: no kill, no summon, no ap_delta.
+        lv426 = self.adapter.levels[2128]
+        self.assertEqual(426, lv426["spell_id"])
+        parent_mech = mechanic_columns_jsonl(lv426, self.vocab)
+        self.assertEqual((0.0, 0.0), (parent_mech["kill"], parent_mech["ap_delta"]))
+        row = self.adapter._rows_for_spell_ids([426], 1)[0]
+        self.assertEqual(2128, level_for(self.adapter, 426, 1)["level_id"])
+        self.assertEqual((1.0, 1.0), (row["kill"], row["ap_delta"]))
+        self.assertEqual(self._expected_summon(2128, 1),
+                         (row["summon_bodies"], row["summon_hp"],
+                          row["summon_damage"]))
+        self.assertEqual((1.0, 200.0), (row["summon_bodies"], row["summon_hp"]))
+        # 792 witness: spell 4011 level 21553 -- 792 -> 4011 rank 2 summons
+        # species 3551. Attribution (documented lump): the row's summon
+        # columns pool on the PARENT caster's team in env (own = team of
+        # caster), but a 792 exec caster is the parent target, so these
+        # bodies truly belong to the target's pool. No per-effect team
+        # channel exists in the row shape; lumped to parent caster (see
+        # mechanics.resolve_executed_effects residual count).
+        lv4011 = self.adapter.levels[21553]
+        self.assertEqual([], [e for e in lv4011["effects"]
+                              if e["effect_id"] in (181, 1011, 1008)])
+        row792 = self.adapter._rows_for_spell_ids([4011], 1)[0]
+        self.assertEqual(self._expected_summon(21553, 1),
+                         (row792["summon_bodies"], row792["summon_hp"],
+                          row792["summon_damage"]))
+        self.assertEqual(1.0, row792["summon_bodies"])
+        self.assertEqual(-1.0, row792["state_add_duration"])
+        self.assertEqual(168.0, row792["state_add_id"])  # parent 950 kept
+
+    def test_anomaly_rows_shipped_skip_and_counts(self):
+        # Normal-list anomalies over the whole shipped graph: diceSide 0
+        # (2 rows) and diceSide > executed spell's level count (9 rows).
+        # Crit-list anomalies add 3 more -- the scout's 12+2 across lists.
+        over, zero = [], []
+        value_nz_normal = value_nz_crit = 0
+        for lv in self.adapter.levels.values():
+            for e in lv["effects"]:
+                if e["effect_id"] in (792, 1160) and e["value"]:
+                    value_nz_normal += 1
+                if e["effect_id"] in (792, 1160):
+                    n = len(self.resolver(e["dice_num"]))
+                    if e["dice_side"] == 0:
+                        zero.append((lv["spell_id"], lv["level_id"], e["dice_num"]))
+                    elif e["dice_side"] > n:
+                        over.append((lv["spell_id"], lv["level_id"],
+                                     e["effect_id"], e["dice_num"],
+                                     e["dice_side"], n))
+            for e in (lv.get("critical_effects") or []):
+                if e["value"] and e["effect_id"] in (792, 1160):
+                    value_nz_crit += 1
+        self.assertEqual([(7921, 33119, 7935), (9027, 37123, 9013)],
+                         sorted(zero))
+        self.assertEqual(9, len(over))
+        self.assertEqual({6912, 9367, 11979, 12539, 13181},
+                         {o[0] for o in over})
+        self.assertEqual((962, 285, 1247),
+                         (value_nz_normal, value_nz_crit,
+                          value_nz_normal + value_nz_crit))
+        # Each anomaly branch in isolation: contributes nothing, counts 1.
+        for _sid, _lid, _eid, tgt, _rank, _n in over:
+            eff = [e for l in self.adapter.levels.values()
+                   if l["level_id"] == _lid for e in l["effects"]
+                   if e["effect_id"] == _eid and e["dice_num"] == tgt
+                   and e["dice_side"] == _rank][0]
+            expanded, skipped = resolve_executed_effects([eff], self.resolver)
+            self.assertEqual(([eff], 1), (expanded, skipped))
+        for sid, lid, tgt in zero:
+            eff = [e for e in self.adapter.levels[lid]["effects"]
+                   if e["effect_id"] == 792 and e["dice_num"] == tgt
+                   and e["dice_side"] == 0][0]
+            expanded, skipped = resolve_executed_effects([eff], self.resolver)
+            self.assertEqual(([eff], 1), (expanded, skipped))
+        # Crit-list anomalies (levels 41782 also anomalies normal-side).
+        crit_over = sorted(
+            (lv["spell_id"], lv["level_id"], e["dice_num"], e["dice_side"])
+            for lv in self.adapter.levels.values()
+            for e in (lv.get("critical_effects") or [])
+            if e["effect_id"] in (792, 1160)
+            and e["dice_side"] > len(self.resolver(e["dice_num"])))
+        self.assertEqual([(11979, 41782, 12513, 2), (12143, 42051, 12147, 2),
+                          (12147, 42056, 12143, 2)], crit_over)
+
+    def test_recursion_depth_skipped_total_and_cycles_shipped(self):
+        # Independent depth walk (chain of (spell, rank) nodes, parent
+        # seeded): longest cycle-free expansion chain is 7 edges (spell
+        # 13381's chain), finite over every shipped level. Total skipped
+        # branches over all levels resolved as roots: 147 (anomalies at
+        # root or nested + cycle stops), pinned as the semantics count.
+        by_spell = _levels_by_spell(self.adapter.levels)
+        def depth(effects, chain, d=0):
+            best = d
+            for e in effects:
+                if e["effect_id"] in (792, 1160):
+                    lvls = by_spell.get(e["dice_num"]) or []
+                    r = e["dice_side"]
+                    if 1 <= r <= len(lvls):
+                        node = (e["dice_num"], r)
+                        if node not in chain:
+                            best = max(best, depth(lvls[r - 1]["effects"],
+                                                   chain | {node}, d + 1))
+            return best
+        max_depth, total_skipped = 0, 0
+        for lid, lv in self.adapter.levels.items():
+            _exp, sk = resolve_executed_effects(
+                lv["effects"], self.resolver, parent_spell_id=lv["spell_id"],
+                parent_level_id=lid)
+            total_skipped += sk
+            if any(e["effect_id"] in (792, 1160) for e in lv["effects"]):
+                rank = [x["level_id"] for x in by_spell[lv["spell_id"]]].index(lid) + 1
+                max_depth = max(max_depth, depth(lv["effects"],
+                                                  {(lv["spell_id"], rank)}))
+        self.assertEqual(7, max_depth)
+        self.assertEqual(147, total_skipped)
+        # Cycle census on the spell graph: 516 spells execute themselves
+        # (some level), and exactly six 2-cycles (both edges present).
+        self_exec = {lv["spell_id"] for lv in self.adapter.levels.values()
+                     for e in lv["effects"]
+                     if e["effect_id"] in (792, 1160)
+                     and e["dice_num"] == lv["spell_id"]}
+        self.assertEqual(516, len(self_exec))
+        edges = {(lv["spell_id"], e["dice_num"])
+                 for lv in self.adapter.levels.values() for e in lv["effects"]
+                 if e["effect_id"] in (792, 1160)}
+        for a, b in ((9247, 9493), (9353, 9449), (10485, 13181),
+                     (3787, 3788), (4204, 4205), (6603, 6731)):
+            self.assertIn((a, b), edges)
+            self.assertIn((b, a), edges)
+
+    def test_recursive_summon_attribution_residual_counts(self):
+        # A 792 subtree reaching a summon: exec caster flips to the parent
+        # target (opposing team), but the lumped row pools on the parent
+        # caster -- misattributed by construction (see summon test above).
+        # Direct-subtree walk, independent of the helper: 76 branches over
+        # 61 parent levels (792) vs 35 over 24 (1160, correct team).
+        by_spell = _levels_by_spell(self.adapter.levels)
+        def reaches_summon(eff, chain):
+            lvls = by_spell.get(eff["dice_num"]) or []
+            r = eff["dice_side"]
+            if not (1 <= r <= len(lvls)):
+                return False
+            node = (eff["dice_num"], r)
+            if node in chain:
+                return False
+            effs = lvls[r - 1]["effects"]
+            return (any(x["effect_id"] in (181, 1011, 1008) for x in effs)
+                    or any(reaches_summon(x, chain | {node}) for x in effs
+                           if x["effect_id"] in (792, 1160)))
+        counts = {792: [0, set()], 1160: [0, set()]}
+        for lid, lv in self.adapter.levels.items():
+            rank = [x["level_id"] for x in by_spell[lv["spell_id"]]].index(lid) + 1
+            chain = {(lv["spell_id"], rank)}
+            for e in lv["effects"]:
+                if e["effect_id"] in counts and reaches_summon(e, chain):
+                    counts[e["effect_id"]][0] += 1
+                    counts[e["effect_id"]][1].add(lid)
+        self.assertEqual((76, 61), (counts[792][0], len(counts[792][1])))
+        self.assertEqual((35, 24), (counts[1160][0], len(counts[1160][1])))
+
+    def test_cross_path_parity_live_vs_mechanics_on_exec_witnesses(self):
+        # w15 cross-test pattern, extended: live and mechanics ports agree
+        # exactly on exec-expanded witnesses, partition and lumped alike.
+        for level_id in (9171, 16066, 16067, 2698, 226, 227, 11501, 2128,
+                         21547, 26721):
+            with self.subTest(level_id=level_id):
+                lv = self.adapter.levels[level_id]
+                self.assertEqual(_partition_damage(lv, level_resolver=self.resolver),
+                                 partition_damage(lv, level_resolver=self.resolver))
+                exp = expected_damage(lv, level_resolver=self.resolver)
+                self.assertEqual((exp[0], exp[1], exp[3], exp[4]),
+                                 lumped_damage(lv, level_resolver=self.resolver))
+
+    def test_mech_tables_false_lumped_damage_includes_exec(self):
+        # Damage is not mech-gated (like the crit blend): mech-off rows keep
+        # the lumped instant INCLUDING exec damage, with no tick keys.
+        off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+        row = off._rows_for_spell_ids([1741], 1)[0]
+        self.assertEqual(15.5, row["damage"])
+        self.assertNotIn("triggered_start_of_turn", row)
+        row_tb = off._rows_for_spell_ids([2332], 1)[0]
+        self.assertEqual(5.0, row_tb["damage"])  # TB tick lumped, never ticking
+        self.assertNotIn("summon_bodies", row_tb)
+
+    def test_expanded_level_identity_and_no_mutation(self):
+        plain = self.adapter.levels[1006]
+        self.assertIs(plain, _expanded_level_row(plain, self.resolver))
+        parent = self.adapter.levels[9171]
+        before = list(parent["effects"])
+        expanded_row = _expanded_level_row(parent, self.resolver)
+        self.assertIsNot(parent, expanded_row)
+        self.assertEqual(before, parent["effects"])  # graph row untouched
+        self.assertEqual(6.0, expanded_row["ap_cost"])  # parent fields kept
+
+    def test_stored_order_is_client_order_not_min_player_level(self):
+        # Ordering proof (raw shipped tables): `spells.jsonl` stored order
+        # == `class_Spells.spellLevels` for EVERY spell; stable sort by
+        # minPlayerLevel disagrees on exactly 2429/2519/2532 (non-monotonic
+        # stored mins, client follows stored). 2519/2532 are exec targets
+        # (min-sort would misrank them); the only id-order diffs 2322/2323
+        # are not exec targets (touch id order is rank-safe shipped).
+        import json as _json
+        root = Path(__file__).resolve().parents[2]  # repo root (worktree)
+        raw_root = root / "recon" / "static" / "raw"
+        if not (raw_root / "class_Spells.json").is_file():
+            self.skipTest("raw shipped tables not present")
+        spells_raw = _json.loads((raw_root / "class_Spells.json").read_text("utf-8"))
+        levels_raw = _json.loads((raw_root / "class_SpellLevels.json").read_text("utf-8"))
+        by_spell = _levels_by_spell(self.adapter.levels)
+        targets = {e["dice_num"] for lv in self.adapter.levels.values()
+                   for e in lv["effects"] if e["effect_id"] in (792, 1160)}
+        min_mismatch = set()
+        id_mismatch = set()
+        for sid_str, row in spells_raw.items():
+            sid = int(sid_str)
+            client = row.get("spellLevels") or []
+            stored = [lv["level_id"] for lv in by_spell.get(sid) or []]
+            self.assertEqual(client, stored, "spell %d" % sid)
+            if client != sorted(client):
+                id_mismatch.add(sid)
+            by_min = [lid for lid in sorted(
+                client, key=lambda lid: levels_raw[str(lid)].get("minPlayerLevel") or 0)]
+            if client != by_min:
+                min_mismatch.add(sid)
+        self.assertEqual({2429, 2519, 2532}, min_mismatch)
+        self.assertEqual({2322, 2323}, id_mismatch)
+        self.assertTrue({2519, 2532} <= targets)
+        self.assertFalse({2322, 2323} & targets)
+
+
 class ReplayInstrumentationTests(unittest.TestCase):
     """Synthetic sequential segment (labelled, hermetic): pass-step clean
     exemption, per-actor dirt, AP/MP/alive records, death steps, winner."""
@@ -1975,13 +2466,16 @@ class ReplayInstrumentationTests(unittest.TestCase):
     def test_death_steps_alive_agreement_and_aggregates(self):
         rep = replay_segment(self._segment(), self.adapter)
         self.assertEqual({"env_first_death_step": None,
-                          "recorded_first_death_step": 3, "exact": False},
+                          "recorded_first_death_step": 3, "exact": False,
+                          "seen": True},
                          rep["death_steps"]["20"])
         self.assertEqual({"env_first_death_step": None,
-                          "recorded_first_death_step": None, "exact": True},
+                          "recorded_first_death_step": None, "exact": True,
+                          "seen": True},
                          rep["death_steps"]["10"])
         self.assertEqual(1, rep["death_step_exact"])
         self.assertEqual(2, rep["death_step_total"])
+        self.assertEqual(2, rep["death_step_seen"])
         self.assertEqual(8, rep["alive_total"])
         self.assertEqual(7, rep["alive_agree"])
         self.assertAlmostEqual(0.875, rep["alive_agreement"])
@@ -1990,6 +2484,49 @@ class ReplayInstrumentationTests(unittest.TestCase):
         self.assertGreaterEqual(rep["clean_delta_comparisons"], 2)
         self.assertIsNotNone(rep["ap_abs_err_mean"])
         self.assertIsNotNone(rep["mp_abs_err_mean"])
+
+    def test_unseen_actor_env_death_is_not_an_exact_match(self):
+        # Reviewer blocker (synthetic, labelled): the enemy is absent from
+        # every poll after fight_start, so recorded_alive is never observed
+        # for it. Its env death must still be recorded, but exact=None and
+        # it must leave the exact numerator AND denominator -- the old code
+        # counted env=rec=None as exact (2/2) while unresolved. The player
+        # is recorded throughout, alive in both, exact=True (None==None).
+        # Team path shares `_summarize_steps`, so this sequential arm covers
+        # the helper both call sites use.
+        P, E = 10, 20
+        def tick(rnd, php, pap, log):
+            return {"event": "fight_tick", "round": rnd,
+                    "fighters": [self._f(P, "me", php, pap, 3, 0, True)],
+                    "new_log": log}
+        def cast(src, spell, tgt):
+            return {"type": "GameActionFightSpellCastMessage",
+                    "source": src, "spell": spell, "target": tgt}
+        segment = [
+            {"event": "fight_start", "fight_id": 999002, "map_id": 1,
+             # Enemy cell 14 is manhattan 1 from cell 0: spell 202's range.
+            "fighters": [self._f(P, "me", 100, 6, 3, 0, True),
+                          self._f(E, "Purple Piwi", 10, 6, 3, 14, False)],
+             "spells": [{"id": 202, "spell_level_id": IMMEDIATE_LEVEL,
+                         "ap_cost": 4, "min_range": 1, "range": 1}],
+             "new_log": []},
+            tick(1, 100, 2, [cast(P, 202, E)]),   # env enemy 10-20.85 -> dead
+            tick(2, 100, 2, [cast(P, 202, E)]),   # extra cast vs dead enemy
+        ]
+        rep = replay_segment(segment, self.adapter)
+        self.assertEqual([E], rep["unresolved_actors"])
+        enemy = rep["death_steps"]["20"]
+        self.assertIsNotNone(enemy["env_first_death_step"])
+        self.assertIsNone(enemy["recorded_first_death_step"])
+        self.assertIsNone(enemy["exact"])
+        self.assertFalse(enemy["seen"])
+        self.assertEqual({"env_first_death_step": None,
+                          "recorded_first_death_step": None,
+                          "exact": True, "seen": True},
+                         rep["death_steps"]["10"])
+        self.assertEqual(1, rep["death_step_exact"])   # player only
+        self.assertEqual(1, rep["death_step_total"])   # seen denominator
+        self.assertEqual(1, rep["death_step_seen"])
 
     def test_sim_parity_batch_out_to_tmp_path(self):
         import json as _json

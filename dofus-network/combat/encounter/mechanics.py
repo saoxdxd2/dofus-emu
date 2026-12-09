@@ -192,6 +192,226 @@ def roll_expectation(effect: Dict[str, Any]) -> Tuple[float, bool]:
     return 0.0, False
 
 
+# Execute-spell effects (client preview paths, script.js setLevel(diceSide)):
+# 792 casts the executed spell BY the parent spell's target, 1160 BY the
+# parent caster, both on the parent target for damage/heal purposes. Params
+# are `diceNum` = executed spell id, `diceSide` = 1-based level rank into
+# that spell's level list; `value` is unused by preview (962 normal + 285
+# crit shipped rows carry value != 0 -- ignored here). Rank order is the
+# client's own `spellLevels` order: `spells.jsonl` stored order matches
+# `class_Spells.spellLevels` for every shipped spell, while sorting by
+# `minPlayerLevel` does not (spells 2429/2519/2532 are non-monotonic in
+# stored order and client order follows stored), so resolvers must return
+# levels in stored/client order, never min-level order.
+EXECUTE_SPELL_EFFECTS = frozenset({792, 1160})
+
+
+def _int_field(row: Dict[str, Any], *keys: str, default: int = 0) -> int:
+    for key in keys:
+        val = (row or {}).get(key)
+        if val is not None:
+            try:
+                return int(val)
+            except (TypeError, ValueError, OverflowError):
+                return default
+    return default
+
+
+def _resolver_levels(level_resolver: Any, spell_id: int) -> List[Dict[str, Any]]:
+    """Levels for `spell_id` in client rank order, from a callable or mapping resolver."""
+    if level_resolver is None or not spell_id:
+        return []
+    # No broad except: a resolver with the wrong shape must fail loud here,
+    # not silently price every exec branch as skipped.
+    levels = level_resolver(int(spell_id)) if callable(level_resolver) \
+        else level_resolver.get(int(spell_id))
+    if not levels:
+        return []
+    if isinstance(levels, dict):
+        return [levels]
+    return [lv for lv in levels if isinstance(lv, dict)]
+
+
+def _root_rank(level_resolver: Any, spell_id: int, level_id: Any) -> Optional[int]:
+    if level_id is None:
+        return None
+    for rank, lv in enumerate(_resolver_levels(level_resolver, spell_id), 1):
+        lv_id = lv.get("level_id")
+        if lv_id is None:
+            lv_id = lv.get("id")
+        if lv_id == level_id or (lv_id is not None and str(lv_id) == str(level_id)):
+            return rank
+    return None
+
+
+def _level_tier_lists(level: Dict[str, Any]) -> Tuple[List[Dict[str, Any]],
+                                                      List[Dict[str, Any]]]:
+    """`(normal, crit)` effect lists of one resolved level row, either key
+    convention (`effects`/`critical_effects` jsonl, `effects`/
+    `criticalEffect` raw)."""
+    normal = (level or {}).get("effects") or []
+    crit = (level or {}).get("critical_effects") or []
+    if not crit:
+        crit = (level or {}).get("criticalEffect") or []
+    return list(normal), list(crit)
+
+
+def _select_tier_effects(level: Dict[str, Any], critical: bool):
+    """Client list selection for one executed level (script.js:86215
+    `_computeSpell`): `(critical_flag OR normal empty) AND crit non-empty`
+    selects the crit list and propagates flag True; otherwise the normal
+    list selects and the flag drops to False for nested execs. Returns
+    `(selected_effects, outgoing_critical_flag)`."""
+    normal, crit = _level_tier_lists(level)
+    if crit and (critical or not normal):
+        return crit, True
+    return normal, False
+
+
+def resolve_executed_effects(effects: List[Dict[str, Any]], level_resolver: Any,
+                             parent_spell_id: Any = None, parent_level_id: Any = None,
+                             parent_rank: Any = None,
+                             critical: bool = False) -> Tuple[List[Dict[str, Any]], int]:
+    """Inline executed-spell effects (792/1160) into a parent effect list.
+
+    Returns `(expanded, skipped)`: `expanded` is the parent effects verbatim
+    (execute rows included -- every downstream pricer already ignores ids
+    792/1160) with each executed level's effects APPENDed in encounter
+    order, depth-first; `skipped` counts exec branches that contributed
+    nothing: rank 0, rank past the executed spell's level list, unknown
+    executed spell, and cycle stops. `value` is ignored (see above).
+
+    `level_resolver` is a callable `spell_id -> [level, ...]` (or a mapping
+    spell_id -> levels) returning levels in CLIENT rank order (see the
+    ordering note on `EXECUTE_SPELL_EFFECTS`); rank `diceSide` picks
+    `levels[diceSide - 1]` -- the level ROW first (client `setLevel(rank)`,
+    script.js:65376), then the tier list within that row. Effect rows may
+    use either key convention (`effectId`/`diceNum`/`diceSide` raw,
+    `effect_id`/`dice_num`/`dice_side` jsonl); appended rows keep the
+    executed level's own convention, which the tolerant pricers in both
+    paths already read.
+
+    Tier selection follows the client `_computeSpell` rule (script.js:
+    86215, propagated to triggered/exec spells at :86359): with incoming
+    flag `critical`, an executed level contributes its CRIT list when
+    `(critical OR its normal list is empty) AND its crit list is
+    non-empty`, and that choice propagates flag True to nested execs;
+    otherwise it contributes its normal list and the flag drops to False.
+    So CRIT-tier expansion (pass the parent crit list with
+    `critical=True`) selects exec crit lists where present, while
+    NORMAL-tier expansion (`critical=False`) reaches a crit-only target's
+    crit list through the empty-normal fallback (spell 6061 via 6063:
+    normal empty, crit 98 dice 17-19). Anomaly rules are tier-independent:
+    rank 0 / past the level-row list skips in both tiers.
+
+    Cycles are detected on the expansion PATH as `(spell_id, rank)` nodes,
+    seeded with the parent level when the caller supplies it
+    (`parent_spell_id` + `parent_level_id`, as live/touch row-build do, or
+    an explicit `parent_rank`). Node identity is the level, not the spell:
+    shipped self-executions to a DIFFERENT rank are real mechanics (spell
+    630 level 2698 executes spell 630 rank 2 for its whole damage line;
+    spell 4011 executes itself rank 2 to summon), while a same-level
+    self-exec (spell 2534 rank 1 -> rank 1) stops immediately. The path --
+    not a global visited set -- is the chain, so sibling branches executing
+    the same spell (spell 4030's three 792s into 4031) each expand. With
+    only `parent_spell_id` known, any execution of that spell is blocked
+    (spellId-chain mode). Shipped cycles are real (521 cyclic spell graph
+    SCCs in `spells.jsonl`: 516 self-loop spells, one of which -- 4204 --
+    also sits in a 2-cycle, + 6 two-cycles), so cycle-stop IS the shipped
+    semantics here; the longest cycle-free expansion chain over shipped
+    levels is 7 edges.
+
+    Only the parent list passed in is expanded, flagged by `critical`:
+    pricers expand the parent NORMAL list with `critical=False` and the
+    parent CRIT list with `critical=True`, each through the selection
+    rule above, so both tiers price executed damage (spell 4005 level
+    21547: crit tier 110.5 from exec 4004's crit list, not the parent
+    crit row's 55.5).
+
+    Attribution residual (documented, lumped): rows carry one pool per
+    spell slot armed by `env` on the PARENT caster's team, so a summon (or
+    caster-framed state) reached through 792 -- whose real exec caster is
+    the parent target, on the opposing team -- is lumped to the parent
+    caster's team. No per-effect team channel exists in the row/tables
+    shape. Shipped count over all normal levels: 76 branches (61 parent
+    levels) reach a summon through a 792 subtree, vs 35 branches (24
+    levels) through 1160, whose exec caster IS the parent caster and whose
+    team attribution is therefore correct as lumped.
+    """
+    base = list(effects or [])
+    if level_resolver is None or not any(
+            _int_field(e, "effectId", "effect_id", default=-1) in EXECUTE_SPELL_EFFECTS
+            for e in base if isinstance(e, dict)):
+        return base, 0
+    root_node = None
+    spell_block = None
+    if parent_spell_id is not None:
+        try:
+            psid = int(parent_spell_id)
+        except (TypeError, ValueError, OverflowError):
+            psid = 0
+        if psid:
+            rank = parent_rank
+            if rank is None:
+                rank = _root_rank(level_resolver, psid, parent_level_id)
+            if rank is not None:
+                try:
+                    root_node = (psid, int(rank))
+                except (TypeError, ValueError, OverflowError):
+                    spell_block = psid
+            else:
+                spell_block = psid
+    out = list(base)
+    skipped = 0
+
+    def walk(effs, chain, flag):
+        nonlocal skipped
+        for eff in effs or []:
+            if not isinstance(eff, dict):
+                continue
+            if _int_field(eff, "effectId", "effect_id", default=-1) \
+                    not in EXECUTE_SPELL_EFFECTS:
+                continue
+            target = _int_field(eff, "diceNum", "dice_num")
+            rank = _int_field(eff, "diceSide", "dice_side")
+            levels = _resolver_levels(level_resolver, target)
+            if target <= 0 or rank < 1 or rank > len(levels):
+                skipped += 1
+                continue
+            node = (target, rank)
+            if node in chain or (spell_block is not None and target == spell_block):
+                skipped += 1
+                continue
+            level_effects, next_flag = _select_tier_effects(levels[rank - 1], flag)
+            out.extend(level_effects)
+            walk(level_effects, chain | {node}, next_flag)
+
+    walk(base, {root_node} if root_node is not None else set(), bool(critical))
+    return out, skipped
+
+
+def _expanded_effects(level: Dict[str, Any], level_resolver: Any,
+                      critical: bool = False) -> List[Dict[str, Any]]:
+    """One tier's effects with execute-spell riders inlined (resolver
+    optional): the level's normal list at `critical=False`, its crit list
+    at `critical=True` -- the flag the client propagates into exec casts
+    (see `resolve_executed_effects`)."""
+    normal, crit = _level_tier_lists(level)
+    effects = crit if critical else normal
+    if level_resolver is None:
+        return list(effects)
+    parent_spell = level.get("spell_id")
+    if parent_spell is None:
+        parent_spell = level.get("spellId")
+    parent_level = level.get("level_id")
+    if parent_level is None:
+        parent_level = level.get("id")
+    expanded, _skipped = resolve_executed_effects(
+        effects, level_resolver, parent_spell_id=parent_spell,
+        parent_level_id=parent_level, critical=critical)
+    return expanded
+
+
 MASK_CODES = 32          # opaque target-mask categories, hashed into this many buckets
 
 
@@ -201,8 +421,14 @@ def mask_code(target_mask: Any) -> int:
 
 def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
                 elements: Tuple[str, ...] = ("neutral", "earth", "fire", "water",
-                                             "air")) -> Dict[str, Any]:
-    """The full typed record of one spell level, before any policy decision is made about it."""
+                                             "air"),
+                level_resolver: Any = None) -> Dict[str, Any]:
+    """The full typed record of one spell level, before any policy decision is made about it.
+
+    With `level_resolver`, execute-spell riders (792/1160) are inlined first
+    (see `resolve_executed_effects`); without one the record is the parent
+    level alone, bit-identical to before the channel existed.
+    """
     kinds = [0.0] * len(KINDS)
     stat = [0.0] * 2                     # [+ on that characteristic, - on it]
     stat_chars = [0] * 2
@@ -212,7 +438,7 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
     delayed = 0
     summoned: List[int] = []
     masks = []
-    for effect in (level.get("effects") or []):
+    for effect in _expanded_effects(level, level_resolver):
         eid = int(effect.get("effectId") or -1)
         kind = vocab[eid]
         amount, is_dice = roll_expectation(effect)
@@ -244,7 +470,7 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
     # columns without re-walking effects; `damage`/`duration` keep their
     # existing meanings here (NdS-valued, mechanic-max), and the tick's own
     # armed duration travels separately as `triggered_duration`.
-    _split, _tick_state = _triggered_state_and_partition(level)
+    _split, _tick_state = _triggered_state_and_partition(level, level_resolver)
     _tick = (_split[1] or _split[2]) if _split else None
     return {
         **_tick_state,
@@ -534,22 +760,24 @@ def has_triggered_damage(level: Dict[str, Any]) -> bool:
     return any(row[5] in ("TB", "TE") for row in _damage_rows(level))
 
 
-def _triggered_state_and_partition(level: Dict[str, Any]):
+def _triggered_state_and_partition(level: Dict[str, Any], level_resolver: Any = None):
     """(partition, tick/state columns) in one effect walk of the partition.
 
     State columns use the `build_dataset` row-key names (`state_add` /
     `state_remove` / `state_duration`, where live_adapter calls them
     `state_add_id` / `state_remove_id` / `state_add_duration`): 950's
     `value` and its own duration verbatim (-1 included), last row wins;
-    951's `value`; 952 nothing.
+    951's `value`; 952 nothing. With `level_resolver`, execute-spell
+    riders inline first (the partition and the state walk both read the
+    expanded list); without one, bit-identical to the parent level alone.
     """
-    split = partition_damage(level)
+    split = partition_damage(level, level_resolver=level_resolver)
     tb = split[1] if split else None
     te = split[2] if split else None
     out = {"triggered_start_of_turn": float(tb[0]) if tb else 0.0,
            "triggered_end_of_turn": float(te[0]) if te else 0.0,
            "state_add": 0.0, "state_remove": 0.0, "state_duration": 0.0}
-    for effect in (level.get("effects") or []):
+    for effect in _expanded_effects(level, level_resolver):
         eid, _lo, _hi, value, duration, _triggers = _effect_row(effect)
         if eid in STATE_ADD_EFFECTS:
             out["state_add"] = float(value)
@@ -559,13 +787,15 @@ def _triggered_state_and_partition(level: Dict[str, Any]):
     return split, out
 
 
-def triggered_state_columns(level: Dict[str, Any]) -> Dict[str, float]:
+def triggered_state_columns(level: Dict[str, Any],
+                            level_resolver: Any = None) -> Dict[str, float]:
     """The five TB/TE/state row values for one raw (or graph-shaped) level."""
-    return _triggered_state_and_partition(level)[1]
+    return _triggered_state_and_partition(level, level_resolver)[1]
 
 
 def mechanic_columns(level: Dict[str, Any],
-                     vocab: Optional[MechanicVocabulary] = None) -> Dict[str, float]:
+                     vocab: Optional[MechanicVocabulary] = None,
+                     level_resolver: Any = None) -> Dict[str, float]:
     """The five numbers the environment needs to *apply* a mechanic, not just describe it.
 
     This is the single place that decides which effect ids drain action points, which push, and
@@ -582,7 +812,7 @@ def mechanic_columns(level: Dict[str, Any],
     """
     vocab = vocab or MechanicVocabulary({})
     out = {"kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0}
-    for effect in (level.get("effects") or []):
+    for effect in _expanded_effects(level, level_resolver):
         eid = int(effect.get("effectId") or -1)
         kind = vocab.kind.get(eid) or classify_effect(
             {"id": eid, "descriptionId": "", "category": 0, "bonusType": 0,
@@ -605,7 +835,7 @@ def mechanic_columns(level: Dict[str, Any],
             out["mp_delta"] -= amount
         elif kind == "mp_gain":
             out["mp_delta"] += amount
-    split, tick_state = _triggered_state_and_partition(level)
+    split, tick_state = _triggered_state_and_partition(level, level_resolver)
     out.update(tick_state)
     tick = (split[1] or split[2]) if split else None
     if tick:
@@ -777,24 +1007,34 @@ def _port_dominant(by_elem) -> Tuple[float, int, float, float]:
     return 0.0, 0, 0.0, 0.0
 
 
-def _port_blended(level, effects, p: float, bonus: float):
+def _port_blended(level, effects, p: float, bonus: float, crit_effects=None):
     by_elem = _port_by_element(effects)
     if p > 0:
-        crit_by = _port_by_element(_port_critical_effects(level))
+        crit_by = _port_by_element(
+            crit_effects if crit_effects is not None
+            else _port_critical_effects(level))
         if crit_by:
             by_elem = _port_blend(by_elem, crit_by, p, bonus)
     return by_elem
 
 
-def lumped_damage(level: Dict[str, Any], caster_ctx=None) -> Tuple[float, int, float, float]:
+def lumped_damage(level: Dict[str, Any], caster_ctx=None,
+                  level_resolver=None) -> Tuple[float, int, float, float]:
     """`(damage, element_idx, dmg_min, dmg_max)` over all damage effects --
-    the port of `live_adapter.expected_damage` minus its heal return."""
+    the port of `live_adapter.expected_damage` minus its heal return.
+    With `level_resolver`, execute-spell riders inline per tier: normal
+    list at flag False, crit list at flag True (client selection rule);
+    without one, bit-identical."""
     p = crit_probability(level, caster_ctx)
     bonus = _port_ctx_stat(caster_ctx, _PORT_CRIT_DMG_KEYS)
-    return _port_dominant(_port_blended(level, level.get("effects") or [], p, bonus))
+    crit_effects = _expanded_effects(level, level_resolver, critical=True) \
+        if level_resolver is not None else None
+    return _port_dominant(_port_blended(
+        level, _expanded_effects(level, level_resolver), p, bonus,
+        crit_effects))
 
 
-def partition_damage(level: Dict[str, Any], caster_ctx=None):
+def partition_damage(level: Dict[str, Any], caster_ctx=None, level_resolver=None):
     """`(instant, tb, te)` mirroring `live_adapter._partition_damage`.
 
     Structure and fallback guards come from the NORMAL damage effects;
@@ -818,7 +1058,11 @@ def partition_damage(level: Dict[str, Any], caster_ctx=None):
             return False
         return eid in _PORT_ELEMENT and bool(lo or hi)
 
-    effects = [e for e in (level.get("effects") or []) if is_damage(e)]
+    # Execute-spell riders inline per tier: NORMAL list (flag False) sets
+    # structure and pricing, so an exec TB/TE tick arms; crit tiers blend
+    # from the CRIT list expanded at flag True. No resolver -> exactly the
+    # pre-exec price.
+    effects = [e for e in _expanded_effects(level, level_resolver) if is_damage(e)]
     if not effects:
         return None
     if any(str(e.get("triggers") or "") not in ("I", "TB", "TE") for e in effects):
@@ -838,7 +1082,9 @@ def partition_damage(level: Dict[str, Any], caster_ctx=None):
     bonus = _port_ctx_stat(caster_ctx, _PORT_CRIT_DMG_KEYS)
     crit_parts = {t: [] for t in ("I", "TB", "TE")}
     if p > 0:
-        for eff in _port_critical_effects(level):
+        crit_source = _expanded_effects(level, level_resolver, critical=True) \
+            if level_resolver is not None else _port_critical_effects(level)
+        for eff in crit_source:
             if is_damage(eff) and str(eff.get("triggers") or "") in crit_parts:
                 crit_parts[str(eff.get("triggers") or "")].append(eff)
 

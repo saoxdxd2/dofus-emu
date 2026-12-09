@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import unittest
 
-from combat.encounter.mechanics import (KINDS, KIND_INDEX, MechanicVocabulary,
-                                        classify_effect, columns_from_record,
-                                        crit_probability, encode_level,
-                                        encode_official, lumped_damage,
-                                        partition_damage)
+from combat.encounter.mechanics import (EXECUTE_SPELL_EFFECTS, KINDS, KIND_INDEX,
+                                        MechanicVocabulary, classify_effect,
+                                        columns_from_record, crit_probability,
+                                        encode_level, encode_official,
+                                        lumped_damage, partition_damage,
+                                        resolve_executed_effects)
 
 
 def _defn(eid, description):
@@ -419,6 +420,236 @@ class CritProbabilitySeamTests(unittest.TestCase):
         # Lumped dominant blends per element across tiers: fire normal
         # tier 20, crit tier 30 -> 25.
         self.assertEqual((25.0, 2, 25.0, 25.0), lumped_damage(lv))
+
+
+def _jsonl_eff(eid, lo, hi, duration=0, triggers="I", value=0):
+    return {"effect_id": eid, "dice_num": lo, "dice_side": hi, "value": value,
+            "duration": duration, "triggers": triggers}
+
+
+def _raw_eff(eid, num, side, duration=0, triggers="I", value=0):
+    return {"effectId": eid, "diceNum": num, "diceSide": side, "value": value,
+            "duration": duration, "triggers": triggers}
+
+
+class ExecuteSpellResolutionTests(unittest.TestCase):
+    """Synthetic (labelled) 792/1160 expansion: `resolve_executed_effects`.
+
+    Resolver levels are plain dicts in client rank order (the stored order
+    both adapters supply; ordering proof against the shipped tables is in
+    `test_live_adapter_mech.ExecuteSpellTests`). Parent spell 7001 executes
+    spell 7002; 7002's ranks differ so rank selection is observable.
+    """
+
+    def setUp(self):
+        self.levels = {
+            7001: [{"level_id": 9001, "spell_id": 7001, "effects": [
+                _jsonl_eff(1160, 7002, 2, value=999)]}],
+            7002: [
+                {"level_id": 9011, "spell_id": 7002, "effects": [
+                    _jsonl_eff(99, 10, 10)]},
+                {"level_id": 9012, "spell_id": 7002, "effects": [
+                    _jsonl_eff(99, 20, 20), _jsonl_eff(97, 4, 6, duration=2,
+                                                       triggers="TB")]}],
+        }
+        self.resolver = lambda sid: self.levels.get(int(sid)) or []
+
+    def test_exec_ids_are_792_and_1160(self):
+        self.assertEqual(frozenset({792, 1160}), EXECUTE_SPELL_EFFECTS)
+
+    def test_rank2_picks_second_level_and_value_is_ignored(self):
+        parent = self.levels[7001][0]["effects"]
+        expanded, skipped = resolve_executed_effects(
+            parent, self.resolver, parent_spell_id=7001, parent_level_id=9001)
+        self.assertEqual(0, skipped)
+        self.assertEqual(parent + self.levels[7002][1]["effects"], expanded)
+
+    def test_rank1_picks_first_level_raw_key_convention(self):
+        parent = [_raw_eff(792, 7002, 1)]
+        raw_levels = {7002: [
+            {"id": 9011, "spellId": 7002, "effects": [_raw_eff(99, 2, 6)]},
+            {"id": 9012, "spellId": 7002, "effects": [_raw_eff(99, 4, 6)]}]}
+        expanded, skipped = resolve_executed_effects(
+            parent, lambda sid: raw_levels.get(int(sid)) or [])
+        self.assertEqual(0, skipped)
+        self.assertEqual(parent + raw_levels[7002][0]["effects"], expanded)
+
+    def test_recursion_appends_depth_two_in_encounter_order(self):
+        levels = {
+            7001: [{"level_id": 9001, "effects": [_jsonl_eff(1160, 7002, 1)]}],
+            7002: [{"level_id": 9011, "effects": [
+                _jsonl_eff(99, 5, 5), _jsonl_eff(792, 7003, 1)]}],
+            7003: [{"level_id": 9021, "effects": [_jsonl_eff(97, 7, 7)]}],
+        }
+        expanded, skipped = resolve_executed_effects(
+            levels[7001][0]["effects"], lambda s: levels.get(int(s)) or [],
+            parent_spell_id=7001, parent_level_id=9001)
+        self.assertEqual(0, skipped)
+        self.assertEqual([1160, 99, 792, 97],
+                         [e["effect_id"] for e in expanded])
+
+    def test_sibling_branches_expand_independently(self):
+        # Path chain, not a global visited set: two identical execs both land.
+        parent = [_jsonl_eff(792, 7002, 1), _jsonl_eff(792, 7002, 1)]
+        expanded, skipped = resolve_executed_effects(
+            parent, self.resolver, parent_spell_id=7001, parent_level_id=9001)
+        self.assertEqual(0, skipped)
+        self.assertEqual(4, len(expanded))
+
+    def test_cycle_same_level_stops_and_counts(self):
+        # A(rank1) -> B(rank1) -> A(rank1): B lands, the A re-entry stops.
+        levels = {
+            7001: [{"level_id": 9001, "effects": [_jsonl_eff(1160, 7002, 1)]}],
+            7002: [{"level_id": 9011, "effects": [
+                _jsonl_eff(99, 5, 5), _jsonl_eff(1160, 7001, 1)]}],
+        }
+        expanded, skipped = resolve_executed_effects(
+            levels[7001][0]["effects"], lambda s: levels.get(int(s)) or [],
+            parent_spell_id=7001, parent_level_id=9001)
+        self.assertEqual(1, skipped)
+        self.assertEqual([1160, 99, 1160], [e["effect_id"] for e in expanded])
+
+    def test_self_exec_distinct_rank_expands_same_rank_stops(self):
+        # Level-node identity, not spell identity (spell 630 shipped shape):
+        # rank1 -> rank2 expands; rank1 -> rank1 contributes nothing twice.
+        levels = {7001: [
+            {"level_id": 9001, "effects": [_jsonl_eff(792, 7001, 2)]},
+            {"level_id": 9002, "effects": [_jsonl_eff(93, 25, 25)]}]}
+        resolver = lambda s: levels.get(int(s)) or []
+        expanded, skipped = resolve_executed_effects(
+            levels[7001][0]["effects"], resolver,
+            parent_spell_id=7001, parent_level_id=9001)
+        self.assertEqual((0, 2), (skipped, len(expanded)))
+        levels[7001][0]["effects"] = [_jsonl_eff(792, 7001, 1)]
+        expanded, skipped = resolve_executed_effects(
+            levels[7001][0]["effects"], resolver,
+            parent_spell_id=7001, parent_level_id=9001)
+        self.assertEqual((1, 1), (skipped, len(expanded)))
+
+    def test_spell_id_only_root_blocks_any_self_exec(self):
+        expanded, skipped = resolve_executed_effects(
+            [_jsonl_eff(792, 7001, 2)], self.resolver, parent_spell_id=7001)
+        self.assertEqual((1, 1), (skipped, len(expanded)))
+
+    def test_anomalies_skip_and_count(self):
+        cases = [
+            _jsonl_eff(792, 7002, 0),    # rank 0
+            _jsonl_eff(1160, 7002, 3),   # rank past the 2-level list
+            _jsonl_eff(1160, 7999, 1),   # unknown executed spell
+            _jsonl_eff(1160, 0, 1),      # no executed spell id
+        ]
+        for eff in cases:
+            with self.subTest(eff=eff):
+                expanded, skipped = resolve_executed_effects(
+                    [eff], self.resolver, parent_spell_id=7001,
+                    parent_level_id=9001)
+                self.assertEqual(([eff], 1), (expanded, skipped))
+
+    def test_partition_and_lumped_expand_only_with_resolver(self):
+        lv = {"spell_id": 7001, "level_id": 9001, "crit_probability": 0,
+              "effects": [_jsonl_eff(99, 10, 10), _jsonl_eff(1160, 7002, 2)]}
+        # No resolver: parent alone (instant 10, no tick) -- and the exec
+        # rows in rank test above prove the same levels with a resolver.
+        self.assertEqual(((10.0, 2, 10.0, 10.0), None, None),
+                         partition_damage(lv))
+        # Rank2: fire 20 instant tier wins; exec earth TB 4-6 dur2 arms.
+        self.assertEqual(((20.0, 2, 20.0, 20.0), (5.0, 1, 2), None),
+                         partition_damage(lv, level_resolver=self.resolver))
+        self.assertEqual((20.0, 2, 20.0, 20.0),
+                         lumped_damage(lv, level_resolver=self.resolver))
+
+    def test_crit_tier_selects_crit_lists_and_propagates(self):
+        # Crit-in-crit (synthetic, labelled): A crit exec -> B; B crit
+        # exec -> C. At flag True both levels contribute CRIT lists; the
+        # same parent crit list at flag False contributes normal lists.
+        levels = {
+            7002: [{"level_id": 9011, "effects": [
+                        _jsonl_eff(99, 5, 5), _jsonl_eff(1160, 7003, 1)],
+                      "critical_effects": [
+                        _jsonl_eff(99, 9, 9), _jsonl_eff(1160, 7003, 1)]}],
+            7003: [{"level_id": 9021, "effects": [_jsonl_eff(97, 3, 3)],
+                    "critical_effects": [_jsonl_eff(97, 7, 7)]}],
+        }
+        resolver = lambda s: levels.get(int(s)) or []
+        parent_crit = [_jsonl_eff(1160, 7002, 1)]
+        crit_exp, sk = resolve_executed_effects(
+            parent_crit, resolver, critical=True)
+        self.assertEqual(0, sk)
+        self.assertEqual([1160, 99, 1160, 97],
+                         [e["effect_id"] for e in crit_exp])
+        self.assertEqual([(99, 9), (97, 7)],
+                         [(e["effect_id"], e["dice_num"])
+                          for e in crit_exp if e["effect_id"] in (97, 99)])
+        norm_exp, sk = resolve_executed_effects(
+            parent_crit, resolver, critical=False)
+        self.assertEqual(0, sk)
+        self.assertEqual([(99, 5), (97, 3)],
+                         [(e["effect_id"], e["dice_num"])
+                          for e in norm_exp if e["effect_id"] in (97, 99)])
+
+    def test_crit_flag_drops_when_crit_list_empty(self):
+        # B has no crit list: crit-tier expansion falls back to B normal
+        # and the flag drops, so nested C contributes NORMAL, not crit.
+        levels = {
+            7002: [{"level_id": 9011, "critical_effects": [],
+                    "effects": [_jsonl_eff(1160, 7003, 1)]}],
+            7003: [{"level_id": 9021, "effects": [_jsonl_eff(97, 3, 3)],
+                    "critical_effects": [_jsonl_eff(97, 7, 7)]}],
+        }
+        expanded, sk = resolve_executed_effects(
+            [_jsonl_eff(1160, 7002, 1)], lambda s: levels.get(int(s)) or [],
+            critical=True)
+        self.assertEqual(0, sk)
+        self.assertEqual([(97, 3)],
+                         [(e["effect_id"], e["dice_num"])
+                          for e in expanded if e["effect_id"] == 97])
+
+    def test_empty_normal_fallback_both_tiers(self):
+        # Target normal empty, crit present: BOTH flags select crit list
+        # (client 86215 empty-normal clause) -- spell 6061/6063 shape.
+        levels = {7002: [{"level_id": 9011, "effects": [],
+                           "critical_effects": [_jsonl_eff(98, 17, 19)]}]}
+        resolver = lambda s: levels.get(int(s)) or []
+        for critical in (False, True):
+            with self.subTest(critical=critical):
+                expanded, sk = resolve_executed_effects(
+                    [_jsonl_eff(1160, 7002, 1)], resolver, critical=critical)
+                self.assertEqual(0, sk)
+                self.assertEqual([1160, 98],
+                                 [e["effect_id"] for e in expanded])
+
+    def test_partition_crit_tier_prices_exec_crit_list(self):
+        # Parent normal instant 10 (no exec row); parent crit list carries
+        # 20 plus exec -> B whose crit list is 40 (normal 30). Crit tier
+        # selection blends 0.5*10 + 0.5*max(20,40) = 25; normal-list or
+        # unexpanded crit blends would give 20 / 15 respectively.
+        levels = {7002: [{"level_id": 9011, "spell_id": 7002,
+                           "effects": [_jsonl_eff(99, 30, 30)],
+                           "critical_effects": [_jsonl_eff(99, 40, 40)]}]}
+        lv = {"spell_id": 7001, "level_id": 9001, "crit_probability": 50,
+              "effects": [_jsonl_eff(99, 10, 10)],
+              "critical_effects": [_jsonl_eff(99, 20, 20),
+                                   _jsonl_eff(1160, 7002, 1)]}
+        resolver = lambda s: levels.get(int(s)) or []
+        self.assertEqual(((15.0, 2, 15.0, 15.0), None, None),
+                         partition_damage(lv))
+        self.assertEqual(((25.0, 2, 25.0, 25.0), None, None),
+                         partition_damage(lv, level_resolver=resolver))
+        self.assertEqual((25.0, 2, 25.0, 25.0),
+                         lumped_damage(lv, level_resolver=resolver))
+
+    def test_encode_level_counts_exec_kinds_with_resolver(self):
+        vocab = MechanicVocabulary({"181": {
+            "id": 181, "descriptionId": "Summons #1", "category": 0,
+            "characteristic": 0, "bonusType": 0}})
+        lv = {"spellId": 7001, "id": 9001, "effects": [_raw_eff(1160, 7002, 1)]}
+        raw_resolver = lambda sid: {
+            7002: [{"id": 9011, "spellId": 7002,
+                    "effects": [_raw_eff(181, 3613, 1)]}]}.get(int(sid)) or []
+        rec = encode_level(lv, vocab, level_resolver=raw_resolver)
+        self.assertEqual([3613], rec["summon_ids"])
+        rec_plain = encode_level(lv, vocab)
+        self.assertEqual([], rec_plain["summon_ids"])
 
 
 if __name__ == "__main__":

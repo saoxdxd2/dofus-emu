@@ -257,6 +257,162 @@ class PositionalRetentionRawTableTests(unittest.TestCase):
                 self.assertEqual(damages, [r["damage"] for r in kit])
 
 
+def _exec_touch_eff(effect_id, dice_num, dice_side, duration=0, value=0):
+    return {"effectId": effect_id, "diceNum": dice_num, "diceSide": dice_side,
+            "duration": duration, "triggers": "I", "value": value}
+
+
+class ExecuteSpellTouchSyntheticTests(unittest.TestCase):
+    """Synthetic (labelled) 792/1160 slot pricing on a constructor-less
+    `TouchData` (the w8 pattern): `by_spell` levels shaped like
+    `spelllevels_fr` rows, sorted by level id as `__init__` sorts them.
+    Touch sums damage lines (NdS `_expected`), unlike the live tier rule:
+    parent 1d6 = 3.5 plus exec rank2 4d6 = 14.0 totals 17.5.
+    """
+
+    def _data(self, by_spell, monsters=None):
+        data = TouchData.__new__(TouchData)
+        data.monsters = monsters or {}
+        data.by_spell = by_spell
+        return data
+
+    def _exec_levels(self):
+        return {7002: [
+            {"id": 9011, "spellId": 7002, "apCost": 3, "minRange": 1, "range": 4,
+             "effects": [_exec_touch_eff(99, 2, 6)]},
+            {"id": 9012, "spellId": 7002, "apCost": 3, "minRange": 1, "range": 4,
+             "effects": [_exec_touch_eff(99, 4, 6)]}]}
+
+    def test_1160_rank2_damage_inlines_and_value_is_ignored(self):
+        data = self._data(self._exec_levels())
+        parent = {"id": 9001, "spellId": 7001, "apCost": 4, "minRange": 1,
+                  "range": 5, "effects": [
+                      _exec_touch_eff(1160, 7002, 2, value=999),
+                      _exec_touch_eff(99, 1, 6)]}
+        row = data.slot(parent)
+        self.assertIsNotNone(row)
+        self.assertEqual(17.5, row["damage"])       # 3.5 parent + 14.0 rank2
+        self.assertEqual((4.0, 5.0), (row["ap"], row["rmax"]))  # parent's own
+
+    def test_792_rank1_damage_inlines(self):
+        data = self._data(self._exec_levels())
+        parent = {"id": 9002, "spellId": 7001, "apCost": 4, "minRange": 1,
+                  "range": 5, "effects": [_exec_touch_eff(792, 7002, 1)]}
+        row = data.slot(parent)
+        self.assertEqual(7.0, row["damage"])        # 2 * (6+1)/2 rank1 only
+
+    def test_exec_summon_ids_and_mechanics_inline(self):
+        by_spell = {7002: [
+            {"id": 9011, "spellId": 7002, "apCost": 3, "minRange": 1, "range": 4,
+             "effects": [_exec_touch_eff(181, 77, 1)]}]}
+        data = self._data(by_spell, monsters={"77": {"id": 77}})
+        parent = {"id": 9003, "spellId": 7001, "apCost": 4, "minRange": 0,
+                  "range": 0, "effects": [_exec_touch_eff(1160, 7002, 1)]}
+        row = data.slot(parent)
+        self.assertIsNotNone(row)
+        self.assertEqual([77], row["summon_ids"])
+        self.assertIn("invoke", row["mechanics"])
+        self.assertTrue(row["ally"])                # summoned -> friendly pool
+
+    def test_cycle_stops_at_reentry(self):
+        # A(8001) -> B(8002) -> A(8001 same level): B's damage lands once.
+        by_spell = {
+            8001: [{"id": 9101, "spellId": 8001, "apCost": 2, "minRange": 1,
+                    "range": 3, "effects": [_exec_touch_eff(1160, 8002, 1)]}],
+            8002: [{"id": 9111, "spellId": 8002, "apCost": 2, "minRange": 1,
+                    "range": 3, "effects": [
+                        _exec_touch_eff(99, 2, 6), _exec_touch_eff(1160, 8001, 1)]}]}
+        data = self._data(by_spell)
+        row = data.slot(by_spell[8001][0])
+        self.assertIsNotNone(row)
+        self.assertEqual(7.0, row["damage"])
+
+    def test_anomaly_ranks_contribute_parent_only(self):
+        data = self._data(self._exec_levels())
+        for rank in (0, 9):
+            with self.subTest(rank=rank):
+                parent = {"id": 9004, "spellId": 7001, "apCost": 4,
+                          "minRange": 1, "range": 5, "effects": [
+                              _exec_touch_eff(1160, 7002, rank),
+                              _exec_touch_eff(99, 1, 6)]}
+                self.assertEqual(3.5, data.slot(parent)["damage"])
+
+    def test_empty_normal_target_contributes_crit_list(self):
+        # Client empty-normal fallback (script.js:86215): exec target
+        # level 9011 normal=[] crit=[99 2d6] prices 7.0 in touch slot
+        # (normal tier expansion, flag False) -- spell 6061/6063 shape.
+        by_spell = {7002: [
+            {"id": 9011, "spellId": 7002, "apCost": 3, "minRange": 1, "range": 4,
+             "effects": [], "criticalEffect": [_exec_touch_eff(99, 2, 6)]}]}
+        data = self._data(by_spell)
+        parent = {"id": 9006, "spellId": 7001, "apCost": 4, "minRange": 1,
+                  "range": 5, "effects": [_exec_touch_eff(1160, 7002, 1)]}
+        row = data.slot(parent)
+        self.assertIsNotNone(row)
+        self.assertEqual(7.0, row["damage"])
+
+    def test_constructor_less_without_by_spell_skips_not_crashes(self):
+        data = TouchData.__new__(TouchData)
+        data.monsters = {}
+        parent = {"id": 9005, "spellId": 7001, "apCost": 4, "minRange": 1,
+                  "range": 5, "effects": [_exec_touch_eff(1160, 7002, 1)]}
+        self.assertIsNone(data.slot(parent))
+
+
+class ExecuteSpellTouchRawTableTests(unittest.TestCase):
+    """Shipped witness joined from `recon/static/raw` (no fetched corpus):
+    spell 1741 level 9171's only effect is 792 -> 1742 rank 1; level 9176
+    carries four steals at diceNum 13 / diceSide 18. Touch `_expected`
+    reads NdS (13 * 19/2 = 123.5 each, summed = 494.0) -- the pre-existing
+    touch convention for every such row, exec or not."""
+
+    @classmethod
+    def setUpClass(cls):
+        raw = ROOT / "recon" / "static" / "raw"
+        if not (raw / "class_SpellLevels.json").is_file():
+            raise unittest.SkipTest("raw shipped tables not present")
+        levels = json.loads((raw / "class_SpellLevels.json").read_text("utf-8"))
+        cls.touch = TouchData.__new__(TouchData)
+        cls.touch.monsters = json.loads((raw / "class_Monsters.json").read_text("utf-8"))
+        cls.touch.levels = levels
+        cls.touch.by_spell = {}
+        for row in levels.values():
+            cls.touch.by_spell.setdefault(int(row["spellId"]), []).append(row)
+        for rows in cls.touch.by_spell.values():
+            rows.sort(key=lambda r: int(r.get("id") or 0))  # TouchData.__init__ order
+
+    def test_shipped_1741_slot_prices_exec_damage(self):
+        level = self.touch._level_for(1741)
+        self.assertEqual(9171, level["id"])
+        self.assertEqual([(792, 1742, 1)],
+                         [(e["effectId"], e["diceNum"], e["diceSide"])
+                          for e in level["effects"]])
+        exec_level = self.touch.by_spell[1742][0]
+        self.assertEqual(9176, exec_level["id"])
+        row = self.touch.slot(level)
+        self.assertIsNotNone(row)
+        self.assertEqual(4 * 13 * 19 / 2.0, row["damage"])
+        self.assertTrue(row["saturates_feature"])
+
+    def test_id_order_equals_client_rank_order_for_every_exec_target(self):
+        # Touch `by_spell` is sorted by level id; rank indexing is correct
+        # shipped iff id order == `class_Spells.spellLevels` (client order)
+        # for every executed-spell target. Only 2322/2323 differ, neither
+        # a target (see ordering proof in test_live_adapter_mech).
+        raw = ROOT / "recon" / "static" / "raw"
+        spells_raw = json.loads((raw / "class_Spells.json").read_text("utf-8"))
+        targets = {int(e["diceNum"])
+                   for rows in self.touch.by_spell.values() for row in rows
+                   for e in (row.get("effects") or [])
+                   if int(e.get("effectId") or -1) in (792, 1160)}
+        self.assertTrue(targets)
+        for tid in targets:
+            self.assertEqual(spells_raw[str(tid)]["spellLevels"],
+                             [r["id"] for r in self.touch.by_spell[tid]],
+                             "exec target %d id order != client order" % tid)
+        self.assertFalse({2322, 2323} & targets)
+
+
 class SourceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
