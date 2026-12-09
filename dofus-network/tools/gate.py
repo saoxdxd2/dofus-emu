@@ -175,7 +175,7 @@ def command_for(path):
         path.read_text(encoding="utf-8-sig"), re.MULTILINE,
     ):
         script = ("import sys; sys.path.insert(0, %r); import pytest; "
-                  "raise SystemExit(pytest.main(['-q', %r]))" % (str(ROOT), str(path)))
+                  "raise SystemExit(pytest.main(['-q', '-p', 'no:cacheprovider', %r]))" % (str(ROOT), str(path)))
         return [sys.executable, "-c", script]
     module = ".".join(path.relative_to(ROOT).with_suffix("").parts)
     script = BOOTSTRAP % ((str(ROOT), module, str(path)),)
@@ -332,7 +332,6 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     env = dict(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
     # Offline checks must not initialize runtime telemetry in child processes.
