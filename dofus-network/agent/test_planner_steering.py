@@ -183,57 +183,118 @@ class ProbeTests(unittest.TestCase):
         self.assertIsNone(planner.last_probe)
 
 
-class ShippedArtifactTests(unittest.TestCase):
-    """The artifacts that ship, judged against the checkpoint they name."""
+class FailOpenLoadingTests(unittest.TestCase):
+    """Sidecars are optional and fail open.
 
-    def test_the_steering_artifact_is_bound_to_the_shipped_checkpoint(self):
-        path = REPO_ROOT / "models" / "tool_policy_sae.json"
-        if not path.is_file():
-            self.skipTest("no steering artifact")
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        sha = hashlib.sha256(MODEL.read_bytes()).hexdigest()
-        self.assertEqual(payload.get("model_sha256"), sha,
-                         "steering artifact was measured on a different graph")
-        block = payload.get("steering") or {}
-        # Measured values for the shipped checkpoint; regenerate via
-        # ai/train_tool_sae.py when the checkpoint changes and update these.
-        self.assertEqual(int(block.get("latent")), 903)
-        self.assertAlmostEqual(float(block.get("alpha")), 3.0, places=6)
-        self.assertEqual(int((block.get("mask") or {}).get("feature")), OBS_STALE)
-        self.assertEqual(len(block.get("d_off_map") or []), 192)
-        self.assertEqual(len(block.get("w_out") or []), 21)
+    The shipped SAE/probe artifacts were deleted with the legacy artifacts, so
+    the planner must load the base graph alone: no hidden output, no steering,
+    no probe, and no probe logged on a decision. The present case is exercised
+    with labelled synthetic sidecars in a temp directory whose digests match
+    the copied base graph.
+    """
 
-    def test_the_probe_artifact_is_disabled_and_bound_to_the_checkpoint(self):
-        path = REPO_ROOT / "models" / "tool_policy_probe.json"
-        if not path.is_file():
-            self.skipTest("no probe artifact")
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        sha = hashlib.sha256(MODEL.read_bytes()).hexdigest()
-        self.assertEqual(payload.get("model_sha256"), sha)
-        # Regenerated for the shipped checkpoint: it clears the 0.65 enable
-        # rule on val (ai/train_transition_probe.py measures it again).
-        self.assertTrue(bool(payload.get("enabled")),
-                        "the probe did not clear the 0.65 enable rule")
-        self.assertGreaterEqual(float((payload.get("metrics") or {})
-                                      .get("val", {}).get("auc", 0.0)), 0.65)
+    def _sidecar_free_copy(self, directory):
+        import shutil
 
-    def test_the_planner_loads_the_hidden_graph_and_logs_the_probe(self):
+        path = Path(directory) / "model.onnx"
+        shutil.copyfile(MODEL, path)
+        shutil.copyfile(MODEL.with_suffix(".json"), path.with_suffix(".json"))
+        return path
+
+    def _synthetic_sidecars(self, directory, model_path):
+        """Synthetic probe + SAE + hidden graph bound to the copied graph by digest."""
+        import onnx
+        from onnx import helper
+
+        tools = json.loads(model_path.with_suffix(".json").read_text(
+            encoding="utf-8"))["tools"]
+        hidden_name = "synthetic_hidden"
+        graph = onnx.load(str(model_path))
+        graph.graph.node.append(helper.make_node(
+            "Identity", ["logits"], [hidden_name], name="synthetic_hidden_tap"))
+        graph.graph.output.append(helper.make_tensor_value_info(
+            hidden_name, onnx.TensorProto.FLOAT, [None, len(tools)]))
+        hidden_path = Path(directory) / "model_hidden.onnx"
+        onnx.save(graph, str(hidden_path))
+        digest = hashlib.sha256(model_path.read_bytes()).hexdigest()
+        hidden_sha = hashlib.sha256(hidden_path.read_bytes()).hexdigest()
+        probe = {
+            "model_sha256": digest,
+            "hidden_output": hidden_name,
+            "hidden_model_sha256": hidden_sha,
+            "enabled": True,
+            "tau": 0.2121,
+            "penalty": 0.25,
+            "b": -10.0,
+            "w": [0.0] * len(tools),
+            "mean": [0.0] * len(tools),
+            "std": [1.0] * len(tools),
+            "read_only_tools": ["state.snapshot"],
+        }
+        (Path(directory) / "model_probe.json").write_text(
+            json.dumps(probe), encoding="utf-8")
+        sae = {
+            "model_sha256": digest,
+            "hidden_output": hidden_name,
+            "hidden_model_sha256": hidden_sha,
+            "tools": tools,
+            "steering": {
+                "latent": 901,
+                "alpha": 1.0,
+                "logit_scale": 1.0,
+                "d_off_map": [1.0] + [0.0] * (len(tools) - 1),
+                "w_out": [[0.0] * len(tools) for _ in tools],
+                "mask": {"feature": OBS_STALE, "name": "obs_stale", "threshold": 0.5},
+            },
+        }
+        (Path(directory) / "model_sae.json").write_text(
+            json.dumps(sae), encoding="utf-8")
+        return hidden_name
+
+    def test_the_planner_loads_the_base_graph_when_sidecars_are_absent(self):
         if not MODEL.is_file():
             self.skipTest("no shipped checkpoint")
-        planner = NNPlanner(model_path=MODEL, stack_mode="off")
-        planner._ensure_model()
-        probe_payload = json.loads(
-            (REPO_ROOT / "models" / "tool_policy_probe.json").read_text(encoding="utf-8"))
-        self.assertEqual(planner.hidden_output, probe_payload.get("hidden_output"))
-        self.assertEqual(planner.hidden_index, 2)
-        self.assertIsNotNone(planner.steering)
-        self.assertIsNotNone(planner.probe)
-        with mock.patch("agent.features.objective_features_history",
-                        return_value=[0.0] * planner.expected_features):
-            planner._choose_tool({"level_min": 1}, 0, {}, {})
-        self.assertIsNotNone(planner.last_probe,
-                             "the probe score was not recorded on the decision")
-        self.assertIn("score", planner.last_probe)
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            planner = NNPlanner(model_path=self._sidecar_free_copy(directory),
+                                stack_mode="off")
+            planner._ensure_model()
+            self.assertIsNotNone(planner.session)
+            self.assertTrue(planner.tools)
+            self.assertIsNone(planner.hidden_output)
+            self.assertIsNone(planner.hidden_index)
+            self.assertIsNone(planner.steering)
+            self.assertIsNone(planner.probe)
+            with mock.patch("agent.features.objective_features_history",
+                            return_value=[0.0] * planner.expected_features):
+                planner._choose_tool({"level_min": 1}, 0, {}, {})
+            self.assertIsNone(planner.last_probe)
+
+    def test_the_planner_loads_synthetic_sidecars_and_logs_the_probe(self):
+        if not MODEL.is_file():
+            self.skipTest("no shipped checkpoint")
+        try:
+            import onnx  # noqa: F401
+        except ImportError:
+            self.skipTest("onnx package unavailable to build the synthetic hidden graph")
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            model_path = self._sidecar_free_copy(directory)
+            hidden_name = self._synthetic_sidecars(directory, model_path)
+            planner = NNPlanner(model_path=model_path, stack_mode="off")
+            planner._ensure_model()
+            self.assertEqual(planner.hidden_output, hidden_name)
+            self.assertEqual(planner.hidden_index, 2)
+            self.assertIsNotNone(planner.steering)
+            self.assertIsNotNone(planner.probe)
+            with mock.patch("agent.features.objective_features_history",
+                            return_value=[0.0] * planner.expected_features):
+                planner._choose_tool({"level_min": 1}, 0, {}, {})
+            self.assertIsNotNone(planner.last_probe,
+                                 "the probe score was not recorded on the decision")
+            self.assertIn("score", planner.last_probe)
 
 
 if __name__ == "__main__":

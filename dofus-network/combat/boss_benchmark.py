@@ -161,7 +161,7 @@ def run(args: argparse.Namespace) -> int:
     solver = BattleSolver(beam_width=args.beam_width,
                           max_actions=args.max_actions)
     model = None
-    if not args.no_value and Path(args.value).exists():
+    if not args.no_value and args.value and Path(args.value).exists():
         import pickle
         try:
             model = pickle.loads(Path(args.value).read_bytes())["model"]
@@ -204,7 +204,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--boss", default=None, choices=sorted(BOSSES))
     parser.add_argument("--map", default=str(DEFAULT_MAP))
     parser.add_argument("--out", default=str(DEFAULT_OUT))
-    parser.add_argument("--value", default=str(REPO_ROOT / "models" / "duel_value_v4_0.pkl"))
+    parser.add_argument("--value", default=None,
+                        help="optional duel value checkpoint (a .pkl with a 'model' entry)")
     parser.add_argument("--no-value", dest="no_value", action="store_true")
     parser.add_argument("--beam-width", dest="beam_width", type=int, default=12)
     parser.add_argument("--max-actions", dest="max_actions", type=int, default=3)

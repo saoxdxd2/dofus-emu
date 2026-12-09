@@ -31,8 +31,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DATA = REPO_ROOT / "kaggle" / "tpu_selfplay" / "dataset" / "encounters.npz"
-DEFAULT_MODEL = REPO_ROOT / "models" / "duel_value_v4_0.pkl"
+DEFAULT_DATA = REPO_ROOT / "data" / "game_graph" / "encounters_gen.npz"
 DEFAULT_OUT = REPO_ROOT / "benchmarks" / "duel_v4_0.json"
 
 
@@ -185,6 +184,9 @@ def evaluate_matchup(name: str, data, levels, cells, rows, games: int,
 
 
 def run(args: argparse.Namespace) -> int:
+    if not args.model_out:
+        raise SystemExit("--model-out is required: pass an explicit output path "
+                         "for the trained duel value model")
     started = time.time()
     data, levels = load_data(Path(args.data))
     cells = load_map(Path(args.map))
@@ -273,7 +275,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-actions", type=int, default=2)
     p.add_argument("--max-rounds", type=int, default=12)
     p.add_argument("--seed", type=int, default=7)
-    p.add_argument("--model-out", default=str(DEFAULT_MODEL))
+    p.add_argument("--model-out", default=None,
+                   help="output path for the trained duel value model (required)")
     p.add_argument("--out", default=str(DEFAULT_OUT))
     return p
 

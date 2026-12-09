@@ -19,7 +19,7 @@ well-ranked value head as badly calibrated, which is exactly what happened once.
 Usage
 -----
     python -m combat.encounter.benchmark \
-        --data kaggle/tpu_selfplay/dataset/encounters.npz \
+        --data data/game_graph/encounters_gen.npz \
         --samples 2048 --start 0 --seeds 1 2 3 \
         --out benchmarks/encounter_v3.json
 """
@@ -47,7 +47,7 @@ from combat.encounter.train import (TABLE_KEYS, make_baseline_rollout, make_eval
 from combat.fight_estimate import estimate_from_facts, fit_calibrator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_DATA = REPO_ROOT / "kaggle" / "tpu_selfplay" / "dataset" / "encounters.npz"
+DEFAULT_DATA = REPO_ROOT / "data" / "game_graph" / "encounters_gen.npz"
 DEFAULT_OUT = REPO_ROOT / "benchmarks" / "encounter_v3.json"
 DEFAULT_CHECKPOINTS = (
     ("v2_base", REPO_ROOT / "models" / "encounter_selfplay_v2_base.pkl"),

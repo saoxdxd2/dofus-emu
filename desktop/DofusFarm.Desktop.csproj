@@ -136,6 +136,7 @@
     <Compile Include="program.cs" />
     <Compile Include="WebView2Backend.cs" />
     <Compile Include="WebView2ClientForm.cs" />
+    <Compile Include="CdnRepairService.cs" />
     <Compile Include="OAuthLoginForm.cs" />
     <Compile Include="win32.cs" />
   </ItemGroup>
