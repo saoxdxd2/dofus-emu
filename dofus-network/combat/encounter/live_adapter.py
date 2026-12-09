@@ -74,6 +74,7 @@ DSV2 = ROOT / "data" / "dataset_v2"
 MONSTERS_FULL_PATH = ROOT / "data" / "cache" / "monsters_full.json"
 
 _RAW_TRIGGERS = None  # (normal, crit) level_id -> [triggers per effect], lazily loaded once
+_RAW_INTERVALS = None  # level_id -> minCastInterval, lazily loaded once
 
 
 def _raw_level_trigger_tables():
@@ -207,6 +208,30 @@ def _expand_effects(level_row: dict, effects, level_resolver, critical=False):
         parent_level_id=(level_row or {}).get("level_id"),
         critical=critical)
     return expanded
+def _raw_level_intervals() -> Dict[int, int]:
+    """`level_id -> minCastInterval` from the shipped `class_SpellLevels`.
+
+    Same bridge as `_raw_level_triggers`: `data/game_graph/spells.jsonl` has
+    no `min_cast_interval` column, so `load_graph` backfills it positionally
+    by level id. 6,252 of 21,656 raw levels carry a nonzero interval
+    (259 at the 63 sentinel, 1 at 99); a missing file degrades to {} --
+    every level reads interval 0, exactly the pre-column behaviour.
+    """
+    global _RAW_INTERVALS
+    if _RAW_INTERVALS is None:
+        raw_path = ROOT.parent / "recon" / "static" / "raw" / "class_SpellLevels.json"
+        intervals: Dict[int, int] = {}
+        if raw_path.is_file():
+            raw = json.loads(raw_path.read_text(encoding="utf-8", errors="replace"))
+            for key, lv in raw.items():
+                if not isinstance(lv, dict):
+                    continue
+                try:
+                    intervals[int(key)] = int(lv.get("minCastInterval") or 0)
+                except (TypeError, ValueError):
+                    continue
+        _RAW_INTERVALS = intervals
+    return _RAW_INTERVALS
 
 
 def cellpoint(cell: int) -> Tuple[int, int]:
@@ -277,6 +302,12 @@ def load_graph(monsters_full_path=None):
                 for pos, eff in enumerate(crit_effects):
                     if "triggers" not in eff and pos < len(raw_crit):
                         eff["triggers"] = raw_crit[pos]
+            if "min_cast_interval" not in lv:
+                # Same raw bridge as triggers: the checked-in graph predates
+                # the column, so backfill it by level id (0 when the raw
+                # table is absent -- the pre-column behaviour).
+                lv["min_cast_interval"] = _raw_level_intervals().get(
+                    int(lv["level_id"]), 0)
             levels[lv["level_id"]] = {**lv, "spell_id": sp["spell_id"]}
             spell_of_level[lv["level_id"]] = sp["spell_id"]
     monsters = {json.loads(l)["monster_id"]: json.loads(l)
@@ -1097,6 +1128,10 @@ def _apply_limit_columns(row: dict, level_row: dict) -> dict:
     row["max_cast_fight"] = float(level_row.get("max_cast_per_fight") or 0)
     row["initial_cooldown"] = float(level_row.get("initial_cooldown") or 0)
     row["global_cooldown"] = float(level_row.get("global_cooldown") or 0)
+    # `min_cast_interval` is backfilled onto graph levels by `load_graph`
+    # from the raw class table (the graph carries no column); a level row
+    # built any other way reads 0 = no interval, per the client formula.
+    row["min_cast_interval"] = float(level_row.get("min_cast_interval") or 0)
     return row
 
 
@@ -1520,9 +1555,10 @@ class FightAdapter:
             # Shipped cast limits (`env.LIMIT_TABLES`): physics-only columns
             # like TB/TE/state -- `observe` never emits them (not in
             # MECH_TABLES), so width is unchanged. Gated on mech_tables
-            # exactly like every column above: off, none of the five keys
+            # exactly like every column above: off, none of the six keys
             # exist, the env creates no counters, and the fight is
-            # bit-identical to the pre-limit one. 0 = unlimited.
+            # bit-identical to the pre-limit one. 0 = unlimited (no
+            # interval, no cap).
             tables["spell_max_cast_turn"] = table(
                 "max_cast_turn", lambda r: r.get("max_cast_turn", 0.0))
             tables["spell_max_cast_target"] = table(
@@ -1533,6 +1569,8 @@ class FightAdapter:
                 "initial_cooldown", lambda r: r.get("initial_cooldown", 0.0))
             tables["spell_global_cooldown"] = table(
                 "global_cooldown", lambda r: r.get("global_cooldown", 0.0))
+            tables["spell_min_cast_interval"] = table(
+                "min_cast_interval", lambda r: r.get("min_cast_interval", 0.0))
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
         for _ai, _rows in slots.items():
             for _si, _r in enumerate(_rows):

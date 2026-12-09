@@ -14,6 +14,8 @@ import sys
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
                                            FightAdapter, _CONDITION_KINDS,
                                            _apply_limit_columns,
@@ -31,7 +33,7 @@ from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
                                            spell_row_from_level,
                                            triggered_end_of_turn,
                                            triggered_start_of_turn)
-from combat.encounter.env import Config
+from combat.encounter.env import Config, action_masks, initial_state, step
 from combat.encounter.mechanics import (KINDS, lumped_damage, partition_damage,
                                         resolve_executed_effects)
 from combat.encounter.mechanics import (KINDS, lumped_damage,
@@ -861,12 +863,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_end_of_turn_elem": (0.0,) * 5,
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
-             "summon_hp": 0.0, "summon_damage": 0.0},
-             "state_remove_id": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 1.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
-             "global_cooldown": 0.0},
+             "global_cooldown": 0.0, "min_cast_interval": 0.0},
             adapter._rows_for_spell_ids([66], 1)[0])
         self.assertEqual(
             {"spell_id": 282, "ap": 6.0, "rmin": 1.0, "rmax": 7.0,
@@ -879,12 +879,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_end_of_turn_elem": (0.95 * 3.0 + 0.05 * 6.0, 0.0, 0.0, 0.0, 0.0),
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
-             "summon_hp": 0.0, "summon_damage": 0.0},
-             "state_remove_id": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 0.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
-             "global_cooldown": 0.0},
+             "global_cooldown": 0.0, "min_cast_interval": 0.0},
             adapter._rows_for_spell_ids([282], 1)[0])
         self.assertEqual(
             {"spell_id": 202, "ap": 4.0, "rmin": 1.0, "rmax": 1.0,
@@ -898,12 +896,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_end_of_turn_elem": (0.0,) * 5,
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
-             "summon_hp": 0.0, "summon_damage": 0.0},
-             "state_remove_id": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 1.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
-             "global_cooldown": 0.0},
+             "global_cooldown": 0.0, "min_cast_interval": 0.0},
             adapter._rows_for_spell_ids([202], 1)[0])
         # Mixed picked rows (ref_level 1 picks levels 2343 / 5536).
         self.assertEqual(
@@ -918,12 +914,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_end_of_turn_elem": (0.0,) * 5,
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
-             "summon_hp": 0.0, "summon_damage": 0.0},
-             "state_remove_id": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 1.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
-             "global_cooldown": 0.0},
+             "global_cooldown": 0.0, "min_cast_interval": 0.0},
             adapter._rows_for_spell_ids([469], 1)[0])
         self.assertEqual(
             {"spell_id": 1014, "ap": 5.0, "rmin": 1.0, "rmax": 1.0,
@@ -937,12 +931,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_end_of_turn_elem": (0.0, 0.95 * 23.0 + 0.05 * 45.5, 0.0, 0.0, 0.0),
              "state_add_id": 0.0, "state_add_duration": 0.0,
              "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
-             "summon_hp": 0.0, "summon_damage": 0.0},
-             "state_remove_id": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 0.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
-             "global_cooldown": 0.0},
+             "global_cooldown": 0.0, "min_cast_interval": 0.0},
             adapter._rows_for_spell_ids([1014], 1)[0])
 
     def test_mech_tables_false_mixed_rows_are_identical_to_pre_split(self):
@@ -1566,10 +1558,9 @@ class PositionalConditionRetentionTests(unittest.TestCase):
                  "shield_points",
                  "summon_bodies", "summon_hp", "summon_damage",
                  "damage_elem", "triggered_start_of_turn_elem",
-                 "triggered_end_of_turn_elem"}
-                 "summon_bodies", "summon_hp", "summon_damage",
+                 "triggered_end_of_turn_elem",
                  "max_cast_turn", "max_cast_target", "max_cast_fight",
-                 "initial_cooldown", "global_cooldown"}
+                 "initial_cooldown", "global_cooldown", "min_cast_interval"}
         for on_row, off_row in zip(on_rows, off_rows):
             self.assertEqual(off_row,
                              {k: v for k, v in on_row.items() if k not in extra})
@@ -1774,10 +1765,10 @@ class SummonEmissionTests(unittest.TestCase):
                          "shield_points",
                          "summon_bodies", "summon_hp", "summon_damage",
                          "damage_elem", "triggered_start_of_turn_elem",
-                         "triggered_end_of_turn_elem"}
-                         "summon_bodies", "summon_hp", "summon_damage",
+                         "triggered_end_of_turn_elem",
                          "max_cast_turn", "max_cast_target", "max_cast_fight",
-                         "initial_cooldown", "global_cooldown"}
+                         "initial_cooldown", "global_cooldown",
+                         "min_cast_interval"}
                 for on_row, off_row in zip(on_rows, off_rows):
                     self.assertEqual(
                         off_row,
@@ -3036,9 +3027,9 @@ class InitiativeAndEnemyPowerTests(unittest.TestCase):
                            float(spec["initiative"][0, 1]))
 LIMIT_TABLES = ("spell_max_cast_turn", "spell_max_cast_target",
                 "spell_max_cast_fight", "spell_initial_cooldown",
-                "spell_global_cooldown")
+                "spell_global_cooldown", "spell_min_cast_interval")
 LIMIT_ROW_KEYS = ("max_cast_turn", "max_cast_target", "max_cast_fight",
-                  "initial_cooldown", "global_cooldown")
+                  "initial_cooldown", "global_cooldown", "min_cast_interval")
 
 
 class CastLimitEmissionTests(unittest.TestCase):
@@ -3065,10 +3056,12 @@ class CastLimitEmissionTests(unittest.TestCase):
                                    "max_cast_per_target": 2,
                                    "max_cast_per_fight": 5,
                                    "initial_cooldown": 3,
-                                   "global_cooldown": -1})
+                                   "global_cooldown": -1,
+                                   "min_cast_interval": 2})
         self.assertEqual({"max_cast_turn": 1.0, "max_cast_target": 2.0,
                           "max_cast_fight": 5.0, "initial_cooldown": 3.0,
-                          "global_cooldown": -1.0}, row)
+                          "global_cooldown": -1.0,
+                          "min_cast_interval": 2.0}, row)
 
     def test_poison66_emits_per_target_one_under_mech_tables(self):
         tables, lv = self.single_player_tables(POISON_SPELL)
@@ -3127,6 +3120,77 @@ class CastLimitEmissionTests(unittest.TestCase):
                           "initial_cooldown": 538,
                           "global_cooldown": 166}, nonzero)
         self.assertEqual(21624, zero_fight)
+
+    def test_min_cast_interval_backfilled_from_raw_by_level_id(self):
+        # The graph has no interval column; `load_graph` backfills it from
+        # raw `class_SpellLevels.minCastInterval` by level id (the triggers
+        # bridge). Witnesses: spell 16 levels 77/78 (3/2), spell 343 level
+        # 1711 (2), spell 7163 level 31261 (63 sentinel).
+        import json as _json
+        raw_path = (Path(__file__).resolve().parents[2]
+                    / "recon/static/raw/class_SpellLevels.json")
+        if not raw_path.is_file():
+            raise unittest.SkipTest("raw shipped tables not present")
+        raw = _json.loads(raw_path.read_text(encoding="utf-8", errors="replace"))
+        adapter = FightAdapter(Config())
+        for level_id, want in ((77, 3), (78, 2), (1711, 2), (31261, 63)):
+            self.assertEqual(want, raw[str(level_id)]["minCastInterval"])
+            self.assertEqual(want, adapter.levels[level_id]["min_cast_interval"],
+                             f"level {level_id} backfill")
+        # Distribution over the backfilled graph: 6,252 of 21,656 levels.
+        nonzero = sum(1 for lv in adapter.levels.values()
+                      if (lv.get("min_cast_interval") or 0) > 0)
+        self.assertEqual(6252, nonzero)
+
+    def test_interval_witness_spell343_casts_turn0_blocked1_lands2(self):
+        # Shipped witness, end to end through the adapter: spell 343 level
+        # 1711 (raw minCastInterval 2, effect 100 dice 21-25, triggers I).
+        # Client formula (getCooldown): blocked while turns-since-cast < 2.
+        adapter = FightAdapter(Config(spells=1, enemies=1), mech_tables=True)
+        lv = adapter.levels[1711]
+        self.assertEqual(343, lv["spell_id"])
+        self.assertEqual(2, lv["min_cast_interval"])
+        sp = {"id": 343, "spell_level_id": 1711,
+              "ap_cost": lv.get("ap_cost"), "min_range": lv.get("min_range"),
+              "range": lv.get("range")}
+        foe_name = next(iter(adapter.name_to_id))
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 500,
+                     "ap": 12, "mp": 3, "cell": 0},
+                    {"id": 2, "is_me": False, "name": foe_name, "hp": 500,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        spec, tables, slots, _grades = adapter.build(fighters, [sp],
+                                                     pins={0: [343]})
+        self.assertEqual([343], slots[0])
+        self.assertEqual(2.0, float(tables["spell_min_cast_interval"][0, 0, 0]))
+        self.assertEqual(23.0, float(tables["spell_damage"][0, 0, 0]))
+        # Adapter geometry comes from capture cells; pin the range in play.
+        # The fighter hp above (500) exceeds the foe grade's life_points,
+        # which the env clamps on the first step, so start the foe at its
+        # grade hp with resists zeroed: a landed cast then drops exactly
+        # the table damage (23), and a blocked one drops 0.
+        spec["dist"] = np.full_like(np.asarray(spec["dist"]), 2.0)
+        spec["hp"][0, 1] = spec["max_hp"][0, 1]
+        spec["res"][:] = 0
+        cfg = adapter.cfg
+        from combat.encounter.backend import XP
+        spec = {k: XP.asarray(v) for k, v in spec.items()}
+        tables = {k: XP.asarray(v) for k, v in tables.items()}
+        state = initial_state(spec, tables, cfg)
+
+        def acts(spell_idx):
+            return {"move": np.asarray([[1, 1]], dtype=np.int32),
+                    "spell": np.asarray([[spell_idx, cfg.spells]], dtype=np.int32),
+                    "target": np.asarray([[1, 0]], dtype=np.int32)}
+
+        drops = []
+        for _turn in range(3):
+            masks = action_masks(state, tables, cfg)
+            before = float(np.asarray(state["hp"])[0, 1])
+            state = step(state, acts(0), tables, cfg)          # player turn
+            state = step(state, acts(cfg.spells), tables, cfg)  # enemy passes
+            drops.append((bool(np.asarray(masks["spell"])[0, 0, 0]),
+                          before - float(np.asarray(state["hp"])[0, 1])))
+        self.assertEqual([(True, 23.0), (False, 0.0), (True, 23.0)], drops)
 
 
 if __name__ == "__main__":

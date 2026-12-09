@@ -39,10 +39,10 @@ OPTIONAL_MECH_COLUMNS = (
     "spell_triggered_start_of_turn_elem", "spell_triggered_end_of_turn_elem")
 
 ELEM_COLUMNS = ("spell_damage_elem", "spell_triggered_start_of_turn_elem",
-                "spell_triggered_end_of_turn_elem")
-    "spell_summon_damage", "spell_max_cast_turn", "spell_max_cast_target",
-    "spell_max_cast_fight", "spell_initial_cooldown",
-    "spell_global_cooldown")
+                "spell_triggered_end_of_turn_elem", "spell_summon_damage",
+                "spell_max_cast_turn", "spell_max_cast_target",
+                "spell_max_cast_fight", "spell_initial_cooldown",
+                "spell_global_cooldown", "spell_min_cast_interval")
 
 # The npz key set legacy mode (no --mech-tables) produced before the
 # triggered/state/summon registration existed, read off a pre-fix pack.
@@ -186,8 +186,11 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
         hits = sum(int(np.count_nonzero(self.sram_mech[k])) for k in (
             "spell_max_cast_turn", "spell_max_cast_target",
             "spell_max_cast_fight", "spell_initial_cooldown",
-            "spell_global_cooldown"))
+            "spell_global_cooldown", "spell_min_cast_interval"))
         self.assertGreater(hits, 0, "cast limits must reach generated packs")
+        self.assertGreater(
+            int(np.count_nonzero(self.sram_mech["spell_min_cast_interval"])), 0,
+            "min-cast intervals must reach generated packs (not just register)")
 
     def test_legacy_mode_key_set_is_the_pre_fix_set(self):
         self.assertEqual(LEGACY_KEYS, frozenset(self.sram_legacy))

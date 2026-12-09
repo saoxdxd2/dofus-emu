@@ -84,6 +84,107 @@ def _spell_row(spell: Dict[str, Any], level_data: Dict[str, Any]) -> Dict[str, A
     }
 
 
+GG_PATH = REPO_ROOT / "data" / "game_graph"
+RAW_SPELL_LEVELS_PATH = REPO_ROOT.parent / "recon" / "static" / "raw" / "class_SpellLevels.json"
+
+# Shipped-limit join counters for the official rows below: how many official
+# level rows resolved their limits by exact level id, by the nearest graph
+# level, or not at all. Reset and snapshotted into `stats` by `build`.
+OFFICIAL_LIMIT_JOIN: Dict[str, int] = {"exact": 0, "nearest": 0, "unmatched": 0}
+
+_GRAPH_LIMIT_INDEX: Optional[Tuple[Dict[int, Dict[str, float]],
+                                   Dict[int, List[Tuple[int, Dict[str, float]]]]]] = None
+
+
+def _graph_limit_index() -> Tuple[Dict[int, Dict[str, float]],
+                                  Dict[int, List[Tuple[int, Dict[str, float]]]]]:
+    """Graph spell levels keyed for the official-row limit join, loaded once.
+
+    `data/game_graph/spells.jsonl` carries the shipped limit fields
+    (`max_cast_per_turn`/`target`/`fight`, `initial_cooldown`,
+    `global_cooldown`); `min_cast_interval` it does not, so that one comes
+    from the raw `class_SpellLevels` table by level id -- the same bridge
+    `live_adapter._raw_level_intervals` uses for the live path. Returns
+    `(by_level_id, by_spell)` where `by_spell` lists
+    `(min_player_level, limits)` per spell. A missing file degrades to
+    empty indexes (every official row unmatched, limits zero), exactly the
+    pre-join behaviour.
+    """
+    global _GRAPH_LIMIT_INDEX
+    if _GRAPH_LIMIT_INDEX is None:
+        by_level_id: Dict[int, Dict[str, float]] = {}
+        by_spell: Dict[int, List[Tuple[int, Dict[str, float]]]] = {}
+        graph_path = GG_PATH / "spells.jsonl"
+        if graph_path.is_file():
+            intervals: Dict[int, int] = {}
+            if RAW_SPELL_LEVELS_PATH.is_file():
+                raw = json.loads(RAW_SPELL_LEVELS_PATH.read_text(
+                    encoding="utf-8", errors="replace"))
+                for key, lv in raw.items():
+                    if isinstance(lv, dict):
+                        try:
+                            intervals[int(key)] = int(lv.get("minCastInterval") or 0)
+                        except (TypeError, ValueError):
+                            continue
+            for line in graph_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                sp = json.loads(line)
+                for lv in sp.get("levels") or []:
+                    limits = {
+                        "max_cast_turn": float(lv.get("max_cast_per_turn") or 0),
+                        "max_cast_target": float(lv.get("max_cast_per_target") or 0),
+                        "max_cast_fight": float(lv.get("max_cast_per_fight") or 0),
+                        "initial_cooldown": float(lv.get("initial_cooldown") or 0),
+                        "global_cooldown": float(lv.get("global_cooldown") or 0),
+                        "min_cast_interval": float(
+                            lv.get("min_cast_interval")
+                            or intervals.get(int(lv["level_id"]), 0)),
+                    }
+                    by_level_id[int(lv["level_id"])] = limits
+                    by_spell.setdefault(int(sp["spell_id"]), []).append(
+                        (int(lv.get("min_player_level") or 0), limits))
+        _GRAPH_LIMIT_INDEX = (by_level_id, by_spell)
+    return _GRAPH_LIMIT_INDEX
+
+
+def _official_level_limits(spell_id: Any, level_data: Dict[str, Any],
+                           ) -> Dict[str, float]:
+    """Shipped limits for one official spell level, joined from the graph.
+
+    The official encyclopedia rows (`official_class_spells.json`) type no
+    limit columns the env reads, and 1,034 of their 1,980 levels carry a
+    per-turn cap (547 per-target) the corpus used to register as unlimited.
+    Join, in order: the exact graph level when the official row carries a
+    `spell_level_id` (330 of 1,980 do); else the spell's graph level with
+    the highest `min_player_level` not above the official row's
+    `required_level` (the first graph level when none is eligible, mirroring
+    `live_adapter._pick_level`); else zeros, counted unmatched. The chosen
+    kind is tallied in `OFFICIAL_LIMIT_JOIN`.
+    """
+    by_level_id, by_spell = _graph_limit_index()
+    level_id = level_data.get("spell_level_id")
+    if level_id is not None and int(level_id) in by_level_id:
+        OFFICIAL_LIMIT_JOIN["exact"] += 1
+        return dict(by_level_id[int(level_id)])
+    try:
+        sid = int(spell_id)
+    except (TypeError, ValueError):
+        sid = -1
+    cands = by_spell.get(sid) or []
+    if not cands:
+        OFFICIAL_LIMIT_JOIN["unmatched"] += 1
+        return {"max_cast_turn": 0.0, "max_cast_target": 0.0,
+                "max_cast_fight": 0.0, "initial_cooldown": 0.0,
+                "global_cooldown": 0.0, "min_cast_interval": 0.0}
+    OFFICIAL_LIMIT_JOIN["nearest"] += 1
+    required = int(level_data.get("required_level") or 0)
+    eligible = [entry for entry in cands if entry[0] <= required]
+    pick = (max(eligible, key=lambda entry: entry[0]) if eligible
+            else cands[0])
+    return dict(pick[1])
+
+
 def load_class_loadouts(level: int,
                         payload: Optional[Dict[str, Any]] = None
                         ) -> List[Tuple[str, List[Dict[str, Any]]]]:
@@ -103,6 +204,11 @@ def load_class_loadouts(level: int,
                 # damage identically to `_spell_row` on all 1,980, so this is one cast described
                 # twice, not a second opinion.
                 row.update(columns_from_record(encode_official(lv)))
+                # Shipped cast limits joined from the graph level (see
+                # `_official_level_limits`): without this every class row
+                # registered 0 = unlimited and generated kits recast spells
+                # the client forbids.
+                row.update(_official_level_limits(spell.get("id"), lv))
                 rows.append(row)
         if rows:
             out.append((cls.get("name") or str(cls.get("breed_id")), rows))
@@ -273,11 +379,12 @@ def _fill_ally(b: int, a: int, level: int,
             vec = row.get(key)
             if vec is not None:
                 tables["spell_" + key][b, a, s] = vec
-        # Shipped cast limits: class rows carry none yet (official rows type
-        # no limit columns, like TB/TE/state above), so they register zero
-        # = unlimited until a player row builder emits them.
+        # Shipped cast limits, joined onto the class row at load time
+        # (`_official_level_limits`); a row from any other builder reads 0
+        # = unlimited.
         for key in ("max_cast_turn", "max_cast_target", "max_cast_fight",
-                    "initial_cooldown", "global_cooldown"):
+                    "initial_cooldown", "global_cooldown",
+                    "min_cast_interval"):
             tables["spell_" + key][b, a, s] = float(row.get(key, 0.0))
 
     # `pstats`, not `stats`: this name shadowed the counters dict the caller passes in, so
@@ -334,8 +441,10 @@ def build(samples: int, seed: int, max_enemies: int = 4,
         stats["monsters_dropped_no_priced_spell"] = len(monsters) - len(kept)
         monsters = kept
     payload = json.loads(SPELLS_PATH.read_text(encoding="utf-8"))
+    OFFICIAL_LIMIT_JOIN.update({"exact": 0, "nearest": 0, "unmatched": 0})
     by_level = {lvl: load_class_loadouts(lvl, payload)
                 for lvl in range(level_min, level_max + 1)}
+    stats["official_limit_join"] = dict(OFFICIAL_LIMIT_JOIN)
     by_level = {lvl: rows for lvl, rows in by_level.items() if rows}
     if not by_level:
         raise SystemExit("no class spells for the requested level range")
@@ -377,7 +486,7 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                   "spell_state_remove", "spell_state_duration", "spell_shield",
                   "spell_max_cast_turn", "spell_max_cast_target",
                   "spell_max_cast_fight", "spell_initial_cooldown",
-                  "spell_global_cooldown")
+                  "spell_global_cooldown", "spell_min_cast_interval")
     tables = {k: np.zeros((samples, n, slots), dtype=np.float32)
               for k in table_keys}
     tables["spell_element"] = np.zeros((samples, n, slots), dtype=np.int32)
@@ -400,11 +509,10 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 "spell_duration", "spell_summon_bodies", "spell_summon_hp",
                 "spell_summon_damage", "spell_triggered_start_of_turn",
                 "spell_triggered_end_of_turn", "spell_state_add",
-                "spell_state_remove", "spell_state_duration", "spell_shield"):
-                "spell_state_remove", "spell_state_duration",
+                "spell_state_remove", "spell_state_duration", "spell_shield",
                 "spell_max_cast_turn", "spell_max_cast_target",
                 "spell_max_cast_fight", "spell_initial_cooldown",
-                "spell_global_cooldown"):
+                "spell_global_cooldown", "spell_min_cast_interval"):
         tables[key] = np.zeros((samples, n, slots), dtype=np.float32)
     # Per-element vectors [B, N, S, 5], always registered like the mechanic
     # columns above: Touch rows fill them (`damage_elem` / tick `_elem` keys),
@@ -588,7 +696,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 # (`touch_source.slot` carries them); invented enemy lines
                 # and zero padding carry none, registering 0 = unlimited.
                 for key in ("max_cast_turn", "max_cast_target", "max_cast_fight",
-                            "initial_cooldown", "global_cooldown"):
+                            "initial_cooldown", "global_cooldown",
+                            "min_cast_interval"):
                     tables["spell_" + key][b, slot, s] = float(row.get(key, 0.0))
                 # Bodies, per body's HP, per body's best damage line -- resolved here rather than in
                 # `slot()` because the grade that decides them is the *summoner's*, which this loop
