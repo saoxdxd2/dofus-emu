@@ -1,67 +1,122 @@
 {
- "action_move_rate": 0.21,
- "actions": 469,
- "actions_advance": 0,
+ "action_move_rate": 20.34,
+ "actions": 885,
+ "actions_advance": 1,
  "actions_advance_by_lag": 0,
- "actions_moved": 1,
+ "actions_moved": 180,
  "actions_moved_by_lag": 0,
- "actions_progress": 0,
+ "actions_progress": 1,
  "actions_progress_by_lag": 0,
- "advance_per_hour": 0.0,
+ "advance_per_hour": 0.52,
  "characters": {
-  "4404438": 461
+  "4404438": 877
  },
  "claim_rule": "the action's own promise, read from its args and the snapshot it returned: nav.goto at:<map> or a step, fight.join in_fight, quest.advance a talk opens a dialog / a reply moves the dialog to another node or changes quest state / accept activates the quest, tap.interactive an effect, inv.equip an inventory change; reads have no claim",
- "claims_derivable": 4,
+ "claims_derivable": 49,
  "claims_met": 0,
- "context_rows": 469,
- "credit_confirmed": 4,
- "credit_unconfirmed": 465,
+ "context_rows": 885,
+ "credit_confirmed": 49,
+ "credit_unconfirmed": 836,
  "days": {
-  "2026-12-07": 474
+  "2026-12-07": 735,
+  "2026-12-08": 101,
+  "2026-12-09": 54
  },
  "explored_actions": 0,
- "hours": 0.726,
- "instance_days": 1,
+ "hours": 1.921,
+ "instance_days": 3,
  "label_rule": "source-identified actions use their latest evidence revision; unconfirmed outcomes stay unknown; read deltas have no inferred owner",
  "label_version": 4,
  "labeler_sha": "1508d34ae9a4",
  "levels": {
-  "16": 460
+  "16": 491,
+  "17": 5,
+  "18": 48,
+  "19": 13,
+  "20": 13,
+  "22": 73,
+  "23": 4,
+  "24": 74,
+  "27": 155
  },
- "mean_step_s": 5.86,
+ "mean_step_s": 8.87,
  "median_step_s": 5.17,
- "moved_per_hour": 0.0,
+ "moved_per_hour": 86.39,
  "nav_form": {
-  "direction": {
+  "cell": {
    "failed_pct": 0.0,
    "moved": 0,
    "moved_pct": 0.0,
-   "n": 4
+   "n": 6
+  },
+  "direction": {
+   "failed_pct": 0.0,
+   "moved": 38,
+   "moved_pct": 57.6,
+   "n": 66
+  },
+  "map": {
+   "failed_pct": 0.0,
+   "moved": 107,
+   "moved_pct": 93.9,
+   "n": 114
   }
  },
  "nav_form_by_split": {
   "test": {
-   "direction": {
+   "cell": {
     "failed_pct": 0.0,
     "moved": 0,
     "moved_pct": 0.0,
-    "n": 1
+    "n": 6
+   },
+   "direction": {
+    "failed_pct": 0.0,
+    "moved": 12,
+    "moved_pct": 66.7,
+    "n": 18
+   },
+   "map": {
+    "failed_pct": 0.0,
+    "moved": 40,
+    "moved_pct": 93.0,
+    "n": 43
    }
   },
   "train": {
    "direction": {
     "failed_pct": 0.0,
-    "moved": 0,
-    "moved_pct": 0.0,
-    "n": 3
+    "moved": 13,
+    "moved_pct": 56.5,
+    "n": 23
+   },
+   "map": {
+    "failed_pct": 0.0,
+    "moved": 11,
+    "moved_pct": 84.6,
+    "n": 13
    }
   },
-  "val": {}
+  "val": {
+   "direction": {
+    "failed_pct": 0.0,
+    "moved": 13,
+    "moved_pct": 52.0,
+    "n": 25
+   },
+   "map": {
+    "failed_pct": 0.0,
+    "moved": 56,
+    "moved_pct": 96.6,
+    "n": 58
+   }
+  }
  },
  "objective_types": {
-  "5": 461,
-  "None": 8
+  "1": 202,
+  "5": 611,
+  "6": 63,
+  "None": 9
  },
  "per_tool": {
   "farm.start": {
@@ -70,11 +125,11 @@
    "claim_n": 0,
    "claim_pct": null,
    "failed_pct": 0.0,
-   "moved_pct": 14.3,
-   "n": 7,
+   "moved_pct": 44.8,
+   "n": 67,
    "progress_pct": 0.0,
    "progress_per_hour": 0.0,
-   "time_pct": 1.6
+   "time_pct": 22.9
   },
   "fight.join": {
    "advance_pct": 0.0,
@@ -86,52 +141,52 @@
    "n": 424,
    "progress_pct": 0.0,
    "progress_per_hour": 0.0,
-   "time_pct": 83.8
+   "time_pct": 31.7
   },
   "nav.goto": {
    "advance_pct": 0.0,
    "advance_per_hour": 0.0,
-   "claim_n": 0,
-   "claim_pct": null,
+   "claim_n": 26,
+   "claim_pct": 0.0,
    "failed_pct": 0.0,
-   "moved_pct": 0.0,
-   "n": 4,
+   "moved_pct": 78.0,
+   "n": 186,
    "progress_pct": 0.0,
    "progress_per_hour": 0.0,
-   "time_pct": 2.4
+   "time_pct": 24.6
   },
   "quest.advance": {
    "advance_pct": 0.0,
    "advance_per_hour": 0.0,
-   "claim_n": 0,
-   "claim_pct": null,
-   "failed_pct": 100.0,
-   "moved_pct": 0.0,
-   "n": 8,
+   "claim_n": 8,
+   "claim_pct": 0.0,
+   "failed_pct": 84.1,
+   "moved_pct": 4.9,
+   "n": 82,
    "progress_pct": 0.0,
    "progress_per_hour": 0.0,
-   "time_pct": 0.1
+   "time_pct": 1.0
   },
   "safe.stop": {
    "advance_pct": 0.0,
    "advance_per_hour": 0.0,
    "claim_n": 0,
    "claim_pct": null,
-   "failed_pct": 15.0,
+   "failed_pct": 3.5,
    "moved_pct": 0.0,
-   "n": 20,
+   "n": 85,
    "progress_pct": 0.0,
    "progress_per_hour": 0.0,
-   "time_pct": 12.1
+   "time_pct": 19.5
   },
   "ui.accept_window": {
    "advance_pct": 0.0,
    "advance_per_hour": 0.0,
-   "claim_n": 2,
+   "claim_n": 4,
    "claim_pct": 0.0,
    "failed_pct": 0.0,
    "moved_pct": 0.0,
-   "n": 2,
+   "n": 4,
    "progress_pct": 0.0,
    "progress_per_hour": 0.0,
    "time_pct": 0.0
@@ -139,36 +194,48 @@
   "ui.close_window": {
    "advance_pct": 0.0,
    "advance_per_hour": 0.0,
-   "claim_n": 2,
+   "claim_n": 11,
    "claim_pct": 0.0,
    "failed_pct": 0.0,
    "moved_pct": 0.0,
-   "n": 4,
+   "n": 35,
    "progress_pct": 0.0,
    "progress_per_hour": 0.0,
-   "time_pct": 0.1
+   "time_pct": 0.3
+  },
+  "ui.press_escape": {
+   "advance_pct": 50.0,
+   "advance_per_hour": 3458.21,
+   "claim_n": 0,
+   "claim_pct": null,
+   "failed_pct": 0.0,
+   "moved_pct": 50.0,
+   "n": 2,
+   "progress_pct": 50.0,
+   "progress_per_hour": 3458.21,
+   "time_pct": 0.0
   }
  },
- "progress_per_hour": 0.0,
+ "progress_per_hour": 0.52,
  "randomized_actions": 0,
  "reads": 0,
  "reads_that_saw_a_change": 0,
- "ready_multi_rows": 461,
- "rows": 474,
- "rows_built": 474,
- "segments": 26,
- "span_days": 1,
+ "ready_multi_rows": 876,
+ "rows": 890,
+ "rows_built": 890,
+ "segments": 108,
+ "span_days": 2,
  "split_actions": {
-  "test": 3,
-  "train": 463,
-  "val": 3
+  "test": 105,
+  "train": 655,
+  "val": 125
  },
  "split_policy": "temporal",
  "split_rows": {
-  "test": 4,
-  "train": 465,
-  "val": 5
+  "test": 105,
+  "train": 660,
+  "val": 125
  },
- "with_observation_pair": 469,
- "x_coverage_pct": 98.3
+ "with_observation_pair": 885,
+ "x_coverage_pct": 99.0
 }
