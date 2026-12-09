@@ -967,7 +967,8 @@ class FightAdapter:
         return [r for r, _cond in picked]
 
     def build(self, fighters: List[dict], player_spells: List[dict],
-              pins: Optional[Dict[int, List[int]]] = None):
+              pins: Optional[Dict[int, List[int]]] = None,
+              map_id: Optional[int] = None):
         """fighters: capture fight_start fighters. Returns (spec, tables, slots)."""
         cfg = self.cfg
         n = cfg.n_actors
@@ -1185,6 +1186,34 @@ class FightAdapter:
             "initiative": initiative, "alive": alive,
             "first_team": np.zeros((1,), dtype=np.int32),
         }
+        # Grid mode (opt-in by presence): emit per-actor cell + arena_id only
+        # when every slotted actor carries a recorded cell and an arena can be
+        # resolved. Missing cell/map => no grid keys => pairwise replay/step,
+        # which is the documented fallback.
+        cells = np.full((1, n), -1, dtype=np.int32)
+        all_cells = True
+        for idx, actor in enumerate(actors):
+            c = actor.get("cell")
+            if c is None:
+                all_cells = False
+                break
+            cells[0, idx] = int(c)
+        _map_id = int(map_id) if map_id is not None else None
+        if _map_id is None:
+            for actor in actors:
+                # map_id may be attached by caller (replay passes it via build kw).
+                if actor.get("_map_id") is not None:
+                    _map_id = int(actor["_map_id"])
+                    break
+        map_id = _map_id
+        if all_cells and map_id is not None:
+            try:
+                from combat.encounter import grid_arenas as _ga
+                _ga.get_arena(map_id, with_los=True)
+                spec["cell"] = cells
+                spec["arena_id"] = np.asarray([map_id], dtype=np.int32)
+            except Exception:
+                pass
         slot_spells = {ai: [r["spell_id"] for r in rows] for ai, rows in slots.items()}
         return spec, tables, slot_spells, grades_used
 
@@ -1204,7 +1233,9 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
                     1 + _eids.index(_x.get("source")) if _x.get("source") in _eids else 1)
                 if _x.get("spell") not in _pins[_slot]:
                     _pins[_slot].append(_x.get("spell"))
-    spec, tables, slot_spells, grades_used = adapter.build(fighters0, player_spells, pins=dict(_pins))
+    _map_id = start.get("map_id")
+    spec, tables, slot_spells, grades_used = adapter.build(
+        fighters0, player_spells, pins=dict(_pins), map_id=_map_id)
     state = enc_env.initial_state(spec, tables, cfg)
     # `build`'s spec arrays are numpy; `env.step` indexes `dist` through the
     # backend's `.at`, which needs a backend array. Converting here (this
@@ -1307,8 +1338,44 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
         return mat
 
     def sync_pairwise_dist(snap_row, slot_actors):
-        """Re-impose the snapshot's pairwise matrix on the env state."""
+        """Re-impose recorded geometry on the env state.
+
+        Grid mode (state carries `cell` + a valid arena stack): update
+        per-actor cells from the snapshot where known and re-gather the
+        pairwise dist matrix from the arena distance stack. Pairs with a
+        missing cell keep the current matrix entry. This keeps replay on
+        the grid path when the capture carried map+cells (so LoS/range are
+        judged on arena geometry), and falls back silently when it didn't.
+
+        Pairwise mode: re-impose the snapshot's pairwise Manhattan matrix.
+        """
         from combat.encounter.backend import XP
+        if "cell" in state and "arena_dist_stack" in state and "arena_id" in state:
+            cells = {f.get("id"): f.get("cell") for f in (snap_row.get("fighters") or [])
+                     if f.get("cell") is not None}
+            cell_arr = np.asarray(state["cell"]).copy()
+            for i, act in enumerate(slot_actors):
+                if i >= cell_arr.shape[1]:
+                    break
+                cid = act.get("id")
+                if cid in cells and cells[cid] is not None:
+                    cell_arr[0, i] = int(cells[cid])
+            arena = int(np.asarray(state["arena_id"])[0])
+            dist_mat = np.asarray(state["dist"])[0].copy()
+            if arena >= 0:
+                dstack = np.asarray(state["arena_dist_stack"])
+                if arena < dstack.shape[0]:
+                    cb = cell_arr[0]
+                    valid = cb >= 0
+                    if valid.any():
+                        sub = dstack[arena][np.clip(cb, 0, 559)[:, None],
+                                           np.clip(cb, 0, 559)[None, :]].astype(np.float32)
+                        sub = np.clip(sub, 0.0, float(cfg.max_dist))
+                        ok = valid[:, None] & valid[None, :]
+                        dist_mat = np.where(ok, sub, dist_mat)
+                        np.fill_diagonal(dist_mat, 0.0)
+            return {**state, "cell": XP.asarray(cell_arr),
+                    "dist": XP.asarray([dist_mat], dtype=XP.float32)}
         mat = snap_pairwise_matrix(snap_row, slot_actors)
         return {**state, "dist": XP.asarray([mat], dtype=XP.float32),
                 "dist_scalar_legacy": XP.asarray([False])}

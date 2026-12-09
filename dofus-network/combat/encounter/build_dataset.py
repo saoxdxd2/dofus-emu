@@ -293,7 +293,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
           boss_prob: float = 0.15,
           group_weights: Tuple[float, ...] = (0.25, 0.35, 0.25, 0.15),
           enemy_level_bonus: int = 4, enemy_level_low: int = -1, touch=None,
-          stats: Optional[Dict[str, Any]] = None) -> Dict[str, np.ndarray]:
+          stats: Optional[Dict[str, Any]] = None,
+          grid: bool = False) -> Dict[str, np.ndarray]:
     rng = np.random.default_rng(seed)
     stats = stats if stats is not None else {}
     stats.update({"source": "dofus touch client data tables" if touch else
@@ -557,6 +558,26 @@ def build(samples: int, seed: int, max_enemies: int = 4,
     _idx = np.arange(n)
     spec["dist"][:, _idx, _idx] = 0.0
 
+    # Optional grid mode: real-arena cells + arena_id. Off by default so
+    # legacy packs remain byte-identical. Dist stays the pairwise draw above;
+    # env.initial_state re-gathers dist from cells for grid rows.
+    if grid:
+        from combat.encounter import grid_arenas as _ga
+        pool = _ga.arena_pool()
+        cells = np.full((samples, n), -1, dtype=np.int32)
+        arena_ids = np.full((samples,), -1, dtype=np.int32)
+        for b in range(samples):
+            aid = int(pool[int(rng.integers(0, len(pool)))])
+            arena = _ga.get_arena(aid, with_los=True)
+            # sample enough for all living slots; dead/padding keep -1.
+            alive_slots = [i for i in range(n) if spec["alive"][b, i]]
+            if len(alive_slots) > 0:
+                sp = _ga.sample_spawn_cells(arena, len(alive_slots), rng)
+                for k, i in enumerate(alive_slots):
+                    cells[b, i] = int(sp[k])
+            arena_ids[b] = aid
+        spec["cell"] = cells
+        spec["arena_id"] = arena_ids
     data = {**tables, **spec, "_classes": np.asarray(meta_classes)}
     if allies > 1:
         data["_party_classes"] = party_classes
@@ -590,6 +611,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--touch-dir", type=Path, default=None,
                         help="fetched Dofus Touch tables (fetch_touch_data.py output); without"
                              " it the enemy attack lines stay invented")
+    parser.add_argument("--grid", action="store_true",
+                        help="emit grid-mode cells+arena_id (real map arenas); default off")
     args = parser.parse_args(argv)
 
     touch = None
@@ -604,7 +627,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                  enemy_level_bonus=args.enemy_level_bonus,
                  enemy_level_low=args.enemy_level_low, slots=args.slots,
                  allies=args.allies,
-                 touch=touch, stats=stats)
+                 touch=touch, stats=stats, grid=args.grid)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(args.out, **data)
     meta = {
@@ -634,6 +657,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "touch_summary": touch.summary() if touch else None,
         "player_build": "one focused element 70%, two 25%, three 5%; elemental"
                         " stat folded into the spell damage",
+        "grid": bool(args.grid),
     }
     args.out.with_suffix(".json").write_text(
         json.dumps(meta, indent=1), encoding="utf-8")
