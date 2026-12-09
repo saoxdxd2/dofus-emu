@@ -15,7 +15,8 @@ import unittest
 from pathlib import Path
 
 from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
-                                           FightAdapter, _apply_state_columns,
+                                           FightAdapter, _CONDITION_KINDS,
+                                           _apply_state_columns,
                                            _apply_triggered_split,
                                            _mechanic_vocab, _partition_damage,
                                            _spell_conditions, expected_damage,
@@ -24,6 +25,7 @@ from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
                                            triggered_end_of_turn,
                                            triggered_start_of_turn)
 from combat.encounter.env import Config
+from combat.encounter.mechanics import KINDS
 
 KILL_SPELL = 186      # kill id 141
 PUSH_SPELL = 63       # push id 5
@@ -1266,6 +1268,154 @@ class StealVocabTests(unittest.TestCase):
                           "damage": 20.5, "dmg_min": 18.0, "dmg_max": 23.0,
                           "heal": 0.0, "element": 0, "ally": False},
                          spell_row_from_level(lv))
+
+
+GLYPH_TRAP_SPELL, GLYPH_TRAP_LEVEL = 303, 1511      # effect 400 only ("Bombombe")
+GLYPH401_SPELL, GLYPH401_LEVEL = 2968, 19163        # effect 401 only ("Flaque")
+GLYPH1091_SPELL, GLYPH1091_LEVEL = 13, 61           # effect 1091 x3 only
+TELEPORT_SPELL, TELEPORT_LEVEL = 1016, 5546         # effect 4 only ("Raccourci")
+SWAP_SPELL, SWAP_LEVEL = 1060, 5766                 # effect 8 only ("Forque")
+PLAIN_ZERO_SPELL = 42   # picked level 206: effects 752/138 (stat only), 0 dmg/heal
+
+
+class PositionalConditionRetentionTests(unittest.TestCase):
+    """Glyph/teleport/swap-only shipped levels are condition-retained.
+
+    Every witness level's only mechanic kind is the positional one in question
+    (vocabulary kinds from `class_Effects`), so pre-wave `_spell_conditions`
+    was False and a zero-damage positional spell lost every kit tiebreak to a
+    plain zero-damage spell. Retention here is ranking only: the row keeps
+    zero damage/heal and no new table (scalar-dist env cannot express a
+    position or a zone), exactly the pre-physics summon pattern.
+    """
+
+    # (spell, level, effect ids, kind, shipped duration)
+    WITNESSES = (
+        (GLYPH_TRAP_SPELL, GLYPH_TRAP_LEVEL, [400], "glyph", 0.0),
+        (GLYPH401_SPELL, GLYPH401_LEVEL, [401], "glyph", 3.0),
+        (GLYPH1091_SPELL, GLYPH1091_LEVEL, [1091, 1091, 1091], "glyph", 1.0),
+        (TELEPORT_SPELL, TELEPORT_LEVEL, [4], "teleport", 0.0),
+        (SWAP_SPELL, SWAP_LEVEL, [8], "swap", 0.0),
+    )
+    # Pre-wave condition rule, re-derived here so the no-positional regression
+    # below compares against the old behaviour rather than the code under test.
+    OLD_CONDITION_KINDS = {"kill", "push", "pull", "summon", "ap_gain",
+                           "ap_loss", "mp_gain", "mp_loss"}
+    OLD_CONDITION_IDS = {141, 5, 1041, 6, 1042, 181, 1011}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adapter = FightAdapter(Config())
+        cls.vocab = _mechanic_vocab()
+
+    def _old_conditions(self, lv):
+        ids = {int(e.get("effect_id") or -1) for e in (lv.get("effects") or [])}
+        if ids & self.OLD_CONDITION_IDS:
+            return True
+        return any(self.vocab.kind.get(eid) in self.OLD_CONDITION_KINDS
+                   for eid in ids)
+
+    def _old_rows(self, spell_ids, ref_level=1):
+        picked = []
+        for sid in spell_ids:
+            lv = level_for(self.adapter, sid, ref_level)
+            if lv is None:
+                continue
+            row = spell_row_from_level(lv)
+            mech = mechanic_columns_jsonl(lv, self.vocab)
+            row.update({"kill": mech["kill"], "push": mech["push"],
+                        "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                        "duration": mech["duration"]})
+            picked.append((row, self._old_conditions(lv)))
+        picked.sort(key=lambda rc: (-rc[0]["damage"], -rc[0]["heal"], -rc[1]))
+        return [r for r, _cond in picked]
+
+    def test_real_positional_only_levels_are_condition_retained(self):
+        for sid, level_id, effect_ids, kind, duration in self.WITNESSES:
+            with self.subTest(spell_id=sid, kind=kind):
+                lv = self.adapter.levels[level_id]
+                self.assertEqual(sid, lv["spell_id"])
+                self.assertEqual(effect_ids,
+                                 [e["effect_id"] for e in lv["effects"]])
+                self.assertEqual({kind},
+                                 {self.vocab.kind.get(e) for e in effect_ids})
+                self.assertTrue(_spell_conditions(lv, self.vocab))
+                self.assertTrue(_spell_conditions(lv))
+                self.assertFalse(self._old_conditions(lv))
+                rows = self.adapter._rows_for_spell_ids([sid], 1)
+                self.assertEqual(1, len(rows))
+                row = rows[0]
+                self.assertEqual(sid, row["spell_id"])
+                self.assertEqual((0.0, 0.0), (row["damage"], row["heal"]))
+                self.assertEqual((0.0, 0.0, 0.0, 0.0),
+                                 (row["kill"], row["push"],
+                                  row["ap_delta"], row["mp_delta"]))
+                self.assertEqual(duration, row["duration"])
+
+    def test_positional_spell_wins_the_zero_damage_tiebreak(self):
+        # Plain opponent: shipped spell 42 (level 206, stat-only effects) --
+        # zero damage/heal and no condition under either rule.
+        plain_lv = level_for(self.adapter, PLAIN_ZERO_SPELL, 1)
+        self.assertEqual([752, 138], [e["effect_id"] for e in plain_lv["effects"]])
+        self.assertFalse(_spell_conditions(plain_lv, self.vocab))
+        plain_row = self.adapter._rows_for_spell_ids([PLAIN_ZERO_SPELL], 1)[0]
+        self.assertEqual((0.0, 0.0), (plain_row["damage"], plain_row["heal"]))
+        for sid, _level, _effects, kind, _dur in self.WITNESSES:
+            with self.subTest(spell_id=sid, kind=kind):
+                rows = self.adapter._rows_for_spell_ids(
+                    [PLAIN_ZERO_SPELL, sid], 1)
+                self.assertEqual([sid, PLAIN_ZERO_SPELL],
+                                 [r["spell_id"] for r in rows])
+
+    def test_carry_is_not_a_live_condition_kind(self):
+        # Carry (50) types as "other" in the shipped vocabulary and has no
+        # mechanics.KINDS entry by design (a new kind would widen features);
+        # its retention lives only in touch_source's own id map.
+        self.assertEqual("other", self.vocab.kind.get(50))
+        self.assertNotIn("carry", KINDS)
+        self.assertNotIn("carry", _CONDITION_KINDS)
+        # Synthetic (labelled): a carry-only level is not a live condition.
+        level = {"effects": [{"effect_id": 50, "dice_num": 0, "dice_side": 0,
+                              "value": 0, "duration": 0}]}
+        self.assertFalse(_spell_conditions(level, self.vocab))
+
+    def test_mech_tables_rows_unchanged_apart_from_tick_and_state_keys(self):
+        # Documented ordering effect, nothing else: per-spell row values are
+        # identical on/off (minus the mech-only tick/state keys), and on/off
+        # order the positional kit identically -- condition ranking is not
+        # gated on mech_tables, so both modes retain the same way.
+        on = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
+        off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+        spell_ids = [w[0] for w in self.WITNESSES] + [PLAIN_ZERO_SPELL]
+        on_rows = on._rows_for_spell_ids(spell_ids, 1)
+        off_rows = off._rows_for_spell_ids(spell_ids, 1)
+        self.assertEqual([r["spell_id"] for r in off_rows],
+                         [r["spell_id"] for r in on_rows])
+        extra = {"triggered_start_of_turn", "triggered_end_of_turn",
+                 "state_add_id", "state_add_duration", "state_remove_id"}
+        for on_row, off_row in zip(on_rows, off_rows):
+            self.assertEqual(off_row,
+                             {k: v for k, v in on_row.items() if k not in extra})
+
+    def test_boss_kits_without_positional_spells_are_row_identical(self):
+        # Spot-check two boss kits with no positional effect in any picked
+        # level (graph spell lists): monster 230 "LeChouque" and monster 252
+        # "Smiths' Chest". Their off-rows must equal the pre-wave rebuild.
+        positional = {400, 401, 1091, 4, 8, 50}
+        for monster_id in (230, 252):
+            with self.subTest(monster_id=monster_id):
+                kit = self.adapter.monsters[monster_id]["spell_ids"]
+                self.assertTrue(self.adapter.monsters[monster_id]["is_boss"])
+                for sid in kit:
+                    lv = level_for(self.adapter, sid, 1)
+                    self.assertFalse(
+                        positional & {e["effect_id"] for e in lv["effects"]})
+                off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+                self.assertEqual(self._old_rows(kit, 1),
+                                 off._rows_for_spell_ids(kit, 1))
+                on = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
+                self.assertEqual([r["spell_id"] for r in off._rows_for_spell_ids(kit, 1)],
+                                 [r["spell_id"] for r in on._rows_for_spell_ids(kit, 1)])
 
 
 if __name__ == "__main__":

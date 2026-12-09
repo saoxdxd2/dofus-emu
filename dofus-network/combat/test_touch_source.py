@@ -18,7 +18,7 @@ BOARDS = pathlib.Path(os.environ.get(
     / "fight_boards.jsonl"))
 
 from combat.encounter import build_dataset
-from combat.encounter.touch_source import TouchData, _expected
+from combat.encounter.touch_source import MECHANIC_BY_EFFECT, TouchData, _expected
 
 GARBAGE_LEVEL = {"spellId": 4610, "apCost": 6, "minRange": 0, "range": 0, "effects": [
     {"effectId": 99, "diceNum": 10001, "diceSide": 15000, "duration": 0, "triggers": "I"}]}
@@ -38,6 +38,118 @@ class ExpectedTests(unittest.TestCase):
         data = {"spellId": 1, "apCost": 2, "minRange": 0, "range": 0, "effects": [
             {"effectId": 108, "diceNum": 5, "diceSide": 6, "duration": 3, "triggers": "I"}]}
         self.assertTrue(TouchData.__dict__["slot"](TouchData.__new__(TouchData), data) is None)
+
+
+class PositionalRetentionSyntheticTests(unittest.TestCase):
+    """Synthetic (labelled) slot rows: the retention predicate is data-independent.
+
+    One single-effect level per positional id, run through `slot()` on a
+    constructor-less `TouchData` (the `ExpectedTests` pattern) with an empty
+    monster table, so no fetched Touch corpus is needed or faked. The raw-table
+    witnesses are in `PositionalRetentionRawTableTests` below.
+    """
+
+    CASES = ((400, "glyph"), (401, "glyph"), (1091, "glyph"),
+             (4, "teleport"), (8, "swap"), (50, "carry"))
+
+    @staticmethod
+    def _slot(effect_id):
+        data = TouchData.__new__(TouchData)
+        data.monsters = {}
+        level = {"spellId": 1, "apCost": 2, "minRange": 0, "range": 3, "effects": [
+            {"effectId": effect_id, "diceNum": 0, "diceSide": 0,
+             "duration": 0, "triggers": "I", "value": 0}]}
+        return data.slot(level)
+
+    def test_positional_only_levels_are_retained_and_labelled_unmodelled(self):
+        for effect_id, kind in self.CASES:
+            with self.subTest(effect_id=effect_id):
+                self.assertEqual(kind, MECHANIC_BY_EFFECT[effect_id])
+                row = self._slot(effect_id)
+                self.assertIsNotNone(row)
+                self.assertEqual((0.0, 0.0), (row["damage"], row["heal"]))
+                self.assertEqual([kind], row["mechanics"])
+                self.assertEqual([kind], row["unmodelled"])
+
+    def test_effect_with_no_mechanic_and_no_dice_still_drops(self):
+        self.assertIsNone(self._slot(999999))
+
+
+class PositionalRetentionRawTableTests(unittest.TestCase):
+    """Real boss/mini witnesses joined in-test from `recon/static/raw`.
+
+    Each witness spell's first shipped level carries exactly one positional
+    effect and nothing else, so pre-wave `slot()` returned `None` (zero
+    damage/heal, no kill/push/AP/MP/summon column) and the spell vanished from
+    its 4-slot kit; post-wave it is retained, zero-priced, labelled unmodelled.
+    """
+
+    # (monster id, FR name from class_Monsters_fr, spell id, kind, level id, effects)
+    WITNESSES = (
+        (2408, "Boombata le Garde", 303, "glyph", 1511, [400]),
+        (3179, "Krokillage la Marine", 2968, "glyph", 19163, [401]),
+        (943, "Sphincter Cell", 1016, "teleport", 5546, [4]),
+        (1072, "Tynril Consterné", 1060, "swap", 5766, [8]),
+    )
+    REAL_ROWS = {2408: 2, 3179: 2, 943: 3, 1072: 2}   # non-padding rows in kit(., 4)
+
+    @classmethod
+    def setUpClass(cls):
+        raw = ROOT / "recon" / "static" / "raw"
+        if not (raw / "class_SpellLevels.json").is_file():
+            raise unittest.SkipTest("raw shipped tables not present")
+        cls.monsters_fr = json.loads((raw / "class_Monsters_fr.json").read_text("utf-8"))
+        levels = json.loads((raw / "class_SpellLevels.json").read_text("utf-8"))
+        cls.touch = TouchData.__new__(TouchData)
+        cls.touch.monsters = json.loads((raw / "class_Monsters.json").read_text("utf-8"))
+        cls.touch.levels = levels
+        cls.touch.by_spell = {}
+        for row in levels.values():
+            cls.touch.by_spell.setdefault(int(row["spellId"]), []).append(row)
+        for rows in cls.touch.by_spell.values():
+            rows.sort(key=lambda r: int(r.get("id") or 0))
+
+    def test_reproduced_boss_species_retain_their_positional_spell(self):
+        for mid, fr_name, spell_id, kind, level_id, effect_ids in self.WITNESSES:
+            with self.subTest(monster_id=mid, spell_id=spell_id):
+                monster = self.monsters_fr[str(mid)]
+                self.assertEqual(fr_name, monster["nameId"])
+                self.assertTrue(monster["isBoss"] or monster["isMiniBoss"])
+                self.assertIn(spell_id, monster["spells"])
+                level = self.touch._level_for(spell_id)
+                self.assertEqual(level_id, level["id"])
+                self.assertEqual(effect_ids,
+                                 [int(e["effectId"]) for e in level["effects"]])
+                for eid in effect_ids:
+                    self.assertEqual(kind, MECHANIC_BY_EFFECT[eid])
+                row = self.touch.slot(level)
+                self.assertIsNotNone(row)
+                self.assertEqual((0.0, 0.0), (row["damage"], row["heal"]))
+                self.assertEqual([kind], row["mechanics"])
+                self.assertEqual([kind], row["unmodelled"])
+                kit = self.touch.kit(mid, 4, 1)
+                self.assertEqual(4, len(kit))
+                self.assertIn(kind, {k for r in kit for k in (r.get("mechanics") or [])})
+                real = [r for r in kit if r.get("mechanics") is not None]
+                self.assertEqual(self.REAL_ROWS[mid], len(real))
+
+    def test_boss_kits_without_positional_spells_are_unchanged(self):
+        # Precondition, joined from the raw tables: no first level of either
+        # boss kit carries a positional effect id, so the widened predicate
+        # cannot reach them; the pinned kit damages are the pre-wave rows.
+        positional = {400, 401, 1091, 4, 8, 50}
+        expected = {230: [208.0, 88.0, 0.0, 0.0],     # Le Chouque (boss)
+                    252: [325.5, 0.0, 0.0, 0.0]}     # Coffre des Forgerons (boss)
+        for mid, damages in expected.items():
+            with self.subTest(monster_id=mid):
+                monster = self.monsters_fr[str(mid)]
+                self.assertTrue(monster["isBoss"])
+                for spell_id in monster["spells"]:
+                    level = self.touch._level_for(spell_id)
+                    self.assertFalse(
+                        positional & {int(e["effectId"]) for e in level["effects"]})
+                kit = self.touch.kit(mid, 4, 1)
+                self.assertEqual(damages, [r["damage"] for r in kit])
 
 
 class SourceTests(unittest.TestCase):
