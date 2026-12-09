@@ -180,6 +180,62 @@ DAMAGE_ELEM_TABLES = ("spell_damage_elem",
 LIMIT_TABLES = ("spell_max_cast_turn", "spell_max_cast_target",
                 "spell_max_cast_fight", "spell_initial_cooldown",
                 "spell_global_cooldown", "spell_min_cast_interval")
+# Timer/dispel/clamp/steal/HoT/immunity/cooldown families (client `script.js`
+# handlers, read 2026-12-09; constants at :49081/:49199/:49200/:49282, 1044918
+# is 1044). All physics-only like TB/TE and state: presence-gated on their
+# tables, `observe` never emits them, thresholds unchanged for old corpora.
+#
+# * 1075 ACTION_CHARACTER_MODIFY_ACTIVE_EFFECTS_DURATION: the fight step calls
+#   `incrementDuration(delta, force, INCREMENT_MODE_TARGET)` over the target's
+#   buffs (:67083, :60764); a buff only moves when `canBeDispell()` (:61130 --
+#   DISPELLABLE category only), `duration+e>0` adds else floors to 0, a
+#   duration >= 63 is a no-op, and duration -1 (permanent) never moves. Env
+#   mapping: the target's remaining rounds on its dispellable-style timers
+#   (TB/TE dots, HoTs, the state slot, AP/MP mods, immunity) cut by the signed
+#   `spell_duration_cut`, floored at 0 = expiry. Env timers carry no
+#   dispelable category, so all of them are cut -- documented residual.
+# * 406 ACTION_CHARACTER_DISPELL_SPELL: `dispelSpell(spellId, strong=True)`
+#   (:62166-52182) removes buff-list entries whose casting spell id equals the
+#   row's `value` when `canBeDispell(strong)` -- DISPELLABLE + BY_STRONG +
+#   BY_DEATH, never REALLY_NOT_DISPELLABLE, never `fighter.states[]`, never
+#   cooldowns. Env: dot/state/HoT timers whose origin spell id (tracked in
+#   `*_source`, armed from the `spell_ids` table) equals `spell_dispel_spell`.
+#   The env state slot conflates `states[]` entries with StateBuffs -- the
+#   client removes only the latter; that split is NOT modelled (residual).
+# * 132 ACTION_CHARACTER_REMOVE_ALL_EFFECTS: no dedicated client handler was
+#   found; the broad `GameActionFightDispellMessage` path (:60278 ->
+#   `dispel()` :62163) removes DISPELLABLE-category buffs only. Env reads 132
+#   as that broad dispel over its (uniformly dispellable) timers -- UNKNOWN
+#   note carried with the table.
+# * 781 ACTION_CHARACTER_UNLUCKY / 782 ACTION_CHARACTER_MAXIMIZE_ROLL: the
+#   preview detects 781 on the CASTER's buffs (`minimizeEffect`, :86617) and
+#   782 on the TARGET's buffs (`[target buffs] ACTION_CHARACTER_MAXIMIZE_ROLL
+#   -> maximizeEffect`, :86630), then clamps every base damage's bounds
+#   (`damage.min = damage.max` / `damage.max = damage.min`, :86543) -- crit
+#   bounds included in the clamp object, weapon crit bonus pre-collapse.
+#   Maximize wins when both are set. Env: `clamp_min_rounds` on an actor
+#   forces that actor's outgoing casts to their `spell_dmg_min` bound;
+#   `clamp_max_rounds` on an actor forces casts AGAINST it to `spell_dmg_max`.
+#   Heal bounds have no table, so heals are not clamped (residual).
+# * 1044 FightTemporarySpellImmunityEffect (:60926): one immune spell id per
+#   buff (`diceNum`), stack keyed by it; the server skips a cast of that spell
+#   on the immune actor. Env keeps ONE immunity slot per actor (residual) and
+#   gates both `action_masks` and cast legality on it. Whether the immunity
+#   buff itself is dispellable is server-sent per buff and not in the shipped
+#   tables -- env treats it as a dispellable timer (UNKNOWN).
+# * 1035/1036/1045 cooldown mods: `diceNum` is the affected spell id, `value`
+#   the turn count (add / remove / set -- descriptions only, preview fidelity
+#   UNKNOWN). Env keeps per-slot `cast_cooldowns` (no initialCooldown modelling
+#   -- residual) keyed through the `spell_ids` table.
+DURATION_CUT_TABLES = ("spell_duration_cut",)
+DISPEL_TABLES = ("spell_dispel_spell", "spell_dispel_all")
+ROLL_CLAMP_TABLES = ("spell_roll_clamp", "spell_roll_clamp_duration")
+STEAL_TABLES = ("spell_steal_damage", "spell_steal_element")
+HOT_TABLES = ("spell_triggered_start_of_turn_heal",
+              "spell_triggered_end_of_turn_heal")
+IMMUNITY_TABLES = ("spell_immunity_spell", "spell_immunity_duration")
+COOLDOWN_MOD_TABLES = ("spell_cooldown_mod_spell", "spell_cooldown_mod",
+                       "spell_cooldown_set")
 
 # Boss-rule vocabulary, append-only, index == the `rule_kind` column value. `notes/boss_rules_contract.md`
 # is the source of truth; these tuples are the only copy of the codes in code so the corpus compiler
@@ -676,6 +732,34 @@ def initial_state(spec: Dict[str, jax.Array],
         state["dist_scalar_legacy"] = jnp.where(
             jnp.asarray(arena_local) >= 0, False,
             state["dist_scalar_legacy"])
+        # Origin spell id of the current state-slot occupant, so a 406 can
+        # dispel it by casting spell id (client removes by castingSpell.id).
+        state["state_source"] = jnp.zeros((batch, cfg.n_actors))
+    if any(key in tables for key in (*DURATION_CUT_TABLES, *DISPEL_TABLES, *ROLL_CLAMP_TABLES, *STEAL_TABLES, *HOT_TABLES, *IMMUNITY_TABLES, *COOLDOWN_MOD_TABLES)):
+        # Timers for the 1075/406/781-782/1044/HoT families, all physics-only.
+        # *_source holds the origin casting spell id (from `spell_ids`) so 406
+        # can match; -1 means "unknown / no origin".
+        n = cfg.n_actors
+        state.setdefault("dot_rounds", jnp.zeros((batch, n)))
+        state.setdefault("dot_damage", jnp.zeros((batch, n)))
+        state.setdefault("dot_eot_rounds", jnp.zeros((batch, n)))
+        state.setdefault("dot_eot_damage", jnp.zeros((batch, n)))
+        state.setdefault("state_id", jnp.zeros((batch, n)))
+        state.setdefault("state_rounds", jnp.zeros((batch, n)))
+        state.setdefault("state_source", jnp.zeros((batch, n)))
+        state["dot_source"] = jnp.zeros((batch, n))
+        state["dot_eot_source"] = jnp.zeros((batch, n))
+        state["hot_rounds"] = jnp.zeros((batch, n))
+        state["hot_heal"] = jnp.zeros((batch, n))
+        state["hot_source"] = jnp.zeros((batch, n))
+        state["hot_eot_rounds"] = jnp.zeros((batch, n))
+        state["hot_eot_heal"] = jnp.zeros((batch, n))
+        state["hot_eot_source"] = jnp.zeros((batch, n))
+        state["clamp_min_rounds"] = jnp.zeros((batch, n))
+        state["clamp_max_rounds"] = jnp.zeros((batch, n))
+        state["immunity_spell_id"] = jnp.zeros((batch, n))
+        state["immunity_rounds"] = jnp.zeros((batch, n))
+        state["cast_cooldowns"] = jnp.zeros((batch, n, cfg.n_spells))
     if "rule_kind" in spec:
         # Rule columns are corpus-level, not per-spell: one boss rule per actor slot.
         state["rule_kind"] = spec["rule_kind"].astype(jnp.int32)
@@ -721,6 +805,8 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("push", "spell_push", 0.0), ("duration", "spell_duration", 0.0),
             ("triggered_start_of_turn", "spell_triggered_start_of_turn", 0.0),
             ("triggered_end_of_turn", "spell_triggered_end_of_turn", 0.0),
+            ("triggered_start_of_turn_heal", "spell_triggered_start_of_turn_heal", 0.0),
+            ("triggered_end_of_turn_heal", "spell_triggered_end_of_turn_heal", 0.0),
             ("state_add", "spell_state_add", 0.0),
             ("state_remove", "spell_state_remove", 0.0),
             ("state_duration", "spell_state_duration", 0.0),
@@ -737,6 +823,22 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("cast_in_diagonal", "spell_cast_in_diagonal", False),
             ("test_los", "spell_test_los", False),
             ("kill", "spell_kill", False)):
+            ("kill", "spell_kill", False),
+            ("duration_cut", "spell_duration_cut", 0.0),
+            ("dispel_spell", "spell_dispel_spell", 0.0),
+            ("dispel_all", "spell_dispel_all", 0.0),
+            ("roll_clamp", "spell_roll_clamp", 0.0),
+            ("roll_clamp_duration", "spell_roll_clamp_duration", 0.0),
+            ("steal_damage", "spell_steal_damage", 0.0),
+            ("steal_element", "spell_steal_element", 0.0),
+            ("immunity_spell", "spell_immunity_spell", 0.0),
+            ("immunity_duration", "spell_immunity_duration", 0.0),
+            ("cooldown_mod_spell", "spell_cooldown_mod_spell", 0.0),
+            ("cooldown_mod", "spell_cooldown_mod", 0.0),
+            ("cooldown_set", "spell_cooldown_set", -1.0),
+            ("spell_id", "spell_ids", -1.0),
+            ("dmg_min", "spell_dmg_min", 0.0),
+            ("dmg_max", "spell_dmg_max", 0.0)):
         if table_key in tables:
             out[out_key] = tables[table_key][b, i, idx]
         else:
@@ -1287,6 +1389,9 @@ def step(state: Dict[str, jax.Array],
         if has_dot_elem:
             dot_damage_elem = state.get(
                 "dot_damage_elem", jnp.zeros((batch, cfg.n_actors, 5)))
+    else:
+        dot_rounds = state.get("dot_rounds", jnp.zeros((batch, cfg.n_actors)))
+        dot_damage = state.get("dot_damage", jnp.zeros((batch, cfg.n_actors)))
     has_dot_eot = "spell_triggered_end_of_turn" in tables
     has_dot_eot_elem = has_dot_eot and "spell_triggered_end_of_turn_elem" in tables
     if has_dot_eot:
@@ -1295,6 +1400,9 @@ def step(state: Dict[str, jax.Array],
         if has_dot_eot_elem:
             dot_eot_damage_elem = state.get(
                 "dot_eot_damage_elem", jnp.zeros((batch, cfg.n_actors, 5)))
+    else:
+        dot_eot_rounds = state.get("dot_eot_rounds", jnp.zeros((batch, cfg.n_actors)))
+        dot_eot_damage = state.get("dot_eot_damage", jnp.zeros((batch, cfg.n_actors)))
     has_state = any(key in tables for key in STATE_TABLES)
     if has_state:
         state_id = state.get("state_id", jnp.zeros((batch, cfg.n_actors)))
@@ -1320,6 +1428,28 @@ def step(state: Dict[str, jax.Array],
             cast_cooldowns = jnp.zeros((batch, cfg.n_actors, _s_dim))
         cast_turn_seen = state.get(
             "cast_turn_seen", jnp.zeros((batch, cfg.n_actors), dtype=bool))
+        state_source = state.get("state_source", jnp.zeros((batch, cfg.n_actors)))
+    else:
+        state_id = state.get("state_id", jnp.zeros((batch, cfg.n_actors)))
+        state_rounds = state.get("state_rounds", jnp.zeros((batch, cfg.n_actors)))
+        state_source = state.get("state_source", jnp.zeros((batch, cfg.n_actors)))
+    has_timer_family = any(key in tables for key in (
+        *DURATION_CUT_TABLES, *DISPEL_TABLES, *ROLL_CLAMP_TABLES, *STEAL_TABLES,
+        *HOT_TABLES, *IMMUNITY_TABLES, *COOLDOWN_MOD_TABLES))
+    if has_timer_family:
+        dot_source = state.get("dot_source", jnp.zeros((batch, cfg.n_actors)))
+        dot_eot_source = state.get("dot_eot_source", jnp.zeros((batch, cfg.n_actors)))
+        hot_rounds = state.get("hot_rounds", jnp.zeros((batch, cfg.n_actors)))
+        hot_heal = state.get("hot_heal", jnp.zeros((batch, cfg.n_actors)))
+        hot_source = state.get("hot_source", jnp.zeros((batch, cfg.n_actors)))
+        hot_eot_rounds = state.get("hot_eot_rounds", jnp.zeros((batch, cfg.n_actors)))
+        hot_eot_heal = state.get("hot_eot_heal", jnp.zeros((batch, cfg.n_actors)))
+        hot_eot_source = state.get("hot_eot_source", jnp.zeros((batch, cfg.n_actors)))
+        clamp_min_rounds = state.get("clamp_min_rounds", jnp.zeros((batch, cfg.n_actors)))
+        clamp_max_rounds = state.get("clamp_max_rounds", jnp.zeros((batch, cfg.n_actors)))
+        immunity_spell_id = state.get("immunity_spell_id", jnp.zeros((batch, cfg.n_actors)))
+        immunity_rounds = state.get("immunity_rounds", jnp.zeros((batch, cfg.n_actors)))
+        cast_cooldowns = state.get("cast_cooldowns", jnp.zeros((batch, cfg.n_actors, cfg.n_spells)))
     # Boss-rule physics is presence-gated on the corpus column. With no `rule_kind` every
     # block below is skipped and the old fight is reproduced bit for bit.
     has_rules = "rule_kind" in state
@@ -1367,6 +1497,8 @@ def step(state: Dict[str, jax.Array],
         f = _take_actor_spell(tables, i, jnp.minimum(s, pass_index))
         real = act & (s < pass_index)
         tgt = jnp.clip(target[:, i], 0, cfg.n_actors - 1)
+        # Per-caster spell-id for origin tagging (406 dispel) and cooldown mods.
+        cast_spell_id = f.get("spell_id", jnp.full((batch,), -1.0))
 
         # -- movement first ------------------------------------------------
         # The client's turn is walk-then-cast, and `action_masks` admits a spell on
@@ -1476,7 +1608,29 @@ def step(state: Dict[str, jax.Array],
                 scalar_damage, f["damage_elem"])
         else:
             damage = scalar_damage
+        base_dmg = f["damage"]
+        if has_timer_family:
+            # 781/782 roll clamp (client :86617 caster's 781 minimizes outgoing
+            # damage, :86630 target's 782 maximizes incoming). Maximize wins.
+            # Clamp bounds come from spell_dmg_min/max (present on mech_tables
+            # rows); heal has no shipped bound table, so it is not clamped.
+            dmin = f.get("dmg_min", base_dmg)
+            dmax = f.get("dmg_max", base_dmg)
+            caster_min = clamp_min_rounds[rows, i] > 0.0
+            target_max = clamp_max_rounds[rows, tgt] > 0.0
+            base_dmg = jnp.where(caster_min, dmin, base_dmg)
+            base_dmg = jnp.where(target_max, dmax, base_dmg)
+        damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
+                           * (100.0 - resist) / 100.0)
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
+        # Steal heal-back (82/91-95/1207): 50% of the steal component's
+        # post-resist damage, capped at missing HP, paid to the caster. The
+        # steal component is priced apart (spell_steal_damage) so it does not
+        # double-count as `spell_heal`. Shield interaction unknown -- env has
+        # no shield pool, so this is the full post-resist steal amount.
+        steal_comp = f.get("steal_damage", jnp.zeros_like(damage)) if has_timer_family else jnp.zeros_like(damage)
+        steal_heal = jnp.floor(steal_comp * (100.0 + spell_power) / 100.0
+                               * (100.0 - resist) / 100.0 * 0.5)
 
         for _ in range(cfg.casts_per_turn):
             tgt_alive = _gather_target(alive, tgt)
@@ -1491,6 +1645,12 @@ def step(state: Dict[str, jax.Array],
                 legal = legal & _limit_ok(f, cast_turn_counts, cast_target_counts,
                                           cast_fight_counts, cast_cooldowns,
                                           rows, i, _s_idx, tgt)
+            if has_timer_family:
+                # 1044 immunity: server skips a cast of that spell on the immune
+                # actor (FightTemporarySpellImmunityEffect). Clean gate here (no
+                # AP spent) rather than AP-spend-then-fizzle; AP-spend unknown.
+                immune_match = (immunity_rounds[rows, tgt] > 0.0) & (immunity_spell_id[rows, tgt] == cast_spell_id) & (cast_spell_id >= 0.0)
+                legal = legal & ~immune_match
             landed = legal & ~f["ally"]
             if has_rules:
                 # The rule path recomputes the damage per repetition: a strip applied by the
@@ -1517,6 +1677,11 @@ def step(state: Dict[str, jax.Array],
                 hit = jnp.where(legal & ~f["ally"],
                                 jnp.maximum(damage, 0.0), 0.0)
                 mend = jnp.where(legal & f["ally"], heal, 0.0)
+                # Steal heal-back goes to the CASTER (half of post-resist steal
+                # component, capped at caster missing HP). Paid once per landed
+                # hostile cast regardless of summon absorb (absorb is pool HP,
+                # not a resist/shield reduction in this env).
+                steal_mend = jnp.where(landed & ~f["ally"], steal_heal, 0.0) if has_timer_family else 0.0
                 # A single scatter per cast: valid hits can overkill; healing caps
                 # below. The next repetition sees the target's updated life.
                 pool_absorb = jnp.zeros_like(hit)
@@ -1530,6 +1695,10 @@ def step(state: Dict[str, jax.Array],
                     absorb = jnp.minimum(hit, standing)
                     pool_absorb = absorb
                     hp = at(hp)[rows, tgt].add(mend - (hit - absorb))
+                    if has_timer_family:
+                        caster_hp = hp[rows, i]
+                        caster_max = max_hp[rows, i]
+                        hp = at(hp)[rows, i].set(jnp.minimum(caster_max, caster_hp + steal_mend))
                     pool_hp = at(pool_hp)[rows, tgt_pool].add(-absorb)
                     # Half a swarm hits for half: output travels with surviving bodies instead of
                     # sitting on the board as a free attack after the bodies are gone.
@@ -1545,6 +1714,10 @@ def step(state: Dict[str, jax.Array],
                     s_abs = jnp.minimum(jnp.maximum(hit - pool_absorb, 0.0), s_stand)
                     hp = at(hp)[rows, tgt].add(s_abs)
                     shield = at(shield)[rows, tgt].set(s_stand - s_abs)
+                    if has_timer_family:
+                        caster_hp = hp[rows, i]
+                        caster_max = max_hp[rows, i]
+                        hp = at(hp)[rows, i].set(jnp.minimum(caster_max, caster_hp + steal_mend))
             if has_dot:
                 # A pure start-of-turn damage effect (poison) arms a timer on the
                 # target instead of hitting now. A second cast refreshes it rather
@@ -1580,6 +1753,9 @@ def step(state: Dict[str, jax.Array],
                                      * (100.0 - resist) / 100.0)
                 dot_damage = at(dot_damage)[rows, tgt].set(
                     jnp.where(armed, tick, dot_damage[rows, tgt]))
+                if has_timer_family:
+                    dot_source = at(dot_source)[rows, tgt].set(
+                        jnp.where(armed, cast_spell_id, dot_source[rows, tgt]))
             if has_dot_eot:
                 # A pure end-of-turn damage effect (`triggers="TE"`) arms its
                 # own timer on the target, overwriting (never stacking) like
@@ -1607,6 +1783,9 @@ def step(state: Dict[str, jax.Array],
                                          * (100.0 - resist) / 100.0)
                 dot_eot_damage = at(dot_eot_damage)[rows, tgt].set(
                     jnp.where(armed_eot, tick_eot, dot_eot_damage[rows, tgt]))
+                if has_timer_family:
+                    dot_eot_source = at(dot_eot_source)[rows, tgt].set(
+                        jnp.where(armed_eot, cast_spell_id, dot_eot_source[rows, tgt]))
             if has_state:
                 # Remove-by-id first, then add: a declared modelling choice,
                 # not a shipped universal. The shipped pattern is dominantly
@@ -1626,6 +1805,9 @@ def step(state: Dict[str, jax.Array],
                     jnp.where(rem, 0.0, state_id[rows, tgt]))
                 state_rounds = at(state_rounds)[rows, tgt].set(
                     jnp.where(rem, 0.0, state_rounds[rows, tgt]))
+                if has_timer_family:
+                    state_source = at(state_source)[rows, tgt].set(
+                        jnp.where(rem, 0.0, state_source[rows, tgt]))
                 add = (landed & (f["state_add"] > 0.0)
                        & (f["state_duration"] != 0.0))
                 state_id = at(state_id)[rows, tgt].set(
@@ -1647,6 +1829,104 @@ def step(state: Dict[str, jax.Array],
                 gained = legal & (f["shield"] > 0.0)
                 shield = at(shield)[rows, recip].add(
                     jnp.where(gained, f["shield"], 0.0))
+                if has_timer_family:
+                    state_source = at(state_source)[rows, tgt].set(
+                        jnp.where(add, cast_spell_id, state_source[rows, tgt]))
+
+            if has_timer_family:
+                # HoT (108/143 TB, 81 TE): arm timer on target, tick at holder
+                # boundary (holder-start mirror of TB/TE dots; self-cast same).
+                hot_tick = jnp.floor(f.get("triggered_start_of_turn_heal", jnp.zeros_like(heal))
+                                     * (100.0 + heal_power) / 100.0)
+                hot_armed = landed & (f.get("triggered_start_of_turn_heal", jnp.zeros_like(heal)) > 0.0) & (f["duration"] != 0.0)
+                hot_rounds = at(hot_rounds)[rows, tgt].set(jnp.where(hot_armed, f["duration"], hot_rounds[rows, tgt]))
+                hot_heal = at(hot_heal)[rows, tgt].set(jnp.where(hot_armed, hot_tick, hot_heal[rows, tgt]))
+                hot_source = at(hot_source)[rows, tgt].set(jnp.where(hot_armed, cast_spell_id, hot_source[rows, tgt]))
+                hot_tick_eot = jnp.floor(f.get("triggered_end_of_turn_heal", jnp.zeros_like(heal))
+                                         * (100.0 + heal_power) / 100.0)
+                hot_armed_eot = landed & (f.get("triggered_end_of_turn_heal", jnp.zeros_like(heal)) > 0.0) & (f["duration"] != 0.0)
+                hot_eot_rounds = at(hot_eot_rounds)[rows, tgt].set(jnp.where(hot_armed_eot, f["duration"], hot_eot_rounds[rows, tgt]))
+                hot_eot_heal = at(hot_eot_heal)[rows, tgt].set(jnp.where(hot_armed_eot, hot_tick_eot, hot_eot_heal[rows, tgt]))
+                hot_eot_source = at(hot_eot_source)[rows, tgt].set(jnp.where(hot_armed_eot, cast_spell_id, hot_eot_source[rows, tgt]))
+
+                # 781/782 roll clamp buffs on the TARGET (781 unlucky on caster
+                # side handled at read; 782 maximize on target). Both armed as
+                # timed rounds on target; maximize wins at read time.
+                clamp_min = landed & (f.get("roll_clamp", jnp.zeros_like(heal)) < 0.0)
+                clamp_max = landed & (f.get("roll_clamp", jnp.zeros_like(heal)) > 0.0)
+                clamp_dur = jnp.maximum(f.get("roll_clamp_duration", jnp.zeros_like(heal)), 1.0)
+                clamp_min_rounds = at(clamp_min_rounds)[rows, tgt].set(jnp.where(clamp_min, clamp_dur, clamp_min_rounds[rows, tgt]))
+                clamp_max_rounds = at(clamp_max_rounds)[rows, tgt].set(jnp.where(clamp_max, clamp_dur, clamp_max_rounds[rows, tgt]))
+
+                # 1044 immunity: one spell id immune on target for duration.
+                imm = landed & (f.get("immunity_spell", jnp.zeros_like(heal)) > 0.0)
+                immunity_spell_id = at(immunity_spell_id)[rows, tgt].set(jnp.where(imm, f.get("immunity_spell", jnp.zeros_like(heal)), immunity_spell_id[rows, tgt]))
+                immunity_rounds = at(immunity_rounds)[rows, tgt].set(jnp.where(imm, jnp.maximum(f.get("immunity_duration", jnp.zeros_like(heal)), 1.0), immunity_rounds[rows, tgt]))
+
+                # 1075 duration cut on TARGET dispellable timers: delta signed.
+                cut = jnp.where(landed, f.get("duration_cut", jnp.zeros_like(heal)), 0.0)
+                def _cut(rnds):
+                    # duration >=63 no-op (client guard); -1 permanent untouched
+                    movable = (rnds > 0.0) & (rnds < 63.0)
+                    nr = jnp.where(movable, jnp.maximum(0.0, rnds + cut), rnds)
+                    return nr
+                dot_rounds = at(dot_rounds)[rows, tgt].set(_cut(dot_rounds[rows, tgt]))
+                dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(_cut(dot_eot_rounds[rows, tgt]))
+                hot_rounds = at(hot_rounds)[rows, tgt].set(_cut(hot_rounds[rows, tgt]))
+                hot_eot_rounds = at(hot_eot_rounds)[rows, tgt].set(_cut(hot_eot_rounds[rows, tgt]))
+                mod_rounds = at(mod_rounds)[rows, tgt].set(_cut(mod_rounds[rows, tgt]))
+                clamp_min_rounds = at(clamp_min_rounds)[rows, tgt].set(_cut(clamp_min_rounds[rows, tgt]))
+                clamp_max_rounds = at(clamp_max_rounds)[rows, tgt].set(_cut(clamp_max_rounds[rows, tgt]))
+                immunity_rounds = at(immunity_rounds)[rows, tgt].set(_cut(immunity_rounds[rows, tgt]))
+                state_rounds = at(state_rounds)[rows, tgt].set(_cut(state_rounds[rows, tgt]))
+
+                # 406 dispel by origin spell id (STRONG, dispellable buffs only).
+                dispel_sid = jnp.where(landed, f.get("dispel_spell", jnp.zeros_like(heal)), 0.0)
+                def _dispel_by_sid(rnds, src):
+                    match = (dispel_sid > 0.0) & (src == dispel_sid)
+                    return jnp.where(match, 0.0, rnds), jnp.where(match, 0.0, src)
+                dot_rounds_v, dot_source_v = _dispel_by_sid(dot_rounds[rows, tgt], dot_source[rows, tgt])
+                dot_rounds = at(dot_rounds)[rows, tgt].set(dot_rounds_v); dot_source = at(dot_source)[rows, tgt].set(dot_source_v)
+                dot_eot_rounds_v, dot_eot_source_v = _dispel_by_sid(dot_eot_rounds[rows, tgt], dot_eot_source[rows, tgt])
+                dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(dot_eot_rounds_v); dot_eot_source = at(dot_eot_source)[rows, tgt].set(dot_eot_source_v)
+                hot_rounds_v, hot_source_v = _dispel_by_sid(hot_rounds[rows, tgt], hot_source[rows, tgt])
+                hot_rounds = at(hot_rounds)[rows, tgt].set(hot_rounds_v); hot_source = at(hot_source)[rows, tgt].set(hot_source_v)
+                hot_eot_rounds_v, hot_eot_source_v = _dispel_by_sid(hot_eot_rounds[rows, tgt], hot_eot_source[rows, tgt])
+                hot_eot_rounds = at(hot_eot_rounds)[rows, tgt].set(hot_eot_rounds_v); hot_eot_source = at(hot_eot_source)[rows, tgt].set(hot_eot_source_v)
+                st_match = (dispel_sid > 0.0) & (state_source[rows, tgt] == dispel_sid)
+                state_rounds = at(state_rounds)[rows, tgt].set(jnp.where(st_match, 0.0, state_rounds[rows, tgt]))
+                state_id = at(state_id)[rows, tgt].set(jnp.where(st_match, 0.0, state_id[rows, tgt]))
+                state_source = at(state_source)[rows, tgt].set(jnp.where(st_match, 0.0, state_source[rows, tgt]))
+
+                # 132 broad dispel (dispellable only; all our timers treated as dispellable, residual documented).
+                dispel_all = landed & (f.get("dispel_all", jnp.zeros_like(heal)) > 0.0)
+                def _dall(rnds):
+                    return jnp.where(dispel_all & (rnds > 0.0) & (rnds < 63.0), 0.0, rnds)
+                dot_rounds = at(dot_rounds)[rows, tgt].set(_dall(dot_rounds[rows, tgt]))
+                dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(_dall(dot_eot_rounds[rows, tgt]))
+                hot_rounds = at(hot_rounds)[rows, tgt].set(_dall(hot_rounds[rows, tgt]))
+                hot_eot_rounds = at(hot_eot_rounds)[rows, tgt].set(_dall(hot_eot_rounds[rows, tgt]))
+                mod_rounds = at(mod_rounds)[rows, tgt].set(_dall(mod_rounds[rows, tgt]))
+                clamp_min_rounds = at(clamp_min_rounds)[rows, tgt].set(_dall(clamp_min_rounds[rows, tgt]))
+                clamp_max_rounds = at(clamp_max_rounds)[rows, tgt].set(_dall(clamp_max_rounds[rows, tgt]))
+                immunity_rounds = at(immunity_rounds)[rows, tgt].set(_dall(immunity_rounds[rows, tgt]))
+                state_rounds = at(state_rounds)[rows, tgt].set(jnp.where(dispel_all & (state_rounds[rows, tgt] > 0.0) & (state_rounds[rows, tgt] < 63.0), 0.0, state_rounds[rows, tgt]))
+                state_id = at(state_id)[rows, tgt].set(jnp.where(dispel_all & (state_rounds[rows, tgt] <= 0.0), 0.0, state_id[rows, tgt]))
+
+                # 1035/1036/1045 cooldown mods by spell id (diceNum), amount in value.
+                mod_sid = f.get("cooldown_mod_spell", jnp.zeros_like(heal))
+                mod_amt = f.get("cooldown_mod", jnp.zeros_like(heal))
+                mod_set = f.get("cooldown_set", jnp.full_like(heal, -1.0))
+                do_mod = landed & (mod_sid > 0.0) & ((mod_amt != 0.0) | (mod_set >= 0.0))
+                # map spell id to slot index by scanning this actor's spell_ids table
+                if "spell_ids" in tables:
+                    sid_table = tables["spell_ids"][rows, i, :]  # [B,S]
+                    slot_match = (sid_table == mod_sid[:, None]) & do_mod[:, None]
+                    cur_cd = cast_cooldowns[rows, i, :]
+                    new_cd = jnp.where(mod_set[:, None] >= 0.0, mod_set[:, None], cur_cd + mod_amt[:, None])
+                    new_cd = jnp.maximum(0.0, new_cd)
+                    cast_cooldowns = at(cast_cooldowns)[rows, i, :].set(
+                        jnp.where(slot_match, new_cd, cur_cd))
             if has_summons:
                 # The bodies arrive on every legal repetition of the cast, which is what the AP
                 # economy already does for damage: a summoner that can afford the spell four times
@@ -1796,6 +2076,13 @@ def step(state: Dict[str, jax.Array],
         if has_dot_eot_elem:
             dot_eot_damage_elem = jnp.where((dot_eot_rounds > 0.0)[:, :, None],
                                             dot_eot_damage_elem, 0.0)
+        if has_timer_family:
+            dot_eot_source = jnp.where(dot_eot_rounds > 0.0, dot_eot_source, 0.0)
+            hot_now = ending & (hot_eot_rounds != 0.0)
+            hp = jnp.minimum(max_hp, hp + jnp.where(hot_now, hot_eot_heal, 0.0))
+            hot_eot_rounds = jnp.where(hot_now & (hot_eot_rounds > 0.0), hot_eot_rounds - 1.0, hot_eot_rounds)
+            hot_eot_heal = jnp.where(hot_eot_rounds != 0.0, hot_eot_heal, 0.0)
+            hot_eot_source = jnp.where(hot_eot_rounds != 0.0, hot_eot_source, 0.0)
 
     if has_dot:
         # The incoming team's turn start: a poisoned actor takes its tick exactly
@@ -1818,6 +2105,17 @@ def step(state: Dict[str, jax.Array],
         if has_dot_elem:
             dot_damage_elem = jnp.where((dot_rounds > 0.0)[:, :, None],
                                         dot_damage_elem, 0.0)
+        if has_timer_family:
+            dot_source = jnp.where(dot_rounds > 0.0, dot_source, 0.0)
+    if has_timer_family:
+        incoming = (team == (1 - acting)[:, None]) & alive & still_running[:, None]
+        # HoT TB ticks at holder start (mirror of dot), capped at max_hp.
+        hot_now = incoming & (hot_rounds != 0.0)
+        hp = jnp.minimum(max_hp, hp + jnp.where(hot_now, hot_heal, 0.0))
+        # -1 is permanent (no decrement); positive counts down.
+        hot_rounds = jnp.where(hot_now & (hot_rounds > 0.0), hot_rounds - 1.0, hot_rounds)
+        hot_heal = jnp.where(hot_rounds != 0.0, hot_heal, 0.0)
+        hot_source = jnp.where(hot_rounds != 0.0, hot_source, 0.0)
 
     if has_state:
         # The victim's own turn-start, the same boundary the TB tick spends
@@ -1828,6 +2126,17 @@ def step(state: Dict[str, jax.Array],
         dec = incoming & (state_rounds > 0.0)
         state_rounds = jnp.where(dec, state_rounds - 1.0, state_rounds)
         state_id = jnp.where(dec & (state_rounds <= 0.0), 0.0, state_id)
+        if has_timer_family:
+            state_source = jnp.where(state_rounds > 0.0, state_source, 0.0)
+    if has_timer_family:
+        incoming = (team == (1 - acting)[:, None]) & alive & still_running[:, None]
+        # Clamp/immunity/cooldown timers tick on holder turn start.
+        clamp_min_rounds = jnp.where(incoming & (clamp_min_rounds > 0.0), clamp_min_rounds - 1.0, clamp_min_rounds)
+        clamp_max_rounds = jnp.where(incoming & (clamp_max_rounds > 0.0), clamp_max_rounds - 1.0, clamp_max_rounds)
+        immunity_rounds = jnp.where(incoming & (immunity_rounds > 0.0), immunity_rounds - 1.0, immunity_rounds)
+        immunity_spell_id = jnp.where(immunity_rounds > 0.0, immunity_spell_id, 0.0)
+        dec_cd = incoming[:, :, None] & (cast_cooldowns > 0.0)
+        cast_cooldowns = jnp.where(dec_cd, cast_cooldowns - 1.0, cast_cooldowns)
 
     hp = jnp.clip(hp, 0.0, max_hp)
     alive = hp > 0.0
@@ -1918,6 +2227,24 @@ def step(state: Dict[str, jax.Array],
         out["cast_fight_counts"] = cast_fight_counts
         out["cast_cooldowns"] = cast_cooldowns
         out["cast_turn_seen"] = cast_turn_seen
+    if has_state or has_timer_family:
+        out["state_id"] = state_id if has_state else state.get("state_id", jnp.zeros_like(hp))
+        out["state_rounds"] = state_rounds if has_state else state.get("state_rounds", jnp.zeros_like(hp))
+    if has_timer_family:
+        out["state_source"] = state_source
+        out["dot_source"] = dot_source
+        out["dot_eot_source"] = dot_eot_source
+        out["hot_rounds"] = hot_rounds
+        out["hot_heal"] = hot_heal
+        out["hot_source"] = hot_source
+        out["hot_eot_rounds"] = hot_eot_rounds
+        out["hot_eot_heal"] = hot_eot_heal
+        out["hot_eot_source"] = hot_eot_source
+        out["clamp_min_rounds"] = clamp_min_rounds
+        out["clamp_max_rounds"] = clamp_max_rounds
+        out["immunity_spell_id"] = immunity_spell_id
+        out["immunity_rounds"] = immunity_rounds
+        out["cast_cooldowns"] = cast_cooldowns
     if has_rules:
         out["rule_window"] = rule_window
         out["rule_progress"] = rule_progress
@@ -2485,6 +2812,24 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["cast_fight_counts"] = cast_fight_counts
         out["cast_cooldowns"] = cast_cooldowns
         out["cast_turn_seen"] = cast_turn_seen
+    if has_state or has_timer_family:
+        out["state_id"] = state_id if has_state else state.get("state_id", jnp.zeros_like(hp))
+        out["state_rounds"] = state_rounds if has_state else state.get("state_rounds", jnp.zeros_like(hp))
+    if has_timer_family:
+        out["state_source"] = state_source
+        out["dot_source"] = dot_source
+        out["dot_eot_source"] = dot_eot_source
+        out["hot_rounds"] = hot_rounds
+        out["hot_heal"] = hot_heal
+        out["hot_source"] = hot_source
+        out["hot_eot_rounds"] = hot_eot_rounds
+        out["hot_eot_heal"] = hot_eot_heal
+        out["hot_eot_source"] = hot_eot_source
+        out["clamp_min_rounds"] = clamp_min_rounds
+        out["clamp_max_rounds"] = clamp_max_rounds
+        out["immunity_spell_id"] = immunity_spell_id
+        out["immunity_rounds"] = immunity_rounds
+        out["cast_cooldowns"] = cast_cooldowns
     if has_rules:
         out["rule_window"] = rule_window
         out["rule_progress"] = rule_progress
@@ -2773,6 +3118,19 @@ def action_masks(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
                 valid_target = valid_target & (
                     (_lim[..., None] <= 0.0) | (_cast_target[:, :, s, :] < _lim[..., None]))
                 can_cast = can_cast & jnp.any(valid_target, axis=-1)
+        # 1044 immunity: mask targets immune to this spell id.
+        if "immunity_rounds" in state and "immunity_spell_id" in state and "spell_ids" in tables:
+            imm = state["immunity_rounds"] > 0.0
+            sid = tables["spell_ids"][:, :, s]
+            tgt_imm = (state["immunity_rounds"][:, None, :] > 0.0) & (state["immunity_spell_id"][:, None, :] == sid[:, :, None]) & (sid[:, :, None] >= 0.0)
+            valid_target = valid_target & ~tgt_imm
+        # cooldown mod: slot unavailable while cooldown remains
+        if "cast_cooldowns" in state:
+            cd = state["cast_cooldowns"][:, :, s] if state["cast_cooldowns"].ndim == 3 else 0.0
+            on_cd = cd > 0.0
+        else:
+            on_cd = False
+        can_cast = act & (state["ap"] >= ap_cost) & jnp.any(valid_target, axis=-1) & (~on_cd)
         spell_mask = at(spell_mask)[:, :, s].set(can_cast)
         target_mask = at(target_mask)[:, :, s, :].set(
             valid_target & can_cast[..., None])
