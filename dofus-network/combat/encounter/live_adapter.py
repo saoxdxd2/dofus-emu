@@ -51,6 +51,37 @@ HEAL_EFFECTS = {108}
 GG = ROOT / "data" / "game_graph"
 DSV2 = ROOT / "data" / "dataset_v2"
 
+_RAW_TRIGGERS = None  # level_id -> [triggers per effect], lazily loaded once
+
+
+def _raw_level_triggers() -> Dict[int, List[Optional[str]]]:
+    """`level_id -> [triggers, ...]` from the shipped `class_SpellLevels`.
+
+    `data/game_graph/spells.jsonl` is a generated artifact that predates the
+    `triggers` column; `extract_game_graph.effect_row` now emits it, but the
+    checked-in graph has not been regenerated. Reading the raw class table is
+    the bridge, keyed by `level_id` and effect order (the extractor preserves
+    the client's effect order). A missing file degrades to "no triggers", which
+    is exactly the pre-patch behaviour.
+    """
+    global _RAW_TRIGGERS
+    if _RAW_TRIGGERS is None:
+        raw_path = ROOT.parent / "recon" / "static" / "raw" / "class_SpellLevels.json"
+        triggers: Dict[int, List[Optional[str]]] = {}
+        if raw_path.is_file():
+            raw = json.loads(raw_path.read_text(encoding="utf-8", errors="replace"))
+            for key, lv in raw.items():
+                if not isinstance(lv, dict):
+                    continue
+                try:
+                    triggers[int(key)] = [e.get("triggers")
+                                          for e in (lv.get("effects") or [])
+                                          if isinstance(e, dict)]
+                except (TypeError, ValueError):
+                    continue
+        _RAW_TRIGGERS = triggers
+    return _RAW_TRIGGERS
+
 
 def cellpoint(cell: int) -> Tuple[int, int]:
     t = cell % 14 - cell // 28
@@ -70,6 +101,14 @@ def load_graph():
             continue
         sp = json.loads(line)
         for lv in sp.get("levels") or []:
+            effects = lv.get("effects") or []
+            if any("triggers" not in e for e in effects):
+                # The generated graph predates the column; backfill it from the
+                # raw class table so a `TB` effect can be told from an instant one.
+                raw = _raw_level_triggers().get(int(lv["level_id"])) or []
+                for pos, eff in enumerate(effects):
+                    if "triggers" not in eff and pos < len(raw):
+                        eff["triggers"] = raw[pos]
             levels[lv["level_id"]] = {**lv, "spell_id": sp["spell_id"]}
             spell_of_level[lv["level_id"]] = sp["spell_id"]
     monsters = {json.loads(l)["monster_id"]: json.loads(l)
@@ -127,6 +166,62 @@ def spell_row_from_level(level_row: dict) -> dict:
         "element": elem,
         "ally": dmg == 0 and heal > 0,
     }
+
+
+def _is_tb_damage_effect(eff: dict) -> bool:
+    """`triggers == "TB"`, timed, and a plain damage dice (not a sentinel row)."""
+    if str(eff.get("triggers") or "") != "TB":
+        return False
+    if int(eff.get("duration") or 0) <= 0:
+        return False
+    eid = eff.get("effect_id")
+    if eid not in EFFECT_ELEMENT:
+        return False
+    lo = eff.get("dice_num") or 0
+    hi = eff.get("dice_side") or lo
+    if lo >= 10000 or hi >= 100000:
+        return False
+    return bool(lo or hi)
+
+
+def triggered_start_of_turn(level_row: dict) -> Optional[Tuple[float, int, int]]:
+    """`(per_tick_expected_damage, element_idx, duration)` for a pure-TB level.
+
+    "Pure" means every damage effect on the level is `triggers == "TB"` and at
+    least one is present: there is no instant component to double count. A level
+    that mixes a TB effect with an immediate one is left to the immediate path
+    (out of scope for this channel). The roll is the same `dice_num`/
+    `dice_side` min/max expectation `expected_damage` uses, so the per-tick
+    number is the average of the shipped dice.
+    """
+    tb: List[Tuple[float, int, int]] = []
+    has_immediate = False
+    for eff in (level_row.get("effects") or []):
+        eid = eff.get("effect_id")
+        lo = eff.get("dice_num") or 0
+        hi = eff.get("dice_side") or lo
+        if lo >= 10000 or hi >= 100000:
+            continue
+        if eid not in EFFECT_ELEMENT or not (lo or hi):
+            continue
+        if _is_tb_damage_effect(eff):
+            tb.append(((float(lo) + float(hi)) / 2.0, EFFECT_ELEMENT[eid],
+                       int(eff.get("duration") or 0)))
+        else:
+            has_immediate = True
+    if not tb or has_immediate:
+        return None
+    return max(tb, key=lambda t: t[0])
+
+
+def _rank_damage(row: dict) -> float:
+    """Damage used to order a kit: an instant hit plus a fresh poison's first tick.
+
+    Kept as the pre-patch number for a pure-TB spell (the adapter zeroes its
+    `damage` column), so kit membership and slot order do not shift when the
+    start-of-turn channel is on.
+    """
+    return float(row.get("damage", 0.0)) + float(row.get("triggered_start_of_turn", 0.0))
 
 
 # Condition-carrying spells compete with damage for the four kit slots. Same retention
@@ -265,8 +360,17 @@ class FightAdapter:
             row.update({"kill": mech["kill"], "push": mech["push"],
                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
                         "duration": mech["duration"]})
+            tb = triggered_start_of_turn(lv)
+            row["triggered_start_of_turn"] = tb[0] if tb else 0.0
+            if tb and self.mech_tables:
+                # The poison column carries the per-tick damage; the instant
+                # `damage` column must stay at zero or the first turn is paid twice.
+                row["damage"] = 0.0
+                row["dmg_min"] = 0.0
+                row["dmg_max"] = 0.0
+                row["element"] = tb[1]
             picked.append((row, _spell_conditions(lv)))
-        picked.sort(key=lambda rc: (-rc[0]["damage"], -rc[0]["heal"], -rc[1]))
+        picked.sort(key=lambda rc: (-_rank_damage(rc[0]), -rc[0]["heal"], -rc[1]))
         return [r for r, _cond in picked]
 
     def build(self, fighters: List[dict], player_spells: List[dict],
@@ -292,7 +396,7 @@ class FightAdapter:
                 if sid in by_id and sid not in seen:
                     pinned.append(by_id[sid]); seen.add(sid)
             rest = sorted((r for r in rows if r["spell_id"] not in seen),
-                          key=lambda r: -r["damage"])
+                          key=lambda r: -_rank_damage(r))
             return (pinned + rest)[: cfg.spells]
 
         def row_for(actor, slot_idx):
@@ -309,6 +413,13 @@ class FightAdapter:
                             row.update({"kill": mech["kill"], "push": mech["push"],
                                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
                                         "duration": mech["duration"]})
+                            tb = triggered_start_of_turn(lv)
+                            row["triggered_start_of_turn"] = tb[0] if tb else 0.0
+                            if tb:
+                                row["damage"] = 0.0
+                                row["dmg_min"] = 0.0
+                                row["dmg_max"] = 0.0
+                                row["element"] = tb[1]
                         rows.append(row)
                     else:
                         rows.append({"spell_id": sp.get("id"), "ap": float(sp.get("ap_cost") or 0),
@@ -361,6 +472,12 @@ class FightAdapter:
             tables["spell_ap_delta"] = table("ap_delta", lambda r: r.get("ap_delta", 0.0))
             tables["spell_mp_delta"] = table("mp_delta", lambda r: r.get("mp_delta", 0.0))
             tables["spell_duration"] = table("duration", lambda r: r.get("duration", 0.0))
+            # Per-tick damage of a pure start-of-turn ("TB") effect: the poison
+            # column. Optional like every other mechanic table -- absent means the
+            # env never ticks, and a zero column ticks for nothing. The instant
+            # `spell_damage` of the same spell is 0 so the cast is not paid twice.
+            tables["spell_triggered_start_of_turn"] = table(
+                "triggered_start_of_turn", lambda r: r.get("triggered_start_of_turn", 0.0))
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
         for _ai, _rows in slots.items():
             for _si, _r in enumerate(_rows):

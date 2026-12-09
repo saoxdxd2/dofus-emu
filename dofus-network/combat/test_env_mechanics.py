@@ -564,5 +564,229 @@ class LoaderTests(unittest.TestCase):
         self.assertNotIn("spell_push", TABLE_KEYS)
 
 
+POISON_CFG = Config(allies=1, enemies=1, spells=1, max_rounds=8, casts_per_turn=1)
+
+POISON_SPELL = 66        # Sram "Poison insidieux" / "Insidious Poison"
+POISON_LEVEL = 326       # effect 98 (Air), triggers TB, dice 3-4, duration 2
+POISON_LEVEL_STRONG = 327  # same effect, dice 4-5
+POISONING_SPELL = 219    # second shipped TB vector ("Poisoning")
+POISONING_LEVEL = 1091   # effect 97 (Earth), dice 5, duration 3
+IMMEDIATE_SPELL = 202    # "Gobball Bite", effect 100 (Neutral), dice 18-23, no TB
+IMMEDIATE_LEVEL = 1006
+
+
+def _to_xp(mapping):
+    return {k: XP.asarray(np.asarray(v)) for k, v in mapping.items()}
+
+
+def poison_board(spell_id=POISON_SPELL, level_id=POISON_LEVEL, duration=None,
+                 first_team=0):
+    """One player and one enemy whose player kit is a shipped damage spell.
+
+    The enemy has zero AP so it never acts; every HP drop on it is therefore the
+    spell's own effect. Resistances and power are zeroed so the tick arithmetic
+    is the dice expectation, floor(3.5) = 3 for level 326.
+    """
+    from combat.encounter.live_adapter import FightAdapter
+
+    adapter = FightAdapter(POISON_CFG, mech_tables=True)
+    sp = {"id": spell_id, "spell_level_id": level_id}
+    fighters = [
+        {"id": 1, "is_me": True, "name": "me", "hp": 300, "ap": 3, "mp": 3, "cell": 0},
+        {"id": 2, "is_me": False, "name": "Gobball", "hp": 300, "ap": 0, "mp": 0,
+         "cell": 2},
+    ]
+    spec, tables, slots, _grades = adapter.build(fighters, [sp], pins={0: [spell_id]})
+    assert slots[0] == [spell_id], slots
+    spec["hp"][0] = [300.0, 300.0]
+    spec["max_hp"][0] = [300.0, 300.0]
+    spec["res"][0] = 0.0
+    spec["power"][0] = 0.0
+    spec["ap_max"][0, 0] = float(np.asarray(tables["spell_ap"])[0, 0, 0])
+    spec["dist"][0] = float(np.asarray(tables["spell_rmax"])[0, 0, 0])
+    spec["first_team"] = np.asarray([first_team], dtype=np.int32)
+    if duration is not None:
+        tables["spell_duration"] = XP.asarray(
+            np.full(np.asarray(tables["spell_duration"]).shape, float(duration),
+                    np.float32))
+    return _to_xp(spec), _to_xp(tables)
+
+
+def poison_actions(cast=False):
+    pass_index = POISON_CFG.spells
+    if cast:
+        return {"move": XP.asarray([[1, 1]], dtype="int32"),
+                "spell": XP.asarray([[0, pass_index]], dtype="int32"),
+                "target": XP.asarray([[1, 0]], dtype="int32")}
+    return {"move": XP.asarray([[1, 1]], dtype="int32"),
+            "spell": XP.asarray([[pass_index, pass_index]], dtype="int32"),
+            "target": XP.asarray([[0, 0]], dtype="int32")}
+
+
+def run_poison(spec, tables, steps=8, cast_first=True):
+    """Return (player_hp, enemy_hp) after each step; the enemy only ever ticks."""
+    state = initial_state(spec, tables, POISON_CFG)
+    seq = []
+    for k in range(steps):
+        state = step(state, poison_actions(cast=(cast_first and k == 0)),
+                     tables, POISON_CFG)
+        seq.append((float(np.asarray(state["hp"])[0, 0]),
+                    float(np.asarray(state["hp"])[0, 1])))
+    return seq, state
+
+
+def enemy_hp_track(seq, start=300.0):
+    return [start] + [enemy for _player, enemy in seq]
+
+
+def deltas(track):
+    return [round(a - b, 6) for a, b in zip(track, track[1:])]
+
+
+class StartOfTurnDamageTests(unittest.TestCase):
+    """`triggers="TB"` is the client's start-of-turn trigger: a poison, not a hit.
+
+    `Poison insidieux` (spell 66 / level 326 / effect 98, Air 3-4, duration 2) is
+    the shipped witness. Pre-patch the adapter averaged the dice into
+    `spell_damage` and the cast paid them once; `duration` was recorded and never
+    spent. The channel now arms a per-tick damage on the target and spends one
+    turn of it at each of the target's own turn-starts.
+    """
+
+    def _ticks(self, seq):
+        return [d for d in deltas(enemy_hp_track(seq)) if d > 0]
+
+    def test_the_shipped_poison_ticks_exactly_its_duration(self):
+        spec, tables = poison_board()
+        seq, state = run_poison(spec, tables, steps=8)
+        ticks = self._ticks(seq)
+        self.assertEqual(2, len(ticks), "duration 2 produced %r ticks" % (ticks,))
+        for tick in ticks:
+            self.assertAlmostEqual(3.0, tick, places=5,
+                                   msg="tick is not floor((3+4)/2)")
+        self.assertAlmostEqual(294.0, enemy_hp_track(seq)[-1], places=5)
+        # the poison is spent, not merely quiet
+        self.assertEqual(0.0, float(np.asarray(state["dot_rounds"])[0, 1]))
+        self.assertEqual(0.0, float(np.asarray(state["dot_damage"])[0, 1]))
+
+    def test_one_turn_poison_expires_after_a_single_tick(self):
+        spec, tables = poison_board(duration=1)
+        seq, _state = run_poison(spec, tables, steps=8)
+        self.assertEqual([3.0], self._ticks(seq))
+        self.assertAlmostEqual(297.0, enemy_hp_track(seq)[-1], places=5)
+
+    def test_tick_damage_scales_with_the_shipped_dice(self):
+        spec, tables = poison_board(level_id=POISON_LEVEL_STRONG)
+        self.assertEqual(4.5, float(np.asarray(tables["spell_triggered_start_of_turn"])[0, 0, 0]))
+        seq, _state = run_poison(spec, tables, steps=8)
+        ticks = self._ticks(seq)
+        self.assertEqual(2, len(ticks))
+        for tick in ticks:
+            self.assertAlmostEqual(4.0, tick, places=5,      # floor((4+5)/2)
+                                   msg="a stronger roll did not raise the tick")
+
+    def test_the_second_shipped_vector_ticks_three_times(self):
+        spec, tables = poison_board(spell_id=POISONING_SPELL, level_id=POISONING_LEVEL)
+        self.assertEqual(5.0, float(np.asarray(tables["spell_triggered_start_of_turn"])[0, 0, 0]))
+        seq, _state = run_poison(spec, tables, steps=10)
+        ticks = self._ticks(seq)
+        self.assertEqual(3, len(ticks), "duration 3 produced %r ticks" % (ticks,))
+        for tick in ticks:
+            self.assertAlmostEqual(5.0, tick, places=5)
+
+    def test_the_tick_reaches_the_target_and_never_the_caster(self):
+        spec, tables = poison_board()
+        seq, _state = run_poison(spec, tables, steps=8)
+        self.assertTrue(all(player == 300.0 for player, _enemy in seq),
+                        "the poison damaged its own caster")
+
+    def test_no_tick_before_the_first_post_cast_target_turn(self):
+        # The enemy acts first here, so its turn closes before the cast: a poison
+        # that does not exist yet must not tick on it.
+        spec, tables = poison_board(first_team=1)
+        state = initial_state(spec, tables, POISON_CFG)
+        self.assertEqual(0.0, float(np.asarray(state["dot_rounds"])[0, 1]))
+        state = step(state, poison_actions(cast=False), tables, POISON_CFG)
+        self.assertEqual(300.0, float(np.asarray(state["hp"])[0, 1]),
+                         "a tick fired before the poison was cast")
+        state = step(state, poison_actions(cast=True), tables, POISON_CFG)
+        self.assertAlmostEqual(297.0, float(np.asarray(state["hp"])[0, 1]), places=5,
+                               msg="the first post-cast target turn did not tick")
+
+    def test_zeroing_the_tick_column_kills_the_ticks_and_nothing_else(self):
+        spec, tables = poison_board()
+        zeroed = dict(tables)
+        zeroed["spell_triggered_start_of_turn"] = XP.zeros_like(
+            tables["spell_triggered_start_of_turn"])
+        for key, value in tables.items():
+            if key != "spell_triggered_start_of_turn":
+                np.testing.assert_array_equal(np.asarray(value),
+                                              np.asarray(zeroed[key]),
+                                              err_msg="%s moved with the tick column" % key)
+        seq, _state = run_poison(spec, zeroed, steps=8)
+        self.assertEqual([], [d for d in deltas(enemy_hp_track(seq)) if d > 0],
+                         "zeroing the tick column still produced damage")
+        self.assertAlmostEqual(300.0, enemy_hp_track(seq)[-1], places=5)
+
+    def test_an_immediate_damage_spell_still_hits_once_and_never_ticks(self):
+        # Effect 100 is ordinary instant damage; it must keep the old behaviour.
+        spec, tables = poison_board(spell_id=IMMEDIATE_SPELL, level_id=IMMEDIATE_LEVEL)
+        self.assertEqual(0.0, float(np.asarray(tables["spell_triggered_start_of_turn"])[0, 0, 0]))
+        seq, state = run_poison(spec, tables, steps=8)
+        track = enemy_hp_track(seq)
+        self.assertAlmostEqual(280.0, track[1], places=5,       # floor(20.5)
+                               msg="the immediate hit changed")
+        self.assertEqual([0.0] * 7, deltas(track)[1:],
+                         "an instant damage spell started ticking")
+        self.assertEqual(0.0, float(np.asarray(state["dot_rounds"])[0, 1]))
+
+
+class StartOfTurnParityTests(unittest.TestCase):
+    """`mech_tables=false` and an absent column must reproduce the old fight exactly.
+
+    The numbers in the first test were captured from the pre-patch environment:
+    a 1v1 board whose spell is the old averaged poison (3.5, Air), enemy acting
+    first, both actors casting on the other. If any of the new arithmetic leaked
+    into a board that does not carry the column, this trajectory moves.
+    """
+
+    PRE_PATCH_HP = [
+        [194.0, 200.0], [194.0, 188.0], [188.0, 188.0], [188.0, 176.0],
+        [182.0, 176.0], [182.0, 164.0], [176.0, 164.0], [176.0, 152.0],
+    ]
+
+    def test_a_board_without_the_column_matches_the_pre_patch_trajectory(self):
+        spec, tables = board(player_hp=200.0, enemy_hp=200.0, player_ap=12.0,
+                             enemy_ap=6.0, spell_damage=3.5, spell_ap=3.0,
+                             spell_rmax=4.0, player_mp=3.0)
+        self.assertNotIn("spell_triggered_start_of_turn", tables)
+        state = initial_state(spec, tables, CFG)
+        self.assertNotIn("dot_rounds", state)
+        for k, want in enumerate(self.PRE_PATCH_HP):
+            acts = act(spell=0, target=0) if k % 2 == 0 else act(spell=0, target=1)
+            state = step(state, acts, tables, CFG)
+            got = [float(np.asarray(state["hp"])[0, j]) for j in range(2)]
+            np.testing.assert_allclose(got, want, rtol=0, atol=1e-6,
+                                       err_msg="step %d moved" % k)
+
+    def test_absent_and_explicit_zero_columns_play_the_same_fight(self):
+        spec, tables = board(player_hp=300.0, spell_damage=10.0)
+        zed = dict(tables)
+        zed["spell_triggered_start_of_turn"] = XP.zeros((1, 2, CFG.spells))
+        zed["spell_duration"] = XP.zeros((1, 2, CFG.spells))
+        without = initial_state(spec, tables, CFG)
+        with_zero = initial_state(spec, zed, CFG)
+        self.assertNotIn("dot_rounds", without)
+        self.assertIn("dot_rounds", with_zero)
+        for k in range(4):
+            acts = act(spell=0, target=0) if k % 2 == 0 else act(spell=0, target=1)
+            without = step(without, acts, tables, CFG)
+            with_zero = step(with_zero, acts, zed, CFG)
+            for key in ("hp", "ap", "mp", "dist", "alive"):
+                np.testing.assert_allclose(np.asarray(without[key]),
+                                           np.asarray(with_zero[key]),
+                                           err_msg="%s moved at step %d" % (key, k))
+
+
 if __name__ == "__main__":
     unittest.main()
