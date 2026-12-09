@@ -26,7 +26,7 @@
     }
     i(1), i(2), i(3), i(4), i(5), i(6);
     var a = i(7);
-    window.developmentMode = !1, window.buildVersion = "1.75.0", window.envName = "", console.log("Production variant is active");
+    window.developmentMode = !1, window.buildVersion = "1.75.1", window.envName = "", console.log("Production variant is active");
     for (var r = window.location.search.slice(1).split(";"), s = 0, c = r.length; s < c; s += 1) {
         var l = r[s],
             d = l.split("=");
@@ -2367,6 +2367,7 @@
             minute: r < 10 ? "0" + r : r
         }
     }, t.simplifyString = function(e, t) {
+        if ("" === e) return "";
         if (!e) {
             var i = "missing word to simplify";
             return t && (i += ", label: " + t), console.error(new Error(i)), ""
@@ -14076,11 +14077,15 @@
         T = null,
         C = {
             error: "error",
+            warn: "warning",
             verbose: "verbose"
         },
         E = {
             error: function(e) {
                 n(C.error, e)
+            },
+            warn: function(e) {
+                n(C.warn, e)
             },
             verbose: function(e) {
                 n(C.verbose, e)
@@ -14179,7 +14184,7 @@
         return window.gui.playerData.isShopDisabled() ? t(new Error("SHOP_DISABLE")) : void z.shop.getGondolaList(e, t)
     }, t.sendKPIEvent = function(e, t, i, n, o) {
         z.game.sendEvent(e, t, n, i, o, function(e) {
-            if (e) return void E.error("sendKPIEvent: Error on event id: " + t + ", error: " + e)
+            if (e) return void E.warn("sendKPIEvent: Error on event id: " + t + ", error: " + e)
         })
     }, t.askSecurityCode = function(e, t) {
         z.shield.askSecurityCode(e, t)
@@ -14711,8 +14716,8 @@
                     return S.test(e) ? "xn--" + m(e) : e
                 })
             }
-            var _ = ("object" == typeof t && t && !t.nodeType && t, "object" == typeof e && e && !e.nodeType && e,
-                "object" == typeof o && o);
+            var _ = ("object" == typeof t && t && !t.nodeType && t,
+                "object" == typeof e && e && !e.nodeType && e, "object" == typeof o && o);
             _.global !== _ && _.window !== _ && _.self !== _ || (a = _);
             var M, A = 2147483647,
                 O = 36,
@@ -45750,6 +45755,10 @@
                 }, o.prefixPointerEvent = function(e) {
                     return t.MSPointerEvent ? "MSPointer" + e.charAt(9).toUpperCase() + e.substr(10) : e
                 }, o.momentum = function(e, t, i, o, a, r, s) {
+                    if (!(i > 0)) return {
+                        destination: n.round(e),
+                        duration: 0
+                    };
                     var c, l, d = e - t,
                         u = n.abs(d) / i;
                     return s && u > s && (u = s), r = void 0 === r ? 6e-4 : r, c = e + u * u / (2 * r) * (d < 0 ? -1 : 1), l = u / r, c < o ? (c = a ? o - a / 2.5 * (u / 8) : o, d = n.abs(c - e), l = d / u) : c > 0 && (c = a ? a / 2.5 * (u / 8) : 0, d = n.abs(e) + c, l = d / u), {
@@ -46339,7 +46348,8 @@
             },
             fade: function(e, t) {
                 if (!t || this.visible) {
-                    clearTimeout(this.fadeTimeout), this.fadeTimeout = null;
+                    clearTimeout(this.fadeTimeout),
+                        this.fadeTimeout = null;
                     var i = e ? 250 : 500,
                         n = e ? 0 : 300;
                     e = e ? "1" : "0", this.wrapperStyle[c.style.transitionDuration] = i + "ms", this.fadeTimeout = setTimeout(function(e) {
@@ -58230,6 +58240,7 @@
         return s.getDataMap("Achievements", [this.value], null, function(e, o) {
             if (e) return console.error(new Error(e)), t(!1);
             var r = o[n.value];
+            if (!r) return console.error(new Error("AchievementItemCriterion: unknown achievement id " + n.value)), t(!1);
             n._valueText = " '" + r.nameId + "'";
             var s;
             switch (i) {
@@ -58919,7 +58930,7 @@
                 n = i.indexOf(this.rawValue) === i.length - this.rawValue.length
         }
         return t(n)
-    }, e.exports = n
+    }, e.exports = n;
 }, function(e, t, i) {
     function n(e) {
         o.call(this, e), this._objectName = ""
@@ -60066,8 +60077,8 @@
         function i() {
             e.timeline && e.timeline.close(), u.turnsList = [], u.previousTurnsList = [], u.deadTurnsList = [], u.entitiesWithoutTurnList = [], u.currentFighterId = 0, u._lastFighterId = 0;
             for (var t in u._fighters) u._fighters.hasOwnProperty(t) && u.removeFighter(t);
-            u._fighters = {}, u.fightState = P.UNDEFINED, u.fightType = W, u.isInReconnection = !1, u.spellCastCounts = {}, u.isInactive = !1, u.fightMessagesStack = [], u.isProcessing = !1, s.isFightLeader = !1, s.isFighting = !1, s.isSpectator = !1, s.characters.switchControlledCharacter(s.characters.mainCharacterId), s.characters.mainCharacter.currentSummonedCreature = 0, s.characters.mainCharacter.currentSummonedBomb = 0, s.characters.getHeroCharacter().currentSummonedCreature = 0,
-                s.characters.getHeroCharacter().currentSummonedBomb = 0, s.characters.clearSlaves(), window.actorManager.removeTeamCircles(), window.actorManager.clearQueuedToCarryActors(), u._isTurnEndRequestPending = !1, u._shouldInitSpellForSlave = {}, u._slaveSpellInitialized = {}, u._finishFightSequenceCb = null, u._waitForGameTurnEndCb = null, u._spellCasted = [], u.numberOfHumanInTheFight = 0, u.clearSummonTurnCountMap()
+            u._fighters = {}, u.fightState = P.UNDEFINED, u.fightType = W, u.isInReconnection = !1, u.spellCastCounts = {}, u.isInactive = !1, u.fightMessagesStack = [], u.isProcessing = !1, s.isFightLeader = !1, s.isFighting = !1, s.isSpectator = !1, s.characters.switchControlledCharacter(s.characters.mainCharacterId), s.characters.mainCharacter.currentSummonedCreature = 0,
+                s.characters.mainCharacter.currentSummonedBomb = 0, s.characters.getHeroCharacter().currentSummonedCreature = 0, s.characters.getHeroCharacter().currentSummonedBomb = 0, s.characters.clearSlaves(), window.actorManager.removeTeamCircles(), window.actorManager.clearQueuedToCarryActors(), u._isTurnEndRequestPending = !1, u._shouldInitSpellForSlave = {}, u._slaveSpellInitialized = {}, u._finishFightSequenceCb = null, u._waitForGameTurnEndCb = null, u._spellCasted = [], u.numberOfHumanInTheFight = 0, u.clearSummonTurnCountMap()
         }
 
         function n(e) {
@@ -60798,7 +60809,7 @@
             var n = s.characters.getControlledCharacter(),
                 o = n.spellData.getSpellListDependingOnGameMode()[e],
                 a = o.getProperty("apCost", o.level);
-            s.characters.setCharacteristic(n, "actionPointsCurrent", n.characteristics.actionPointsCurrent - a)
+            s.characters.setCharacteristic(n, "actionPointsCurrent", n.characteristics.actionPointsCurrent - a);
         }
     }, a.prototype.emptyFightMessagesStack = function() {
         this.fightMessagesStack = []
@@ -61697,8 +61708,7 @@
             var n = p(o);
             a && ("" !== n && c.push(n), i = d(i, s, c), n = "");
             var r = i.length ? i.join("\n") : "";
-            if ("" !== r && "" !== n ? r += "\n" + n : "" === r && (r += n), "" !== r && A().gui.chat.logMsg(r, M.PSEUDO_CHANNEL_FIGHT_LOG),
-                L.length) {
+            if ("" !== r && "" !== n ? r += "\n" + n : "" === r && (r += n), "" !== r && A().gui.chat.logMsg(r, M.PSEUDO_CHANNEL_FIGHT_LOG), L.length) {
                 var l = L.shift();
                 u(l[0], l[1])
             }
@@ -62633,15 +62643,14 @@
             return this._rotation
         },
         set: function(e) {
-            this._rotation = e, this.forceRefresh()
+            this._rotation = e, this.forceRefresh();
         }
     }), Object.defineProperty(n.prototype, "layer", {
         get: function() {
             return this._layer
         },
         set: function(e) {
-            e !== this._layer && (this._layer = e,
-                this.isDisplayed && this._show(), this.forceRefresh())
+            e !== this._layer && (this._layer = e, this.isDisplayed && this._show(), this.forceRefresh())
         }
     }), n.prototype.render = function() {
         this.renderer.save(), this.renderer.multiplyColor(this.tint[0], this.tint[1], this.tint[2], this.tint[3]), this.renderer.translate(this._x, this._y), 0 !== this._rotation && this.renderer.rotate(this._rotation), this.renderer.scale(this._scaleX, this._scaleY), this.draw(this.renderer), this.renderer.restore()
@@ -63601,7 +63610,7 @@
     }, o.prototype.draw = function(e) {
         e.drawSpriteBatch(this.frameData.id)
     }, o.prototype._setMirroring = function(e, t) {
-        E[this.bonesId] || (e !== -1 && I[e] ^ t ? this.scaleX > 0 && (this.mirrored = !0, this.scaleX *= -1) : this.scaleX < 0 && (this.mirrored = !1, this.scaleX *= -1))
+        E[this.bonesId] || (e !== -1 && I[e] ^ t ? this.scaleX > 0 && (this.mirrored = !0, this.scaleX *= -1) : this.scaleX < 0 && (this.mirrored = !1, this.scaleX *= -1));
     }, o.prototype.getFrameSpeed = function(e) {
         var t = this.template.getAnimationFrameRate(e);
         return 60 === t ? 2 : 1
@@ -64540,7 +64549,7 @@
                 }
                 if (null === n.right) {
                     this._addRight(t, n);
-                    break;
+                    break
                 }
                 n = n.right.height < n.left.height ? n.right : n.left
             }
@@ -65457,7 +65466,8 @@
         return n - o
     }, s.prototype.getName = function() {
         var e = this.getProperty("nameId");
-        return e || (console.error(new Error("Spell#getName: no name for spellId " + this.id)), e = ""), R.gui.playerData.isAbleToSeeId() && (e += " (" + this.id + ")"), e
+        return e || (console.error(new Error("Spell#getName: no name for spellId " + this.id)), e = ""), R.gui.playerData.isAbleToSeeId() && (e += " (" + this.id + ")"),
+            e
     }, s.prototype.getProperty = function(e, t) {
         t = t || this.level;
         var i = this.isItem ? this._getPropertyFromItem(e) : this._getPropertyFromSpell(e, t);
@@ -66557,7 +66567,8 @@
                             i.critical ? (l.damage.convertToCritical(), l.lifePointsAdded.convertToCritical()) : (l.damage.resetCritical(), l.lifePointsAdded.resetCritical());
                             var u = l.element + "," + l.random,
                                 p = a.getEffectDamageByNameId(u);
-                            p ? (p.damage.addFromDamage(l.damage), p.lifePointsAdded.addFromDamage(l.lifePointsAdded)) : (l.nameId = u, a.addEffectDamage(l))
+                            p ? (p.damage.addFromDamage(l.damage), p.lifePointsAdded.addFromDamage(l.lifePointsAdded)) : (l.nameId = u,
+                                a.addEffectDamage(l))
                         }
                     }
                 }
@@ -67330,7 +67341,7 @@
     function o() {
         a.call(this);
         var e = this;
-        this.spells = {}, this.labyrinthSpells = {}, this.characterId = null, this.isLoaded = !1, this._requestsPendingCount = 0, this._spellsStatus = {}, this.onLevelUp = function() {
+        this.spells = {}, this.labyrinthSpells = {}, this.characterId = null, this.isLoaded = !1, this._requestsPendingCount = 0, this._generationCount = 0, this._spellsStatus = {}, this.onLevelUp = function() {
             e._updateSpells(function(e) {
                 if (e) return console.error(e)
             })
@@ -67353,7 +67364,7 @@
         m = l.WEAPON_SPELL_ID;
     r(o, a), e.exports = o, o.prototype.disconnect = function() {
         var e = d();
-        this.spells = {}, this.labyrinthSpells = {}, this.characterId = null, this.isLoaded = !1, this._requestsPendingCount = 0, this._spellsStatus = {}, e.gui.removeListener("CharacterLevelChangedMessage", this.onLevelUp), e.gui.playerData.heroData.removeListener("heroLevelUp", this.onLevelUp)
+        this.spells = {}, this.labyrinthSpells = {}, this.characterId = null, this.isLoaded = !1, this._requestsPendingCount = 0, this._generationCount += 1, this._spellsStatus = {}, e.gui.removeListener("CharacterLevelChangedMessage", this.onLevelUp), e.gui.playerData.heroData.removeListener("heroLevelUp", this.onLevelUp)
     }, o.prototype.connect = function() {
         var e = d();
         e.gui.on("CharacterLevelChangedMessage", this.onLevelUp), e.gui.playerData.heroData.on("heroLevelUp", this.onLevelUp)
@@ -67379,14 +67390,17 @@
     }, o.prototype._createSpells = function(e, t, i, n) {
         i = i || {};
         var o = this;
-        t = t || {}, this._requestsPendingCount++, this.isLoaded = !1, this.spells[m] || e.indexOf(m) !== -1 || e.indexOf(m.toString()) !== -1 || i.labyrinth || e.push(m.toString());
-        var a = i.labyrinth ? this.labyrinthSpells : this.spells;
+        t = t || {}, this._requestsPendingCount++;
+        var a = this._generationCount;
+        this.isLoaded = !1, this.spells[m] || e.indexOf(m) !== -1 || e.indexOf(m.toString()) !== -1 || i.labyrinth || e.push(m.toString());
+        var r = i.labyrinth ? this.labyrinthSpells : this.spells;
         s.createSpells(e, function(e, i) {
-            if (e) return console.error(e);
-            for (var r in i) {
-                i[r].ownerId = o.characterId, a[r] = i[r];
-                var s = t[r];
-                s && (void 0 !== s.level && i[r].setLevel(s.level), void 0 !== s.position && i[r].setPosition(s.position), void 0 !== s.isDisabled && i[r].setIsDisabled(s.isDisabled), void 0 !== s.isInitialSpell && i[r].setIsInitialSpell(s.isInitialSpell)), r.toString() === m.toString() && i[r].update(function() {
+            if (a !== o._generationCount) return n ? n(e) : console.error("SpellData::_createSpells - Generation mismatch", e);
+            if (e) return o._requestsPendingCount--, o._requestsPendingCount <= 0 && (o.isLoaded = !0, o.emit("loaded")), n ? n(e) : console.error("SpellData::_createSpells - SpellFactory error", e);
+            for (var s in i) {
+                i[s].ownerId = o.characterId, r[s] = i[s];
+                var c = t[s];
+                c && (void 0 !== c.level && i[s].setLevel(c.level), void 0 !== c.position && i[s].setPosition(c.position), void 0 !== c.isDisabled && i[s].setIsDisabled(c.isDisabled), void 0 !== c.isInitialSpell && i[s].setIsInitialSpell(c.isInitialSpell)), s.toString() === m.toString() && i[s].update(function() {
                     0 === o._requestsPendingCount && (o.isLoaded = !0, o.emit("loaded"))
                 })
             }
@@ -68488,7 +68502,7 @@
                     break;
                 case "full":
                     z.delClassNames("open", "full"), setTimeout(function() {
-                        z.addClassNames("close");
+                        z.addClassNames("close")
                     }, 200), w = "close";
                     break;
                 case "close":
@@ -70479,7 +70493,7 @@
                     title: s("tablet.tutorial.tip"),
                     text: s("tablet.tutorial.canSwipeDrawer")
                 };
-            e.newNotification("tip canSwipeDrawer", t), c.setValue("tablet.tutorial.canSwipeDrawer", !0)
+            e.newNotification("tip canSwipeDrawer", t), c.setValue("tablet.tutorial.canSwipeDrawer", !0);
         }), this.createChild("div", {
             className: "borderBox"
         })
@@ -71455,8 +71469,7 @@
             }
             window.gui.playerData.setDialogState(!0), t.nextQuestionAsync(e.messageId, e.visibleReplies, e.dialogParams)
         }), e.on("LeaveDialogMessage", function() {
-            window.foreground.unlock("npcActionRequest"),
-                t.inDialog && (window.gui.npcDialogUi.leaveDialog(), window.gui.playerData.setDialogState(!1), t.inDialog = !1)
+            window.foreground.unlock("npcActionRequest"), t.inDialog && (window.gui.npcDialogUi.leaveDialog(), window.gui.playerData.setDialogState(!1), t.inDialog = !1)
         }), e.on("ExchangeLeaveMessage", function() {
             window.foreground.unlock("npcActionRequest")
         }), e.on("ExchangeErrorMessage", function(e) {
@@ -72472,8 +72485,8 @@
         }
         o.call(this);
         var t = this;
-        this._pushToken = "", this.loginName = null, this.identification = {}, this.subscriptionLevels = [], this.isInDialog = !1, this.currentGameMode = X.MAIN, this.characterBaseInformations = {}, this.characterBreed = null, this.accountCapabilities = {}, this.achievements = {}, this.lifePoints = 0, this.effectiveMaxLifePoints = 0, this.movementPoints = 0, this.actionPoints = 0, this.isFightLeader = !1, this.isFighting = !1, this.isSpectator = !1, this.state = l.STATUS_ALIVE_AND_KICKING, this.experienceFactor = 0, this.forcedAccount = null, this.shieldTutorialQuestId = 1620, this.shieldTutorialQuestObjective = 9560, this.hasAutoHeal = !1,
-            this.alliance = new A, this.characters = new v, this.emoteData = new y, this.fightRequests = new w, this.guild = this.guildData = new z, this.houseData = new I, this.inventoryManager = new H, this.inventory = this.inventoryManager.getInventory(X.MAIN), this.labyrinthInventory = this.inventoryManager.getInventory(X.LABYRINTH), this.heroInventory = this.inventoryManager.getHeroInventory(X.MAIN), this.belongings = new O(this.inventory, this.labyrinthInventory), this.jobs = new T, this.achievements = new C, this.position = new E, this.partyData = new S, this.quests = new L, this.socialData = new N, this.alignment = new R, this.adminMenu = new D, this.ToaData = new B, this.MatchmakingData = new P, this.shopData = new x, this.popupData = new q, this.teleporterData = new W, this.companionData = new k, this.labyrinthData = new F, this.heroData = new U, this.laddersData = new G, this.breedLineageData = new j, window.dofus.connectionManager.on("IdentificationSuccessMessage", e), window.dofus.connectionManager.on("IdentificationSuccessWithLoginTokenMessage", e)
+        this._pushToken = "", this.loginName = null, this.identification = {}, this.subscriptionLevels = [], this.isInDialog = !1, this.currentGameMode = X.MAIN, this.characterBaseInformations = {}, this.characterBreed = null, this.accountCapabilities = {}, this.achievements = {}, this.lifePoints = 0, this.effectiveMaxLifePoints = 0,
+            this.movementPoints = 0, this.actionPoints = 0, this.isFightLeader = !1, this.isFighting = !1, this.isSpectator = !1, this.state = l.STATUS_ALIVE_AND_KICKING, this.experienceFactor = 0, this.forcedAccount = null, this.shieldTutorialQuestId = 1620, this.shieldTutorialQuestObjective = 9560, this.hasAutoHeal = !1, this.alliance = new A, this.characters = new v, this.emoteData = new y, this.fightRequests = new w, this.guild = this.guildData = new z, this.houseData = new I, this.inventoryManager = new H, this.inventory = this.inventoryManager.getInventory(X.MAIN), this.labyrinthInventory = this.inventoryManager.getInventory(X.LABYRINTH), this.heroInventory = this.inventoryManager.getHeroInventory(X.MAIN), this.belongings = new O(this.inventory, this.labyrinthInventory), this.jobs = new T, this.achievements = new C, this.position = new E, this.partyData = new S, this.quests = new L, this.socialData = new N, this.alignment = new R, this.adminMenu = new D, this.ToaData = new B, this.MatchmakingData = new P, this.shopData = new x, this.popupData = new q, this.teleporterData = new W, this.companionData = new k, this.labyrinthData = new F, this.heroData = new U, this.laddersData = new G, this.breedLineageData = new j, window.dofus.connectionManager.on("IdentificationSuccessMessage", e), window.dofus.connectionManager.on("IdentificationSuccessWithLoginTokenMessage", e)
     }
     var o = i(59).EventEmitter,
         a = i(38),
@@ -72997,7 +73010,7 @@
     }
 }, function(e, t, i) {
     function n() {
-        o.call(this), this.slaves = {}, this.mainCharacter = new s, this._heroCharacter = new s, this.controlledCharacterId = 0, this.mainCharacterId = 0, this.heroCharacterId = 0, this.lastControlledCharacterId = 0, this.regenTimer = {}, this._pendingRegenRates = {}, this.additionalEntityResumeFightInfos = {}, this.isSpellLoaded = !1, this.resetPreviousValues()
+        o.call(this), this._loggedMissingCharacterIdSpells = {}, this.slaves = {}, this.mainCharacter = new s, this._heroCharacter = new s, this.controlledCharacterId = 0, this.mainCharacterId = 0, this.heroCharacterId = 0, this.lastControlledCharacterId = 0, this.regenTimer = {}, this._pendingRegenRates = {}, this.additionalEntityResumeFightInfos = {}, this.isSpellLoaded = !1, this.resetPreviousValues()
     }
     var o = i(59).EventEmitter,
         a = i(56).inherits,
@@ -73024,6 +73037,20 @@
         };
     a(n, o), e.exports = n, n.prototype._getSlavesIdDebug = function() {
         return Object.keys(this.slaves).join(",")
+    }, n.prototype._getSpellHolderDebug = function(e) {
+        var t = [];
+        this.mainCharacter.spellData.spells[e] && t.push("main"), this.mainCharacter.spellData.labyrinthSpells[e] && t.push("mainLabyrinth"), this._heroCharacter.spellData.spells[e] && t.push("hero");
+        for (var i = Object.keys(this.slaves), n = 0; n < i.length; n += 1) {
+            var o = i[n];
+            this.slaves[o].spellData.spells[e] && t.push("slave:" + o)
+        }
+        return t.length > 0 ? t.join(",") : "none"
+    }, n.prototype._logMissingCharacterId = function(e, t, i) {
+        if (!this._loggedMissingCharacterIdSpells[t]) {
+            this._loggedMissingCharacterIdSpells[t] = !0;
+            var n = ", characterId: " + e;
+            n += ", modifType: " + i, n += ", holder: " + this._getSpellHolderDebug(t), n += ", mainCharacterId: " + this.mainCharacterId, n += ", mainSpellDataCharacterId: " + this.mainCharacter.spellData.characterId, n += ", heroCharacterId: " + this.heroCharacterId, n += ", heroSpellDataCharacterId: " + this._heroCharacter.spellData.characterId, n += ", isSpellLoaded: " + this.isSpellLoaded, r.error(new Error("The character id is missing for spell: " + t + n))
+        }
     }, n.prototype.connect = function(e) {
         (isNaN(e) || e < 0) && console.error(new Error("connection with impossible character id " + e)), this.controlledCharacterId = e, this.mainCharacterId = e, this.mainCharacter.connect(), this.mainCharacter.setCharacterId(e), this.resetPreviousValues()
     }, n.prototype.disconnect = function() {
@@ -73085,7 +73112,7 @@
         var t = e ? this.getCharacterById(e) : this.getControlledCharacter();
         return t.characteristics.summonableMaximumBombs.getTotalStat() > t.currentSummonedBomb
     }, n.prototype.getSpellModifications = function(e, t, i) {
-        if (void 0 === e || null === e) return console.error(new Error("The character id is missing for spell: " + t)), null;
+        if (void 0 === e || null === e) return this._logMissingCharacterId(e, t, i), null;
         if (!this.canControlCharacterId(e)) return null;
         var n = this.getCharacterById(e);
         if (!n) return null;
@@ -73154,8 +73181,8 @@
             }, n && (a[e] = {
                 spellStatus: c.UNAVAILABLE,
                 isInitialSpell: !1
-            }, a[t].spellLevel = n.level, a[t].position = n.position), i.addSpells(a, function() {
-                o.emit("spellList")
+            }, a[t].spellLevel = n.level, a[t].position = n.position), i.addSpells(a, function(e) {
+                return e ? console.error("CharactersData::replaceMainCharacterInitialSpell addSpells error", e) : void o.emit("spellList")
             })
         }
     }, n.prototype.initialize = function(e) {
@@ -73190,9 +73217,9 @@
                     labyrinth: i.labyrinth
                 }
             }
-            o.addSpells(a, function() {
-                n.emit(i.isHero ? "heroSpellList" : "spellList")
-            }), n.isSpellLoaded = !0
+            o.addSpells(a, function(e) {
+                return e ? console.error("CharactersData::onSpellListMessage addSpells error", e) : void n.emit(i.isHero ? "heroSpellList" : "spellList")
+            }), n.isSpellLoaded = !0;
         }
 
         function i(e) {
@@ -73232,8 +73259,8 @@
                         position: e.slaveSpells[l].position,
                         labyrinth: m.gui.playerData.labyrinthData.isInTheLabyrinth()
                     };
-                    a.spellData.addSpells(r, function() {
-                        n.emit("spellList")
+                    a.spellData.addSpells(r, function(e) {
+                        return e ? console.error("CharactersData::SlaveSwitchContextMessage addSpells error", e) : void n.emit("spellList")
                     }), n.setCharacteristics(a, e.slaveStats)
                 }
                 n.switchControlledCharacter(i)
@@ -74211,7 +74238,8 @@
             })
         }), e.on("JobAllowMultiCraftRequestMessage", function(e) {
             a.push(function(t) {
-                o._publicMode = e.enabled, delete o._playersMultiCraftSkillById[window.gui.playerData.id], o.emit("jobPublicMode", o._publicMode), t()
+                o._publicMode = e.enabled, delete o._playersMultiCraftSkillById[window.gui.playerData.id],
+                    o.emit("jobPublicMode", o._publicMode), t()
             })
         }), e.on("JobMultiCraftAvailableSkillsMessage", function(e) {
             a.push(function(t) {
@@ -75366,7 +75394,7 @@
                 h.push(function(i) {
                     if ("QuestActiveDetailedInformations" !== t._type) return i();
                     var n = e.getUpdatableQuestById(t.questId);
-                    if (!n) return i(new Error("QuestsUpdatedMessage: quest gone for " + t.questId));
+                    if (!n) return i(new Error("QuestsUpdatedMessage: quest gone for " + t.questId + ", questListReceived: " + e.initialized));
                     if (t.stepId !== n.stepId) return i(new Error("QuestsUpdatedMessage: not the same stepId " + t.stepId + " on quest " + t.questId));
                     for (var o = !1, a = 0, r = t.objectives.length; a < r; a += 1)
                         for (var s = t.objectives[a], c = 0; c < n.objectives.length; c += 1) {
@@ -75380,7 +75408,7 @@
             h.push(function(i) {
                 if (e.hiddenQuests.isActiveQuestById(t.questId)) return i();
                 var n = e.standardQuests.getActiveQuestById(t.questId);
-                if (!n) return i(new Error("QuestObjectiveValidatedMessage: quest gone for " + t.questId));
+                if (!n) return i(new Error("QuestObjectiveValidatedMessage: quest gone for " + t.questId + ", questListReceived: " + e.initialized));
                 window.dofus.sendMessage("QuestStepInfoRequestMessage", {
                     questId: n.questId
                 });
@@ -75429,7 +75457,7 @@
                     isUpdating: !0
                 }), window.dofus.sendMessage("QuestStepInfoRequestMessage", {
                     questId: o.questId
-                }), i()) : (console.error(new Error("QuestStepStartedMessage: quest gone for " + t.questId)), i())
+                }), i()) : (console.error(new Error("QuestStepStartedMessage: quest gone for " + t.questId + ", questListReceived: " + e.initialized)), i())
             })
         }), f.on("QuestStepValidatedMessage", function(t) {
             h.push(function(i) {
@@ -75441,7 +75469,7 @@
                     }), i()
                 }
                 var a = e.standardQuests.getActiveQuestById(t.questId);
-                if (!a) return console.error(new Error("QuestStepValidatedMessage: quest gone for " + t.questId)), i();
+                if (!a) return console.error(new Error("QuestStepValidatedMessage: quest gone for " + t.questId + ", questListReceived: " + e.initialized)), i();
                 e.sendChatRewardNotification(a, t.stepId), e.sendChatQuestNotification(t.questId, {
                     isUpdating: !0
                 });
@@ -75468,7 +75496,7 @@
                 var a = n.getActiveQuestById(t.questId);
                 return n.removeActiveQuestById(t.questId), a ? (n.addFinishedQuest(a), n.setFinishedCountById(t.questId, 1), e.sendChatRewardNotification(a, a.stepId), e.sendChatQuestNotification(t.questId, {
                     isUpdating: !1
-                }), e.emit("questFinished", a), void i()) : i(new Error("QuestValidatedMessage: quest gone for " + t.questId))
+                }), e.emit("questFinished", a), void i()) : i(new Error("QuestValidatedMessage: quest gone for " + t.questId + ", questListReceived: " + e.initialized))
             })
         })
     }, s.prototype.getNeededMonstersForQuest = function() {
@@ -78201,7 +78229,7 @@
     function R(e) {
         if (!U.isAvailable()) {
             var t = "Purchase should not have been possible on this platform, for key: " + e.iapKey;
-            return t += " and order id: " + e.buyResult.order_id, console.error(new Error(t))
+            return t += " and order id: " + e.buyResult.order_id, console.error(new Error(t));
         }
         var i = ne.getPurchaseUuid(),
             n = window.gui.playerData.getAccountId().toString();
@@ -79289,7 +79317,8 @@
         if (!t.product) return r(new Error("[MegaShop info] No product for article " + t.id));
         if (!t.key) return r(new Error("[MegaShop info] No key for article " + t.id));
         var l = "article id: " + t.id;
-        if (l += ", article key: " + t.key, l += ", paymentMode: " + i, l += ", currency: " + a, !e.isAvailable()) return r(new Error("Purchase should not have been possible on this platform. " + l));
+        if (l += ", article key: " + t.key, l += ", paymentMode: " + i,
+            l += ", currency: " + a, !e.isAvailable()) return r(new Error("Purchase should not have been possible on this platform. " + l));
         var d = window.gui.playerData.getAccountId().toString();
         n(t, function(n, u) {
             if (n) return r(new Error("[MegaShop info] initialisationCart error. " + l + " error: " + n));
@@ -81389,8 +81418,7 @@
                 if (n > i) {
                     var a = e.getActiveTypeId(),
                         r = e.getSpellId(a);
-                    e._maturityId = n, e._swapInitialSpell(r, e.getSpellId(a)),
-                        e.emit("updated")
+                    e._maturityId = n, e._swapInitialSpell(r, e.getSpellId(a)), e.emit("updated")
                 }
             }
         }), window.connectionManager.on("ChangeBreedLineageTypeResponseMessage", function(t) {
@@ -83407,13 +83435,14 @@
             width: p.shortcutBarSize + "px",
             height: p.bottomBarHeight + "px"
         }), e = p.shortcutBarSize - 75, this._columns = Math.floor(e / B), this._lines = Math.ceil(x / this._columns), t = this._lines * B + 8, this.setOpeningSide("top"), i.setSwipeDirection("horizontal"), n.setSwipeDirection("horizontal"), this._trashZone.setStyle("width", e + "px"), this._buttonBox.appendChild(this._organizeBtn), this._buttonBox.appendChild(this._pagination), this._pagination.setDirection("horizontal")) : (this.setStyles({
-            bottom: "",
-            left: "",
-            right: "0px",
-            top: p.posShortcutBar + "px",
-            width: p.sideBarWidth + "px",
-            height: p.shortcutBarSize + "px"
-        }), t = p.shortcutBarSize - 29, this._lines = Math.floor(t / B), this._columns = Math.ceil(x / this._lines), e = Math.max(this._columns, 3) * B + 13 + 30, this.setOpeningSide("left"), i.setSwipeDirection("vertical"), n.setSwipeDirection("vertical"), this._trashZone.setStyle("height", t + "px"), this._panelBox.appendChild(this._organizeBtn), this._panelBox.appendChild(this._pagination), this._pagination.setDirection("vertical")), this._panelBox.setStyles({
+                bottom: "",
+                left: "",
+                right: "0px",
+                top: p.posShortcutBar + "px",
+                width: p.sideBarWidth + "px",
+                height: p.shortcutBarSize + "px"
+            }), t = p.shortcutBarSize - 29, this._lines = Math.floor(t / B), this._columns = Math.ceil(x / this._lines), e = Math.max(this._columns, 3) * B + 13 + 30, this.setOpeningSide("left"), i.setSwipeDirection("vertical"), n.setSwipeDirection("vertical"), this._trashZone.setStyle("height", t + "px"), this._panelBox.appendChild(this._organizeBtn), this._panelBox.appendChild(this._pagination),
+            this._pagination.setDirection("vertical")), this._panelBox.setStyles({
             width: e + "px",
             height: t + "px"
         });
@@ -83461,7 +83490,7 @@
         n.setStyles({
             webkitTransform: "scale(1)",
             opacity: 1
-        }), n.getShortcutHash() !== e.getHash() && (this._selectedSlot === n && this._unSelectSlot(n), r(n, i.slotMap), n.setShortcut(e), a(n, i.slotMap), v.enableTooltip(n, !n.isEmpty() && !this.isOrganizing), this.isOrganizing ? n.enableDrag() : n.disableDrag());
+        }), n.getShortcutHash() !== e.getHash() && (this._selectedSlot === n && this._unSelectSlot(n), r(n, i.slotMap), n.setShortcut(e), a(n, i.slotMap), v.enableTooltip(n, !n.isEmpty() && !this.isOrganizing), this.isOrganizing ? n.enableDrag() : n.disableDrag())
     }, n.prototype._removeShortcutFromSlotRequestWith1Animation = function(e) {
         this._removeShortcutRequest(e.type, e.slotIndex), e.setStyles({
             webkitTransform: "scale(0)",
@@ -84366,7 +84395,7 @@
             preMaximumQty: n >= 0 ? n : null,
             maximum: t >= 0 ? t : null,
             maximumWithBPE: i >= 0 ? i : null
-        }) : this.setLabyrinthInfo(!1)
+        }) : this.setLabyrinthInfo(!1);
     }
 }, function(e, t) {}, function(e, t, i) {
     function n(e, t) {
@@ -86940,7 +86969,8 @@
             s = [];
         this.sharedDamages.length > 0 ? this._computeAllSharedDamages(r, s, e) : this._computeAllElementaryDamages(r, s);
         var c = this._getComputedHealDamages();
-        for (t = 0; t < this.lifeStealingDamagesReceived.length; t++) n = this.lifeStealingDamagesReceived[t], n.convertDamageToHeal(), a.addEffectDamage(n);
+        for (t = 0; t < this.lifeStealingDamagesReceived.length; t++) n = this.lifeStealingDamagesReceived[t],
+            n.convertDamageToHeal(), a.addEffectDamage(n);
         if (!e.onlyShareableEffects)
             for (t = 0; t < this.pushedEntities.length; t++) {
                 var l = this.pushedEntities[t],
@@ -86980,8 +87010,7 @@
                 }
         }
         if (O.length > 0 && !e.onlyShareableEffects && 0 === this.damagesOutputTo)
-            for (a.updateDamage(),
-                this.target.lifePointsAfterDamages.substractFromDamage(a.damage), t = 0; t < O.length; t++) {
+            for (a.updateDamage(), this.target.lifePointsAfterDamages.substractFromDamage(a.damage), t = 0; t < O.length; t++) {
                 var w = this._computeDamage(O[t], {
                     efficiencyMultiplier: 1,
                     ignoreCasterStats: !1,
@@ -90223,7 +90252,8 @@
         }), c.playerData.heroData.on("equipSuccess", function() {
             e.updateFeatureId("heroCharacteristics"), e.updateFeatureId("heroInventory"), e.updateFeatureId("heroSpell")
         }), c.playerData.heroData.on("unequipSuccess", function() {
-            e.updateFeatureId("heroCharacteristics"), e.updateFeatureId("heroInventory"), e.updateFeatureId("heroSpell")
+            e.updateFeatureId("heroCharacteristics"),
+                e.updateFeatureId("heroInventory"), e.updateFeatureId("heroSpell")
         }), c.playerData.socialData.on("spouseUpdate", function() {
             e.updateFeatureId("spouse")
         }), c.playerData.socialData.on("spouseLeft", function() {
@@ -91016,7 +91046,7 @@
         }
     }, n.prototype._removeItem = function(e) {
         var t = this.slotList[e];
-        t && (this.unSelectSlot(t.itemInstance.objectUID), t.destroy()), delete this.slotList[e], delete this.itemList[e], delete this.itemsQuantityList[e], delete this._filteredItemList[e]
+        t && (this.unSelectSlot(t.itemInstance.objectUID), t.destroy()), delete this.slotList[e], delete this.itemList[e], delete this.itemsQuantityList[e], delete this._filteredItemList[e];
     }, n.prototype.removeItems = function(e) {
         if (this.contentInitiated) {
             for (var t = 0, i = e.length; t < i; t += 1) this._removeItem(e[t]);
@@ -91074,7 +91104,7 @@
         }), t(e, "unloaded", function() {
             i._disconnectionReset(), i._disconneting = !0
         }), t(e, "itemAdded", function(e) {
-            i.currentOpenedWindow && "craftInventory" === i.currentOpenedWindow.id && S.isWindowOpen("craftMagus") || i.addItem(e);
+            i.currentOpenedWindow && "craftInventory" === i.currentOpenedWindow.id && S.isWindowOpen("craftMagus") || i.addItem(e)
         }), t(e, "itemsAdded", function(e) {
             i.currentOpenedWindow && "craftInventory" === i.currentOpenedWindow.id && S.isWindowOpen("craftMagus") || i.addItems(e)
         }), t(e, "itemDeleted", function(e) {
@@ -95045,7 +95075,7 @@
     p(n, _), e.exports = n, n.freeContent = function() {
         z.shed = [], z.paddock = [], z.certificate = []
     }, n.prototype.setSpinnerVisible = function(e) {
-        this.renderingForeground && this.renderingForeground.toggleClassName("spinner", Boolean(e));
+        this.renderingForeground && this.renderingForeground.toggleClassName("spinner", Boolean(e))
     }, n.prepareTilePool = function(e, t) {
         for (var i = z[e.id], n = t - i.length, o = 0; o < n; o++) {
             var a = e.box.appendChild(s(e));
@@ -95973,7 +96003,11 @@
         if (!(this.isRefreshComplete && !e && Math.abs(t - this.lastRenderedScrollY) < this.rowHeight)) {
             var i = t - this.lastRenderedScrollY > 0;
             this.isRefreshComplete = !1;
-            for (var n = this.allVisibleTiles, o = n.length, a = Math.floor(-t / this.rowHeight) * this.numColumns, r = a, s = Math.min(a + this.tilesPerPage, o), l = this.extraTilesTopOrBottom, d = Math.max(0, a - l), u = Math.min(a + this.tilesPerPage + l, o), p = 0; p < o; p++) p >= d && p < u || n[p].prepareToGoOffScreen();
+            var n = this.allVisibleTiles,
+                o = n.length,
+                a = Math.floor(-t / this.rowHeight) * this.numColumns;
+            if (isNaN(a)) return void(this.isRefreshComplete = !0);
+            for (var r = a, s = Math.min(a + this.tilesPerPage, o), l = this.extraTilesTopOrBottom, d = Math.max(0, a - l), u = Math.min(a + this.tilesPerPage + l, o), p = 0; p < o; p++) p >= d && p < u || n[p].prepareToGoOffScreen();
             var h = e ? 1 / 0 : this.numColumns * g,
                 f = c(1, n, r, s, i, h);
             h -= f, f && !e || (f = c(2, n, r, s, i, h)), e && (f += c(1, n, d, u)), 0 === f && (this.isRefreshComplete = !0, this.lastRenderedScrollY = t)
@@ -96164,7 +96198,7 @@
         });
         var n = this._params.isHero ? "heroCharacteristicsUpdated" : "characteristicsUpdated";
         if (t.characters.on(n, function(i) {
-                e._params.gameMode === t.getCurrentGameMode() && (e.checkRights(), (t.characterBreed || e._params.isHero) && e.updateStats(i));
+                e._params.gameMode === t.getCurrentGameMode() && (e.checkRights(), (t.characterBreed || e._params.isHero) && e.updateStats(i))
             }), t.characters.on("specificCharacteristicsUpdated", function(i, n, o) {
                 var a = i === t.characters.getHeroCharacter(),
                     r = i === t.characters.getControlledCharacter();
@@ -101409,7 +101443,7 @@
                 position: c.positions.notEquipped,
                 quantity: 1
             })
-        }), this.drawer = this.windowBody.appendChild(this.drawer || new a(window.gui.playerData.inventory));
+        }), this.drawer = this.windowBody.appendChild(this.drawer || new a(window.gui.playerData.inventory))
     }
 }, function(e, t) {}, function(e, t, i) {
     function n(e) {
@@ -102538,12 +102572,11 @@
 
     function s() {
         var e = this.myWindow.isInLittleMode;
-        this.myWindow.toggleClassName("little", !e), this.myWindow.resizeButton.toggleClassName("reduceButton", e), this.myWindow.resizeButton.toggleClassName("maximiseButton", !e),
-            this.myWindow.displayHeaderAndSummary(e), this.myWindow.isInLittleMode ? this.myWindow.table.filter(function() {
-                return !0
-            }) : D.displayFullFightEndWindow ? this.myWindow.table.filter(function(e) {
-                return e.id === window.gui.playerData.id || e.ownerId === window.gui.playerData.id
-            }) : this.myWindow.table.filter(), this.myWindow.isInLittleMode = !e, this.myWindow.table.scroller.refresh()
+        this.myWindow.toggleClassName("little", !e), this.myWindow.resizeButton.toggleClassName("reduceButton", e), this.myWindow.resizeButton.toggleClassName("maximiseButton", !e), this.myWindow.displayHeaderAndSummary(e), this.myWindow.isInLittleMode ? this.myWindow.table.filter(function() {
+            return !0
+        }) : D.displayFullFightEndWindow ? this.myWindow.table.filter(function(e) {
+            return e.id === window.gui.playerData.id || e.ownerId === window.gui.playerData.id
+        }) : this.myWindow.table.filter(), this.myWindow.isInLittleMode = !e, this.myWindow.table.scroller.refresh()
     }
     i(1114);
     var c, l, d = i(89),
@@ -103729,8 +103762,7 @@
         }), this.once("opened", function() {
             this.categoriesList.selectItem("mainProgressBar")
         }), this.on("opened", function() {
-            e && this._activateAchievement(e),
-                this.total.setText(window.gui.playerData.achievements.points.toString()), this._resize()
+            e && this._activateAchievement(e), this.total.setText(window.gui.playerData.achievements.points.toString()), this._resize()
         })
     }
     i(1130);
@@ -106674,8 +106706,7 @@
                 var i = e.createChild("div", {
                     className: "accountPts"
                 });
-                return i.setText(u("ui.grimoire.spellServerCapital", a.remainingAccountPts)),
-                    e
+                return i.setText(u("ui.grimoire.spellServerCapital", a.remainingAccountPts)), e
             }), this.resetButton.on("tap", function() {
                 var e = window.gui.playerData.isSubscriberAtMinLevel(w.ELITE);
                 return e ? void a._selectAllSpellToMinLevel() : void y.open("BonusPackElitePopup")
@@ -107553,7 +107584,8 @@
         })
     }, n.prototype._addRecipe = function(e, t) {
         var i = this;
-        if (!h.items[e.resultId]) return console.error(new Error("Recipe " + e.resultId + " is missing")), t();
+        if (!h.items[e.resultId]) return console.error(new Error("Recipe " + e.resultId + " is missing")),
+            t();
         if (this._hasBeenReset()) return t();
         var n = new b(e, {
             isInCraft: this.isInCraft,
@@ -107639,8 +107671,7 @@
             t && (t.addClassNames("selected"), this.selectedRecipe = t)
         }
     }, n.prototype.reset = function() {
-        this._isItemDataPending = !1, this._pageCount = null,
-            this._currentPage = -1, this._recipesData = [], this.selectedRecipe = null, this.tappedRecipe = null, this.usingItemId = null, this._recipesPlaceholder.hide(), this.recipesList.hide(), this.recipesList.clearContent(), this.filterText = "", this._searchInput.clear(), this._currentFilteredRecipesList = [], this._filterEquipped = !1, this._showEquippedCheckbox && this._showEquippedCheckbox.deactivate(!0)
+        this._isItemDataPending = !1, this._pageCount = null, this._currentPage = -1, this._recipesData = [], this.selectedRecipe = null, this.tappedRecipe = null, this.usingItemId = null, this._recipesPlaceholder.hide(), this.recipesList.hide(), this.recipesList.clearContent(), this.filterText = "", this._searchInput.clear(), this._currentFilteredRecipesList = [], this._filterEquipped = !1, this._showEquippedCheckbox && this._showEquippedCheckbox.deactivate(!0)
     }, n.prototype.refreshDisplayedRecipes = function() {
         this._search();
         for (var e = this.recipesList.getChildren(), t = 0; t < e.length; t++) {
@@ -108775,8 +108806,7 @@
         w = 110,
         z = 20;
     r(n, s), e.exports = n, n.prototype._setupUI = function() {
-        if ("alliance" === this.mode ? (this.tagNameBox.show(), this.tagInput.show(), this.nameLabel.setText(c("ui.alliance.name") + c("ui.common.colon")),
-                this.setTitle(c("ui.alliance.creation"))) : (this.tagNameBox.hide(), this.tagInput.hide(), this.nameLabel.setText(c("ui.social.guildName") + c("ui.common.colon")), this.setTitle(c("ui.social.guildCreation"))), !this.modification) return this._generateRandomEmblem(), this.nameInput.enable(), this.nameInput.setValue(""), this.tagInput.enable(), this.tagInput.setValue(""), void this.cover.hide();
+        if ("alliance" === this.mode ? (this.tagNameBox.show(), this.tagInput.show(), this.nameLabel.setText(c("ui.alliance.name") + c("ui.common.colon")), this.setTitle(c("ui.alliance.creation"))) : (this.tagNameBox.hide(), this.tagInput.hide(), this.nameLabel.setText(c("ui.social.guildName") + c("ui.common.colon")), this.setTitle(c("ui.social.guildCreation"))), !this.modification) return this._generateRandomEmblem(), this.nameInput.enable(), this.nameInput.setValue(""), this.tagInput.enable(), this.tagInput.setValue(""), void this.cover.hide();
         var e = window.gui.playerData[this.mode].current;
         switch ("alliance" === this.mode ? (this.nameInput.setValue(e.allianceName), this.tagInput.setValue(e.allianceTag), this._setEmblem(e.allianceEmblem)) : (this.nameInput.setValue(e.guildName), this._setEmblem(e.guildEmblem)), this.modification) {
             case "all":
@@ -109824,8 +109854,7 @@
             var n = [],
                 o = window.gui.databases.RankNames;
             for (var a in o) n.push(o[a]);
-            u.sortObjectInArray(n, "order"),
-                t.rankNames = n, t._setupDom(), e(i), this.on("open", e)
+            u.sortObjectInArray(n, "order"), t.rankNames = n, t._setupDom(), e(i), this.on("open", e)
         })
     }
     i(1188);
@@ -110831,7 +110860,7 @@
                 if (l && l.hasOwnProperty(M)) b = l[M];
                 else if (t) {
                 b = 0;
-                for (var A = 0; A < i.length; A += 1) g.items.indexOf(i[A]) !== -1 && (b += 1);
+                for (var A = 0; A < i.length; A += 1) g.items.indexOf(i[A]) !== -1 && (b += 1)
             } else {
                 b = 0;
                 for (var O = 0; O < g.items.length; O += 1) c.getEquippedItemById(a, g.items[O]) && (b += 1)
@@ -112915,7 +112944,8 @@
                 default:
                     console.error("Unexpected exchangeType value:", e.exchangeType), t = c("ui.common.storage")
             }
-            this.setTitle(t), this.windowBody.appendChild(y), y.setEnable(Boolean(O.kamasValue)), y.toggleDisplay(e.exchangeType !== s.MOUNT), O.kamas.toggleClassName("hiddenKamas", e.exchangeType === s.MOUNT);
+            this.setTitle(t), this.windowBody.appendChild(y),
+                y.setEnable(Boolean(O.kamasValue)), y.toggleDisplay(e.exchangeType !== s.MOUNT), O.kamas.toggleClassName("hiddenKamas", e.exchangeType === s.MOUNT);
             var i = {
                 silently: !1,
                 rememberLastTabUsed: !1
@@ -114756,7 +114786,8 @@
             n = !1,
             o = window.gui.scenarioManager.isBehaviourEnabled(h.ENABLE_FAKE_SELL_BIDHOUSE),
             r = window.gui.scenarioManager.isBehaviourEnabled(h.DISABLE_CLOSE_BTN);
-        switch (this.toggleClassName("tutorialSellRestriction", o), this.toggleClassName("disableCloseButton", r), this.mode) {
+        switch (this.toggleClassName("tutorialSellRestriction", o), this.toggleClassName("disableCloseButton", r),
+            this.mode) {
             case "buy-npc":
                 this.setTitle(a("ui.common.shop")), this.shopViewer.table.setSlideEnable(!1);
                 break;
@@ -118665,7 +118696,7 @@
             className: "alignmentSide"
         });
         e.alignmentSide !== M.ALIGNMENT_ANGEL && e.alignmentSide !== M.ALIGNMENT_EVIL || c.getSmallWingsUrl(e.alignmentSide, function(e) {
-            f.rootElement && f.setStyle("backgroundImage", e)
+            f.rootElement && f.setStyle("backgroundImage", e);
         });
         var m = f.createChild("div", {
                 className: "playerHead",
@@ -119716,7 +119747,7 @@
     }, n.prototype._registerFightStartTimer = function(e, t) {
         var i = this;
         t && (e.remainSeconds = Math.round(t.timeLeftBeforeFight / 10) || 0, e.totalWaitTime = Math.round(t.waitTimeForPlacement / 10) || 1, e.intervalId = setInterval(function() {
-            e.remainSeconds -= 1, e.remainSeconds > 0 ? i._updateTimerProgressBar(e) : i._clearFightStartTimer(e)
+            e.remainSeconds -= 1, e.remainSeconds > 0 ? i._updateTimerProgressBar(e) : i._clearFightStartTimer(e);
         }, 1e3), this._updateTimerProgressBar(e))
     }, n.prototype._clearFightStartTimer = function(e) {
         clearInterval(e.intervalId), e.intervalId = null, e.remainSeconds = 0, e.totalWaitTime = 0, e.setValue(0)
@@ -119828,7 +119859,7 @@
                             b = e.substring(f + 1);
                         return 0 === e.indexOf("collectorCallerName-") ? (r = c[m], s = u[m]) : (r = d[m], s = h[m]), r === b && s !== b ? -1 : r !== b && s === b ? 1 : 0
                     }
-                    return A.error(new Error("The criteria doesn't exist " + e));
+                    return A.error(new Error("The criteria doesn't exist " + e))
                 }
                 r = d[e], s = h[e]
             }
@@ -122917,7 +122948,8 @@
         }, p.on("ExchangeCraftResultMessage", n), p.on("ExchangeCraftResultWithObjectIdMessage", n), p.on("ExchangeCraftResultWithObjectDescMessage", n), p.on("ExchangeReplayCountModifiedMessage", n), p.on("ExchangeItemAutoCraftRemainingMessage", n), p.on("ExchangeItemAutoCraftStopedMessage", n), p.on("ExchangeCraftSlotCountIncreasedMessage", n), p.on("ExchangeCraftResultRunicRecyclingMessage", n), p.on("ExchangeObjectAddedMessage", n), p.on("ExchangeObjectRemovedMessage", n), p.on("ExchangeObjectModifiedMessage", n), this.on("open", function(e) {
             c._domCreated || c._createDom(), c._onOpen(e)
         }), this.on("close", function() {
-            c._fakeCraft = null, c._mySlotElems.clear(), c._targetSlotElems.clear(), c._recipeList.reset(), c._craftResultBox.clear(), c.jobsData.clearAfterCraft(), c._skillId = null, c._paymentButton.hide(), c.objectData = {}, d.close("craftPayment")
+            c._fakeCraft = null, c._mySlotElems.clear(), c._targetSlotElems.clear(), c._recipeList.reset(), c._craftResultBox.clear(), c.jobsData.clearAfterCraft(), c._skillId = null, c._paymentButton.hide(),
+                c.objectData = {}, d.close("craftPayment")
         }), this.on("closed", function() {
             this._updatePerCraftType()
         }), this._buttonMergeAction = function() {
@@ -123988,7 +124020,8 @@
         T = 53,
         C = 56;
     u(n, g), e.exports = n, n.prototype._initVariables = function(e) {
-        this.isMultiCraft = Boolean(e), this.exchangeStep = 0, this.isInAutoCraft = !1, this.newItemInstance = null, this.newItemSlotType = null, this.skillId = null, this.skillData = null, this.droppedLocation = "", this.droppedItemSource = "", this.currentCraftingItem = null, this._currentRune = null
+        this.isMultiCraft = Boolean(e), this.exchangeStep = 0, this.isInAutoCraft = !1,
+            this.newItemInstance = null, this.newItemSlotType = null, this.skillId = null, this.skillData = null, this.droppedLocation = "", this.droppedItemSource = "", this.currentCraftingItem = null, this._currentRune = null
     }, n.prototype._initialize = function() {
         function e() {
             _.log("HUD.Click_on_button", {
@@ -124091,11 +124124,10 @@
         this.onMergeAllBtnTap = e, this.onMergeBtnTap = t;
         var b = window.gui;
         b.on("ObjectModifiedMessage", this.localizeEvent(function(e) {
-                return f.push(function(t) {
-                    return i(e, t)
-                })
-            })), b.on("ExchangeObjectAddedMessage", this.localizeEvent(o)),
-            b.on("FMExchangeObjectAddedMessage", this.localizeEvent(o)), b.on("ExchangeObjectModifiedMessage", this.localizeEvent(o)), b.on("ExchangeObjectRemovedMessage", this.localizeEvent(a)), b.on("ExchangeCraftResultMagicWithObjectDescMessage", this.localizeEvent(r)), b.on("ExchangeCraftResultMessage", this.localizeEvent(r)), b.on("ExchangeItemAutoCraftStopedMessage", this.localizeEvent(this._onAutoCraftStopped.bind(this)))
+            return f.push(function(t) {
+                return i(e, t)
+            })
+        })), b.on("ExchangeObjectAddedMessage", this.localizeEvent(o)), b.on("FMExchangeObjectAddedMessage", this.localizeEvent(o)), b.on("ExchangeObjectModifiedMessage", this.localizeEvent(o)), b.on("ExchangeObjectRemovedMessage", this.localizeEvent(a)), b.on("ExchangeCraftResultMagicWithObjectDescMessage", this.localizeEvent(r)), b.on("ExchangeCraftResultMessage", this.localizeEvent(r)), b.on("ExchangeItemAutoCraftStopedMessage", this.localizeEvent(this._onAutoCraftStopped.bind(this)))
     }, n.prototype._createDom = function() {
         function e(e, t, n) {
             var o = n.getItem();
@@ -124900,7 +124932,7 @@
             title: l("ui.common.kamas")
         }));
         g.on("focus", function() {
-            g.maxValue = Math.min(window.gui.playerData.inventory.kamas, h)
+            g.maxValue = Math.min(window.gui.playerData.inventory.kamas, h);
         }), g.on("change", function(e) {
             t._currentKama !== e && (t._currentKama = e, t.emit("kamaChange", e))
         })
@@ -125916,7 +125948,7 @@
                 quantity: e * (this.fromInventory ? 1 : -1)
             })
         }), h.on("ExchangeObjectRemovedMessage", this.localizeEvent(n)), h.on("ExchangeObjectAddedMessage", this.localizeEvent(i)), h.on("ExchangeObjectModifiedMessage", this.localizeEvent(i)), this.on("open", function(t) {
-            e.addFilters([a.unlinkedItemsFilter]), e.filterList(), e.resetDisplay(), t && t.displayFakeNpcExchange && (m.fakeNpcExchange = !0, m._displayFakeInventory())
+            e.addFilters([a.unlinkedItemsFilter]), e.filterList(), e.resetDisplay(), t && t.displayFakeNpcExchange && (m.fakeNpcExchange = !0, m._displayFakeInventory());
         }), this.on("opened", function(e) {
             e && e.displayFakeNpcExchange && m._displayFakeInventory()
         }), this.on("close", function() {
@@ -126031,8 +126063,7 @@
         for (var a = o.appendChild(new A({
                 className: "settingOption"
             })), r = 0; r < i.length; r++) a.addOption(n[r], i[r]);
-        return a.on("change", d.bind(t)),
-            a.mainDiv = o, a
+        return a.on("change", d.bind(t)), a.mainDiv = o, a
     }
 
     function r(e, t) {
@@ -128128,7 +128159,8 @@
     }, o.prototype._refreshCurrentTab = function() {
         if (this.selectedTopTab) {
             if (this.selectedSubTab) return void this._navigateToSubCategory(this.selectedSubTab);
-            if (this.setSubCategoryRowVisible(!1), this._views[S] && (this.reactivateCategories(), this._views[C].restoreScrollPosition()), this.selectedTopTab === L && this._views[E]) return this._views[E].clear(), this.topTabsList.clearContent(), void this._reinitializeShop();
+            if (this.setSubCategoryRowVisible(!1), this._views[S] && (this.reactivateCategories(),
+                    this._views[C].restoreScrollPosition()), this.selectedTopTab === L && this._views[E]) return this._views[E].clear(), this.topTabsList.clearContent(), void this._reinitializeShop();
             var e = this.topTabsList.getChild(this.selectedTopTab);
             this.closeCategory(this.selectedTopTab), this.categoriesData[this.selectedTopTab] = null, this._deactivateTopTab(e), this._activateTopTab(e)
         }
@@ -128221,8 +128253,7 @@
     a(n, r), e.exports = n, n.prototype.clear = function() {
         this.highlightArticleBox && (this.highlightArticleBox.clear(), this.highlightArticleBox = null);
         for (var e = this.gondolaHead.getChildren(), t = 0; t < e.length; t++) e[t].clear();
-        this.highlightCarouselArticle = null,
-            this.highlightCarouselImage.clear(), this.highlightCarouselImage.hide(), this.highlightImage.clearContent(), this.gondolaHead.clearContent()
+        this.highlightCarouselArticle = null, this.highlightCarouselImage.clear(), this.highlightCarouselImage.hide(), this.highlightImage.clearContent(), this.gondolaHead.clearContent()
     }, n.prototype._createDom = function() {
         var e = this,
             t = this.createChild("div", {
@@ -129097,9 +129128,10 @@
             })
         }
     }, o.prototype.resetOutfits = function() {
-        this.outfits = [], this.outfitDots.clearContent(), this.outfitDots.createChild("div", {
-            className: ["dot", "selected"]
-        }), this.outfitArrows.hide()
+        this.outfits = [], this.outfitDots.clearContent(),
+            this.outfitDots.createChild("div", {
+                className: ["dot", "selected"]
+            }), this.outfitArrows.hide()
     }, o.prototype.generateOutfits = function(e) {
         this.outfits = [];
         var t;
@@ -130387,7 +130419,7 @@
         u = i(1004),
         p = i(52);
     r(n, s), n.prototype._filterShield = function(e) {
-        return e.isShieldManageable() && this._currentShieldUID !== e.objectUID;
+        return e.isShieldManageable() && this._currentShieldUID !== e.objectUID
     }, n.prototype._update = function() {
         function e(e) {
             return e.isShieldManageable() && t !== e.objectUID
@@ -132084,27 +132116,30 @@
         s.call(this, "div", {
             className: "MissionTile"
         });
-        var e = this.createChild("div", {
+        var e = this,
+            t = this.createChild("div", {
                 className: "missionTileContainer"
             }),
-            t = e.createChild("div", {
+            i = t.createChild("div", {
                 className: "missionIconContainer"
             });
-        t.createChild("div", {
+        i.createChild("div", {
             className: "missionIcon"
         });
-        var i = e.createChild("div", {
+        var n = t.createChild("div", {
             className: "missionDescriptionContainer"
         });
-        this.description = i.createChild("div", {
+        this.description = n.createChild("div", {
             className: "missionDescription"
         });
-        var n = e.createChild("div", {
+        var o = t.createChild("div", {
             className: "missionRewardContainer"
         });
-        this.rewardList = n.createChild("div", {
+        this.rewardList = o.createChild("div", {
             className: "missionRewardList"
-        }), this.questData = null
+        }), this.questData = null, this.on("destroy", function() {
+            e.questData = null
+        })
     }
 
     function o(e, t, i) {
@@ -132527,7 +132562,7 @@
                 rewards: i,
                 progressBarReward: v
             };
-            this.emit("refreshProgress", y)
+            this.emit("refreshProgress", y);
         }
         var w = window.gui.playerData.quests.eventQuests.getListOfQuestsId(),
             z = window.gui.playerData.characterBaseInformations.level,
@@ -134951,7 +134986,7 @@
             this.drawerNeedsUpdate && (this.drawerNeedsUpdate = !1, this.drawer.setEquipment())
         }), this.on("slot-tap", function(e) {
             var i = e.itemInstance;
-            i && (this.drawer.displayItem(i), this.emit("itemSelected", i), t.lastSlotSelected && t.lastSlotSelected.rootElement && t.lastSlotSelected.dbItem.id !== e.dbItem.id && t.lastSlotSelected.unselect(), t.lastSlotSelected = e);
+            i && (this.drawer.displayItem(i), this.emit("itemSelected", i), t.lastSlotSelected && t.lastSlotSelected.rootElement && t.lastSlotSelected.dbItem.id !== e.dbItem.id && t.lastSlotSelected.unselect(), t.lastSlotSelected = e)
         }), this.drawer.on("itemSelect", function(e) {
             var i = t.storageView.getSlotList();
             t.lastSlotSelected && t.lastSlotSelected.rootElement && t.lastSlotSelected.unselect();
@@ -136743,7 +136778,8 @@
     }
 
     function r() {
-        return u || (u = {}, u[_.BEVERAGE_SMALL_RARITY] = A("ui.labyrinthStats.size.small"), u[_.BEVERAGE_NORMAL_RARITY] = A("ui.labyrinthStats.size.normal"), u[_.BEVERAGE_LARGE_RARITY] = A("ui.labyrinthStats.size.large")), u
+        return u || (u = {},
+            u[_.BEVERAGE_SMALL_RARITY] = A("ui.labyrinthStats.size.small"), u[_.BEVERAGE_NORMAL_RARITY] = A("ui.labyrinthStats.size.normal"), u[_.BEVERAGE_LARGE_RARITY] = A("ui.labyrinthStats.size.large")), u
     }
 
     function s() {
@@ -137728,7 +137764,7 @@
                 }
             }
         }), this.on("close", function() {
-            t._instanceSelector.clearContent(), t._currentValue = 0
+            t._instanceSelector.clearContent(), t._currentValue = 0;
         }), window.connectionManager.on("FarmSelectionMessage", function() {
             t.close()
         })
@@ -138590,7 +138626,7 @@
             columns: 3
         })), this.lineageSelector.on("change", function(t, i) {
             var n = window.gui.fightManager.isInFight();
-            t === i || n || (e.lineageSelector.setValue(i), window.gui.playerData.heroData.chooseLineageRequest(t))
+            t === i || n || (e.lineageSelector.setValue(t), window.gui.playerData.heroData.chooseLineageRequest(t))
         });
         var r = n.createChild("div", {
             className: "heroButtons"
@@ -138740,8 +138776,9 @@
         }
         this.lineageSelector.hasValue(t.breedLineage) ? this.lineageSelector.setValue(t.breedLineage) : this.lineageSelector.setCurrentIcon(a(n[0].id, !0)), this._refreshLineageReadOnly(), this.lineageSelector.show()
     }, r.prototype._refreshLineageReadOnly = function() {
-        var e = this.getSelectedHeroId() === window.gui.playerData.heroData.getEquippedHeroId();
-        this.lineageSelector.setReadOnly(!e || this._areActionsDisabled)
+        var e = this.getSelectedHeroId() === window.gui.playerData.heroData.getEquippedHeroId(),
+            t = window.gui.fightManager.isInFight();
+        this.lineageSelector.setReadOnly(!e || this._areActionsDisabled || t)
     }, c(s, d), e.exports = s, s.prototype._setupListeners = function() {
         var e = this;
         window.gui.playerData.heroData.on("listDataRefreshed", function() {
@@ -138760,10 +138797,12 @@
             e.heroDetails.refreshDetails(), e.heroList.refreshList()
         }), window.gui.playerData.labyrinthData.on("newLabyrinthState", function() {
             e.heroDetails.refreshDetails(), e.heroList.refreshList()
+        }), window.gui.fightManager.on("fightEnterPreparation", function() {
+            e.heroDetails._refreshLineageReadOnly()
         }), window.gui.fightManager.on("fightEnterBattle", function() {
-            e.heroDetails.disableGainXpButton(!0), e.heroDetails.disableEnrollButton(!0)
+            e.heroDetails.disableGainXpButton(!0), e.heroDetails.disableEnrollButton(!0), e.heroDetails._refreshLineageReadOnly()
         }), window.gui.fightManager.on("fightEnd", function() {
-            e.heroDetails.disableGainXpButton(!1), e.heroDetails.disableEnrollButton(!1)
+            e.heroDetails.disableGainXpButton(!1), e.heroDetails.disableEnrollButton(!1), e.heroDetails._refreshLineageReadOnly()
         }), window.gui.playerData.heroData.on("heroSubscription", function() {
             e.refreshAvailability()
         }), window.gui.playerData.on("lookHeroUpdate", function(t) {
@@ -138868,7 +138907,7 @@
         }), t.on("roomStateUpdate", function() {
             e.refreshIfOpen()
         }), t.on("basementStateUpdate", function() {}), t.on("newLabyrinthState", function(t) {
-            t || M.close(e.id);
+            t || M.close(e.id)
         }), window.connectionManager.on("GameFightJoinMessage", function() {
             e._shouldReopenAfterFight = e.openState, e.openState && M.close(e.id)
         }), window.connectionManager.on("GameFightEndMessage", function() {
@@ -140031,8 +140070,7 @@
         return -1
     }, n.prototype.changeStep = function(e, t) {
         var i = !1;
-        this.currentQuestId = parseInt(e, 10), this.currentStepId = t, this.currentStep && (window.gui.portraitDialogUI.removeDialog(),
-            this.currentStep.executeEnd(), i = !0);
+        this.currentQuestId = parseInt(e, 10), this.currentStepId = t, this.currentStep && (window.gui.portraitDialogUI.removeDialog(), this.currentStep.executeEnd(), i = !0);
         var n = a.TUTORIALS[e];
         this.currentStep = n && n.steps[this.currentStepId], this.currentStep ? (this._interactionApplied = !1, window.foreground.lockMap.loadMap ? window.gui.menuBar.enableTutorialRestrictedFeatures([]) : this._applyStepInteraction(), i = !0) : (this.currentQuestId = -1, this.currentStepId = -1), i && this.emit("stepChanged")
     }, n.prototype._applyStepInteraction = function() {
@@ -141495,8 +141533,7 @@
                 }), window.isoEngine.setUnblockedNpcId(0)
             },
             executeEnd: function() {
-                window.isoEngine.resetUnblockedNpcId(), window.gui.menuBar.disableTutorialRestrictedFeatures(),
-                    window.gui.hintAnimationManager.stopHint()
+                window.isoEngine.resetUnblockedNpcId(), window.gui.menuBar.disableTutorialRestrictedFeatures(), window.gui.hintAnimationManager.stopHint()
             },
             endingCondition: function() {
                 return 0
@@ -142170,7 +142207,8 @@
                 }), window.isoEngine.setUnblockedNpcId(0)
             },
             executeEnd: function() {
-                window.gui.menuBar.disableTutorialRestrictedFeatures(), window.gui.hintAnimationManager.stopHint(), window.isoEngine.resetUnblockedCells(), window.isoEngine.resetUnblockedNpcId()
+                window.gui.menuBar.disableTutorialRestrictedFeatures(), window.gui.hintAnimationManager.stopHint(), window.isoEngine.resetUnblockedCells(),
+                    window.isoEngine.resetUnblockedNpcId()
             },
             endingCondition: function(e, t) {
                 return t = t || {}, e === window.gui.scenarioManager.conditionTypeEnum.FIGHT_TAP && 359 === t.cellId ? 1 : e === window.gui.scenarioManager.conditionTypeEnum.CHANGE_MAP ? -3 : 0
@@ -143987,86 +144025,87 @@
                 break;
             case S.LEFT_TOP_POINT_TO_CENTER:
                 r = new h(e, {
-                    x: c.width / 2 - 1.5 * T.w,
-                    y: c.height / 2 - T.h
-                }), this._tween.from(new p(r, {
-                    x: -50,
-                    y: -50,
-                    alpha: 0,
-                    rotation: 90
-                })).to(new p(r, {
-                    x: 0,
-                    y: 0,
-                    alpha: 1,
-                    rotation: 140
-                }), 10, y.quadOut).to(new p(r, {
-                    x: 0,
-                    y: 0,
-                    alpha: 1,
-                    rotation: 140
-                }), 20).to(new p(r, {
-                    x: 30,
-                    y: 30,
-                    alpha: 1,
-                    rotation: 110
-                }), 2, y.quadOut, null, function() {
-                    i.playCircles(l.x - 60, l.y - 60, t.doubleTap), I("FINGER_TAP")
-                }).to(new p(r, {
-                    x: 30,
-                    y: 30,
-                    alpha: 1,
-                    rotation: 140
-                }), 2, y.quadOut), t.longTap && this._tween.to(new p(r, {
-                    x: 30,
-                    y: 30,
-                    alpha: 1,
-                    rotation: 140
-                }), 10, y.quadOut), t.doubleTap && this._tween.to(new p(r, {
-                    x: 30,
-                    y: 30,
-                    alpha: 1,
-                    rotation: 110
-                }), 2, y.quadOut).to(new p(r, {
-                    x: 30,
-                    y: 30,
-                    alpha: 1,
-                    rotation: 140
-                }), 2, y.quadOut), d ? this._tween.to(new p(r, {
-                    x: 30,
-                    y: 30,
-                    alpha: 1,
-                    rotation: 140
-                }), 1, y.quadOut, null, function() {
-                    i.pipe.playAnimation({
-                        x: l.x,
-                        y: l.y - 60
-                    }, {
-                        x: s.x,
-                        y: s.y - 60
-                    })
-                }).wait(10).to(new p(s, {
-                    x: -100,
-                    y: -100,
-                    alpha: 1,
-                    rotation: 140
-                }), 15, y.linear).to(new p(s, {
-                    x: -100,
-                    y: -100,
-                    alpha: 1,
-                    rotation: 140
-                }), 1, y.linear, null, function() {
-                    i.playCircles(s.x - 60, s.y - 60, t.doubleTap)
-                }).wait(10).to(new p(s, {
-                    x: -150,
-                    y: -150,
-                    alpha: 0,
-                    rotation: 90
-                }), 20, y.quadOut) : this._tween.wait(10).to(new p(r, {
-                    x: -150,
-                    y: -150,
-                    alpha: 0,
-                    rotation: 140
-                }), 20, y.quadOut);
+                        x: c.width / 2 - 1.5 * T.w,
+                        y: c.height / 2 - T.h
+                    }), this._tween.from(new p(r, {
+                        x: -50,
+                        y: -50,
+                        alpha: 0,
+                        rotation: 90
+                    })).to(new p(r, {
+                        x: 0,
+                        y: 0,
+                        alpha: 1,
+                        rotation: 140
+                    }), 10, y.quadOut).to(new p(r, {
+                        x: 0,
+                        y: 0,
+                        alpha: 1,
+                        rotation: 140
+                    }), 20).to(new p(r, {
+                        x: 30,
+                        y: 30,
+                        alpha: 1,
+                        rotation: 110
+                    }), 2, y.quadOut, null, function() {
+                        i.playCircles(l.x - 60, l.y - 60, t.doubleTap), I("FINGER_TAP")
+                    }).to(new p(r, {
+                        x: 30,
+                        y: 30,
+                        alpha: 1,
+                        rotation: 140
+                    }), 2, y.quadOut), t.longTap && this._tween.to(new p(r, {
+                        x: 30,
+                        y: 30,
+                        alpha: 1,
+                        rotation: 140
+                    }), 10, y.quadOut),
+                    t.doubleTap && this._tween.to(new p(r, {
+                        x: 30,
+                        y: 30,
+                        alpha: 1,
+                        rotation: 110
+                    }), 2, y.quadOut).to(new p(r, {
+                        x: 30,
+                        y: 30,
+                        alpha: 1,
+                        rotation: 140
+                    }), 2, y.quadOut), d ? this._tween.to(new p(r, {
+                        x: 30,
+                        y: 30,
+                        alpha: 1,
+                        rotation: 140
+                    }), 1, y.quadOut, null, function() {
+                        i.pipe.playAnimation({
+                            x: l.x,
+                            y: l.y - 60
+                        }, {
+                            x: s.x,
+                            y: s.y - 60
+                        })
+                    }).wait(10).to(new p(s, {
+                        x: -100,
+                        y: -100,
+                        alpha: 1,
+                        rotation: 140
+                    }), 15, y.linear).to(new p(s, {
+                        x: -100,
+                        y: -100,
+                        alpha: 1,
+                        rotation: 140
+                    }), 1, y.linear, null, function() {
+                        i.playCircles(s.x - 60, s.y - 60, t.doubleTap)
+                    }).wait(10).to(new p(s, {
+                        x: -150,
+                        y: -150,
+                        alpha: 0,
+                        rotation: 90
+                    }), 20, y.quadOut) : this._tween.wait(10).to(new p(r, {
+                        x: -150,
+                        y: -150,
+                        alpha: 0,
+                        rotation: 140
+                    }), 20, y.quadOut);
                 break;
             default:
                 r = new h(e, {
@@ -144207,8 +144246,7 @@
             className: ["spinner", "splashSpinner"]
         })
     }, n.prototype._appear = function(e) {
-        if (e !== this.currentLevel) switch (this.currentLevel = e, this.lockingDiv || this._createContent(), this.autoRemoveTimeout = window.clearTimeout(this.autoRemoveTimeout), this.show(), r.forceReflow(this),
-            e) {
+        if (e !== this.currentLevel) switch (this.currentLevel = e, this.lockingDiv || this._createContent(), this.autoRemoveTimeout = window.clearTimeout(this.autoRemoveTimeout), this.show(), r.forceReflow(this), e) {
             case u:
                 this.replaceClassNames(["hidding", "warning"], ["blocking"]), this.autoRemoveTimeout = window.setTimeout(o, p, this);
                 break;
@@ -144249,18 +144287,14 @@
         a = i(73),
         r = i(1592);
     o(n, a), e.exports = n, n.prototype._createContent = function() {
-        this._splashScreenNews = [], this._splashScreenNews.push(new r("beta175", "20261116", new Date("2026-11-16T17:00:00.000Z").getTime(), new Date("2026-11-27T11:00:00.000Z").getTime(), {
-            fr: "https://www.dofus-touch.com/fr/mmorpg/actualites/news/1772807-beta-1-75-aura-bellaphones?refreshcache",
-            es: "https://www.dofus-touch.com/es/mmorpg/actualidad/noticias/1772809-beta-1-75-aura-bellaphones?refreshcache",
-            en: "https://www.dofus-touch.com/en/mmorpg/news/announcements/1772808-beta-1-75-aura-bellaphones?refreshcache"
-        }), new r("blackFriday", "20261127", new Date("2026-11-27T16:00:00.000Z").getTime(), new Date("2026-11-30T22:59:00.000Z").getTime(), {
-            fr: "https://www.dofus-touch.com/fr/mmorpg/actualites/news/1772703-black-friday-offres-pensees?refreshcache",
-            es: "https://www.dofus-touch.com/es/mmorpg/actualidad/noticias/1772706-black-friday-ofertas-pensadas-todo-mundo?refreshcache",
-            en: "https://www.dofus-touch.com/en/mmorpg/news/announcements/1772705-black-friday-offers-everyone?refreshcache"
-        }), new r("updateBellaphone", "20261202", new Date("2026-12-02T17:00:00.000Z").getTime(), new Date("2026-12-31T17:00:00.000Z").getTime(), {
+        this._splashScreenNews = [], this._splashScreenNews.push(new r("updateBellaphone", "20261202", new Date("2026-12-02T17:00:00.000Z").getTime(), new Date("2026-12-31T17:00:00.000Z").getTime(), {
             fr: "https://www.dofus-touch.com/fr/mmorpg/actualites/news/1773074-aura-bellaphones-ligne?refreshcache",
             es: "https://www.dofus-touch.com/es/mmorpg/actualidad/noticias/1773085-aura-beliades-linea?refreshcache",
             en: "https://www.dofus-touch.com/en/mmorpg/news/announcements/1773082-bellaphone-aura-now-online?refreshcache"
+        }), new r("nowel", "20261208", new Date("2026-12-08T15:00:00.000Z").getTime(), new Date("2027-01-19T15:00:00.000Z").getTime(), {
+            fr: "https://www.dofus-touch.com/fr/mmorpg/actualites/news/1772311-ile-nowel-retour?refreshcache",
+            es: "https://www.dofus-touch.com/es/mmorpg/actualidad/noticias/1772316-vuelve-isla-nawidad?refreshcache",
+            en: "https://www.dofus-touch.com/en/mmorpg/news/announcements/1772314-kwismas-island-back-again?refreshcache"
         }));
         for (var e = this._splashScreenNews.length - 1; e >= 0; e -= 1) {
             var t = this._splashScreenNews[e];
@@ -146442,8 +146476,7 @@
             className: "corner"
         }), this._updateText(this._state.isWiFiActivated)
     }, o.prototype._hideAll = function() {
-        this._advice.hide(), this._wifiState.hide(), this._disclaimerText.hide(), this._downloading.hide(), this._downloaded.hide(), this._downloadError.hide(), this._checkingAssetsText.hide(), this._stoppingDownload.hide(), this._downloadEstimate.hide(), this._downloadWifiState.hide(), this._progressBar.hide(), this._downloadButton.hide(), this._stopButton.hide(), this._continueButton.hide(), this._retryButton.hide(), this._resumeButton.hide(), this._leftDiv.hide(),
-            this._disclaimer.hide(), this._preloadBarBlock.hide()
+        this._advice.hide(), this._wifiState.hide(), this._disclaimerText.hide(), this._downloading.hide(), this._downloaded.hide(), this._downloadError.hide(), this._checkingAssetsText.hide(), this._stoppingDownload.hide(), this._downloadEstimate.hide(), this._downloadWifiState.hide(), this._progressBar.hide(), this._downloadButton.hide(), this._stopButton.hide(), this._continueButton.hide(), this._retryButton.hide(), this._resumeButton.hide(), this._leftDiv.hide(), this._disclaimer.hide(), this._preloadBarBlock.hide()
     };
     var S = {
         currentScreen: r,
@@ -148276,7 +148309,8 @@
             t.changeState(1, !0)
         }
         for (var i in this.objects) this.objects[i].itemGraphics.remove(), this.objects[i].shadowGraphics && this.objects[i].shadowGraphics.remove();
-        this.objects = {}, this.map && this.grid.initialize(this.map.cells, !1)
+        this.objects = {},
+            this.map && this.grid.initialize(this.map.cells, !1)
     }, n.prototype.switchGameContextRoleplay = function() {
         this.startAnimatedElements(), this.map && this.grid.initialize(this.map.cells, !0)
     }, n.prototype.addObjects = function(e) {
@@ -149560,8 +149594,7 @@
         for (var t, i, n = [], o = e[0], a = -1, r = 0; r < e.length; r++) {
             var s, c = e[r],
                 l = h(c);
-            s = 0 === r ? -1 : l.y === i ? l.x > t ? 7 : 3 : l.x === t ? l.y > i ? 1 : 5 : l.x > t ? l.y > i ? 0 : 6 : l.y > i ? 2 : 4, s !== a && (n.push(o + (s << 12)),
-                a = s), o = c, t = l.x, i = l.y
+            s = 0 === r ? -1 : l.y === i ? l.x > t ? 7 : 3 : l.x === t ? l.y > i ? 1 : 5 : l.x > t ? l.y > i ? 0 : 6 : l.y > i ? 2 : 4, s !== a && (n.push(o + (s << 12)), a = s), o = c, t = l.x, i = l.y
         }
         return n.push(o + (a << 12)), n
     }, t.normalizePath = function(e) {
@@ -151306,7 +151339,8 @@
                 n = this.path[t];
             if (n) {
                 var o = this.path[t + 1] || this.path[t];
-                this._x = n.x + (o.x - n.x) * i, this._y = n.y + (o.y - n.y) * i, i > .5 && this._position !== o.c && (this.position = o.c), this.animSymbol.id === n.a.id && this.direction === n.d || (this.animSymbol = n.a, this.direction = n.d, this.animManager.assignSymbol(this.animSymbol, !0))
+                this._x = n.x + (o.x - n.x) * i, this._y = n.y + (o.y - n.y) * i, i > .5 && this._position !== o.c && (this.position = o.c),
+                    this.animSymbol.id === n.a.id && this.direction === n.d || (this.animSymbol = n.a, this.direction = n.d, this.animManager.assignSymbol(this.animSymbol, !0))
             }
         }
         this._refreshAnimation(e), this._positionIcons(), this._positionCircle(), this._positionAura()
@@ -151374,8 +151408,7 @@
             E = this.getAnimSymbol(f.symbolId + "_to_" + T.base, m);
         this.emoteAnimated = !1;
         var S, L;
-        I[C.id] && (S = this.path[0], L = z.getSymbolDuration(C.id), this.path.unshift(new n(S.c, S.x, S.y, S.d, C, L))), I[E.id] && (S = this.path[this.path.length - 1], L = z.getSymbolDuration(E.id), S.a = E,
-            S.m = L, this.path.push(new n(S.c, S.x, S.y, S.d, T, S.m))), this.path[this.path.length - 1].a = T, this._startPath(i)
+        I[C.id] && (S = this.path[0], L = z.getSymbolDuration(C.id), this.path.unshift(new n(S.c, S.x, S.y, S.d, C, L))), I[E.id] && (S = this.path[this.path.length - 1], L = z.getSymbolDuration(E.id), S.a = E, S.m = L, this.path.push(new n(S.c, S.x, S.y, S.d, T, S.m))), this.path[this.path.length - 1].a = T, this._startPath(i)
     }, o.prototype.abortMovement = function() {
         this.moving && (this.pathTween.stop(), this.pathTween.removeOnFinish(), this.moving = !1)
     }
@@ -155865,8 +155898,7 @@
         O = [.2, .5, -.2, 0],
         v = [.3, 0, .5, 0],
         y = {};
-    y[f.ACTION_CHARACTER_ACTION_POINTS_USE] = A, y[f.ACTION_CHARACTER_ACTION_POINTS_LOST] = A, y[f.ACTION_CHARACTER_BOOST_ACTION_POINTS] = A, y[f.ACTION_CHARACTER_DEBOOST_ACTION_POINTS] = A, y[f.ACTION_CHARACTER_ACTION_POINTS_WIN] = A, y[f.ACTION_CHARACTER_MOVEMENT_POINTS_USE] = O,
-        y[f.ACTION_CHARACTER_MOVEMENT_POINTS_LOST] = O, y[f.ACTION_CHARACTER_BOOST_MOVEMENT_POINTS] = O, y[f.ACTION_CHARACTER_MOVEMENT_POINTS_WIN] = O, y[f.ACTION_CHARACTER_DEBOOST_MOVEMENT_POINTS] = O;
+    y[f.ACTION_CHARACTER_ACTION_POINTS_USE] = A, y[f.ACTION_CHARACTER_ACTION_POINTS_LOST] = A, y[f.ACTION_CHARACTER_BOOST_ACTION_POINTS] = A, y[f.ACTION_CHARACTER_DEBOOST_ACTION_POINTS] = A, y[f.ACTION_CHARACTER_ACTION_POINTS_WIN] = A, y[f.ACTION_CHARACTER_MOVEMENT_POINTS_USE] = O, y[f.ACTION_CHARACTER_MOVEMENT_POINTS_LOST] = O, y[f.ACTION_CHARACTER_BOOST_MOVEMENT_POINTS] = O, y[f.ACTION_CHARACTER_MOVEMENT_POINTS_WIN] = O, y[f.ACTION_CHARACTER_DEBOOST_MOVEMENT_POINTS] = O;
     var w = {},
         z = 500;
     t.createPointVariationLabel = o, t.lifePointVariation = function(e) {
@@ -156891,8 +156923,7 @@
         }))
     }, c.prototype.cellHoverRelease = function(e) {
         var t = this._shouldSkipConfirmBox(g.confirmBoxWhenDragCasting, e);
-        this._spellRangeLayer && this._spellRangeLayer.cellInfos.hasOwnProperty(e) ? t ? (this._castSpellImmediately(e), this.clearSpellDisplay()) : this._castSpellImmediatelyConfirm(e) : this.clearSpellDisplay(),
-            this._isUserTurn && t && this.displayUserMovementZone()
+        this._spellRangeLayer && this._spellRangeLayer.cellInfos.hasOwnProperty(e) ? t ? (this._castSpellImmediately(e), this.clearSpellDisplay()) : this._castSpellImmediatelyConfirm(e) : this.clearSpellDisplay(), this._isUserTurn && t && this.displayUserMovementZone()
     }, c.prototype._touchEnd = function(e, t, i, n) {
         n.hasOwnProperty("mode") && (window.gui.pingSystem.isActive() ? this._tapPing(i) : "fightPlacement" === n.mode ? this._tapFightPlacement(e, t, i, n) : "fight" === n.mode && void 0 !== n.spellId ? this._tapFightWithSpell(e, t, i, n) : "fight" === n.mode && this._isUserTurn ? this._tapFight(e, t, i, n) : "roleplay" === n.mode && this._tapRoleplay(e, t, i, n), a())
     }, c.prototype.isCellEmpty = function(e) {
@@ -157901,8 +157932,7 @@
         }).to({
             ratio: 0
         }, 25, f.polyInOut, 2).onFinish(function() {
-            t.setShader("unfiltering"),
-                t.renderingParams.ratio = .15, e._hideLoadingProgress()
+            t.setShader("unfiltering"), t.renderingParams.ratio = .15, e._hideLoadingProgress()
         }).start(), A.isRoleplayMode && this.makeActorWalkIn(this.actorManager.userActor)
     }, s.prototype.makeActorWalkIn = function(e, t, i) {
         t = t || 100;

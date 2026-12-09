@@ -1568,8 +1568,18 @@ class QuestPlanner:
                 if door_entrance is not None and door_entrance != here:
                     route = route_first_hop(here, door_entrance)
                 elif (here, target) not in KNOWN_DOORS:
-                    # Current map may be an interior room with a known door leading back outside
-                    door_exit = next((dest for (src, dest) in KNOWN_DOORS if src == here), None)
+                    # Current map may be an interior room with a known door leading back outside.
+                    # Only take it if the destination actually has a route to target, or if we
+                    # are genuinely trapped in an interior room (no cardinal exits) and not just
+                    # bouncing back to the map we just arrived from.
+                    door_exit = next(
+                        (dest for (src, dest) in KNOWN_DOORS
+                         if src == here and (
+                             route_first_hop(dest, target) is not None
+                             or (not exits and dest != self._prev_map)
+                         )),
+                        None,
+                    )
                     if door_exit is not None:
                         exit_cell = KNOWN_DOORS.get((here, door_exit))
                         return {

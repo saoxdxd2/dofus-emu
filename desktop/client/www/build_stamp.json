@@ -1,8 +1,8 @@
 {
-  "assetsVersion": "3.4.6",
-  "buildVersion": "1.75.0",
-  "manifest_sha256": "7499b8a059a988d46e57d414279a447efd860a0c86332e164bda1e8b4e539c51",
-  "script_sha256": "fb7aedc5004d49a20eb77306f3154dde90ac06d0b113836540a54a09d6836771",
-  "staticDataVersion": "1.44.11",
-  "synced_at": "2026-12-03T00:58:43.762267+00:00"
+  "assetsVersion": "3.4.7",
+  "buildVersion": "1.75.1",
+  "manifest_sha256": "e2772549a777374e29154089d24c06539693a70b123be400b989b2ae381a4626",
+  "script_sha256": "7d865a522872d7dc22a7cf87c0a786be748ca613a04a7baaefcea36c4c6895ab",
+  "staticDataVersion": "1.44.12",
+  "synced_at": "2026-12-09T00:25:01.825556+00:00"
 }

@@ -60,10 +60,20 @@ def evaluate_predicates(
             or ui.get("dialog_open")
             or obs.get("dialog_options")
         )
-        pre["dialog_open"] = dialog_open
-        if "npc_id" in a:
-            pre["npc_or_step_target_present"] = bool(a.get("npc_id"))
-        elif "npcs" in obs and not obs.get("npcs") and not a.get("step_id"):
+        # Only reply/accept/close inside an open dialog require `dialog_open`.
+        # Talking to an NPC or interacting (`npc_id`, `interactive_id`, `quest_id` start)
+        # happens outside a dialog in order to open one.
+        needs_dialog = bool(
+            "reply" in a
+            or "reply_text" in a
+            or a.get("accept") is True
+            or a.get("close") is True
+        )
+        if needs_dialog:
+            pre["dialog_open"] = dialog_open
+        if "npc_id" in a or "npcId" in a:
+            pre["npc_or_step_target_present"] = bool(a.get("npc_id") or a.get("npcId"))
+        elif "npcs" in obs and not obs.get("npcs") and not a.get("step_id") and not dialog_open:
             pre["npc_or_step_target_present"] = False
 
     elif tool in ("ui.tap", "ui.icons"):

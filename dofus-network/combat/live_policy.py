@@ -118,12 +118,23 @@ class LivePolicy:
         from combat import threat as _threat
         from combat import live_learn as _live_learn
 
+        # Opt-in widening. Measured on recorded my-turn boards: at beam_width=8 a
+        # strong single damage spell fills every slot and push/mechanic spells are
+        # pruned inside `_stratify`; at 128 they re-enter. Default unchanged; the
+        # re-rankers can only choose among what this beam generated. `DOFUS_PLAN_K`
+        # widens only how many are handed onward, which cannot recover what the beam
+        # already dropped -- set both, or use `DOFUS_BEAM_WIDTH`.
+        env_beam = os.environ.get("DOFUS_BEAM_WIDTH", "").strip()
+        if env_beam:
+            beam_width = max(1, int(env_beam))
         self.solver = BattleSolver(beam_width=int(beam_width),
                                    max_actions=int(max_actions),
                                    memory=_threat.default_memory,
                                    enemy_turn_price=_live_learn.enemy_turn_price,
                                    damage_calibration=_live_learn.default_damage_calibration)
-        self.plan_k = max(2, int(beam_width))
+        env_plan_k = os.environ.get("DOFUS_PLAN_K", "").strip()
+        self.plan_k = (max(1, int(env_plan_k)) if env_plan_k
+                       else max(2, int(beam_width)))
         # Set per request from the observation contract; False until then.
         self._value_ready = False
         # The state/masks/observation/value path is pure JAX. Compiling the

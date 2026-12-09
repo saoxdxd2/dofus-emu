@@ -7,8 +7,8 @@
     "non_walkable_during_fight": 4,
     "visible": 64
   },
-  "build": "987a1d38a7aa",
-  "buildVersion": "1.75.0",
+  "build": "7cab1ce3972c",
+  "buildVersion": "1.75.1",
   "c_field": {
     "bit_mapping": {
       "directions": {
@@ -61,7 +61,7 @@
             }
           ],
           "direction": "r",
-          "offset": 7625855,
+          "offset": 7628649,
           "snippet": "function r(e, t) {\n        var i = !1,\n            n = e >= c.NB_CELLS - 2 * c.MAP_WIDTH;\n        if (n)\n            if (4 & t) i = !0;\n            else {\n                var o = e >= c.NB_CELLS - c.MAP_WIDTH;\n          "
         },
         "left_s": {
@@ -79,7 +79,7 @@
             }
           ],
           "direction": "s",
-          "offset": 7626158,
+          "offset": 7628952,
           "snippet": "function s(e, t) {\n        var i = !1,\n            n = e % c.MAP_WIDTH === 0;\n        if (n)\n            if (16 & t) i = !0;\n            else {\n                var o = e % (2 * c.MAP_WIDTH) === 0;\n                o && (8"
         },
         "right_a": {
@@ -97,7 +97,7 @@
             }
           ],
           "direction": "a",
-          "offset": 7625544,
+          "offset": 7628338,
           "snippet": "function a(e, t) {\n        var i = !1,\n            n = e % c.MAP_WIDTH === c.MAP_WIDTH - 1;\n        if (n)\n            if (1 & t) i = !0;\n            else {\n                var o = (e + 1) % (2 * c.MAP_WIDTH) === 0;\n    "
         },
         "top_o": {
@@ -115,19 +115,19 @@
             }
           ],
           "direction": "o",
-          "offset": 7625264,
+          "offset": 7628058,
           "snippet": "function o(e, t) {\n        var i = !1,\n            n = e <= 2 * c.MAP_WIDTH;\n        if (n)\n            if (64 & t) i = !0;\n            else {\n                var o = e < c.MAP_WIDTH;\n                o && (32 & t || 128 "
         }
       },
       "reader": {
         "function": "getChangeMapFlags",
-        "offset": 7626494,
+        "offset": 7629288,
         "snippet": "getChangeMapFlags = function(e, t, i) {\n        e[i] || this._logger.error(new Error('Cannot find cell data for \"' + t + '\" on cell \"' + i + '\"'));\n        var n = e[i] || {},\n            c = n.c || 0;\n        return 0 === c ? {\n           "
       },
       "source": "client/beautified/script.js"
     },
     "bit_mapping_parsed": true,
-    "evidence_offset": 7626686,
+    "evidence_offset": 7629480,
     "name": "border_change_map_mask",
     "observed_values_sample": [
       -125,
@@ -138,7 +138,7 @@
   },
   "c_field_evidence": [
     {
-      "offset": 7626686,
+      "offset": 7629480,
       "snippet": "n.c || 0;\n        return 0 === c ? {\n            left: !1,\n            right: !1,\n            top: !1,\n            bottom: !1\n        } : {\n            left: s(i, c),\n            right: a(i, c),\n            top: o(i, c),"
     }
   ],
@@ -152,17 +152,17 @@
   "literal_evidence": [
     {
       "label": "walkable: l&t == 1, t=5 fight else 1",
-      "offset": 7574389,
+      "offset": 7577199,
       "snippet": "isWalkable = function(e) {\n        var t = O.isFightMode ? 5 : 1;\n        return 1 === (this.map.cells[e].l & t)\n    }, n.prototype.isFarmCe"
     },
     {
       "label": "farm: 32 == (32 & l)",
-      "offset": 7574521,
+      "offset": 7577331,
       "snippet": "isFarmCell = function(e) {\n        return 32 === (32 & this.map.cells[e].l)\n    }, n.prototype.isVisibleCell = function(e) {\n        return "
     },
     {
       "label": "visible: 64 == (64 & l)",
-      "offset": 7574616,
+      "offset": 7577426,
       "snippet": "isVisibleCell = function(e) {\n        return 64 === (64 & this.map.cells[e].l)\n    }, n.prototype.getChangeMapFlags = function(e) {\n        "
     }
   ],
