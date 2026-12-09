@@ -246,62 +246,161 @@ def _is_te_damage_effect(eff: dict) -> bool:
     return _is_triggered_damage_effect(eff, "TE")
 
 
-def _triggered_damage(level_row: dict, trigger: str) -> Optional[Tuple[float, int, int]]:
-    """`(per_tick_expected_damage, element_idx, duration)` for a pure-`trigger` level.
-
-    "Pure" means every damage effect on the level carries that trigger and at
-    least one is present: there is no instant component to double count. A level
-    that mixes a triggered effect with an immediate one (or with the opposite
-    trigger) is left to the immediate path. The roll is the same `dice_num`/
-    `dice_side` min/max expectation `expected_damage` uses, so the per-tick
-    number is the average of the shipped dice. Membership is `EFFECT_ELEMENT`,
-    so pure triggered steal levels (82, 91-95) tick their damage component
-    here; the heal-back-to-caster half of a steal is not modelled.
+def _damage_effects(level_row: dict) -> List[dict]:
+    """Damage-classified effects: the set `expected_damage` prices (and the old
+    pure-trigger detector used) -- a roll in `EFFECT_ELEMENT` (damage 96-100
+    plus steals 82/91-95) that is not a sentinel/mechanic row. Heal ids and
+    effect 1200 are not damage here.
     """
-    picked: List[Tuple[float, int, int]] = []
-    has_immediate = False
+    picked = []
     for eff in (level_row.get("effects") or []):
-        eid = eff.get("effect_id")
         lo = eff.get("dice_num") or 0
         hi = eff.get("dice_side") or lo
         if lo >= 10000 or hi >= 100000:
             continue
-        if eid not in EFFECT_ELEMENT or not (lo or hi):
+        if eff.get("effect_id") not in EFFECT_ELEMENT or not (lo or hi):
             continue
-        if _is_triggered_damage_effect(eff, trigger):
-            picked.append(((float(lo) + float(hi)) / 2.0, EFFECT_ELEMENT[eid],
-                           int(eff.get("duration") or 0)))
-        else:
-            has_immediate = True
-    if not picked or has_immediate:
+        picked.append(eff)
+    return picked
+
+
+def _partition_damage(level_row: dict) -> Optional[Tuple[Tuple[float, int, float, float],
+                                                         Optional[Tuple[float, int, int]],
+                                                         Optional[Tuple[float, int, int]]]]:
+    """Split a level's damage effects by `triggers` in {I, TB, TE}.
+
+    Returns `(instant, tb, te)`: `instant` is `expected_damage`'s
+    `(damage, element, dmg_min, dmg_max)` over the `I` partition alone,
+    `tb`/`te` are `(per-tick damage, element, duration)` over their partitions
+    (`None` when that partition is empty). Each partition prices its effects
+    with `expected_damage` on that partition only, so duplicate same-id rows
+    are tiers within the partition (strongest per element, then dominant
+    element) -- never summed, and never tiered across partitions. Membership
+    is `EFFECT_ELEMENT`, so steal partitions (82, 91-95) tick their damage
+    component; the heal-back-to-caster half of a steal is not modelled.
+
+    Returns `None` -- stay lumped-instant, zero ticks, exactly the pre-split
+    row -- when the level has no damage effects, or any damage effect carries
+    a trigger outside {I, TB, TE}, or a TB/TE partition has a
+    `duration <= 0`, or durations within one tick partition are non-uniform
+    (the shipped TB/TE partitions are uniform, so this is a guard, not a
+    shipped path). A level carrying both TB and TE partitions at different
+    durations also falls back: the one `spell_duration` column cannot arm two
+    timers at two durations (no shipped level carries TB and TE together).
+    """
+    effects = _damage_effects(level_row)
+    if not effects:
         return None
-    return max(picked, key=lambda t: t[0])
+    if any(str(eff.get("triggers") or "") not in ("I", "TB", "TE")
+           for eff in effects):
+        return None
+    parts = {trigger: [eff for eff in effects
+                       if str(eff.get("triggers") or "") == trigger]
+             for trigger in ("I", "TB", "TE")}
+    durations: Dict[str, int] = {}
+    for trigger in ("TB", "TE"):
+        if parts[trigger]:
+            ds = {int(eff.get("duration") or 0) for eff in parts[trigger]}
+            if len(ds) != 1 or next(iter(ds)) <= 0:
+                return None
+            durations[trigger] = next(iter(ds))
+    if (len(durations) == 2
+            and durations["TB"] != durations["TE"]):
+        return None
+
+    def price(partition) -> Tuple[float, int, float, float]:
+        dmg, elem, _heal, dmin, dmax = expected_damage({"effects": partition})
+        return dmg, elem, dmin, dmax
+
+    instant = price(parts["I"])
+    tb = None
+    if parts["TB"]:
+        dmg, elem, _dmin, _dmax = price(parts["TB"])
+        tb = (dmg, elem, durations["TB"])
+    te = None
+    if parts["TE"]:
+        dmg, elem, _dmin, _dmax = price(parts["TE"])
+        te = (dmg, elem, durations["TE"])
+    return instant, tb, te
+
+
+def _triggered_damage(level_row: dict, trigger: str) -> Optional[Tuple[float, int, int]]:
+    """`(per_tick_expected_damage, element_idx, duration)` for one partition.
+
+    The level is partitioned by trigger (see `_partition_damage`): the `TB`
+    (resp. `TE`) partition prices and ticks even when an `I` partition is also
+    present, where the old pure-only detector refused the whole level. Returns
+    `None` when that partition is empty or the level falls back to lumped.
+    Pure levels give the same tuple the pure-only detector gave: the partition
+    is then every damage effect, priced by `expected_damage`'s tier rule.
+    """
+    split = _partition_damage(level_row)
+    if split is None:
+        return None
+    if trigger == "TB":
+        return split[1]
+    if trigger == "TE":
+        return split[2]
+    return None
 
 
 def triggered_start_of_turn(level_row: dict) -> Optional[Tuple[float, int, int]]:
-    """`(per_tick_expected_damage, element_idx, duration)` for a pure-TB level.
+    """`(per_tick_expected_damage, element_idx, duration)` for the TB partition.
 
-    "Pure" means every damage effect on the level is `triggers == "TB"` and at
-    least one is present: there is no instant component to double count. A level
-    that mixes a TB effect with an immediate one is left to the immediate path
-    (out of scope for this channel). The roll is the same `dice_num`/
-    `dice_side` min/max expectation `expected_damage` uses, so the per-tick
-    number is the average of the shipped dice.
+    A mixed I+TB level (spell 469 level 2343: effect 99 `I` dice 11-25
+    duration 0 plus effect 99 `TB` dice 10 duration 1) returns its TB
+    partition `(10.0, Fire, 1)`; the `I` partition prices the instant hit in
+    the row builder. Fallback levels (see `_partition_damage`) return `None`
+    and stay lumped on the immediate path.
     """
     return _triggered_damage(level_row, "TB")
 
 
 def triggered_end_of_turn(level_row: dict) -> Optional[Tuple[float, int, int]]:
-    """`(per_tick_expected_damage, element_idx, duration)` for a pure-TE level.
+    """`(per_tick_expected_damage, element_idx, duration)` for the TE partition.
 
-    End-of-turn twin of `triggered_start_of_turn`: every damage effect on the
-    level is `triggers == "TE"` with a positive duration, and at least one is
-    present. A level mixing TE with an immediate effect -- or with TB -- is
-    not pure and stays on the lumped immediate path. Spell 282 level 1406
-    (`Flechette Empoisonnee`, effect 100 dice 1-5, duration 3) is the shipped
-    witness.
+    End-of-turn twin of `triggered_start_of_turn`. Spell 282 level 1406
+    (`Flechette Empoisonnee`, effect 100 dice 1-5, duration 3) is the pure
+    shipped witness; spell 1014 level 5536 (effect 97 `I` 26-35 plus effect
+    97 `TE` 11-35 duration 2) is the mixed one.
     """
     return _triggered_damage(level_row, "TE")
+
+
+def _apply_triggered_split(row: dict, level_row: dict) -> dict:
+    """Set the mech-table tick columns and the I-only instant on `row` in place.
+
+    Callers gate this on `mech_tables=True` only: with `mech_tables=False` the
+    row keeps the lumped instant (TB/TE damage included, never ticking),
+    bit-identical to the pre-split fight. Under mech tables a fallback level
+    (`_partition_damage` is `None`) likewise keeps its lumped row untouched
+    apart from zero tick columns. A tick partition arms at its own duration
+    (the mechanic-max duration across every effect is not used for it); with
+    no `I` partition the instant stays zero and the row element is the tick's,
+    as the pure channels already did. `heal`/`ally` are left as
+    `spell_row_from_level` set them.
+    """
+    split = _partition_damage(level_row)
+    tb = split[1] if split is not None else None
+    te = split[2] if split is not None else None
+    row["triggered_start_of_turn"] = tb[0] if tb else 0.0
+    row["triggered_end_of_turn"] = te[0] if te else 0.0
+    if split is None:
+        return row
+    dmg, elem, dmin, dmax = split[0]
+    row["damage"] = dmg
+    row["dmg_min"] = dmin
+    row["dmg_max"] = dmax
+    tick = tb or te
+    if dmg > 0:
+        row["element"] = elem
+    elif tick:
+        row["element"] = tick[1]
+    if tick:
+        # Armed duration is the tick partition's own (both partitions share it
+        # when both are present; `_partition_damage` fell back otherwise).
+        row["duration"] = float(tick[2])
+    return row
 
 
 def _rank_damage(row: dict) -> float:
@@ -309,7 +408,8 @@ def _rank_damage(row: dict) -> float:
 
     `triggered_start_of_turn` / `triggered_end_of_turn` are only present on
     mech-tables rows, where a pure-TB/TE spell's instant `damage` is zeroed, so
-    instant+tick reproduces the pre-patch averaged damage exactly. Without mech
+    instant+tick reproduces the pre-patch averaged damage exactly; a mixed
+    I+tick spell ranks by its I instant plus its first tick. Without mech
     tables the tick keys are absent and this is just `damage`, bit-identical to
     main -- the tick columns enter the ranking only when `mech_tables` set them.
     """
@@ -486,21 +586,9 @@ class FightAdapter:
                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
                         "duration": mech["duration"]})
             if self.mech_tables:
-                tb = triggered_start_of_turn(lv)
-                te = triggered_end_of_turn(lv)
-                row["triggered_start_of_turn"] = tb[0] if tb else 0.0
-                row["triggered_end_of_turn"] = te[0] if te else 0.0
-                tick = tb or te
-                if tick:
-                    # The tick column carries the per-tick damage; the instant
-                    # `damage` column must stay at zero or the first turn is paid twice.
-                    row["damage"] = 0.0
-                    row["dmg_min"] = 0.0
-                    row["dmg_max"] = 0.0
-                    row["element"] = tick[1]
-                    # The armed duration is the triggered effect's own, not the max
-                    # duration across every effect on the level.
-                    row["duration"] = float(tick[2])
+                # Split by trigger (I instant / TB tick / TE tick); only here --
+                # mech_tables=False above keeps the lumped row bit-identical.
+                _apply_triggered_split(row, lv)
             picked.append((row, _spell_conditions(lv)))
         picked.sort(key=lambda rc: (-_rank_damage(rc[0]), -rc[0]["heal"], -rc[1]))
         return [r for r, _cond in picked]
@@ -545,19 +633,9 @@ class FightAdapter:
                             row.update({"kill": mech["kill"], "push": mech["push"],
                                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
                                         "duration": mech["duration"]})
-                            tb = triggered_start_of_turn(lv)
-                            te = triggered_end_of_turn(lv)
-                            row["triggered_start_of_turn"] = tb[0] if tb else 0.0
-                            row["triggered_end_of_turn"] = te[0] if te else 0.0
-                            tick = tb or te
-                            if tick:
-                                row["damage"] = 0.0
-                                row["dmg_min"] = 0.0
-                                row["dmg_max"] = 0.0
-                                row["element"] = tick[1]
-                                # Armed duration is the triggered effect's own, not
-                                # the max across every effect on the level.
-                                row["duration"] = float(tick[2])
+                            # Split by trigger (I instant / TB tick / TE tick);
+                            # only under mech_tables -- off keeps the lumped row.
+                            _apply_triggered_split(row, lv)
                         rows.append(row)
                     else:
                         rows.append({"spell_id": sp.get("id"), "ap": float(sp.get("ap_cost") or 0),
@@ -610,15 +688,16 @@ class FightAdapter:
             tables["spell_ap_delta"] = table("ap_delta", lambda r: r.get("ap_delta", 0.0))
             tables["spell_mp_delta"] = table("mp_delta", lambda r: r.get("mp_delta", 0.0))
             tables["spell_duration"] = table("duration", lambda r: r.get("duration", 0.0))
-            # Per-tick damage of a pure start-of-turn ("TB") effect: the poison
+            # Per-tick damage of the start-of-turn ("TB") partition: the poison
             # column. Optional like every other mechanic table -- absent means the
             # env never ticks, and a zero column ticks for nothing. The instant
-            # `spell_damage` of the same spell is 0 so the cast is not paid twice.
+            # `spell_damage` of the same spell carries only its `I` partition
+            # (0 for a pure-TB spell), so the cast is not paid twice.
             tables["spell_triggered_start_of_turn"] = table(
                 "triggered_start_of_turn", lambda r: r.get("triggered_start_of_turn", 0.0))
-            # Per-tick damage of a pure end-of-turn ("TE") effect: independent
+            # Per-tick damage of the end-of-turn ("TE") partition: independent
             # of the TB column above -- it ticks at the victim's own turn end,
-            # not its start -- and its instant `spell_damage` is likewise 0.
+            # not its start -- and its instant likewise carries only `I`.
             tables["spell_triggered_end_of_turn"] = table(
                 "triggered_end_of_turn", lambda r: r.get("triggered_end_of_turn", 0.0))
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
