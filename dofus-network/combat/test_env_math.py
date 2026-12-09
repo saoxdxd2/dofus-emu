@@ -112,7 +112,9 @@ class MoveThenCastTests(unittest.TestCase):
         after = step(state, actions(0, 1, move=0), tables, CFG)
         hp = np.asarray(after["hp"])[0]
         self.assertEqual(hp[1], 40.0, str(hp))
-        self.assertEqual(float(np.asarray(after["dist"])[0, 0]), 1.0, str(after["dist"]))
+        # State dist is [B, N, N] now; [0, 0, 0] is actor 0's diagonal (its
+        # legacy scalar on this scalar-spec board).
+        self.assertEqual(float(np.asarray(after["dist"])[0, 0, 0]), 1.0, str(after["dist"]))
 
     def test_holding_position_does_not_get_the_unreachable_cast(self):
         # The optimistic mask is not a free lunch: an actor that picks the reachable spell and
@@ -123,7 +125,7 @@ class MoveThenCastTests(unittest.TestCase):
         state = initial_state(spec, tables, CFG)
         after = step(state, actions(0, 1, move=1), tables, CFG)
         self.assertEqual(np.asarray(after["hp"])[0][1], 60.0, "a hold put the actor in range")
-        self.assertEqual(float(np.asarray(after["dist"])[0, 0]), 5.0)
+        self.assertEqual(float(np.asarray(after["dist"])[0, 0, 0]), 5.0)
 
     def test_a_walk_out_of_a_legal_range_snaps_back_instead_of_wasting_the_cast(self):
         # 4..6 with the actor at 5: approaching with 6 MP would land it at 1, outside the range.
@@ -134,7 +136,7 @@ class MoveThenCastTests(unittest.TestCase):
         state = initial_state(spec, tables, CFG)
         after = step(state, actions(0, 1, move=0), tables, CFG)
         self.assertEqual(np.asarray(after["hp"])[0][1], 40.0, str(after["hp"]))
-        self.assertEqual(float(np.asarray(after["dist"])[0, 0]), 4.0, str(after["dist"]))
+        self.assertEqual(float(np.asarray(after["dist"])[0, 0, 0]), 4.0, str(after["dist"]))
 
     def test_a_spell_beyond_every_reachable_distance_refuses_and_lands_nothing(self):
         # dist 1 with 3 MP reaches [1, 4]; a 10..12 spell is outside every landing distance,

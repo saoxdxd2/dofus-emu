@@ -803,8 +803,17 @@ def step(state: Dict[str, jax.Array],
         nearest_foe = jnp.min(jnp.where(
             alive & (team != team[:, i][:, None]), dist[:, i, :],
             float(cfg.max_dist)), axis=1)
-        ref_dist = jnp.where(real, pair_tgt,
-                             jnp.where(dist_legacy, dist[:, i, i], nearest_foe))
+        # A vector self-target has pair_tgt == 0 identically: walking cannot
+        # change it, and clipping 0 +/- MP into [1, max] would turn an approach
+        # into a +1 retreat of every other pair. Self-targets therefore walk
+        # against the nearest living enemy, exactly as a pass does -- moving
+        # then casting a self spell keeps its meaning and spends the same MP.
+        # Legacy boards are excluded: their diagonal carries the scalar, so
+        # pair_tgt already is the old walk reference for a self-cast.
+        use_ref = (~real) | ((tgt == i) & ~dist_legacy)
+        ref_dist = jnp.where(use_ref,
+                             jnp.where(dist_legacy, dist[:, i, i], nearest_foe),
+                             pair_tgt)
         walked = jnp.clip(pair_tgt + direction * budget, 1.0, float(cfg.max_dist))
         walked_ref = jnp.clip(ref_dist + direction * budget, 1.0, float(cfg.max_dist))
         # The walk is one-directional and the whole bar is offered, so the distances the actor
@@ -823,8 +832,8 @@ def step(state: Dict[str, jax.Array],
                 & ~((walked >= f["rmin"]) & (walked <= f["rmax"]))
                 & (land_lo <= land_hi))
         landed_tgt = jnp.where(snap, jnp.clip(walked, land_lo, land_hi), walked)
-        delta = jnp.where(act, jnp.where(real, landed_tgt - pair_tgt,
-                                         walked_ref - ref_dist), 0.0)
+        delta = jnp.where(act, jnp.where(use_ref, walked_ref - ref_dist,
+                                         landed_tgt - pair_tgt), 0.0)
         dist = _apply_move_delta(dist, i, delta, act, dist_legacy, cfg)
         mp = at(mp)[:, i].set(jnp.where(act, 0.0, mp[:, i]))
 
@@ -1252,7 +1261,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         nearest_foe = jnp.min(jnp.where(
             alive & (team != team[:, i][:, None]), dist[:, i, :],
             float(cfg.max_dist)), axis=1)
-        ref_dist = jnp.where(is_pass,
+        # Vector self-target: same nearest-foe reference as a pass (see the
+        # team body); legacy self-casts keep pair_tgt, whose diagonal is the
+        # authored scalar there.
+        use_ref = is_pass | ((tgt == i) & ~dist_legacy)
+        ref_dist = jnp.where(use_ref,
                              jnp.where(dist_legacy, dist[:, i, i], nearest_foe),
                              pair_tgt)
         walked = jnp.clip(pair_tgt + direction * budget, 1.0, float(cfg.max_dist))
@@ -1263,7 +1276,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             & ~((walked >= f["rmin"]) & (walked <= f["rmax"])) & (land_lo <= land_hi)
         landed_tgt = jnp.where(snap, jnp.clip(walked, land_lo, land_hi), walked)
         delta = jnp.where(act & do_walk,
-                          jnp.where(is_pass, walked_ref - ref_dist,
+                          jnp.where(use_ref, walked_ref - ref_dist,
                                     landed_tgt - pair_tgt), 0.0)
         dist = _apply_move_delta(dist, i, delta, act & do_walk, dist_legacy, cfg)
         moved = at(moved)[:, i].set(jnp.where(do_walk, True, moved[:, i]))

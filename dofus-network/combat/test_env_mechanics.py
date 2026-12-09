@@ -481,6 +481,49 @@ class PairwiseDistTests(unittest.TestCase):
                                   self._act(2, 0, move=0), tables, cfg)["dist"])[0]
         self.assertEqual((clamped[0, 1], clamped[0, 2]), (1.0, 8.0))
 
+    def test_self_target_walk_uses_nearest_foe_reference(self):
+        # Vector self-pair is identically 0: an approach move with a
+        # self-target cast must shrink enemy pairs (nearest-foe reference,
+        # as for a pass), not corrupt them through clip(0 - MP) -> 1.
+        heal_self = {"ap": 3.0, "rmin": 0.0, "rmax": 0.0, "damage": 0.0,
+                     "heal": 10.0, "ally": True, "push": 0.0}
+        dist0 = [[0.0, 5.0, 9.0], [5.0, 0.0, 4.0], [9.0, 4.0, 0.0]]
+        for sequential in (False, True):
+            for move, want in ((0, (2.0, 6.0)), (2, (8.0, 12.0))):
+                with self.subTest(sequential=sequential, move=move):
+                    cfg = replace(self.CFG3, sequential_casts=sequential)
+                    spec, tables, _ = self._board(
+                        dist0, [heal_self, self._melee_tables()[1]], mp=3.0, cfg=cfg)
+                    spec["hp"] = XP.asarray(
+                        np.array([[100.0, 200.0, 200.0]], dtype=np.float32))
+                    out = step(initial_state(spec, tables, cfg),
+                               self._act(0, 0, move=move), tables, cfg)
+                    self.assertEqual(float(np.asarray(out["hp"])[0, 0]), 110.0,
+                                     "self-heal did not land after the walk")
+                    dist = np.asarray(out["dist"])[0]
+                    self.assertEqual((dist[0, 1], dist[0, 2]), want)
+                    self.assertEqual(dist[0, 0], 0.0, "self pair moved off zero")
+                    self.assertEqual(dist[1, 2], 4.0)
+                    if sequential:
+                        self.assertEqual(float(np.asarray(out["mp"])[0, 0]), 0.0,
+                                         "MP was not spent on the self-cast walk")
+        # Legacy scalar self-cast: pair_tgt is the diagonal scalar, so the
+        # old scalar walk (and the ally bypass) are unchanged.
+        cfg = Config(allies=2, enemies=1, spells=2, max_rounds=8, max_dist=12,
+                     casts_per_turn=1)
+        spec, tables, _ = self._board([5.0, 5.0, 5.0],
+                                      [heal_self, self._melee_tables()[1]],
+                                      mp=3.0, cfg=cfg)
+        spec["hp"] = XP.asarray(np.array([[100.0, 200.0, 200.0]], dtype=np.float32))
+        only0 = {"move": XP.asarray([[0, 1, 1]], dtype="int32"),
+                 "spell": XP.asarray([[0, 2, 2]], dtype="int32"),
+                 "target": XP.asarray([[0, 0, 0]], dtype="int32")}
+        out = step(initial_state(spec, tables, cfg), only0, tables, cfg)
+        self.assertTrue(bool(np.asarray(out["dist_scalar_legacy"])[0]))
+        self.assertEqual(float(np.asarray(out["hp"])[0, 0]), 110.0)
+        self.assertEqual(float(np.asarray(out["dist"])[0, 0, 0]), 2.0,
+                         "legacy self-cast walk changed the authored scalar walk")
+
     def test_symmetry_invariant_over_random_steps_both_modes(self):
         spells = [{"ap": 3.0, "rmin": 1.0, "rmax": 6.0, "damage": 5.0,
                    "heal": 0.0, "ally": False, "push": 2.0},

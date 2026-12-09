@@ -24,7 +24,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from combat.encounter.env import Config, action_masks
+from combat.encounter.env import Config, action_masks, dist_summary
 
 
 def build_probs(observed: Dict[int, Counter], static_by_id: Dict[int, List[int]],
@@ -115,7 +115,7 @@ def empirical_actions(state, tables, cfg: Config, key, kits_mat,
 
     rmin_c = tables["spell_rmin"][bidx, aidx, idx]
     rmax_c = tables["spell_rmax"][bidx, aidx, idx]
-    dist_a = state["dist"]
+    dist_a = dist_summary(state, cfg)
     move = jnp.where((spell < cfg.spells) & (dist_a > rmax_c), 0,
                      jnp.where((spell < cfg.spells) & (dist_a < rmin_c), 2, 1))
     move_legal = jnp.take_along_axis(masks["move"], move[:, :, None], axis=-1)[:, :, 0]

@@ -168,7 +168,10 @@ class ParityTests(unittest.TestCase):
         self.assertEqual(np.asarray(s2["hp"]).tolist(), [[100.0, 40.0, 60.0]])
         self.assertEqual(np.asarray(s2["ap"]).tolist(), [[12.0, 0.0, 0.0]])
         self.assertEqual(np.asarray(s2["mp"]).tolist(), [[6.0, 0.0, 0.0]])
-        self.assertEqual(np.asarray(s2["dist"]).tolist(), [[5.0, 5.0, 5.0]])
+        # State dist is the pairwise [B, N, N] matrix; on this legacy scalar
+        # board every row is constant at its actor's scalar (all 5.0 here).
+        self.assertEqual(np.asarray(s2["dist"]).tolist(),
+                         [[[5.0, 5.0, 5.0], [5.0, 5.0, 5.0], [5.0, 5.0, 5.0]]])
         self.assertEqual(np.asarray(s2["acting_team"]).tolist(), [0])
         self.assertEqual(np.asarray(s2["round"]).tolist(), [1])
         self.assertEqual(np.asarray(s2["winner"]).tolist(), [-1])
