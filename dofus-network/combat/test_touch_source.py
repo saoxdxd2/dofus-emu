@@ -75,6 +75,111 @@ class PositionalRetentionSyntheticTests(unittest.TestCase):
         self.assertIsNone(self._slot(999999))
 
 
+def _touch_eff(eid, lo, hi, value=0, duration=0, triggers="I"):
+    """One synthetic (labelled) spelllevels_fr-shaped effect row."""
+    return {"effectId": eid, "diceNum": lo, "diceSide": hi, "value": value,
+            "duration": duration, "triggers": triggers}
+
+
+def _touch_level(effects, spell_id=1):
+    return {"spellId": spell_id, "apCost": 3, "minRange": 1, "range": 4,
+            "effects": list(effects)}
+
+
+class TriggeredStateSlotTests(unittest.TestCase):
+    """Slot retention/pricing for TB/TE/state rows, no corpus needed.
+
+    Synthetic (labelled) rows shaped like the shipped spelllevels rows:
+    66/326 poison (98 TB dur2 dice 3-4), 282/1406 (100 TE dur3 dice 1-5),
+    851/4721 (950 value12 dur2), 852/4726 (951 value12), 469/2343 mixed
+    (99 I 11-25 + 99 TB 10 dur1). Before this channel `slot()` skipped
+    every duration!=0 effect, so the pure rows returned `None` and the
+    mixed row priced its I line with no tick at all.
+    """
+
+    @staticmethod
+    def _slot(level):
+        data = TouchData.__new__(TouchData)
+        data.monsters = {}
+        return data.slot(level)
+
+    def test_pure_tb_poison_retained_instant_zero_tick_priced(self):
+        row = self._slot(_touch_level(
+            [_touch_eff(98, 3, 4, duration=2, triggers="TB")], 66))
+        self.assertIsNotNone(row)
+        self.assertEqual(0.0, row["damage"])
+        self.assertEqual(3.5, row["triggered_start_of_turn"])
+        self.assertEqual(0.0, row["triggered_end_of_turn"])
+        self.assertEqual(4, row["element"])          # Air, the tick's element
+        self.assertEqual(2.0, row["duration"])
+
+    def test_pure_te_retained_instant_zero_tick_priced(self):
+        row = self._slot(_touch_level(
+            [_touch_eff(100, 1, 5, duration=3, triggers="TE")], 282))
+        self.assertIsNotNone(row)
+        self.assertEqual(0.0, row["damage"])
+        self.assertEqual(3.0, row["triggered_end_of_turn"])
+        self.assertEqual(0.0, row["triggered_start_of_turn"])
+        self.assertEqual(3.0, row["duration"])
+
+    def test_state_only_retained_with_state_keys(self):
+        row = self._slot(_touch_level(
+            [_touch_eff(950, 0, 0, value=12, duration=2)], 851))
+        self.assertIsNotNone(row)
+        self.assertEqual(0.0, row["damage"])
+        self.assertEqual((12.0, 2.0, 0.0), (row["state_add"],
+                                            row["state_duration"],
+                                            row["state_remove"]))
+        self.assertEqual(["state_add"], row["mechanics"])
+        self.assertEqual(["state_add"], row["unmodelled"])
+
+    def test_state_remove_only_retained_with_state_keys(self):
+        row = self._slot(_touch_level(
+            [_touch_eff(951, 0, 0, value=12)], 852))
+        self.assertIsNotNone(row)
+        self.assertEqual((0.0, 12.0), (row["state_add"], row["state_remove"]))
+        self.assertEqual(["state_remove"], row["mechanics"])
+
+    def test_mixed_instant_is_the_i_partition_only(self):
+        row = self._slot(_touch_level([
+            _touch_eff(99, 11, 25), _touch_eff(99, 10, 0, duration=1, triggers="TB")], 469))
+        self.assertIsNotNone(row)
+        # I partition priced alone (tier-max/dominant, live scale): the TB
+        # dice are the tick, never also the instant hit.
+        self.assertEqual(18.0, row["damage"])
+        self.assertEqual(10.0, row["triggered_start_of_turn"])
+        self.assertEqual(2, row["element"])          # Fire
+        self.assertEqual(1.0, row["duration"])
+
+    def test_fallback_tb_lumps_into_the_instant_with_zero_ticks(self):
+        # Synthetic (labelled): non-uniform TB durations refuse the split;
+        # the live fallback lumps every damage effect into the instant.
+        row = self._slot(_touch_level([
+            _touch_eff(99, 10, 10),
+            _touch_eff(99, 5, 5, duration=1, triggers="TB"),
+            _touch_eff(99, 6, 6, duration=2, triggers="TB")]))
+        self.assertIsNotNone(row)
+        self.assertEqual(10.0, row["damage"])
+        self.assertEqual((0.0, 0.0), (row["triggered_start_of_turn"],
+                                      row["triggered_end_of_turn"]))
+        self.assertEqual(2.0, row["duration"])
+
+    def test_non_triggered_pricing_is_unchanged(self):
+        # Pinned legacy `_expected` (NdS) pricing for a spell with no TB/TE
+        # partition: 11d25 -> 143.0, tick/state columns present and zero.
+        row = self._slot(_touch_level([_touch_eff(99, 11, 25)], 469))
+        self.assertIsNotNone(row)
+        self.assertEqual(143.0, row["damage"])
+        self.assertEqual((0.0, 0.0, 0.0, 0.0, 0.0),
+                         (row["triggered_start_of_turn"],
+                          row["triggered_end_of_turn"], row["state_add"],
+                          row["state_remove"], row["state_duration"]))
+
+    def test_deactivated_952_retains_nothing(self):
+        self.assertIsNone(self._slot(_touch_level(
+            [_touch_eff(952, 0, 0, value=56, duration=2)])))
+
+
 class PositionalRetentionRawTableTests(unittest.TestCase):
     """Real boss/mini witnesses joined in-test from `recon/static/raw`.
 
