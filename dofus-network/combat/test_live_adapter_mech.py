@@ -26,7 +26,7 @@ from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
                                            _partition_damage_by_elem,
                                            _spell_conditions, expected_damage,
                                            expected_damage_by_elem,
-                                           mechanic_columns_jsonl, replay_segment,
+                                           manhattan, mechanic_columns_jsonl, replay_segment,
                                            spell_row_from_level,
                                            triggered_end_of_turn,
                                            triggered_start_of_turn)
@@ -2854,6 +2854,76 @@ class MultiElementPricingTests(unittest.TestCase):
                         if live_part[t] is not None:
                             self.assertEqual(live_part[t][0], mech_part[t][0])
                             self.assertEqual(live_part[t][2], mech_part[t][2])
+class PairwiseDistAdapterTests(unittest.TestCase):
+    """`build` emits pairwise Manhattan from cells; replay re-imposes it, so a
+    recorded melee cast on a far foe is illegal in the env replay."""
+
+    @staticmethod
+    def _f(fid, name, hp, cell, is_me):
+        return {"id": fid, "name": name, "hp": hp, "ap": 6, "mp": 3,
+                "cell": cell, "is_me": is_me}
+
+    def test_build_emits_pairwise_manhattan_from_cells(self):
+        adapter = FightAdapter(Config(spells=1, enemies=2))
+        fighters = [self._f(10, "me", 200, 0, True),
+                    self._f(20, "Purple Piwi", 200, 1, False),
+                    self._f(30, "Purple Piwi", 200, 112, False)]
+        spec, _tables, _slots, _g = adapter.build(
+            fighters, [{"id": 202, "spell_level_id": IMMEDIATE_LEVEL}], pins={})
+        dist = spec["dist"]
+        self.assertEqual((1, 3, 3), dist.shape)
+        self.assertEqual(float(dist[0, 0, 1]), float(manhattan(0, 1)))
+        self.assertEqual(float(dist[0, 0, 2]), float(manhattan(0, 112)))
+        self.assertGreater(float(dist[0, 0, 2]), 1.0)
+        self.assertEqual(float(dist[0, 1, 2]), float(manhattan(1, 112)))
+        for i in range(3):
+            self.assertEqual(float(dist[0, i, i]), 0.0)
+            for j in range(3):
+                self.assertEqual(float(dist[0, i, j]), float(dist[0, j, i]))
+
+    def test_replay_melee_on_far_foe_is_illegal_in_env(self):
+        adapter = FightAdapter(Config(sequential_casts=True, enemies=2, spells=2))
+        P, E1, E2 = 10, 20, 30
+        far = manhattan(0, 112)
+        self.assertGreater(far, 1)
+
+        # Cell 14 is Manhattan 1 from cell 0; cell 112 is 8 away.
+        self.assertEqual(1, manhattan(0, 14))
+        def tick(e1hp, e2hp, log):
+            return {"event": "fight_tick", "round": 1,
+                    "fighters": [self._f(P, "me", 100, 0, True),
+                                 self._f(E1, "Purple Piwi", e1hp, 14, False),
+                                 self._f(E2, "Purple Piwi", e2hp, 112, False)],
+                    "new_log": log}
+
+        def cast(tgt):
+            return {"type": "GameActionFightSpellCastMessage",
+                    "source": P, "spell": 202, "target": tgt}
+
+        segment = [
+            {"event": "fight_start", "fight_id": 999002, "map_id": 1,
+             "fighters": [self._f(P, "me", 100, 0, True),
+                          self._f(E1, "Purple Piwi", 100, 14, False),
+                          self._f(E2, "Purple Piwi", 100, 112, False)],
+             "spells": [{"id": 202, "spell_level_id": IMMEDIATE_LEVEL,
+                         "ap_cost": 4, "min_range": 1, "range": 1}],
+             "new_log": []},
+            # Recorded poll says the far foe lost HP to a range-1 cast.
+            tick(100, 80, [cast(E2)]),
+            # Control: the adjacent foe takes the same cast in env.
+            tick(80, 80, [cast(E1)]),
+        ]
+        rep = replay_segment(segment, adapter)
+        self.assertEqual(2, rep["steps_replayed"])
+        far_step = rep["steps"][0]
+        # Bound and replayed as a step, but pairwise-illegal: no env damage,
+        # so the recorded drop shows up as plain HP error, not a clean match.
+        self.assertTrue(far_step["all_casts_bound"])
+        self.assertEqual(100.0, far_step["actors_compare"]["30"]["env_hp"])
+        self.assertEqual(80, far_step["actors_compare"]["30"]["recorded_hp"])
+        self.assertEqual(20.0, far_step["actors_compare"]["30"]["hp_abs_err"])
+        near_step = rep["steps"][1]
+        self.assertLess(near_step["actors_compare"]["20"]["env_hp"], 100.0)
 
 
 if __name__ == "__main__":

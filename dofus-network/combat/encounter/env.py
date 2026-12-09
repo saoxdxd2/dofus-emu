@@ -15,8 +15,18 @@ act. A cast is legal only when AP, target team, target life and range all hold.
 An actor repeats its chosen spell and target while AP remains, up to
 ``casts_per_turn``; that is the AP economy the live client has, and modelling
 it as one cast per turn made the player's 10-12 AP mostly wasted. Movement is a
-distance change along the line between the teams: each actor pays MP once to
-close or open the gap, then casts.
+pairwise distance change (`dist` is [B, N, N], ``dist[i, j]`` the Manhattan
+distance from actor i to actor j): each actor pays MP once to close or open
+the gap to its chosen target, then casts. A legacy scalar [B, N] spec is
+broadcast row-wise (row i constant, diagonal carrying the scalar) and flagged
+``dist_scalar_legacy``: those boards reproduce the pre-pairwise fight bit for
+bit, ally-range bypass included. Vector boards are symmetric with a zero
+diagonal and enforce range per target pair for every team. There is still no
+bearing: a walk shifts every pair involving the mover by the one signed delta
+it lands on against its target (against its nearest living enemy when passing),
+clamped per pair to [1, max_dist] off the diagonal, and a push/pull shifts
+only the caster-victim pair. Pairwise distances are therefore exact at spawn
+and under push/pull, and a documented hybrid under movement.
 
 The reward is the only thing outside this module: +1 for the acting team's win,
 -1 for its loss, 0 for a draw. The value head therefore learns P(win | state,
@@ -148,6 +158,87 @@ def team_of(cfg: Config) -> jax.Array:
     return (jnp.arange(cfg.n_actors) >= cfg.allies).astype(jnp.int32)
 
 
+def _dist_legacy(state: Dict[str, jax.Array], dist=None) -> jax.Array:
+    """[B] bool: this board's ``dist`` was authored scalar [B, N].
+
+    The flag is stamped by ``initial_state`` from the spec ndim, exactly like
+    the scalar/per-element ``power`` gate. A hand-built state without it falls
+    back to the pre-pairwise shape test (scalar array = legacy, matrix = vector).
+    """
+    d = state["dist"] if dist is None else dist
+    batch = d.shape[0]
+    if "dist_scalar_legacy" in state:
+        flag = jnp.asarray(state["dist_scalar_legacy"]).reshape(-1)
+        return jnp.broadcast_to(flag, (batch,))
+    return jnp.full((batch,), d.ndim == 2, dtype=bool)
+
+
+def _as_pairwise(dist: jax.Array) -> jax.Array:
+    """Scalar [B, N] -> row-constant [B, N, N] (diagonal carries the scalar);
+    a pairwise [B, N, N] passes through. The legacy broadcast is deliberately
+    asymmetric (row i is actor i's scalar), which is what reproduces the old
+    per-caster checks; symmetry is a vector-board invariant, not a legacy one.
+    """
+    if dist.ndim == 2:
+        return jnp.repeat(dist[:, :, None], dist.shape[1], axis=2)
+    if dist.ndim == 3:
+        return dist
+    raise ValueError(f"dist must be [B, N] or [B, N, N], got shape {dist.shape}")
+
+
+def _dist_diag(pair: jax.Array) -> jax.Array:
+    """[B, N] diagonal of a pairwise matrix (the legacy scalar, row-wise)."""
+    return jnp.einsum("bii->bi", pair)
+
+
+def dist_summary(state: Dict[str, jax.Array], cfg: Config) -> jax.Array:
+    """[B, N] one-number-per-actor distance: the observation slot's content.
+
+    Legacy boards read the diagonal, i.e. the authored scalar, bit for bit.
+    Vector boards read the distance to the nearest living enemy (max_dist when
+    none lives) -- the width is unchanged, so legacy checkpoints still load.
+    """
+    pair = _as_pairwise(state["dist"])
+    legacy = _dist_legacy(state, state["dist"])
+    team = state["team"]
+    enemy = state["alive"][:, None, :] & (team[:, None, :] != team[:, :, None])
+    nearest = jnp.min(jnp.where(enemy, pair, float(cfg.max_dist)), axis=2)
+    return jnp.where(legacy[:, None], _dist_diag(pair), nearest)
+
+
+def _apply_move_delta(pair, i, delta, active, legacy, cfg):
+    """Shift every pair involving mover ``i`` by its landed ``delta`` [B].
+
+    Vector mode touches row i and column i (diagonal excluded, stays 0), which
+    preserves symmetry; legacy mode touches row i only, diagonal included, which
+    preserves the row-constant broadcast and so the old scalar trajectory.
+    """
+    n = pair.shape[1]
+    idx = jnp.arange(n)
+    vec_touch = ((idx[:, None] == i) | (idx[None, :] == i)) & (idx[:, None] != idx[None, :])
+    leg_touch = idx[:, None] == i
+    touch = jnp.where(legacy[:, None, None], leg_touch[None, :, :],
+                      vec_touch[None, :, :]) & active[:, None, None]
+    shifted = jnp.clip(pair + delta[:, None, None], 1.0, float(cfg.max_dist))
+    return jnp.where(touch, shifted, pair)
+
+
+def _apply_push(pair, caster, tgt, push, landed, legacy, cfg):
+    """Push/pull [B]: vector mode moves only the caster-victim pair (both
+    entries, symmetrically); legacy mode moves the victim's whole row, which
+    is the old scalar update and leaves the caster's next cast untouched."""
+    batch, n = pair.shape[0], pair.shape[1]
+    idx = jnp.arange(n)
+    a = jnp.broadcast_to(idx[None, :, None], (batch, n, n))
+    c = jnp.broadcast_to(idx[None, None, :], (batch, n, n))
+    t = jnp.broadcast_to(tgt[:, None, None], (batch, n, n))
+    vec_touch = (((a == caster) & (c == t)) | ((c == caster) & (a == t))) & (a != c)
+    leg_touch = a == t
+    touch = jnp.where(legacy[:, None, None], leg_touch, vec_touch) & landed[:, None, None]
+    shifted = jnp.clip(pair + push[:, None, None], 1.0, float(cfg.max_dist))
+    return jnp.where(touch, shifted, pair)
+
+
 def initial_state(spec: Dict[str, jax.Array],
                   tables: Dict[str, jax.Array],
                   cfg: Config) -> Dict[str, jax.Array]:
@@ -160,6 +251,10 @@ def initial_state(spec: Dict[str, jax.Array],
     [B, N] scalar (%) -- applied to every element, heals and ticks alike --
     or [B, N, 5] per-element (%) in env element order (neutral slot 0 is
     ignored: neutral reads the earth slot; heals read the fire slot).
+    ``dist`` is either pairwise [B, N, N] (``dist[b, i, j]``, symmetric, zero
+    diagonal -- the diagonal is forced to 0 here) or the legacy scalar
+    [B, N], broadcast row-wise into a matrix and flagged
+    ``dist_scalar_legacy`` so ally casts keep the old range bypass bit for bit.
     """
     team = team_of(cfg)
     alive = spec["alive"].astype(bool)
@@ -169,6 +264,18 @@ def initial_state(spec: Dict[str, jax.Array],
     ap = jnp.where(ours & alive, spec["ap_max"], 0.0)
     mp = jnp.where(ours & alive, spec["mp_max"], 0.0)
     batch = hp.shape[0]
+    dist_spec = spec["dist"]
+    if dist_spec.ndim == 2:
+        dist_scalar_legacy = True
+        dist_pair = _as_pairwise(dist_spec)
+    elif dist_spec.ndim == 3:
+        dist_scalar_legacy = False
+        eye = jnp.eye(cfg.n_actors, dtype=bool)[None, :, :]
+        dist_pair = jnp.where(eye, 0.0, dist_spec)
+    else:
+        raise ValueError(
+            f"spec dist must be [B, N] (legacy scalar) or [B, N, N] "
+            f"(pairwise), got shape {dist_spec.shape}")
     state = {
         "hp": hp,
         "max_hp": jnp.maximum(spec["max_hp"], 1.0),
@@ -181,7 +288,8 @@ def initial_state(spec: Dict[str, jax.Array],
         "mod_rounds": jnp.zeros_like(ap),
         "power": spec["power"],
         "res": spec["res"],
-        "dist": spec["dist"],
+        "dist": dist_pair,
+        "dist_scalar_legacy": jnp.full((batch,), dist_scalar_legacy, dtype=bool),
         "initiative": spec["initiative"],
         "alive": alive,
         "team": jnp.broadcast_to(team, (batch, cfg.n_actors)),
@@ -386,7 +494,7 @@ def _elem_total(dmg_vec: jax.Array, power_vec: jax.Array,
     return jnp.sum(_elem_priced(dmg_vec, power_vec, res_vec), axis=1)
 
 
-def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
+def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, acting,
                rule_kind, rule_p1, rule_p2, rule_p3, rule_window, res_strip,
                strip_rounds, boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
                pool_bodies, pool_cap, caster, tgt, f, legal, has_summons,
@@ -405,7 +513,6 @@ def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
     p3t = _gather_target(rule_p3, tgt)
     win_t = _gather_target(rule_window, tgt)
     tgt_team = _gather_target(team, tgt)
-    dist_t = _gather_target(dist, tgt)
     landed = legal & ~f["ally"]
 
     is_window = (kind_t == _R_INVULN) | (kind_t == _R_SUMMON_VULN)
@@ -539,9 +646,18 @@ def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
             jnp.minimum(bodies + inc, jnp.maximum(cap, 0.0)))
 
     # Heal punish: a heal on an ally within 1 of the actor damages the healee.
+    # Vector boards measure that literally (pairwise distance to the healee);
+    # legacy boards keep the scalar-gap comparison they were authored under.
     heal_landed = legal & f["ally"] & (mend > 0.0)
+    diag = _dist_diag(dist)
+    pair_to_tgt = jnp.take_along_axis(
+        dist, jnp.broadcast_to(tgt[:, None, None], (hp.shape[0], hp.shape[1], 1)),
+        axis=2)[:, :, 0]
+    near_tgt = jnp.where(legacy[:, None],
+                         jnp.abs(diag - diag[rows, tgt][:, None]) <= 1.0,
+                         pair_to_tgt <= 1.0)
     punishers = ((rule_kind == _R_HEAL_PUNISH) & (team != tgt_team[:, None]) & alive
-                 & (jnp.abs(dist - dist_t[:, None]) <= 1.0))
+                 & near_tgt)
     punish_frac = jnp.max(jnp.where(punishers, rule_p1, 0.0), axis=1)
     hp = at(hp)[rows, tgt].add(
         -jnp.where(heal_landed, punish_frac * max_hp[rows, tgt], 0.0))
@@ -551,7 +667,7 @@ def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
     open_el = ((kind_t == _R_INVULN) & (p1t == _TR_ELEMENT) & landed
                & (f["element"].astype(jnp.int32) == p3t.astype(jnp.int32)))
     open_w = ((kind_t == _R_INVULN) & (p1t == _TR_WEAPON) & landed
-              & (dist[rows, caster] <= 1.0))
+              & (dist[rows, caster, tgt] <= 1.0))
     open_t = jnp.where(open_mp | open_el | open_w, p2t, 0.0)
     rule_window = at(rule_window)[rows, tgt].set(
         jnp.maximum(rule_window[rows, tgt], open_t))
@@ -583,7 +699,7 @@ def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
             "shield": shield}
 
 
-def _rule_end_of_turn(hp, alive, team, dist, ap_spent, round_b, ending,
+def _rule_end_of_turn(hp, alive, team, dist, legacy, ap_spent, round_b, ending,
                       rule_kind, rule_p1, rule_p2, rule_window, boss_dmg_taken,
                       elem_mask):
     """Death and aura effects that fire when the ending team's turn closes."""
@@ -594,13 +710,20 @@ def _rule_end_of_turn(hp, alive, team, dist, ap_spent, round_b, ending,
                & (ap_spent > 0.0) & alive)
     hp = jnp.where(kill_ap, 0.0, hp)
 
+    # Melee death and the aura read proximity literally on vector boards (the
+    # pairwise distance to the holder); legacy boards keep their scalar forms
+    # (own scalar <= 1, scalar gap to the holder's scalar).
+    diag = _dist_diag(dist)
     impose_melee = ((rule_kind == _R_MELEE_DEATH) & (rf[:, None] < rule_p1)
                     & (team != ending[:, None]) & alive)
+    pair_to_holder = jnp.min(jnp.where(impose_melee[:, None, :], dist, 1.0e9), axis=2)
+    near_holder = jnp.where(legacy[:, None], diag <= 1.0, pair_to_holder <= 1.0)
     kill_melee = (jnp.any(impose_melee, axis=1)[:, None] & (team == ending[:, None])
-                  & (dist <= 1.0) & alive)
+                  & near_holder & alive)
     hp = jnp.where(kill_melee, 0.0, hp)
 
-    gap = jnp.abs(dist[:, :, None] - dist[:, None, :])
+    gap_scalar = jnp.abs(diag[:, :, None] - diag[:, None, :])
+    gap = jnp.where(legacy[:, None, None], gap_scalar, dist)
     aura_holder = (rule_kind == _R_AURA) & alive & (team != ending[:, None])
     aura_hit = (gap <= rule_p2[:, None, :]) & aura_holder[:, None, :]
     aura_dmg = jnp.sum(jnp.where(aura_hit, rule_p1[:, None, :], 0.0), axis=2)
@@ -689,7 +812,8 @@ def step(state: Dict[str, jax.Array],
     max_hp = state["max_hp"]
     ap = state["ap"]
     mp = state["mp"]
-    dist = state["dist"]
+    dist_legacy = _dist_legacy(state)
+    dist = _as_pairwise(state["dist"])
     alive = state["alive"]
     team = state["team"]
     acting = state["acting_team"]
@@ -794,30 +918,59 @@ def step(state: Dict[str, jax.Array],
         budget = jnp.where(act, mp[:, i], 0.0)
         direction = jnp.where(move[:, i] == 0, -1.0,
                               jnp.where(move[:, i] == (4 if getattr(cfg, "n_moves", 3) == 5 else 2), 1.0, 0.0))
-        walked = jnp.clip(dist[:, i] + direction * budget, 1.0, float(cfg.max_dist))
+        # Pairwise walk: the segment/snap arithmetic runs on the caster-target
+        # pair; a pass walks against the nearest living enemy (legacy: the
+        # mover's own scalar, which is its diagonal). The landed delta against
+        # that reference is then applied to every pair involving the mover
+        # (`_apply_move_delta`): approach shrinks them all by the walked amount
+        # (per-pair clamped >= 1), retreat grows them, hold leaves them -- the
+        # no-bearing hybrid the module docstring states. On a legacy board the
+        # reference pair is the mover's scalar for any target (row-constant,
+        # diagonal included), so this is the old scalar walk unchanged.
+        pair_tgt = dist[rows, i, tgt]
+        nearest_foe = jnp.min(jnp.where(
+            alive & (team != team[:, i][:, None]), dist[:, i, :],
+            float(cfg.max_dist)), axis=1)
+        # A vector self-target has pair_tgt == 0 identically: walking cannot
+        # change it, and clipping 0 +/- MP into [1, max] would turn an approach
+        # into a +1 retreat of every other pair. Self-targets therefore walk
+        # against the nearest living enemy, exactly as a pass does -- moving
+        # then casting a self spell keeps its meaning and spends the same MP.
+        # Legacy boards are excluded: their diagonal carries the scalar, so
+        # pair_tgt already is the old walk reference for a self-cast.
+        use_ref = (~real) | ((tgt == i) & ~dist_legacy)
+        ref_dist = jnp.where(use_ref,
+                             jnp.where(dist_legacy, dist[:, i, i], nearest_foe),
+                             pair_tgt)
+        walked = jnp.clip(pair_tgt + direction * budget, 1.0, float(cfg.max_dist))
+        walked_ref = jnp.clip(ref_dist + direction * budget, 1.0, float(cfg.max_dist))
         # The walk is one-directional and the whole bar is offered, so the distances the actor
         # can actually arrive at are the segment between where it stands and where the chosen
         # direction would take it. Stopping at the first legal distance *along that segment*
         # is what "walk in, then cast" means; it is also why a hold is not a free teleport --
         # holding collapses the segment to the current distance, so an out-of-range spell stays
-        # out of range and the move head keeps its meaning.
-        seg_lo = jnp.minimum(dist[:, i], walked)
-        seg_hi = jnp.maximum(dist[:, i], walked)
+        # out of range and the move head keeps its meaning. Snap is enemy-only on legacy
+        # boards (their ally bypass made it moot); vector boards snap ally casts too, so
+        # `action_masks`' per-pair reach interval and this landing cannot disagree.
+        seg_lo = jnp.minimum(pair_tgt, walked)
+        seg_hi = jnp.maximum(pair_tgt, walked)
         land_lo = jnp.maximum(seg_lo, f["rmin"])
         land_hi = jnp.minimum(seg_hi, f["rmax"])
-        snap = (real & ~f["ally"]
+        snap = (real & (~f["ally"] | ~dist_legacy)
                 & ~((walked >= f["rmin"]) & (walked <= f["rmax"]))
                 & (land_lo <= land_hi))
-        new_dist = jnp.where(snap, jnp.clip(walked, land_lo, land_hi), walked)
-        dist = at(dist)[:, i].set(jnp.where(act, new_dist, dist[:, i]))
+        landed_tgt = jnp.where(snap, jnp.clip(walked, land_lo, land_hi), walked)
+        delta = jnp.where(act, jnp.where(use_ref, walked_ref - ref_dist,
+                                         landed_tgt - pair_tgt), 0.0)
+        dist = _apply_move_delta(dist, i, delta, act, dist_legacy, cfg)
         mp = at(mp)[:, i].set(jnp.where(act, 0.0, mp[:, i]))
 
         # -- cast (repeat while AP allows), at the distance just landed on --
         tgt_team = _gather_target(team, tgt)
         same_side = tgt_team == team[:, i]
         team_ok = jnp.where(f["ally"], same_side, ~same_side)
-        in_range = (dist[:, i] >= f["rmin"]) & (dist[:, i] <= f["rmax"])
-        range_ok = jnp.where(f["ally"], jnp.ones_like(in_range), in_range)
+        in_range = (dist[rows, i, tgt] >= f["rmin"]) & (dist[rows, i, tgt] <= f["rmax"])
+        range_ok = jnp.where(f["ally"] & dist_legacy, jnp.ones_like(in_range), in_range)
 
         # Power and resistance do not change inside a turn, so the per-cast
         # amount is computed once; only legality and the target's life are
@@ -848,7 +1001,7 @@ def step(state: Dict[str, jax.Array],
             if has_rules:
                 # The rule path recomputes the damage per repetition: a strip applied by the
                 # previous hit, or a window the previous hit opened, must bite on this one.
-                out = _rule_cast(hp, max_hp, team, alive, dist, power[:, i], res,
+                out = _rule_cast(hp, max_hp, team, alive, dist, dist_legacy, power[:, i], res,
                                  state["round"], acting, rule_kind, rule_p1, rule_p2,
                                  rule_p3, rule_window, res_strip, strip_rounds,
                                  boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
@@ -1021,8 +1174,7 @@ def step(state: Dict[str, jax.Array],
             if "spell_push" in tables:
                 # Pushback and attraction move the target, which is what makes a spell's range
                 # window and the walk that reaches it one coupled problem instead of two.
-                moved = jnp.clip(dist[rows, tgt] + f["push"], 1.0, float(cfg.max_dist))
-                dist = at(dist)[rows, tgt].set(jnp.where(landed, moved, dist[rows, tgt]))
+                dist = _apply_push(dist, i, tgt, f["push"], landed, dist_legacy, cfg)
                 if has_rules:
                     pushed = landed & (f["push"] != 0.0)
                     pk = _gather_target(rule_kind, tgt)
@@ -1087,7 +1239,7 @@ def step(state: Dict[str, jax.Array],
     if has_rules:
         # Both boundary phases are per-row; rows already finished are frozen.
         run = ~state["done"]
-        end = _rule_end_of_turn(hp, alive, team, dist, ap_spent, state["round"],
+        end = _rule_end_of_turn(hp, alive, team, dist, dist_legacy, ap_spent, state["round"],
                                 acting, rule_kind, rule_p1, rule_p2, rule_window,
                                 boss_dmg_taken, elem_mask)
         hp = jnp.where(run[:, None], end["hp"], hp)
@@ -1214,6 +1366,7 @@ def step(state: Dict[str, jax.Array],
         "mp_mod": mp_mod,
         "mod_rounds": mod_rounds,
         "dist": dist,
+        "dist_scalar_legacy": dist_legacy,
         "alive": alive,
         "acting_team": next_acting,
         "round": jnp.where(done, state["round"], next_round),
@@ -1261,7 +1414,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     summon-pool strike) happen only when every alive acting actor is done.
     """
     hp = state["hp"]; max_hp = state["max_hp"]; ap = state["ap"]; mp = state["mp"]
-    dist = state["dist"]; alive = state["alive"]; team = state["team"]
+    dist_legacy = _dist_legacy(state)
+    dist = _as_pairwise(state["dist"]); alive = state["alive"]; team = state["team"]
     acting = state["acting_team"]; power = state["power"]; res = state["res"]
     batch = hp.shape[0]; rows = jnp.arange(batch); n = cfg.n_actors
     pass_index = cfg.spells
@@ -1329,22 +1483,41 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         budget = jnp.where(act, mp[:, i], 0.0)
         direction = jnp.where(move_a[:, i] == 0, -1.0,
                               jnp.where(move_a[:, i] == 2, 1.0, 0.0))
-        walked = jnp.clip(dist[:, i] + direction * budget, 1.0, float(cfg.max_dist))
-        seg_lo = jnp.minimum(dist[:, i], walked); seg_hi = jnp.maximum(dist[:, i], walked)
+        # Same pairwise walk as the team body: snap segment on the
+        # caster-target pair (nearest living enemy as the pass reference,
+        # the mover's scalar on legacy boards), landed delta applied to
+        # every pair involving the mover.
+        tgt = jnp.clip(target_a[:, i], 0, n - 1)
+        pair_tgt = dist[rows, i, tgt]
+        nearest_foe = jnp.min(jnp.where(
+            alive & (team != team[:, i][:, None]), dist[:, i, :],
+            float(cfg.max_dist)), axis=1)
+        # Vector self-target: same nearest-foe reference as a pass (see the
+        # team body); legacy self-casts keep pair_tgt, whose diagonal is the
+        # authored scalar there.
+        use_ref = is_pass | ((tgt == i) & ~dist_legacy)
+        ref_dist = jnp.where(use_ref,
+                             jnp.where(dist_legacy, dist[:, i, i], nearest_foe),
+                             pair_tgt)
+        walked = jnp.clip(pair_tgt + direction * budget, 1.0, float(cfg.max_dist))
+        walked_ref = jnp.clip(ref_dist + direction * budget, 1.0, float(cfg.max_dist))
+        seg_lo = jnp.minimum(pair_tgt, walked); seg_hi = jnp.maximum(pair_tgt, walked)
         land_lo = jnp.maximum(seg_lo, f["rmin"]); land_hi = jnp.minimum(seg_hi, f["rmax"])
-        snap = act & do_walk & ~is_pass & ~f["ally"] \
+        snap = act & do_walk & ~is_pass & (~f["ally"] | ~dist_legacy) \
             & ~((walked >= f["rmin"]) & (walked <= f["rmax"])) & (land_lo <= land_hi)
-        new_dist = jnp.where(snap, jnp.clip(walked, land_lo, land_hi), walked)
-        dist = at(dist)[:, i].set(jnp.where(do_walk, new_dist, dist[:, i]))
+        landed_tgt = jnp.where(snap, jnp.clip(walked, land_lo, land_hi), walked)
+        delta = jnp.where(act & do_walk,
+                          jnp.where(use_ref, walked_ref - ref_dist,
+                                    landed_tgt - pair_tgt), 0.0)
+        dist = _apply_move_delta(dist, i, delta, act & do_walk, dist_legacy, cfg)
         moved = at(moved)[:, i].set(jnp.where(do_walk, True, moved[:, i]))
         mp = at(mp)[:, i].set(jnp.where(do_walk, 0.0, mp[:, i]))
 
-        tgt = jnp.clip(target_a[:, i], 0, n - 1)
         tgt_team = _gather_target(team, tgt)
         same_side = tgt_team == team[:, i]
         team_ok = jnp.where(f["ally"], same_side, ~same_side)
-        in_range = (dist[:, i] >= f["rmin"]) & (dist[:, i] <= f["rmax"])
-        range_ok = jnp.where(f["ally"], jnp.ones_like(in_range), in_range)
+        in_range = (dist[rows, i, tgt] >= f["rmin"]) & (dist[rows, i, tgt] <= f["rmax"])
+        range_ok = jnp.where(f["ally"] & dist_legacy, jnp.ones_like(in_range), in_range)
         resist = _element_resist(res, tgt, f["element"])
         # Same per-element picks as the legacy body: spell element for
         # damage/ticks (neutral -> earth), fire slot for heals.
@@ -1376,7 +1549,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         legal = act & ~is_pass & (ap[:, i] >= f["ap"]) & tgt_alive & team_ok & range_ok
         landed = legal & ~f["ally"]
         if has_rules:
-            out = _rule_cast(hp, max_hp, team, alive, dist, power[:, i], res,
+            out = _rule_cast(hp, max_hp, team, alive, dist, dist_legacy, power[:, i], res,
                              state["round"], acting, rule_kind, rule_p1, rule_p2,
                              rule_p3, rule_window, res_strip, strip_rounds,
                              boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
@@ -1491,8 +1664,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             hp = at(hp)[rows, tgt].set(
                 jnp.where(landed & (f["kill"] > 0), 0.0, hp_after))
         if "spell_push" in tables:
-            moved_tgt = jnp.clip(dist[rows, tgt] + f["push"], 1.0, float(cfg.max_dist))
-            dist = at(dist)[rows, tgt].set(jnp.where(landed, moved_tgt, dist[rows, tgt]))
+            dist = _apply_push(dist, i, tgt, f["push"], landed, dist_legacy, cfg)
             if has_rules:
                 pushed = landed & (f["push"] != 0.0)
                 pk = _gather_target(rule_kind, tgt)
@@ -1554,7 +1726,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
 
     if has_rules:
         run = flip & ~state["done"]
-        end = _rule_end_of_turn(hp, alive, team, dist, ap_spent, state["round"],
+        end = _rule_end_of_turn(hp, alive, team, dist, dist_legacy, ap_spent, state["round"],
                                 acting, rule_kind, rule_p1, rule_p2, rule_window,
                                 boss_dmg_taken, elem_mask)
         hp = jnp.where(run[:, None], end["hp"], hp)
@@ -1666,7 +1838,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     done = state["done"] | terminal
     final_acting = jnp.where(done, acting, next_acting)
     out = {**state, "hp": hp, "ap": ap, "mp": mp, "ap_mod": ap_mod, "mp_mod": mp_mod,
-           "mod_rounds": mod_rounds, "dist": dist, "alive": alive,
+           "mod_rounds": mod_rounds, "dist": dist, "dist_scalar_legacy": dist_legacy,
+           "alive": alive,
            "acting_team": final_acting, "round": next_round, "done": done,
            "winner": jnp.where(done, winner, state["winner"]),
            "turn_pos": new_turn_pos, "actor_done": actor_done, "moved": moved}
@@ -1733,13 +1906,14 @@ def observe(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
     # five -- one per element, env order -- for width 17, gated batch-uniform
     # on `power.ndim == 3` exactly like the summon/rule presence gates. The
     # five resist numbers after it shift by +4 on a vector board.
+    dist_feat = dist_summary(state, cfg) / float(cfg.max_dist)
     actor_head = [
         same.astype(jnp.float32),
         alive.astype(jnp.float32),
         hp_ratio,
         ap_ratio,
         mp_ratio,
-        state["dist"] / float(cfg.max_dist),
+        dist_feat,
         jnp.clip(state["initiative"] / 100.0, 0.0, 1.0),
     ]
     if state["power"].ndim == 3:
@@ -1820,8 +1994,8 @@ def observe(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         state["round"] / float(cfg.max_rounds),
         _mean(hp_ratio, ours),
         _mean(hp_ratio, theirs),
-        _mean(state["dist"] / float(cfg.max_dist), ours),
-        _mean(state["dist"] / float(cfg.max_dist), theirs),
+        _mean(dist_feat, ours),
+        _mean(dist_feat, theirs),
         _mean(ap_ratio, ours),
         _mean(ap_ratio, theirs),
     ]
@@ -1898,6 +2072,8 @@ def action_masks(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         move_mask = jnp.where((act & state["moved"])[:, :, None], _hold, move_mask)
     spell_mask = jnp.zeros((batch, n, s2), dtype=bool)
     target_mask = jnp.zeros((batch, n, s2, n), dtype=bool)
+    dist_legacy = _dist_legacy(state)
+    pair = _as_pairwise(state["dist"])
 
     for s in range(cfg.spells):
         ap_cost = tables["spell_ap"][:, :, s]
@@ -1912,12 +2088,20 @@ def action_masks(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         # rule are the same expression: mask and legality cannot disagree. Measured on the
         # Touch boss corpus, gating on the current distance alone leaves 1,651 of 2,048
         # opening boards with no castable real spell at all (ARCH_REASSESSMENT section N.11.8).
-        reach_lo = jnp.maximum(state["dist"][:, :, None] - state["mp"][:, :, None], 1.0)
-        reach_hi = jnp.minimum(state["dist"][:, :, None] + state["mp"][:, :, None],
-                               float(cfg.max_dist))
+        # Per-pair reach: the interval is over dist[caster, target], so a melee
+        # spell is offered against the adjacent foe and not the one at 12. The
+        # self pair on a vector board is pinned at 0 (walking does not move an
+        # actor away from itself); legacy boards keep the scalar interval and
+        # the ally bypass, which is exactly their old mask.
+        reach_lo = jnp.maximum(pair - state["mp"][:, :, None], 1.0)
+        reach_hi = jnp.minimum(pair + state["mp"][:, :, None], float(cfg.max_dist))
+        self_vec = jnp.eye(n, dtype=bool)[None, :, :] & ~dist_legacy[:, None, None]
+        reach_lo = jnp.where(self_vec, pair, reach_lo)
+        reach_hi = jnp.where(self_vec, pair, reach_hi)
         in_range = (reach_lo <= rmax[..., None]) & (rmin[..., None] <= reach_hi)
         target_ok = jnp.where(ally[..., None], same_target, ~same_target)
-        range_gate = jnp.where(ally[..., None], jnp.ones_like(in_range), in_range)
+        range_gate = jnp.where(ally[..., None] & dist_legacy[:, None, None],
+                               jnp.ones_like(in_range), in_range)
         valid_target = alive[:, None, :] & target_ok & range_gate
         can_cast = act & (state["ap"] >= ap_cost) & jnp.any(valid_target, axis=-1)
         spell_mask = at(spell_mask)[:, :, s].set(can_cast)

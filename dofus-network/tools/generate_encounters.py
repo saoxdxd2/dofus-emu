@@ -309,6 +309,9 @@ def main() -> int:
                   and (g.get("life_points") or 0) <= 1500]
         return rng.choice(grades) if grades else None
 
+    # `dist` arrives pairwise [N, N] from `adapter.build` (Manhattan between
+    # the sampled cells), so the stacked pack column is [B, N, N] with no
+    # generator-side geometry of its own.
     rows = {k: [] for k in ("spell_ap", "spell_damage", "spell_heal", "spell_rmin", "spell_rmax",
                             "spell_element", "spell_ally", "spell_dmg_min", "spell_dmg_max",
                             "spell_ids", "hp", "max_hp", "ap_max", "mp_max",
