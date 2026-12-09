@@ -15,7 +15,8 @@ import unittest
 from pathlib import Path
 
 from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
-                                           FightAdapter, _apply_triggered_split,
+                                           FightAdapter, _apply_state_columns,
+                                           _apply_triggered_split,
                                            _mechanic_vocab, _partition_damage,
                                            _spell_conditions, expected_damage,
                                            mechanic_columns_jsonl,
@@ -105,7 +106,8 @@ class MechanicColumnsJsonlTests(unittest.TestCase):
             {"effect_id": 999999, "dice_num": 5, "dice_side": 5, "value": 5}]},
             self.adapter_levels_vocab())
         self.assertEqual({"kill": 0.0, "push": 0.0, "ap_delta": 0.0,
-                          "mp_delta": 0.0, "duration": 0.0}, got)
+                          "mp_delta": 0.0, "duration": 0.0, "state_add_id": 0.0,
+                          "state_add_duration": 0.0, "state_remove_id": 0.0}, got)
 
 
 class FightAdapterMechEmissionTests(unittest.TestCase):
@@ -706,6 +708,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         row.update({"kill": mech["kill"], "push": mech["push"],
                     "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
                     "duration": mech["duration"]})
+        _apply_state_columns(row, mech)
         tb = self._old_pure_tick(lv, "TB")
         te = self._old_pure_tick(lv, "TE")
         row["triggered_start_of_turn"] = tb[0] if tb else 0.0
@@ -725,6 +728,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         row.update({"kill": mech["kill"], "push": mech["push"],
                     "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
                     "duration": mech["duration"]})
+        _apply_state_columns(row, mech)
         return _apply_triggered_split(row, lv)
 
     def _pre_split_rows(self, adapter, spell_ids, ref_level):
@@ -771,21 +775,27 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "damage": 0.0, "dmg_min": 0.0, "dmg_max": 0.0, "heal": 0.0,
              "element": 4, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 2.0,
-             "triggered_start_of_turn": 3.5, "triggered_end_of_turn": 0.0},
+             "triggered_start_of_turn": 3.5, "triggered_end_of_turn": 0.0,
+             "state_add_id": 0.0, "state_add_duration": 0.0,
+             "state_remove_id": 0.0},
             adapter._rows_for_spell_ids([66], 1)[0])
         self.assertEqual(
             {"spell_id": 282, "ap": 6.0, "rmin": 1.0, "rmax": 7.0,
              "damage": 0.0, "dmg_min": 0.0, "dmg_max": 0.0, "heal": 0.0,
              "element": 0, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 3.0,
-             "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 3.0},
+             "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 3.0,
+             "state_add_id": 0.0, "state_add_duration": 0.0,
+             "state_remove_id": 0.0},
             adapter._rows_for_spell_ids([282], 1)[0])
         self.assertEqual(
             {"spell_id": 202, "ap": 4.0, "rmin": 1.0, "rmax": 1.0,
              "damage": 20.5, "dmg_min": 18.0, "dmg_max": 23.0, "heal": 0.0,
              "element": 0, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
-             "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0},
+             "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
+             "state_add_id": 0.0, "state_add_duration": 0.0,
+             "state_remove_id": 0.0},
             adapter._rows_for_spell_ids([202], 1)[0])
         # Mixed picked rows (ref_level 1 picks levels 2343 / 5536).
         self.assertEqual(
@@ -793,14 +803,18 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "damage": 18.0, "dmg_min": 11.0, "dmg_max": 25.0, "heal": 0.0,
              "element": 2, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 1.0,
-             "triggered_start_of_turn": 10.0, "triggered_end_of_turn": 0.0},
+             "triggered_start_of_turn": 10.0, "triggered_end_of_turn": 0.0,
+             "state_add_id": 0.0, "state_add_duration": 0.0,
+             "state_remove_id": 0.0},
             adapter._rows_for_spell_ids([469], 1)[0])
         self.assertEqual(
             {"spell_id": 1014, "ap": 5.0, "rmin": 1.0, "rmax": 1.0,
              "damage": 30.5, "dmg_min": 26.0, "dmg_max": 35.0, "heal": 0.0,
              "element": 1, "ally": False, "kill": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 2.0,
-             "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 23.0},
+             "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 23.0,
+             "state_add_id": 0.0, "state_add_duration": 0.0,
+             "state_remove_id": 0.0},
             adapter._rows_for_spell_ids([1014], 1)[0])
 
     def test_mech_tables_false_mixed_rows_are_identical_to_pre_split(self):
@@ -1014,6 +1028,145 @@ class MixedTriggeredSplitTests(unittest.TestCase):
                                  "level %d" % level_id)
         self.assertEqual(0, nonuniform)
         self.assertEqual(0, tb_te_together)
+
+
+STATE_TABLES = ("spell_state_add", "spell_state_remove", "spell_state_duration")
+STATE_ADD_SPELL, STATE_ADD_LEVEL = 851, 4721      # 950 value 12, duration 2
+STATE_REMOVE_SPELL, STATE_REMOVE_LEVEL = 852, 4726  # 951 value 12, duration 0
+STATE_MINUS1_SPELL, STATE_MINUS1_LEVEL = 2987, 19189  # 951 v105 d0, 950 v106 d-1
+
+
+class StateCarriageTests(unittest.TestCase):
+    """Effect 950's `value` (the state id) and its own duration, effect 951's
+    `value`: before this channel both were dropped -- a level carrying a 950
+    row produced a row with no trace of which state it applied. Spell 851 /
+    level 4721 is the shipped witness (950 value 12 duration 2, beside a
+    duration-3 TB effect, so the mechanic-max `duration` is 3 while the
+    state's own is 2); spell 852 / level 4726 removes that same state 12.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adapter = FightAdapter(Config(spells=2, enemies=0), mech_tables=True)
+        cls.vocab = _mechanic_vocab()
+
+    def cols(self, level_id):
+        return mechanic_columns_jsonl(self.adapter.levels[level_id], self.vocab)
+
+    def test_shipped_950_and_951_values_survive_extract(self):
+        # Spell 4 / level 16: 950 value 192 duration 1 (the pre-patch loss).
+        eff950 = [e for e in self.adapter.levels[16]["effects"]
+                  if e["effect_id"] == 950]
+        self.assertEqual([(192, 1)], [(e["value"], e["duration"]) for e in eff950])
+        got = self.cols(16)
+        self.assertEqual(192.0, got["state_add_id"])
+        self.assertEqual(1.0, got["state_add_duration"])
+        self.assertEqual(0.0, got["state_remove_id"])
+
+    def test_state_duration_is_the_950_rows_own_not_the_mechanic_max(self):
+        got = self.cols(STATE_ADD_LEVEL)
+        self.assertEqual(12.0, got["state_add_id"])
+        self.assertEqual(2.0, got["state_add_duration"])
+        self.assertEqual(3.0, got["duration"])   # TB effect 101 carries 3
+        got_rm = self.cols(STATE_REMOVE_LEVEL)
+        self.assertEqual(12.0, got_rm["state_remove_id"])
+        self.assertEqual(0.0, got_rm["state_add_id"])
+
+    def test_minus_one_duration_is_carried_verbatim(self):
+        # Spell 2987 / level 19189: 951 removes 105, then 950 adds 106 for -1.
+        got = self.cols(STATE_MINUS1_LEVEL)
+        self.assertEqual(106.0, got["state_add_id"])
+        self.assertEqual(-1.0, got["state_add_duration"])
+        self.assertEqual(105.0, got["state_remove_id"])
+
+    def test_deactivated_952_carries_no_state_identity(self):
+        # Synthetic (labelled): the 952 notification row, value 56/duration 2
+        # as shipped on state 56, must not read as an add or a remove.
+        level = {"effects": [{"effect_id": 952, "dice_num": 0, "dice_side": 0,
+                              "value": 56, "duration": 2, "triggers": "I"}]}
+        got = mechanic_columns_jsonl(level, self.vocab)
+        self.assertEqual((0.0, 0.0, 0.0), (got["state_add_id"],
+                                           got["state_add_duration"],
+                                           got["state_remove_id"]))
+
+    def test_multiple_state_rows_last_in_effect_order_wins_synthetic(self):
+        # Synthetic (labelled): one scalar slot per level. Shipped levels
+        # carry several 950/951 rows (624 / 259 levels), so the adapter keeps
+        # the last in effect order -- the same overwrite env applies per cast.
+        level = {"effects": [
+            {"effect_id": 950, "dice_num": 0, "dice_side": 0, "value": 42,
+             "duration": 1},
+            {"effect_id": 950, "dice_num": 0, "dice_side": 0, "value": 1081,
+             "duration": 2},
+            {"effect_id": 951, "dice_num": 0, "dice_side": 0, "value": 60,
+             "duration": 0},
+            {"effect_id": 951, "dice_num": 0, "dice_side": 0, "value": 61,
+             "duration": 0}]}
+        got = mechanic_columns_jsonl(level, self.vocab)
+        self.assertEqual((1081.0, 2.0, 61.0), (got["state_add_id"],
+                                               got["state_add_duration"],
+                                               got["state_remove_id"]))
+
+    def _build_pair(self, mech_tables):
+        adapter = FightAdapter(Config(spells=2, enemies=0), mech_tables=mech_tables)
+        spells = [{"id": STATE_ADD_SPELL, "spell_level_id": STATE_ADD_LEVEL},
+                  {"id": STATE_REMOVE_SPELL, "spell_level_id": STATE_REMOVE_LEVEL}]
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        return adapter.build(fighters, spells,
+                             pins={0: [STATE_ADD_SPELL, STATE_REMOVE_SPELL]})
+
+    def test_build_emits_state_tables_under_mech_tables(self):
+        _spec, tables, slots, _g = self._build_pair(mech_tables=True)
+        self.assertEqual([STATE_ADD_SPELL, STATE_REMOVE_SPELL], slots[0])
+        for key in STATE_TABLES:
+            self.assertEqual((1, 1, 2), tables[key].shape, key)
+        self.assertEqual(12.0, float(tables["spell_state_add"][0, 0, 0]))
+        self.assertEqual(2.0, float(tables["spell_state_duration"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_state_remove"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_state_add"][0, 0, 1]))
+        self.assertEqual(12.0, float(tables["spell_state_remove"][0, 0, 1]))
+        self.assertEqual(3.0, float(tables["spell_duration"][0, 0, 0]))
+
+    def test_build_mech_tables_false_has_no_state_tables_or_row_keys(self):
+        _spec, off, _slots, _g = self._build_pair(mech_tables=False)
+        _spec2, on, _slots2, _g2 = self._build_pair(mech_tables=True)
+        for key in STATE_TABLES:
+            self.assertNotIn(key, off)
+            self.assertIn(key, on)
+        for key, value in off.items():
+            self.assertEqual(value.tolist(), on[key].tolist(), key)
+
+    def test_enemy_rows_carry_state_only_under_mech_tables(self):
+        on = FightAdapter(Config(spells=2, enemies=1), mech_tables=True)
+        row = on._rows_for_spell_ids([STATE_ADD_SPELL], 1)[0]
+        self.assertEqual((12.0, 2.0, 0.0), (row["state_add_id"],
+                                            row["state_add_duration"],
+                                            row["state_remove_id"]))
+        off = FightAdapter(Config(spells=2, enemies=1), mech_tables=False)
+        off_row = off._rows_for_spell_ids([STATE_ADD_SPELL], 1)[0]
+        for key in ("state_add_id", "state_add_duration", "state_remove_id"):
+            self.assertNotIn(key, off_row)
+        # Pre-state enemy row, rebuilt by hand: identical fields, damage rank.
+        lv = on.levels[STATE_ADD_LEVEL]
+        want = spell_row_from_level(lv)
+        mech = mechanic_columns_jsonl(lv, self.vocab)
+        want.update({"kill": mech["kill"], "push": mech["push"],
+                     "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                     "duration": mech["duration"]})
+        self.assertEqual(want, off_row)
+
+    def test_state_carries_no_damage_rank(self):
+        # Ranking is unchanged: on and off adapters order the add/remove pair
+        # (and a plain damage spell) identically -- a state id is not damage.
+        on = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
+        off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+        for spell_ids in ([STATE_ADD_SPELL, STATE_REMOVE_SPELL],
+                          [STATE_ADD_SPELL, 202]):
+            with self.subTest(spell_ids=spell_ids):
+                self.assertEqual(
+                    [r["spell_id"] for r in off._rows_for_spell_ids(spell_ids, 1)],
+                    [r["spell_id"] for r in on._rows_for_spell_ids(spell_ids, 1)])
 
 
 class StealVocabTests(unittest.TestCase):

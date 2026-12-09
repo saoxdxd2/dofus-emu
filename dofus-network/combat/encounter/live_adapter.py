@@ -430,6 +430,11 @@ _PUSH_IDS = {5, 1041}
 _PULL_IDS = {6, 1042}
 _SUMMON_IDS = {181, 1011}
 _CONDITION_IDS = _KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS
+# State identity by effect id, not by kind: 950's `value` is the state id it
+# adds and 951's `value` the id it removes. 952 ("#3 state deactivated", a
+# notification -- see mechanics.NAMED_KIND) carries neither.
+_STATE_ADD_IDS = {950}
+_STATE_REMOVE_IDS = {951}
 
 
 _CONDITION_KINDS = {"kill", "push", "pull", "summon", "ap_gain", "ap_loss",
@@ -485,16 +490,30 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None) -> Dict[str, float]:
 
     Same five physics columns `mechanic_columns` produces for raw D2O; only the
     key convention and roll expectation differ. Unknown effect ids are `other`.
+
+    Also carries state identity: effect 950's `value`/`duration` as
+    `state_add_id`/`state_add_duration`, effect 951's `value` as
+    `state_remove_id`. One scalar per level -- when a level carries several
+    950/951 rows the last in shipped effect order wins (env applies a cast by
+    overwriting its one slot the same way). `state_add_duration` is the 950
+    row's own duration verbatim, -1 included, never the mechanic-max above.
+    Carrying a state gives no damage rank: `_rank_damage` is untouched.
     """
     vocab = vocab if vocab is not None else _mechanic_vocab()
     kinds = getattr(vocab, "kind", {}) or {}
-    out = {"kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0}
+    out = {"kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
+           "state_add_id": 0.0, "state_add_duration": 0.0, "state_remove_id": 0.0}
     for effect in (level_row.get("effects") or []):
         eid = int(effect.get("effect_id") or -1)
         kind = kinds.get(eid) or "other"
         duration = int(effect.get("duration") or 0)
         if duration:
             out["duration"] = max(out["duration"], float(duration))
+        if eid in _STATE_ADD_IDS:
+            out["state_add_id"] = float(effect.get("value") or 0.0)
+            out["state_add_duration"] = float(duration)
+        elif eid in _STATE_REMOVE_IDS:
+            out["state_remove_id"] = float(effect.get("value") or 0.0)
         amount = _roll_mean(effect)
         if eid in _KILL_IDS or kind == "kill":
             out["kill"] = 1.0
@@ -511,6 +530,19 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None) -> Dict[str, float]:
         elif kind in _MP_GAIN:
             out["mp_delta"] += amount
     return out
+
+
+def _apply_state_columns(row: dict, mech: dict) -> dict:
+    """Copy the state-identity columns onto a build row, in place.
+
+    Callers gate this on `mech_tables=True` only, exactly like the TB/TE tick
+    keys: with `mech_tables=False` the row gains no state keys and stays
+    bit-identical to the pre-state fight.
+    """
+    row["state_add_id"] = mech.get("state_add_id", 0.0)
+    row["state_add_duration"] = mech.get("state_add_duration", 0.0)
+    row["state_remove_id"] = mech.get("state_remove_id", 0.0)
+    return row
 
 
 def grade_for_hp(grades: List[dict], hp: int) -> dict:
@@ -589,6 +621,7 @@ class FightAdapter:
                 # Split by trigger (I instant / TB tick / TE tick); only here --
                 # mech_tables=False above keeps the lumped row bit-identical.
                 _apply_triggered_split(row, lv)
+                _apply_state_columns(row, mech)
             picked.append((row, _spell_conditions(lv)))
         picked.sort(key=lambda rc: (-_rank_damage(rc[0]), -rc[0]["heal"], -rc[1]))
         return [r for r, _cond in picked]
@@ -636,6 +669,7 @@ class FightAdapter:
                             # Split by trigger (I instant / TB tick / TE tick);
                             # only under mech_tables -- off keeps the lumped row.
                             _apply_triggered_split(row, lv)
+                            _apply_state_columns(row, mech)
                         rows.append(row)
                     else:
                         rows.append({"spell_id": sp.get("id"), "ap": float(sp.get("ap_cost") or 0),
@@ -700,6 +734,15 @@ class FightAdapter:
             # not its start -- and its instant likewise carries only `I`.
             tables["spell_triggered_end_of_turn"] = table(
                 "triggered_end_of_turn", lambda r: r.get("triggered_end_of_turn", 0.0))
+            # State identity (950 value/duration, 951 value): physics-only
+            # columns like TB/TE -- env stores/removes the id, `observe`
+            # never emits them (not in MECH_TABLES), so width is unchanged.
+            tables["spell_state_add"] = table(
+                "state_add_id", lambda r: r.get("state_add_id", 0.0))
+            tables["spell_state_remove"] = table(
+                "state_remove_id", lambda r: r.get("state_remove_id", 0.0))
+            tables["spell_state_duration"] = table(
+                "state_add_duration", lambda r: r.get("state_add_duration", 0.0))
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
         for _ai, _rows in slots.items():
             for _si, _r in enumerate(_rows):
