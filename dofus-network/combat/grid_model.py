@@ -1,4 +1,4 @@
-"""30M 560-cell combat encoder.
+"""560-cell combat encoder.
 
 This is the spatial companion to ``combat/encounter/model.py``. The encounter
 actor is a set-transformer over fighter tokens; it cannot see the board. This
@@ -13,10 +13,23 @@ an action, spell id or cell.
 
 The forward pass runs on whichever array backend exists -- jax when installed
 (training box, jit-compiled), numpy otherwise (installed embedded interpreter,
-eager) -- through ``combat.grid_backend``. No training is claimed here: the
-recorded corpus has no actionable board (see ``python -m combat.grid_probe``), so
-the trainer refuses pass-only rows. This module exists to make the 30M shape and
-its parameter count executable before the first live fight board arrives.
+eager) -- through ``combat.grid_backend``.
+
+Architecture notes (2026-12-09, capacity and readout rework):
+
+* The plan score is no longer a bilinear ``plan_i . q / sqrt(d)`` against one
+  fixed board vector. That readout scores each plan *in isolation*, so it cannot
+  express "A beats B" -- which is exactly what a preference label asserts. Plans
+  now cross-attend to the board context and are scored by a per-token head.
+* The bilinear form also had no temperature, so the softmax started
+  over-confident (measured entropy 1.5 against a max of log 16 = 2.77) and the
+  cross-entropy gradient was weak from step one. ``score_temp`` is now learned.
+* The value head was ``tanh``-bounded behind a He-scaled last layer, so it was
+  born saturated: the shipped checkpoint emitted exactly -1.0 with tanh' = 0.0
+  and could never learn. It is now a linear head over attention-pooled context.
+* The default width is 128, not 768. 30.7M parameters against a corpus of ~1500
+  boards is ~20k parameters per example; the recorded run plateaued at CE 2.26
+  against a 2.77 uniform baseline and a 1.93 tied-set floor.
 """
 from __future__ import annotations
 
@@ -24,6 +37,8 @@ import argparse
 from typing import Any, Dict, Optional, Tuple
 import logging
 logger = logging.getLogger(__name__)
+
+import numpy as np
 
 try:
     from combat.grid_backend import (XP, f32, relu, softmax, rsqrt, tree_map,
@@ -45,17 +60,21 @@ MAX_PLANS = 16
 #: (20-150 on the recorded maps) while cutting attention by 19x at N=560.
 DEFAULT_ACTIVE_CELLS = 128
 MIN_ACTIVE_CELLS = 16
-DEFAULT_HIDDEN = 768
-DEFAULT_CELL_LAYERS = 3
-DEFAULT_FIGHTER_LAYERS = 2
+DEFAULT_HIDDEN = 128
+DEFAULT_CELL_LAYERS = 1
+DEFAULT_FIGHTER_LAYERS = 1
 DEFAULT_PLAN_LAYERS = 1
-DEFAULT_HEADS = 8
+DEFAULT_HEADS = 4
 
-#: Init scale for the tanh-bounded value head. ``_dense``'s default (2.0) is a He
-#: scale meant for layers followed by relu; on the last layer before ``tanh`` it
-#: saturates the head at birth (see ``init_params``). Small enough that
-#: tanh' stays near 1, large enough that ``value1`` still receives gradient.
-VALUE_HEAD_INIT_SCALE = 0.01
+#: Index of the plan feature carrying the cell the plan acts on, written by
+#: ``grid_dataset.plan_rows`` as ``cell_id / NB_CELLS``, or -1 when the plan names
+#: no cell. ``prune_board`` reads it so a cell a plan can name is never pruned.
+PLAN_TARGET_CELL_FEAT = 14
+
+#: Salience bonus for a cell some plan acts on. Larger than any prior term in
+#: ``cell_salience`` (max ~5.5) so such a cell always survives pruning -- dropping
+#: it would hide the plan's own target from the model that has to rank it.
+PLAN_CELL_BONUS = 100.0
 
 
 def _block(key: Any, hidden: int) -> Dict[str, Any]:
@@ -89,7 +108,7 @@ def _ln(x: Any, wb: Tuple[Any, Any]) -> Any:
 
 
 def cell_salience(cells: Any, cell_mask: Any) -> Any:
-    """Per-cell importance, from the features the encoder already receives.
+    """Per-cell importance prior, from the features the encoder already receives.
 
     Pre-attention pruning has to be cheap: computing it must cost less than the
     attention it removes. This is one pass over the cell tensor, no geometry, no
@@ -105,6 +124,12 @@ def cell_salience(cells: Any, cell_mask: Any) -> Any:
 
     Cells outside ``cell_mask`` are pushed to NEG so they only survive when
     every cell is masked out.
+
+    This is a *prior*, not a learned scorer. A learned one would need a per-cell
+    supervision target, and the pruning gather (``take_along_axis``) carries no
+    gradient into the salience weights anyway -- indices are integers. What
+    matters for correctness is that no cell a plan can name is ever dropped, and
+    ``prune_board`` guarantees that separately.
     """
     walk = cells[..., 2]
     los = cells[..., 3]
@@ -124,6 +149,21 @@ def cell_salience(cells: Any, cell_mask: Any) -> Any:
     return XP.where(cell_mask, score, NEG)
 
 
+def plan_cell_hits(plans: Any, total_cells: int) -> Any:
+    """``[B, total_cells]`` bool: does any plan name this cell?
+
+    Reads ``PLAN_TARGET_CELL_FEAT``, which ``grid_dataset.plan_rows`` writes as
+    ``cell_id / NB_CELLS`` (or -1 for a plan that names no cell). Rounding
+    recovers the id exactly because the divisor is the same cell count.
+    """
+    column = plans[..., PLAN_TARGET_CELL_FEAT]
+    named = column >= 0.0
+    ids = XP.rint(XP.where(named, column * f32(total_cells), f32(0.0)))
+    ids = XP.clip(ids, 0, total_cells - 1).astype(XP.int32)
+    matches = (ids[:, :, None] == XP.arange(total_cells)[None, None, :])
+    return XP.any(matches & named[:, :, None], axis=1)
+
+
 def _top_k(scores: Any, k: int) -> Any:
     if HAS_JAX:
         import jax
@@ -134,19 +174,28 @@ def _top_k(scores: Any, k: int) -> Any:
 
 
 def prune_board(cells: Any, cell_mask: Any,
-                active_cells: int = DEFAULT_ACTIVE_CELLS) -> Tuple[Any, Any, Any]:
+                active_cells: int = DEFAULT_ACTIVE_CELLS,
+                plans: Any = None) -> Tuple[Any, Any, Any]:
     """Gather the top-``active_cells`` tokens per board before the transformer.
 
     Returns ``(cells, cell_mask, index)``; ``index`` is ``[B, k]`` so a caller can
     map a pruned token back to its cell id. ``active_cells <= 0`` or a budget at
     least as large as the tensor disables pruning and returns the inputs.
+
+    When ``plans`` is given, every cell some plan names gets ``PLAN_CELL_BONUS``
+    so it cannot be pruned. Without that guarantee the salience prior could drop
+    a plan's own target cell, and the ranker would score that plan against a
+    board it can no longer see -- silently, and only on some boards.
     """
     total = int(cells.shape[1])
     if active_cells is None or int(active_cells) <= 0 or int(active_cells) >= total:
         return cells, cell_mask, None
     k = max(MIN_ACTIVE_CELLS, int(active_cells))
     k = min(k, total)
-    index = _top_k(cell_salience(cells, cell_mask), k)
+    salience = cell_salience(cells, cell_mask)
+    if plans is not None:
+        salience = salience + f32(PLAN_CELL_BONUS) * plan_cell_hits(plans, total)
+    index = _top_k(salience, k)
     gathered = XP.take_along_axis(cells, index[..., None], axis=1)
     mask = XP.take_along_axis(cell_mask, index, axis=1)
     return gathered, mask, index
@@ -156,10 +205,10 @@ def attention_flops(tokens: int, width: int, layers: int, heads: int,
                     batch: int = 1) -> int:
     """Multiply-adds in the N^2 terms alone (scores and weighted sum).
 
-    This is the number pruning changes by (560/128)^2 = 19.1x. The projections
-    are O(N) and do not scale with the active set the same way; ``stack_flops``
-    reports the whole cell stack, where the projection term dominates at width
-    768 and the honest saving is ~5.5x rather than 19x.
+    This is what pruning changes by (560/128)^2 = 19.1x. The projections are O(N)
+    and do not scale with the active set the same way; ``stack_flops`` reports the
+    whole cell stack, where the projection term dominates and the honest saving
+    is lower than 19x.
     """
     del heads  # each head is a slice of the same width; the total is unchanged
     return int(batch * layers * 2 * tokens * tokens * width)
@@ -169,6 +218,14 @@ def stack_flops(tokens: int, width: int, layers: int, batch: int = 1) -> int:
     """Total multiply-adds in the cell stack: QKV/out/MLP plus the N^2 terms."""
     per_layer = 4 * tokens * width * width + 2 * tokens * tokens * width
     return int(batch * layers * per_layer)
+
+
+def _split_heads(x: Any, heads: int, tokens: int, width: int) -> Any:
+    return x.reshape(-1, tokens, heads, width // heads).transpose(0, 2, 1, 3)
+
+
+def _merge_heads(x: Any, tokens: int, width: int) -> Any:
+    return x.transpose(0, 2, 1, 3).reshape(-1, tokens, width)
 
 
 def _attention(p: Dict[str, Any], x: Any, mask: Any,
@@ -187,6 +244,35 @@ def _attention(p: Dict[str, Any], x: Any, mask: Any,
     out = XP.einsum("bhts,bhsd->bhtd", probs, v)
     out = out.transpose(0, 2, 1, 3).reshape(batch, tokens, width)
     return _dense_apply(out, p["out"])
+
+
+def _cross_attention(p: Dict[str, Any], x: Any, context: Any,
+                     context_mask: Any, heads: int) -> Any:
+    """``x`` (the queries) attends to ``context`` (the keys and values)."""
+    batch, tokens, width = x.shape
+    sources = int(context.shape[1])
+    q = _split_heads(_dense_apply(x, p["xq"]), heads, tokens, width)
+    k = _split_heads(_dense_apply(context, p["xk"]), heads, sources, width)
+    v = _split_heads(_dense_apply(context, p["xv"]), heads, sources, width)
+    logits = XP.einsum("bhtd,bhsd->bhts", q, k) / XP.sqrt(
+        f32(width // heads))
+    logits = XP.where(context_mask[:, None, None, :], logits, NEG)
+    probs = softmax(logits, axis=-1)
+    out = XP.einsum("bhts,bhsd->bhtd", probs, v)
+    return _dense_apply(_merge_heads(out, tokens, width), p["xo"])
+
+
+def _attention_pool(x: Any, query: Any, mask: Any) -> Any:
+    """Masked single-query attention pooling -> ``[B, width]``.
+
+    A mean pool cannot down-weight padding or say which tokens matter. This can,
+    for the cost of one vector plus a softmax.
+    """
+    width = int(x.shape[-1])
+    logits = XP.einsum("btd,d->bt", x, query) / XP.sqrt(f32(width))
+    logits = XP.where(mask, logits, NEG)
+    weights = softmax(logits, axis=-1)[..., None]
+    return XP.sum(x * weights, axis=1)
 
 
 def init_params(key: Any,
@@ -212,24 +298,24 @@ def init_params(key: Any,
     p["plan_type"] = XP.zeros((hidden,))
     p["plan_blocks"] = [_block(next(keys), hidden)
                         for _ in range(plan_layers)]
-    # `grid_query` reads the *sum* of the two pools, not their concatenation -- `forward`
-    # calls `_dense_apply(grid + fighter_pool, ...)`. It was declared `2 * hidden` wide, so
-    # every forward pass died on `dot_general requires contracting dimensions to have the
-    # same shape, got (64,) and (128,)` and the parameter count read 31,355,905 against the
-    # pinned 30,766,081; the difference is exactly one `hidden * hidden` (768 * 768).
-    # `value1` is the head that concatenates, and it keeps `2 * hidden`.
-    p["grid_query"] = _dense(next(keys), hidden, hidden)
-    p["plan_query"] = _dense(next(keys), hidden, hidden)
-    p["value1"] = _dense(next(keys), 2 * hidden, hidden)
-    # The value head is tanh-bounded, so its *pre-activation* has to start near
-    # zero or the head is born saturated. With the default He scale (2.0) the
-    # pre-activation measured -3.4 on a random board, i.e. value = tanh(-3.4) =
-    # -0.997: pinned at the edge of the range where tanh'(x) = 1 - tanh(x)^2 =
-    # 7e-3. The head then cannot move, which is exactly what the recorded run in
-    # models/combat_grid/metrics.json shows -- `vloss` never improves. A small
-    # scale starts the head at tanh(~0) = 0, mid-range, with the full tanh
-    # gradient. Parameter count is unchanged.
-    p["value2"] = _dense(next(keys), hidden, 1, scale=VALUE_HEAD_INIT_SCALE)
+
+    # Plans attend to the board (cells and fighters) before being scored. This is
+    # the readout change: plan i's score may now depend on the board *and* on the
+    # other plans, instead of being one dot product against a fixed vector.
+    p["xln"] = _ln_init(next(keys), hidden)
+    p["xq"] = _dense(next(keys), hidden, hidden)
+    p["xk"] = _dense(next(keys), hidden, hidden)
+    p["xv"] = _dense(next(keys), hidden, hidden)
+    p["xo"] = _dense(next(keys), hidden, hidden)
+    p["score"] = _dense(next(keys), hidden, 1)
+    # Learned inverse temperature. The bilinear readout had none, so the softmax
+    # started at entropy 1.5 against a max of log 16 = 2.77 and the CE gradient
+    # was weak from step one.
+    p["score_temp"] = XP.ones((), dtype=f32)
+
+    p["value_q"] = XP.zeros((hidden,), dtype=f32)
+    p["value1"] = _dense(next(keys), hidden, hidden)
+    p["value2"] = _dense(next(keys), hidden, 1)
     return p
 
 
@@ -266,30 +352,34 @@ def forward(params: Dict[str, Any],
     (see ``prune_board``); pass 0 to run over all 560 tokens, which is what the
     pruning parity test compares against.
     """
-    cells, cell_mask, cell_index = prune_board(cells, cell_mask, active_cells)
+    cells, cell_mask, cell_index = prune_board(cells, cell_mask, active_cells,
+                                               plans)
     cell = relu(_dense_apply(cells, params["cell_in"]))
     cell = cell + params["cell_type"]
     cell = _encode(cell, params["cell_blocks"], cell_mask, heads)
-    grid = _pool(cell, cell_mask)
 
     fighter = relu(_dense_apply(fighters, params["fighter_in"]))
     fighter = fighter + params["fighter_type"]
     fighter = _encode(fighter, params["fighter_blocks"], fighter_mask, heads)
-    fighter_pool = _pool(fighter, fighter_mask)
 
     plan = relu(_dense_apply(plans, params["plan_in"]))
     plan = plan + params["plan_type"]
     plan = _encode(plan, params["plan_blocks"], plan_mask, heads)
 
-    query = relu(_dense_apply(grid + fighter_pool, params["grid_query"]))
-    query = query + relu(
-        _dense_apply(fighter_pool, params["plan_query"]))
-    scores = XP.sum(plan * query[:, None, :], axis=-1) / XP.sqrt(
-        f32(plan.shape[-1]))
+    # One context for both readouts: the surviving cells plus the fighters.
+    context = XP.concatenate([cell, fighter], axis=1)
+    context_mask = XP.concatenate([cell_mask, fighter_mask], axis=-1)
+
+    # Readout: each plan looks at the board, then gets its own scalar.
+    plan = plan + _cross_attention(params, _ln(plan, params["xln"]),
+                                   context, context_mask, heads)
+    scores = _dense_apply(plan, params["score"])[..., 0] * params["score_temp"]
     scores = XP.where(plan_mask, scores, NEG)
-    pooled = XP.concatenate([grid, fighter_pool], axis=-1)
-    pooled = relu(_dense_apply(pooled, params["value1"]))
-    value = XP.tanh(_dense_apply(pooled, params["value2"]))[:, 0]
+
+    pooled = _attention_pool(context, params["value_q"], context_mask)
+    value = _dense_apply(relu(_dense_apply(pooled, params["value1"])),
+                         params["value2"])[:, 0]
+
     # ``cell_index`` is None when pruning is off. ``prune_board`` documents it as
     # "so a caller can map a pruned token back to its cell id", but ``forward``
     # used to drop it on the floor, so no caller could ever get it.
@@ -298,6 +388,51 @@ def forward(params: Dict[str, Any],
 
 def param_count(params: Any) -> int:
     return int(sum(int(x.size) for x in tree_leaves(params)))
+
+
+def fit_stats(cells: np.ndarray, fighters: np.ndarray,
+              plans: np.ndarray) -> Dict[str, Any]:
+    """Per-channel mean/std for the three streams, fit on TRAIN only.
+
+    Every channel used to be hand-scaled with a magic constant (``/1000``,
+    ``min(1.0, x / 30.0)``, and a ``/20`` that disagreed with the cell tensor's
+    ``/32``). Those constants are how a scaling bug could sit in the encoder
+    unnoticed. Fitting the statistics once, freezing them into the checkpoint and
+    applying the same numbers at inference makes the two sides agree by
+    construction.
+    """
+    def _stats(array: np.ndarray) -> Dict[str, list]:
+        flat = array.reshape(-1, array.shape[-1]).astype(np.float64)
+        mean = flat.mean(axis=0)
+        std = flat.std(axis=0)
+        std = np.where(std < 1e-6, 1.0, std)
+        return {"mean": mean.tolist(), "std": std.tolist()}
+
+    return {
+        "cells": _stats(cells),
+        "fighters": _stats(fighters),
+        "plans": _stats(plans),
+    }
+
+
+def apply_stats(cells: Any, fighters: Any, plans: Any,
+                stats: Optional[Dict[str, Any]]) -> Tuple[Any, Any, Any]:
+    """Standardise the three streams with the frozen training statistics.
+
+    ``None`` is a pass-through, so a checkpoint without stats still runs; the
+    caller is expected to have refused it already.
+    """
+    if not stats:
+        return cells, fighters, plans
+
+    def _apply(array: Any, block: Dict[str, Any]) -> Any:
+        mean = XP.asarray(np.asarray(block["mean"], dtype=np.float32))
+        std = XP.asarray(np.asarray(block["std"], dtype=np.float32))
+        return (array - mean) / std
+
+    return (_apply(cells, stats["cells"]),
+            _apply(fighters, stats["fighters"]),
+            _apply(plans, stats["plans"]))
 
 
 def main(argv: Optional[list] = None) -> int:

@@ -645,3 +645,43 @@ so even the English path loses 363 monsters.
 Third, grade tables disagree: `entities_monsters` id 31 grade 1 = level 29 / hp 240; `monsters_full` id 31 grade 1 = level 16 / hp 90.
 Fix is a name-map change in `live_adapter.load_graph` only — **deferred until `w1-poison-triggered-damage` lands**,
 because `live_adapter.py` is in that worker's write-set and the two must not share a checkout.
+
+### Blast radius of the TB patch (independent, raw-table count)
+Pure-TB damage level = every element-damage effect on that level (96-100) has `triggers=="TB"` and `duration>0`,
+normal and `criticalEffect` lists evaluated separately.
+- **108** spells carry at least one pure-TB damage level; **350** normal + **247** critical such levels.
+- **105** spells have *no* immediate damage anywhere — today they dump their entire damage on cast and then never tick;
+  under the patch they move to the tick channel. This is the behaviour-change set.
+- Those 105 spells reach **100 monsters**, including **8 boss species**: `Minotot`, `Belladone Exaltée`,
+  `Péki Péki` (×4 grades), `Réplique du Minotot`, `Toxoliath`.
+- 3 spells of the 108 have both pure-TB levels and instant-damage levels; the patch excludes those from the pure-TB path.
+Worker `w1-poison-triggered-damage` landed `ba65c96`; suite 179 passed + 10 subtests, 1 pre-existing
+`test_env_rules` float32 parity failure. Reviewer `ses_da488459affeGRK3yEpa4z4WKm` over `main..ba65c96`;
+locale fix `w2-actor-name-resolution` `ses_da4884598ffeEutooZuZ2VHbMb` based on `ba65c96`.
+
+### Next-wave queue (verified counts, not yet dispatched)
+- Pure-`TE` damage: 10 spells, 66 levels ([282,994,1295,1719,2776,3490,5348,7462,7890,8030]); 17 spells/21 monsters overall `TE`.
+  `Flechette Empoisonnee` id282 L1406 effect100 `TE` dur3 dice1/5 is the shipped vector.
+- Mixed-trigger damage levels (`TB` + another trigger same level): **217** — patch excludes them, they lump immediate (known residual).
+- Steal ids 82,91-95: 2,645 rows / 404 spells (`I` 2549, `TB` 65, `TE` 13, `H` 10, `DP` 6, `D` 2).
+  `classify_effect` (mechanics.py) labels 91-95 `stat_up` (category==2, bonusType 0 → sign +1); `expected_damage` treats
+  91-95 as damage via EFFECT_ELEMENT but **82 and 1200 are absent from EFFECT_ELEMENT entirely** → fixed-neutral-steal
+  and best-element damage contribute 0 in live_adapter. Two vocabularies disagree.
+  `live_adapter.EFFECT_ELEMENT` base map rotates 91-95 wrong (91→earth...) and is only corrected by the monster_mech
+  DAMAGE_EFFECTS import override — fragile, verified currently correct at runtime.
+  Heal disagreement too: live_adapter HEAL_EFFECTS={108} vs battle_solver HEAL_EFFECT_IDS={81,108,143}.
+- `state_add` 950: durations {1:1571, -1:1526, 2:1081, 3:222, 0:222, 4:158...}, 786 distinct state ids.
+  `state_remove` 951: 388 distinct state ids. No state physics in env — blocks poison-status claims.
+Agents `ses_da487033dffeLtxJPj13GK86r5` (reviewer) + `ses_da4870338ffenAzHSButpAbfe3` (w2 names) re-dispatched
+after both predecessors died `Free usage limit reached` with no output.
+
+### Reviewer FAIL on ba65c96 (ses_da487033dffeLtxJPj13GK86r5) — routed to w2 worker
+BLOCKER 1: `live_adapter.py:363-373,399,437-438` sets `triggered_start_of_turn` unconditionally and ranks by
+`damage+triggered` (`:224`) while zeroing instant damage only under `mech_tables` → `mech_tables=False` enemy
+poison ranks 2x (3.5→7.0), **29 monster kits reorder** vs main (5186 11+11 beats 5184 15.5). Breaks bit-identical claim.
+Fix: gate set+rank on `mech_tables` on enemy path (player path `:411-422` already correct).
+BLOCKER 2: `live_adapter.py:214,362,415` + `:289-303` + `env.py:671-675,1004-1008` discard `tb[2]`; armed duration
+= mechanic max over all effects. **12/372 pure-TB levels mismatch** durations (1691: TB1 vs 2; 4615: TB3 vs 4).
+Fix: pure-TB row duration = TB effect duration. Non-blocking: no mixed-row test, sequential path untested (manual 2 ticks ok),
+ablation assert by-construction only. Backfill join verified sound (0 order dups over 21656, positional, missing→[] safe).
+Fix folded into running `w2-actor-name-resolution` worker (same file, sequential) — write-set expanded to the two mech test files.

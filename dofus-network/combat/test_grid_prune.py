@@ -96,7 +96,9 @@ def test_forward_with_pruning_is_finite_and_changes_the_pool() -> None:
     plans = np.zeros((1, gm.MAX_PLANS, gm.PLAN_FEATS), dtype=np.float32)
     plan_mask = np.ones((1, gm.MAX_PLANS), dtype=bool)
     # A pruned forward must not fall over on the numpy backend; parameters are
-    # zeros so the result is deterministic and finite.
+    # zeros so the result is deterministic and finite. The schema is spelled out
+    # rather than built by `init_params` because that needs jax's random stream
+    # and this check is meant to run on the bare numpy backend too.
     params = {
         "cell_in": (np.zeros((gm.CELL_FEATS, 8), np.float32), np.zeros(8, np.float32)),
         "cell_type": np.zeros(8, np.float32),
@@ -107,9 +109,17 @@ def test_forward_with_pruning_is_finite_and_changes_the_pool() -> None:
         "plan_in": (np.zeros((gm.PLAN_FEATS, 8), np.float32), np.zeros(8, np.float32)),
         "plan_type": np.zeros(8, np.float32),
         "plan_blocks": [],
-        "grid_query": (np.zeros((8, 8), np.float32), np.zeros(8, np.float32)),
-        "plan_query": (np.zeros((8, 8), np.float32), np.zeros(8, np.float32)),
-        "value1": (np.zeros((16, 8), np.float32), np.zeros(8, np.float32)),
+        # Cross-attention readout: plans <- board context.
+        "xln": (np.zeros(8, np.float32), np.zeros(8, np.float32)),
+        "xq": (np.zeros((8, 8), np.float32), np.zeros(8, np.float32)),
+        "xk": (np.zeros((8, 8), np.float32), np.zeros(8, np.float32)),
+        "xv": (np.zeros((8, 8), np.float32), np.zeros(8, np.float32)),
+        "xo": (np.zeros((8, 8), np.float32), np.zeros(8, np.float32)),
+        "score": (np.zeros((8, 1), np.float32), np.zeros(1, np.float32)),
+        "score_temp": np.ones((), np.float32),
+        # Attention-pooled, linear value head.
+        "value_q": np.zeros(8, np.float32),
+        "value1": (np.zeros((8, 8), np.float32), np.zeros(8, np.float32)),
         "value2": (np.zeros((8, 1), np.float32), np.zeros(1, np.float32)),
     }
     out = gm.forward(params, cells, mask, fighters, fighter_mask, plans, plan_mask,

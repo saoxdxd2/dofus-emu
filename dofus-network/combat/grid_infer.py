@@ -1,4 +1,4 @@
-"""Rank solver plans with the 30M 560-cell grid model.
+"""Rank solver plans with the 560-cell grid model.
 
 This is an opt-in read-only ranker. It loads the synthetic solver-distillation
 artifact (``models/combat_grid/model.pkl``), builds the same cell/fighter/plan
@@ -68,6 +68,11 @@ def load_model(path: Path = DEFAULT_MODEL
         payload = pickle.load(handle)
     params = tree_map(XP.asarray, payload["params"])
     config = dict(payload.get("config") or {})
+    # Frozen input statistics, fit on the training split and stored beside the
+    # weights. Inference must standardise with these exact numbers or the model
+    # sees a differently-scaled board than it was trained on -- the failure mode
+    # that let a `/20` sit in the fighter tensor while cells used `/32`.
+    stats = payload.get("normalizer")
     # A checkpoint carries the input width it was trained with, and `forward` would
     # fail deep inside a dense layer if the encoder has since grown. Refusing here
     # turns that into the answer the caller already handles -- `rank_plans` returns
@@ -90,11 +95,11 @@ def load_model(path: Path = DEFAULT_MODEL
     if width is not None and int(width[0]) != int(grid_model.CELL_FEATS):
         _CACHE[key] = None
         return None
-    _CACHE[key] = (params, config)
-    return params, config
+    _CACHE[key] = (params, config, stats)
+    return params, config, stats
 
 
-def _padded(board, plans: Sequence[Any]) -> Any:
+def _padded(board, plans: Sequence[Any], stats: Any = None) -> Any:
     deps = _deps()
     if deps is None:
         return None
@@ -117,12 +122,16 @@ def _padded(board, plans: Sequence[Any]) -> Any:
     if pad > 0:
         rows = np.vstack([rows, np.zeros((pad, grid_model.PLAN_FEATS), np.float32)])
         mask = np.concatenate([mask, np.zeros((pad,), bool)])
+    # Standardise with the training statistics before the model sees anything.
+    cells, fighters, rows = grid_model.apply_stats(
+        XP.asarray(cells[None, ...]), XP.asarray(fighters[None, ...]),
+        XP.asarray(rows[None, ...]), stats)
     return {
-        "cells": XP.asarray(cells[None, ...]),
-        "cell_mask": XP.ones((1, cells.shape[0]), dtype=bool),
-        "fighters": XP.asarray(fighters[None, ...]),
+        "cells": cells,
+        "cell_mask": XP.ones((1, cells.shape[1]), dtype=bool),
+        "fighters": fighters,
         "fighter_mask": XP.asarray(fighter_mask[None, ...]),
-        "plans": XP.asarray(rows[None, ...]),
+        "plans": rows,
         "plan_mask": XP.asarray(mask[None, ...]),
     }
 
@@ -137,8 +146,8 @@ def rank_plans(board, plans: Sequence[Any],
     loaded = load_model(model_path)
     if loaded is None:
         return None
-    params, config = loaded
-    batch = _padded(board, plans)
+    params, config, stats = loaded
+    batch = _padded(board, plans, stats)
     if batch is None:
         return None
     out = grid_model.forward(
@@ -172,7 +181,7 @@ def _check() -> int:
         logger.debug("  (a checkpoint trained on an older encoder is refused by design)")
         return 2
     deps = _deps()
-    params, config = loaded
+    params, config, _stats = loaded
     width = int(np.asarray(params["cell_in"][0]).shape[0])
     logger.debug("model", DEFAULT_MODEL, "params", deps["grid_model"].param_count(params),
           "backend", BACKEND)

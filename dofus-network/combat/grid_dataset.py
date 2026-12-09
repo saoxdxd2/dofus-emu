@@ -31,7 +31,7 @@ from combat import threat
 from combat.battle_solver import (NB_CELLS, BattleSolver, Board, Fighter,
                                   cell_point)
 from combat.grid_model import (CELL_FEATS, FIGHTER_FEATS, MAX_FIGHTERS,
-                               MAX_PLANS, PLAN_FEATS)
+                               MAX_PLANS, PLAN_FEATS, fit_stats)
 import logging
 logger = logging.getLogger(__name__)
 
@@ -225,12 +225,13 @@ def plan_rows(board: Board, plans: Optional[List[Any]] = None
         first = plan.actions[0] if plan.actions else None
         target_cells = [action.target_cell for action in plan.actions
                         if getattr(action, "target_cell", None) is not None]
-        # -1.0 means "this plan names no cell". This slot used to fall back to
-        # 0.0, which is also the encoding of cell 0 -- a real, walkable cell -- so
-        # "cast nowhere" and "cast on cell 0" produced the same input row. The
-        # sentinel sits outside [0, 1] so no real cell can collide with it, and
-        # the feature count is unchanged (the shipped checkpoint still loads).
-        target_cell = float(np.mean(target_cells)) / NB_CELLS if target_cells else -1.0
+        # The *first* cell the plan acts on, not the mean of them. A mean of cell
+        # ids is not a spatial mean -- cells 14 and 419 average to 216.5, which is
+        # nowhere near either -- and it cannot be mapped back to a real cell, which
+        # ``grid_model.prune_board`` needs so it never prunes a cell a plan names.
+        # -1.0 means "this plan names no cell", which is also why it is not 0.0:
+        # 0.0 is the encoding of cell 0, a real walkable cell.
+        target_cell = float(target_cells[0]) / NB_CELLS if target_cells else -1.0
         out[index] = np.asarray([
             min(1.0, plan.expected_damage / 1000.0),
             min(1.0, plan.expected_healing / 1000.0),
@@ -377,7 +378,7 @@ def build(rows: Iterable[Dict[str, Any]]) -> Tuple[Dict[str, np.ndarray], Dict[s
         return {}, {
             "rows": 0,
             **dict(stats),
-            "verdict": "no actionable boards; the 30M grid core was not trained",
+            "verdict": "no actionable boards; the grid core was not trained",
         }
     label_values = np.asarray(labels)
     distribution = np.bincount(label_values, minlength=MAX_PLANS).tolist()
@@ -414,6 +415,29 @@ def build(rows: Iterable[Dict[str, Any]]) -> Tuple[Dict[str, np.ndarray], Dict[s
     })
 
 
+def check_widths(arrays: Dict[str, np.ndarray]) -> None:
+    """Refuse arrays the encoder has outgrown, loudly and at load time.
+
+    The committed corpus was written when ``CELL_FEATS`` was 12 and the encoder
+    grew to 14 (enemy coverage and reachability, 2026-11-11). Nothing noticed:
+    the arrays sat in the tree looking valid, and training died deep inside a
+    matmul with ``dot_general requires contracting dimensions to have the same
+    shape, got (12,) and (14,)`` -- which says nothing about the cause. This
+    turns that into a sentence that names the file to regenerate.
+    """
+    expected = {"cells": CELL_FEATS, "fighters": FIGHTER_FEATS,
+                "plans": PLAN_FEATS}
+    for name, width in expected.items():
+        if name not in arrays:
+            continue
+        got = int(arrays[name].shape[-1])
+        if got != int(width):
+            raise ValueError(
+                f"{name} array is {got} wide but the encoder expects {width}; "
+                "the corpus predates a feature change -- rebuild it with "
+                "`python -m combat.grid_synth`")
+
+
 def write_splits(arrays: Dict[str, np.ndarray], manifest: Dict[str, Any],
                  out: Path) -> Dict[str, Any]:
     """Split by fight/group hash so a board and its next turn do not straddle."""
@@ -428,6 +452,18 @@ def write_splits(arrays: Dict[str, np.ndarray], manifest: Dict[str, Any],
                   if name != "groups"}
         np.savez_compressed(out / (key + ".npz"), **subset)
         manifest[key] = len(indices)
+    # Fit the per-channel normaliser on TRAIN ONLY and freeze it into the
+    # manifest, which `grid_train` copies into the checkpoint and `grid_infer`
+    # reads back. Fitting on all three splits would leak validation statistics
+    # into training, which is the same mistake the networkhealth pipeline
+    # documents having made once already.
+    train_index = buckets.get("train") or []
+    if train_index:
+        manifest["normalizer"] = fit_stats(arrays["cells"][train_index],
+                                           arrays["fighters"][train_index],
+                                           arrays["plans"][train_index])
+    else:
+        manifest["normalizer"] = None
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8")
     return manifest
