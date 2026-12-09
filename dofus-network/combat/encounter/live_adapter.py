@@ -203,9 +203,9 @@ def spell_row_from_level(level_row: dict) -> dict:
     }
 
 
-def _is_tb_damage_effect(eff: dict) -> bool:
-    """`triggers == "TB"`, timed, and a plain damage dice (not a sentinel row)."""
-    if str(eff.get("triggers") or "") != "TB":
+def _is_triggered_damage_effect(eff: dict, trigger: str) -> bool:
+    """`triggers == trigger`, timed, and a plain damage dice (not a sentinel row)."""
+    if str(eff.get("triggers") or "") != trigger:
         return False
     if int(eff.get("duration") or 0) <= 0:
         return False
@@ -219,6 +219,46 @@ def _is_tb_damage_effect(eff: dict) -> bool:
     return bool(lo or hi)
 
 
+def _is_tb_damage_effect(eff: dict) -> bool:
+    """`triggers == "TB"`, timed, and a plain damage dice (not a sentinel row)."""
+    return _is_triggered_damage_effect(eff, "TB")
+
+
+def _is_te_damage_effect(eff: dict) -> bool:
+    """`triggers == "TE"`, timed, and a plain damage dice (not a sentinel row)."""
+    return _is_triggered_damage_effect(eff, "TE")
+
+
+def _triggered_damage(level_row: dict, trigger: str) -> Optional[Tuple[float, int, int]]:
+    """`(per_tick_expected_damage, element_idx, duration)` for a pure-`trigger` level.
+
+    "Pure" means every damage effect on the level carries that trigger and at
+    least one is present: there is no instant component to double count. A level
+    that mixes a triggered effect with an immediate one (or with the opposite
+    trigger) is left to the immediate path. The roll is the same `dice_num`/
+    `dice_side` min/max expectation `expected_damage` uses, so the per-tick
+    number is the average of the shipped dice.
+    """
+    picked: List[Tuple[float, int, int]] = []
+    has_immediate = False
+    for eff in (level_row.get("effects") or []):
+        eid = eff.get("effect_id")
+        lo = eff.get("dice_num") or 0
+        hi = eff.get("dice_side") or lo
+        if lo >= 10000 or hi >= 100000:
+            continue
+        if eid not in EFFECT_ELEMENT or not (lo or hi):
+            continue
+        if _is_triggered_damage_effect(eff, trigger):
+            picked.append(((float(lo) + float(hi)) / 2.0, EFFECT_ELEMENT[eid],
+                           int(eff.get("duration") or 0)))
+        else:
+            has_immediate = True
+    if not picked or has_immediate:
+        return None
+    return max(picked, key=lambda t: t[0])
+
+
 def triggered_start_of_turn(level_row: dict) -> Optional[Tuple[float, int, int]]:
     """`(per_tick_expected_damage, element_idx, duration)` for a pure-TB level.
 
@@ -229,35 +269,34 @@ def triggered_start_of_turn(level_row: dict) -> Optional[Tuple[float, int, int]]
     `dice_side` min/max expectation `expected_damage` uses, so the per-tick
     number is the average of the shipped dice.
     """
-    tb: List[Tuple[float, int, int]] = []
-    has_immediate = False
-    for eff in (level_row.get("effects") or []):
-        eid = eff.get("effect_id")
-        lo = eff.get("dice_num") or 0
-        hi = eff.get("dice_side") or lo
-        if lo >= 10000 or hi >= 100000:
-            continue
-        if eid not in EFFECT_ELEMENT or not (lo or hi):
-            continue
-        if _is_tb_damage_effect(eff):
-            tb.append(((float(lo) + float(hi)) / 2.0, EFFECT_ELEMENT[eid],
-                       int(eff.get("duration") or 0)))
-        else:
-            has_immediate = True
-    if not tb or has_immediate:
-        return None
-    return max(tb, key=lambda t: t[0])
+    return _triggered_damage(level_row, "TB")
+
+
+def triggered_end_of_turn(level_row: dict) -> Optional[Tuple[float, int, int]]:
+    """`(per_tick_expected_damage, element_idx, duration)` for a pure-TE level.
+
+    End-of-turn twin of `triggered_start_of_turn`: every damage effect on the
+    level is `triggers == "TE"` with a positive duration, and at least one is
+    present. A level mixing TE with an immediate effect -- or with TB -- is
+    not pure and stays on the lumped immediate path. Spell 282 level 1406
+    (`Flechette Empoisonnee`, effect 100 dice 1-5, duration 3) is the shipped
+    witness.
+    """
+    return _triggered_damage(level_row, "TE")
 
 
 def _rank_damage(row: dict) -> float:
     """Damage used to order a kit: an instant hit plus a fresh poison's first tick.
 
-    `triggered_start_of_turn` is only present on mech-tables rows, where a
-    pure-TB spell's instant `damage` is zeroed, so instant+tick reproduces
-    the pre-patch averaged damage exactly. Without mech tables the tick key
-    is absent and this is just `damage`, bit-identical to main.
+    `triggered_start_of_turn` / `triggered_end_of_turn` are only present on
+    mech-tables rows, where a pure-TB/TE spell's instant `damage` is zeroed, so
+    instant+tick reproduces the pre-patch averaged damage exactly. Without mech
+    tables the tick keys are absent and this is just `damage`, bit-identical to
+    main -- the tick columns enter the ranking only when `mech_tables` set them.
     """
-    return float(row.get("damage", 0.0)) + float(row.get("triggered_start_of_turn", 0.0))
+    return (float(row.get("damage", 0.0))
+            + float(row.get("triggered_start_of_turn", 0.0))
+            + float(row.get("triggered_end_of_turn", 0.0)))
 
 
 # Condition-carrying spells compete with damage for the four kit slots. Same retention
@@ -429,17 +468,20 @@ class FightAdapter:
                         "duration": mech["duration"]})
             if self.mech_tables:
                 tb = triggered_start_of_turn(lv)
+                te = triggered_end_of_turn(lv)
                 row["triggered_start_of_turn"] = tb[0] if tb else 0.0
-                if tb:
-                    # The poison column carries the per-tick damage; the instant
+                row["triggered_end_of_turn"] = te[0] if te else 0.0
+                tick = tb or te
+                if tick:
+                    # The tick column carries the per-tick damage; the instant
                     # `damage` column must stay at zero or the first turn is paid twice.
                     row["damage"] = 0.0
                     row["dmg_min"] = 0.0
                     row["dmg_max"] = 0.0
-                    row["element"] = tb[1]
-                    # The armed duration is the TB effect's own, not the max
+                    row["element"] = tick[1]
+                    # The armed duration is the triggered effect's own, not the max
                     # duration across every effect on the level.
-                    row["duration"] = float(tb[2])
+                    row["duration"] = float(tick[2])
             picked.append((row, _spell_conditions(lv)))
         picked.sort(key=lambda rc: (-_rank_damage(rc[0]), -rc[0]["heal"], -rc[1]))
         return [r for r, _cond in picked]
@@ -485,15 +527,18 @@ class FightAdapter:
                                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
                                         "duration": mech["duration"]})
                             tb = triggered_start_of_turn(lv)
+                            te = triggered_end_of_turn(lv)
                             row["triggered_start_of_turn"] = tb[0] if tb else 0.0
-                            if tb:
+                            row["triggered_end_of_turn"] = te[0] if te else 0.0
+                            tick = tb or te
+                            if tick:
                                 row["damage"] = 0.0
                                 row["dmg_min"] = 0.0
                                 row["dmg_max"] = 0.0
-                                row["element"] = tb[1]
-                                # Armed duration is the TB effect's own, not
+                                row["element"] = tick[1]
+                                # Armed duration is the triggered effect's own, not
                                 # the max across every effect on the level.
-                                row["duration"] = float(tb[2])
+                                row["duration"] = float(tick[2])
                         rows.append(row)
                     else:
                         rows.append({"spell_id": sp.get("id"), "ap": float(sp.get("ap_cost") or 0),
@@ -552,6 +597,11 @@ class FightAdapter:
             # `spell_damage` of the same spell is 0 so the cast is not paid twice.
             tables["spell_triggered_start_of_turn"] = table(
                 "triggered_start_of_turn", lambda r: r.get("triggered_start_of_turn", 0.0))
+            # Per-tick damage of a pure end-of-turn ("TE") effect: independent
+            # of the TB column above -- it ticks at the victim's own turn end,
+            # not its start -- and its instant `spell_damage` is likewise 0.
+            tables["spell_triggered_end_of_turn"] = table(
+                "triggered_end_of_turn", lambda r: r.get("triggered_end_of_turn", 0.0))
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
         for _ai, _rows in slots.items():
             for _si, _r in enumerate(_rows):

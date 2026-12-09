@@ -162,6 +162,14 @@ def initial_state(spec: Dict[str, jax.Array],
         # extra state and plays bit-for-bit like the pre-poison fight.
         state["dot_rounds"] = jnp.zeros((batch, cfg.n_actors))
         state["dot_damage"] = jnp.zeros((batch, cfg.n_actors))
+    if "spell_triggered_end_of_turn" in tables:
+        # End-of-turn twin (`triggers="TE"`), kept as its own timer rather than a
+        # flag on the TB slot: the two fire at opposite boundaries, and one
+        # victim can carry both at once without either overwriting the other.
+        # Presence-gated just like TB, so a corpus without the column plays
+        # bit-for-bit like the pre-TE fight, TB column included.
+        state["dot_eot_rounds"] = jnp.zeros((batch, cfg.n_actors))
+        state["dot_eot_damage"] = jnp.zeros((batch, cfg.n_actors))
     if "rule_kind" in spec:
         # Rule columns are corpus-level, not per-spell: one boss rule per actor slot.
         state["rule_kind"] = spec["rule_kind"].astype(jnp.int32)
@@ -206,6 +214,7 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("ap_delta", "spell_ap_delta", 0.0), ("mp_delta", "spell_mp_delta", 0.0),
             ("push", "spell_push", 0.0), ("duration", "spell_duration", 0.0),
             ("triggered_start_of_turn", "spell_triggered_start_of_turn", 0.0),
+            ("triggered_end_of_turn", "spell_triggered_end_of_turn", 0.0),
             ("bodies", "spell_summon_bodies", 0.0), ("summon_hp", "spell_summon_hp", 0.0),
             ("summon_damage", "spell_summon_damage", 0.0),
             ("kill", "spell_kill", False)):
@@ -526,6 +535,10 @@ def step(state: Dict[str, jax.Array],
     if has_dot:
         dot_rounds = state.get("dot_rounds", jnp.zeros((batch, cfg.n_actors)))
         dot_damage = state.get("dot_damage", jnp.zeros((batch, cfg.n_actors)))
+    has_dot_eot = "spell_triggered_end_of_turn" in tables
+    if has_dot_eot:
+        dot_eot_rounds = state.get("dot_eot_rounds", jnp.zeros((batch, cfg.n_actors)))
+        dot_eot_damage = state.get("dot_eot_damage", jnp.zeros((batch, cfg.n_actors)))
     # Boss-rule physics is presence-gated on the corpus column. With no `rule_kind` every
     # block below is skipped and the old fight is reproduced bit for bit.
     has_rules = "rule_kind" in state
@@ -673,6 +686,19 @@ def step(state: Dict[str, jax.Array],
                     jnp.where(armed, f["duration"], dot_rounds[rows, tgt]))
                 dot_damage = at(dot_damage)[rows, tgt].set(
                     jnp.where(armed, tick, dot_damage[rows, tgt]))
+            if has_dot_eot:
+                # A pure end-of-turn damage effect (`triggers="TE"`) arms its
+                # own timer on the target, overwriting (never stacking) like
+                # TB. It pays nothing now -- `spell_damage` is already zeroed
+                # for pure-TE rows -- and ticks at the victim's turn end.
+                tick_eot = jnp.floor(f["triggered_end_of_turn"]
+                                     * (100.0 + power[:, i]) / 100.0
+                                     * (100.0 - resist) / 100.0)
+                armed_eot = landed & (f["triggered_end_of_turn"] > 0.0) & (f["duration"] > 0.0)
+                dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(
+                    jnp.where(armed_eot, f["duration"], dot_eot_rounds[rows, tgt]))
+                dot_eot_damage = at(dot_eot_damage)[rows, tgt].set(
+                    jnp.where(armed_eot, tick_eot, dot_eot_damage[rows, tgt]))
             if has_summons:
                 # The bodies arrive on every legal repetition of the cast, which is what the AP
                 # economy already does for damage: a summoner that can afford the spell four times
@@ -793,6 +819,17 @@ def step(state: Dict[str, jax.Array],
         res_strip = jnp.where(run[:, None, None], start["res_strip"], res_strip)
         strip_rounds = jnp.where(run[:, None], start["strip_rounds"], strip_rounds)
 
+    if has_dot_eot:
+        # The ending team's turn close: a TE-poisoned actor takes its tick at
+        # its OWN end-of-turn, exactly `duration` times, then the timer clears.
+        # Disjoint from the incoming team's TB tick below, so a board carrying
+        # both columns cannot cross-fire at one boundary.
+        ending = (team == acting[:, None]) & alive & still_running[:, None]
+        tick_eot_now = ending & (dot_eot_rounds > 0.0)
+        hp = hp - jnp.where(tick_eot_now, dot_eot_damage, 0.0)
+        dot_eot_rounds = jnp.where(tick_eot_now, dot_eot_rounds - 1.0, dot_eot_rounds)
+        dot_eot_damage = jnp.where(dot_eot_rounds > 0.0, dot_eot_damage, 0.0)
+
     if has_dot:
         # The incoming team's turn start: a poisoned actor takes its tick exactly
         # here, and one turn is spent. `duration` counts the victim's own turn
@@ -864,6 +901,9 @@ def step(state: Dict[str, jax.Array],
     if has_dot:
         out["dot_rounds"] = dot_rounds
         out["dot_damage"] = dot_damage
+    if has_dot_eot:
+        out["dot_eot_rounds"] = dot_eot_rounds
+        out["dot_eot_damage"] = dot_eot_damage
     if has_rules:
         out["rule_window"] = rule_window
         out["rule_progress"] = rule_progress
@@ -919,6 +959,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_dot:
         dot_rounds = state.get("dot_rounds", jnp.zeros((batch, n)))
         dot_damage = state.get("dot_damage", jnp.zeros((batch, n)))
+    has_dot_eot = "spell_triggered_end_of_turn" in tables
+    if has_dot_eot:
+        dot_eot_rounds = state.get("dot_eot_rounds", jnp.zeros((batch, n)))
+        dot_eot_damage = state.get("dot_eot_damage", jnp.zeros((batch, n)))
     move_a = actions["move"].astype(jnp.int32)
     spell_a = actions["spell"].astype(jnp.int32)
     target_a = actions["target"].astype(jnp.int32)
@@ -1006,6 +1050,15 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.where(armed, f["duration"], dot_rounds[rows, tgt]))
             dot_damage = at(dot_damage)[rows, tgt].set(
                 jnp.where(armed, tick, dot_damage[rows, tgt]))
+        if has_dot_eot:
+            tick_eot = jnp.floor(f["triggered_end_of_turn"]
+                                 * (100.0 + power[:, i]) / 100.0
+                                 * (100.0 - resist) / 100.0)
+            armed_eot = landed & (f["triggered_end_of_turn"] > 0.0) & (f["duration"] > 0.0)
+            dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(
+                jnp.where(armed_eot, f["duration"], dot_eot_rounds[rows, tgt]))
+            dot_eot_damage = at(dot_eot_damage)[rows, tgt].set(
+                jnp.where(armed_eot, tick_eot, dot_eot_damage[rows, tgt]))
         if has_summons:
             called = legal & (f["bodies"] > 0)
             own = team[:, i]
@@ -1110,6 +1163,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         res_strip = jnp.where(run[:, None, None], start["res_strip"], res_strip)
         strip_rounds = jnp.where(run[:, None], start["strip_rounds"], strip_rounds)
 
+    if has_dot_eot:
+        # A team flip is the ending team's turn close: the TE timer ticks for
+        # that team only, exactly like the TB tick below ticks for the
+        # incoming team -- the two never cross-fire in one flip.
+        ending = ((team == acting[:, None]) & alive
+                  & (flip & still_running)[:, None])
+        tick_eot_now = ending & (dot_eot_rounds > 0.0)
+        hp = hp - jnp.where(tick_eot_now, dot_eot_damage, 0.0)
+        dot_eot_rounds = jnp.where(tick_eot_now, dot_eot_rounds - 1.0, dot_eot_rounds)
+        dot_eot_damage = jnp.where(dot_eot_rounds > 0.0, dot_eot_damage, 0.0)
+
     if has_dot:
         # A team flip is the incoming team's turn start, exactly like the legacy
         # body; the poison ticks on the victim's own turns only.
@@ -1168,6 +1232,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_dot:
         out["dot_rounds"] = dot_rounds
         out["dot_damage"] = dot_damage
+    if has_dot_eot:
+        out["dot_eot_rounds"] = dot_eot_rounds
+        out["dot_eot_damage"] = dot_eot_damage
     if has_rules:
         out["rule_window"] = rule_window
         out["rule_progress"] = rule_progress

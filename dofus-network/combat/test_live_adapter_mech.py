@@ -15,6 +15,7 @@ from combat.encounter.live_adapter import (FightAdapter, _mechanic_vocab,
                                            _spell_conditions,
                                            mechanic_columns_jsonl,
                                            spell_row_from_level,
+                                           triggered_end_of_turn,
                                            triggered_start_of_turn)
 from combat.encounter.env import Config
 
@@ -33,6 +34,13 @@ IMMEDIATE_SPELL = 202  # "Gobball Bite", effect 100, duration 0
 IMMEDIATE_LEVEL = 1006
 MIXED_SPELL = 469        # immediate + TB damage on one shipped level
 MIXED_LEVEL = 2343       # effect 99 'I' dice 11-25 dur 0 + effect 99 'TB' dice 10 dur 1
+TE_SPELL = 282           # "Flechette Empoisonnee" / "Poisoned Dart"
+TE_LEVEL = 1406          # effect 100, triggers TE, duration 3, dice 1-5
+TE_KLIME_SPELL = 3490    # Klime / Replique de Klime kit spell
+TE_KLIME_LEVEL = 20653   # effect 99, triggers TE, duration 3, dice 21-30
+KLIME_KIT = [3489, 3490, 3491]
+MIXED_TE_SPELL = 1014    # immediate + TE damage on one shipped level
+MIXED_TE_LEVEL = 5536    # effect 97 'I' 26-35 dur 0 + effect 97 'TE' 11-35 dur 2
 
 MECH_TABLES = ("spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
                "spell_duration")
@@ -414,6 +422,216 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
                     {"effect_id": eid, "dice_num": 0, "dice_side": 0,
                      "value": 0, "duration": 3, "triggers": "TB"}]}
                 self.assertIsNone(triggered_start_of_turn(level))
+
+
+class EndOfTurnDamageEmissionTests(unittest.TestCase):
+    """A `triggers="TE"` pure-damage effect is end-of-turn damage, not a hit.
+
+    `Flechette Empoisonnee` (spell 282, level 1406, effect 100) states dice
+    1-5 for duration 3 with an end-of-turn trigger. Before this channel the
+    adapter averaged those dice into `spell_damage` (3.0) and applied them
+    once on cast, so the recorded duration never ticked. The row now carries
+    the per-tick average in `spell_triggered_end_of_turn` and leaves the
+    instant column at zero -- the TB split, at the opposite boundary.
+    """
+
+    def build_tables(self, spell_id, level_id=None, mech_tables=True):
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=mech_tables)
+        lv = adapter.levels[level_id] if level_id is not None else level_for(adapter, spell_id)
+        self.assertIsNotNone(lv, f"spell {spell_id} not in shipped table")
+        sp = {"id": spell_id, "spell_level_id": lv["level_id"],
+              "ap_cost": lv.get("ap_cost"), "min_range": lv.get("min_range"),
+              "range": lv.get("range")}
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        _spec, tables, slots, _grades = adapter.build(fighters, [sp], pins={0: [spell_id]})
+        self.assertEqual([spell_id], slots[0])
+        return tables, lv
+
+    def test_level_1406_carries_the_shipped_te_trigger(self):
+        _tables, lv = self.build_tables(TE_SPELL, TE_LEVEL)
+        self.assertEqual(TE_SPELL, lv["spell_id"])
+        eff = lv["effects"][0]
+        self.assertEqual(100, eff["effect_id"])
+        self.assertEqual("TE", eff["triggers"])
+        self.assertEqual(3, eff["duration"])
+        self.assertEqual((1, 5), (eff["dice_num"], eff["dice_side"]))
+        # (expected dice, Neutral element index, duration)
+        self.assertEqual((3.0, 0, 3), triggered_end_of_turn(lv))
+        self.assertIsNone(triggered_start_of_turn(lv))
+
+    def test_pure_te_splits_dice_into_the_tick_column_and_zeroes_the_instant_hit(self):
+        tables, _lv = self.build_tables(TE_SPELL, TE_LEVEL)
+        self.assertIn("spell_triggered_end_of_turn", tables)
+        self.assertEqual(0.0, float(tables["spell_damage"][0, 0, 0]),
+                         "the delayed hit was also paid on cast")
+        self.assertEqual(0.0, float(tables["spell_dmg_min"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_dmg_max"][0, 0, 0]))
+        self.assertEqual(3.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_triggered_start_of_turn"][0, 0, 0]))
+        self.assertEqual(0, int(tables["spell_element"][0, 0, 0]))     # Neutral
+        self.assertEqual(3.0, float(tables["spell_duration"][0, 0, 0]))
+        self.assertFalse(bool(tables["spell_ally"][0, 0, 0]))
+
+    def test_second_shipped_vector_klime_spell_3490(self):
+        tables, lv = self.build_tables(TE_KLIME_SPELL, TE_KLIME_LEVEL)
+        self.assertEqual(TE_KLIME_LEVEL, lv["level_id"])
+        self.assertEqual((25.5, 2, 3), triggered_end_of_turn(lv))     # Fire, 3 turns
+        self.assertEqual(0.0, float(tables["spell_damage"][0, 0, 0]))
+        self.assertEqual(25.5, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
+        self.assertEqual(2, int(tables["spell_element"][0, 0, 0]))
+        self.assertEqual(3.0, float(tables["spell_duration"][0, 0, 0]))
+
+    def test_rows_for_spell_ids_carries_the_tick(self):
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        row = adapter._rows_for_spell_ids([TE_SPELL], 1)[0]
+        self.assertEqual(TE_SPELL, row["spell_id"])
+        self.assertEqual(0.0, row["damage"])
+        self.assertEqual(3.0, row["triggered_end_of_turn"])
+        self.assertEqual(0.0, row["triggered_start_of_turn"])
+        self.assertEqual(3.0, row["duration"])
+
+    def _main_style_enemy_rows(self, adapter, spell_ids, ref_level):
+        """Pre-TE enemy rows: instant-damage rank, no tick keys."""
+        vocab = _mechanic_vocab()
+        picked = []
+        for sid in spell_ids:
+            lv = level_for(adapter, sid, ref_level)
+            if lv is None:
+                continue
+            row = spell_row_from_level(lv)
+            mech = mechanic_columns_jsonl(lv, vocab)
+            row.update({"kill": mech["kill"], "push": mech["push"],
+                        "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                        "duration": mech["duration"]})
+            picked.append((row, _spell_conditions(lv, vocab)))
+        picked.sort(key=lambda rc: (-rc[0]["damage"], -rc[0]["heal"], -rc[1]))
+        return [r for r, _cond in picked]
+
+    def test_mech_tables_false_enemy_kit_is_identical_to_main(self):
+        # mech_tables=false means off for TE too: no tick keys, instant damage
+        # intact, main's order and numeric fields -- for the 282 host kit
+        # (Kanniball Sarbak / Kannemik spell_ids) and for Klime's kit, whose
+        # 3490 is pure TE. The [3490, 76] pair is the blocker-1 probe: counting
+        # the tick while mech_tables=false would rank 3490 at 25.5+25.5=51 and
+        # beat spell 76's instant 37; correctly ranked off, 25.5 loses.
+        adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+        for spell_ids in (KLIME_KIT, [282, 283, 213], [TE_KLIME_SPELL, 76],
+                          [TE_SPELL, 76]):
+            with self.subTest(spell_ids=spell_ids):
+                got = adapter._rows_for_spell_ids(spell_ids, 1)
+                want = self._main_style_enemy_rows(adapter, spell_ids, 1)
+                self.assertEqual(want, got)
+                for row in got:
+                    self.assertNotIn("triggered_end_of_turn", row)
+                    self.assertNotIn("triggered_start_of_turn", row)
+        kit = adapter._rows_for_spell_ids([TE_KLIME_SPELL, 76], 1)
+        self.assertEqual([76, TE_KLIME_SPELL], [r["spell_id"] for r in kit])
+        klime = adapter._rows_for_spell_ids(KLIME_KIT, 1)
+        self.assertEqual([3490, 3491, 3489], [r["spell_id"] for r in klime])
+        self.assertEqual(25.5, klime[0]["damage"])
+        dart = adapter._rows_for_spell_ids([TE_SPELL], 1)[0]
+        self.assertEqual(3.0, dart["damage"])
+
+    def test_mech_tables_true_kit_order_matches_the_off_order(self):
+        # With mech tables on, instant+tick reproduces the averaged damage, so
+        # slot ranking (Klime kit, 282 host kit) is the pre-TE order.
+        on = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
+        off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+        for spell_ids in (KLIME_KIT, [282, 283, 213]):
+            with self.subTest(spell_ids=spell_ids):
+                self.assertEqual(
+                    [r["spell_id"] for r in off._rows_for_spell_ids(spell_ids, 1)],
+                    [r["spell_id"] for r in on._rows_for_spell_ids(spell_ids, 1)])
+
+    def test_mech_tables_false_keeps_the_pre_patch_instant_damage(self):
+        tables, _lv = self.build_tables(TE_SPELL, TE_LEVEL, mech_tables=False)
+        self.assertNotIn("spell_triggered_end_of_turn", tables)
+        self.assertNotIn("spell_triggered_start_of_turn", tables)
+        self.assertEqual(3.0, float(tables["spell_damage"][0, 0, 0]),
+                         "mech_tables=false must stay bit-identical to the old fight")
+        self.assertEqual(1.0, float(tables["spell_dmg_min"][0, 0, 0]))
+        self.assertEqual(5.0, float(tables["spell_dmg_max"][0, 0, 0]))
+        self.assertNotIn("spell_duration", tables)
+
+    def test_pure_tb_output_is_unchanged_by_the_te_channel(self):
+        # Spell 66 stays a TB row: same instant zero, same TB tick, same
+        # duration/element, and the new TE column reads zero for it.
+        tables, _lv = self.build_tables(POISON_SPELL, POISON_LEVEL)
+        self.assertEqual(0.0, float(tables["spell_damage"][0, 0, 0]))
+        self.assertEqual(3.5, float(tables["spell_triggered_start_of_turn"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
+        self.assertEqual(4, int(tables["spell_element"][0, 0, 0]))
+        self.assertEqual(2.0, float(tables["spell_duration"][0, 0, 0]))
+
+    def test_mixed_immediate_and_te_level_keeps_immediate_damage(self):
+        # Real shipped mixed level 5536 (spell 1014): Earth 26-35 immediate on
+        # effect 97 'I', plus Earth 11-35 'TE' duration 2. Not pure TE, so no
+        # tick is armed and the instant hit stands once, lumped as before.
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        lv = adapter.levels[MIXED_TE_LEVEL]
+        self.assertEqual(MIXED_TE_SPELL, lv["spell_id"])
+        self.assertEqual([("I", 0), ("TE", 2)],
+                         [(e.get("triggers"), e.get("duration"))
+                          for e in (lv.get("effects") or [])
+                          if e.get("effect_id") == 97])
+        self.assertIsNone(triggered_end_of_turn(lv))
+        self.assertIsNone(triggered_start_of_turn(lv))
+        tables, _lv = self.build_tables(MIXED_TE_SPELL, MIXED_TE_LEVEL)
+        self.assertEqual(30.5, float(tables["spell_damage"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_triggered_start_of_turn"][0, 0, 0]))
+        row = adapter._rows_for_spell_ids([MIXED_TE_SPELL], 1)[0]
+        self.assertEqual(30.5, row["damage"])
+        self.assertEqual(0.0, row["triggered_end_of_turn"])
+
+    def test_mixed_tb_and_te_damage_is_pure_neither(self):
+        # Synthetic level (labelled as such): TB + TE damage on one level is
+        # neither pure channel, so both detectors refuse it and it stays on
+        # the lumped immediate path.
+        level = {"spell_id": 1, "effects": [
+            {"effect_id": 100, "dice_num": 3, "dice_side": 4, "value": 0,
+             "duration": 2, "triggers": "TB"},
+            {"effect_id": 100, "dice_num": 1, "dice_side": 5, "value": 0,
+             "duration": 3, "triggers": "TE"}]}
+        self.assertIsNone(triggered_start_of_turn(level))
+        self.assertIsNone(triggered_end_of_turn(level))
+
+    def test_armed_duration_is_the_te_duration_not_the_mechanic_max(self):
+        # Synthetic (labelled): no shipped pure-TE level has a mechanic-max
+        # duration above its TE duration (checked over the whole table), so
+        # splice a duration-5 non-damage effect into level 1406's effects and
+        # confirm the armed duration is still the TE effect's own 3.
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        lv = {**adapter.levels[TE_LEVEL]}
+        lv["effects"] = list(lv["effects"]) + [
+            {"effect_id": 950, "dice_num": 0, "dice_side": 0, "value": 0,
+             "duration": 5, "triggers": "TE"}]
+        self.assertEqual(5.0, mechanic_columns_jsonl(lv, _mechanic_vocab())["duration"])
+        self.assertEqual((3.0, 0, 3), triggered_end_of_turn(lv))
+        adapter.levels[TE_LEVEL] = lv
+        sp = {"id": TE_SPELL, "spell_level_id": TE_LEVEL}
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        _spec, tables, slots, _grades = adapter.build(fighters, [sp],
+                                                      pins={0: [TE_SPELL]})
+        self.assertEqual([TE_SPELL], slots[0])
+        self.assertEqual(3.0, float(tables["spell_duration"][0, 0, 0]))
+        self.assertEqual(3.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
+
+    def test_state_effect_rows_are_not_end_of_turn_damage(self):
+        for eid in (950, 951):
+            with self.subTest(effect_id=eid):
+                level = {"spell_id": 1, "effects": [
+                    {"effect_id": eid, "dice_num": 0, "dice_side": 0,
+                     "value": 0, "duration": 3, "triggers": "TE"}]}
+                self.assertIsNone(triggered_end_of_turn(level))
+
+    def test_immediate_effect_100_is_not_turned_into_end_of_turn_damage(self):
+        tables, lv = self.build_tables(IMMEDIATE_SPELL, IMMEDIATE_LEVEL)
+        self.assertIsNone(triggered_end_of_turn(lv))
+        self.assertEqual(0.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
+        self.assertEqual(20.5, float(tables["spell_damage"][0, 0, 0]))
 
 
 if __name__ == "__main__":
