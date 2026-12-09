@@ -69,7 +69,6 @@ namespace DofusFarm.UI
 
 
 
-        // Pre-cached GDI+ brushes and pens to eliminate per-frame allocations in OnGridCellPainting
 
         private static readonly SolidBrush BrushPillRunBg = new SolidBrush(Color.FromArgb(16, 52, 42));
 
@@ -147,7 +146,10 @@ namespace DofusFarm.UI
 
         private AgentDirectiveBridge _agentBridge;
 
-
+        private readonly LogController _logController;
+        private readonly InstanceController _instanceController;
+        private readonly FarmController _farmController;
+        private readonly AiController _aiController;
 
         private Panel _headerPanel;
 
@@ -199,8 +201,6 @@ namespace DofusFarm.UI
 
         private bool _keepInstancesOnExit = true;
 
-        // True once the always-on AI has adopted the clients that were already
-        // running when the app started. New launches are adopted at the launch site.
         private bool _autoAiBootstrapped;
 
 
@@ -241,17 +241,9 @@ namespace DofusFarm.UI
         private Label _netLive;
         private WF.Timer _netLiveTimer;
         private int _netBusy;
-        // Shared source of truth with AiPanel and NetworkSettings. The pill can
-        // still fall back to the pipeline's last report if this service is down.
         private static readonly int NetDaemonPort = NetworkSettings.NetDaemonPort;
         private bool _aiPushedRunning;
-        // Per-instance badge state: the id is the client, the bool is whether ITS
-        // loop was running the last time we told it.
         private readonly Dictionary<string, bool> _aiPushedByInstance = new Dictionary<string, bool>();
-        // Same, for the third answer: a start was asked for and has not landed yet.
-        // Kept apart from the running flag so the two can be diffed separately -- a
-        // pending start that becomes a real loop must push twice, and only a
-        // separate map can see that.
         private readonly Dictionary<string, bool> _aiPushedWaiting = new Dictionary<string, bool>();
 
         private ShortcutsPage _pageShortcuts;
@@ -358,9 +350,6 @@ namespace DofusFarm.UI
 
             if (IsDisposed || !IsHandleCreated) return;
 
-            // One funnel for the whole host. `async` keeps BeginInvoke's deferred
-            // semantics (Post always queues), and both paths are bounded and drained
-            // at ~30 Hz by UiDispatcher instead of one message-pump entry per call.
 
             if (async) UiDispatcher.Instance.Post(action);
 
@@ -386,12 +375,19 @@ namespace DofusFarm.UI
 
             InitializeComponent();
 
-            // Unhandled async/event exceptions land in the same log as everything else.
             UiDispatcher.ErrorSink = Log;
 
-            StartLogWriter();
+            _logController = new LogController();
+
+            _logController.Start();
 
             InitializeEngine();
+
+            _instanceController = new InstanceController(_engine, _webViewBackend, Log);
+
+            _farmController = new FarmController(_engine, _activeBackend, Log);
+
+            _aiController = new AiController(_aiPanel, Log, () => _isClosing);
 
             TryStartSingletonSentinel();
 
@@ -401,15 +397,6 @@ namespace DofusFarm.UI
 
         private WF.Timer _launchRequestTimer;
 
-        // A second `DofusFarm.exe --launch <name>` forwards the name through this
-        // files (see Program.WriteLaunchRequest) instead of having them dropped by
-        // the single-instance mutex. Each request has a unique name, so launches
-        // arriving in the same poll interval do not overwrite each other.
-        //
-        // The same poller carries the OAuth callback: when the system browser finishes
-        // a sign-in it hits `dofustouch://authorized?code=...`, Windows starts this exe
-        // with that URL, and the second instance queues it through
-        // Program.WriteDeepLinkRequest. Legacy fixed-name files are still drained.
         private void StartLaunchRequestPoller()
         {
             try
@@ -470,15 +457,6 @@ namespace DofusFarm.UI
             return requests;
         }
 
-        /// <summary>Give the OAuth callback to the client that asked for it.
-        ///
-        /// The URL arrives from the OS with no instance attached, so the client is the
-        /// one that opened the browser (OAuthBrowserHandoff.TakePending). When nothing
-        /// is pending -- a callback after a restart, or a sign-in started outside the
-        /// app -- it goes to the only open client if there is exactly one, and is logged
-        /// rather than guessed at when there are several: feeding a code to the wrong
-        /// client is a wrong account, not a lost click.
-        /// </summary>
         private void DeliverDeepLink(string url)
         {
             try
@@ -751,9 +729,6 @@ namespace DofusFarm.UI
 
             Color lblCol = Color.FromArgb(180, 185, 195);
 
-            // There is no engine selector any more: WebView2 is the only backend.
-            // The Android/QEMU path is still compiled (FarmEngine needs it for the
-            // legacy launch helpers) but nothing in the UI can select it.
             _lblBackend = new Label { Text = "Engine: WebView2", ForeColor = lblCol, AutoSize = true, Location = new Point(704, 15) };
 
 
@@ -1038,11 +1013,6 @@ namespace DofusFarm.UI
 
             }
 
-            // Async all the way. The old chain read `t.Result` inside ContinueWith,
-            // which blocks whatever thread the continuation lands on -- and the probe
-            // is a network call, so a slow store made startup wait on it. The guard is
-            // the centralized boundary: a failed probe reports and leaves the badge on
-            // its fallback instead of faulting an unobserved task.
 
             UiDispatcher.Instance.Guard("RefreshDofusVersion",
 
@@ -1096,7 +1066,6 @@ namespace DofusFarm.UI
 
                 {
 
-                    // Do not print a compiled-in version as if it were observed.
                     _lblVersionBadge.Text = "⚡ version unresolved";
 
                     _lblVersionBadge.ForeColor = ColRedText;
@@ -1131,22 +1100,12 @@ namespace DofusFarm.UI
 
 
 
-        /// <summary>
-        /// Panel shortcuts. Handled before any control sees the key, so F5 works
-        /// whether the focus is in the grid, the goal box or a button.
-        /// </summary>
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
             if (_aiPanel != null && _aiPanel.HandleShortcut(keyData)) return true;
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
-        // -- global shortcuts -------------------------------------------------
-        //
-        // ProcessCmdKey only fires when this window has focus, and the whole point of
-        // a start/stop shortcut is to press it while playing — when the game window,
-        // not this one, is focused. So the shortcuts were dead exactly when they were
-        // needed, and the key handler looked fine in code review.
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
 
@@ -1156,7 +1115,6 @@ namespace DofusFarm.UI
         private static readonly int WM_HOTKEY = int.TryParse(Environment.GetEnvironmentVariable("DOFUS_WM_HOTKEY") ?? "", out var _wmh) && _wmh > 0 ? _wmh : 0x0312;
         private readonly Dictionary<int, string> _hotkeys = new Dictionary<int, string>();
 
-        /// <summary>Register the AI panel's shortcuts as system-wide hotkeys.</summary>
         public void RegisterGlobalShortcuts()
         {
             UnregisterGlobalShortcuts();
@@ -1178,9 +1136,6 @@ namespace DofusFarm.UI
                 }
                 else
                 {
-                    // Usually another application already owns it. Saying which one
-                    // failed is the difference between "shortcuts are broken" and a
-                    // two-second fix.
                     Log("[AI] shortcut " + kv.Key + " (" + key.ToString()
                         + ") could not be registered; another application may own it");
                 }
@@ -1213,13 +1168,6 @@ namespace DofusFarm.UI
             base.WndProc(ref m);
         }
 
-        /// <summary>
-        /// Build the page shell. The window used to be one long column -- header,
-        /// toolbar, grid, a 184 px AI strip, status bar -- so the instance list,
-        /// which is what you actually watch, kept losing rows to panels touched
-        /// once a session. Each job gets a page now, and the main page is just the
-        /// grid.
-        /// </summary>
         private void BuildPages()
         {
             string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
@@ -1235,9 +1183,6 @@ namespace DofusFarm.UI
             _pageInstances.Controls.Add(_toolbarPanel);
 
             _aiPanel = new AiPanel(baseDir, GetInstanceIdFromSlot, delegate { return _grid.Rows.Count; }, Log);
-            // A loop without a client is not a slower loop, it is a loop aimed at
-            // whatever the bridge's fallback picks. Auto with one window open must
-            // start one loop, not one per configured slot.
             _aiPanel.ClientIsOpen = delegate(string instanceId)
             {
                 if (_webViewBackend == null) return true;
@@ -1247,17 +1192,9 @@ namespace DofusFarm.UI
                 var form = _webViewBackend.GetForm(instanceId);
                 return form != null && !form.IsDisposed;
             };
-            // An ON press that arrives before the client window exists is not a
-            // mistake to refuse: the operator wants this slot driven and the window
-            // is seconds away. The panel cannot wait on it itself (the starter must
-            // run on the UI thread), so the host owns the wait.
             _aiPanel.StartWhenClientReady = ArmInstanceStart;
-            // Shortcuts must work while the game has focus, so they are registered
-            // with the OS rather than handled as ordinary keys.
             try { RegisterGlobalShortcuts(); } catch (Exception ex) { Log("[AI] shortcut registration failed: " + ex.Message); }
 
-            // Let the panel ask every page to reload, so an edit to the agent script
-            // takes effect without restarting the app.
             try
             {
                 _aiPanel.OnReloadClients = delegate
@@ -1270,14 +1207,10 @@ namespace DofusFarm.UI
             catch (Exception ex) { Log("[AI] could not wire the reload button: " + ex.Message); }
             _pageSettings = new SettingsPage(baseDir, Log, delegate
             {
-                // Changing the egress invalidates every relay that is already
-                // running: they hold the old upstream in their command line.
                 try { _engine.StopAllProxies(); } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); }
             }, ApplyRuntimeSettings);
             _pageShortcuts = new ShortcutsPage(baseDir, _aiPanel.Settings, delegate { _aiPanel.SaveSettings(); });
 
-            // One line at startup that says how traffic will leave: the first
-            // question in every "nothing loads" report.
             try
             {
                 NetworkSettings startupNet = NetworkSettings.For(baseDir);
@@ -1323,15 +1256,10 @@ namespace DofusFarm.UI
                 x += 116;
             }
 
-            // The AI state has to be visible from every page, not only from the AI
-            // page: a loop running in the background with no indication is how you
-            // end up with two loops and one character.
             _aiLive = new Label();
             _aiLive.Text = "AI idle";
             _aiLive.AutoSize = false;
             _aiLive.TextAlign = ContentAlignment.MiddleRight;
-            // Dock.Right, not a computed X: at BuildPages time the nav panel has
-            // not been laid out yet, so Width is 0 and the label lands off-screen.
             _aiLive.Width = 360;
             _aiLive.Dock = DockStyle.Right;
             _aiLive.ForeColor = Color.FromArgb(148, 163, 184);
@@ -1343,11 +1271,6 @@ namespace DofusFarm.UI
             _aiLiveTimer.Tick += delegate { RefreshAiLive(); };
             _aiLiveTimer.Start();
 
-            // The pipeline gets its own pill because its failure is invisible from every other
-            // signal the window has: the page loads, the game asks 127.0.0.1 for its assets, the
-            // relay is not there, and the operator is left staring at a black window next to a
-            // green "AI running". The number is not the point -- the point is that a stopped
-            // watchdog has to show up as stopped.
             _netLive = new Label();
             _netLive.Text = "net ?";
             _netLive.AutoSize = false;
@@ -1367,25 +1290,11 @@ namespace DofusFarm.UI
             ShowPage(0);
         }
 
-        /// <summary>
-        /// Push the AI loop's real state into ONE page, for the in-game badge.
-        ///
-        /// It used to read the panel's single "a loop is running" flag, so with four
-        /// clients every window showed the same badge and pressing it in one window
-        /// stopped every loop. State is now per instance: a client is "on" only while
-        /// the loop that drives THAT instance is alive, and its line comes from that
-        /// instance's own step log.
-        /// </summary>
         private void PushAiState(string instanceId)
         {
             try
             {
                 bool running = _aiPanel != null && _aiPanel.IsRunningFor(instanceId);
-                // "Asked for, not up yet" is a third answer, and the badge has to be
-                // able to say it. The row shows AI WAIT from the same pair of facts
-                // (switch on + a start in flight); a badge that only knew on/off
-                // showed "AI: start" for that whole window, so pressing the row's
-                // toggle at launch left the two disagreeing until the loop existed.
                 bool waiting = !running && _aiPanel != null
                     && _aiPanel.AiEnabledFor(instanceId)
                     && _aiPanel.AiStartPendingFor(instanceId);
@@ -1401,15 +1310,6 @@ namespace DofusFarm.UI
             }
         }
 
-        /// <summary>Re-tell every open window its OWN state.
-        ///
-        /// This used to push the panel's single "a loop is running" flag to all of them,
-        /// and a per-window badge can only misread that: `RunningNow` is the panel's flag,
-        /// not a loop's liveness, so a daemon that died while the flag was still set told
-        /// every window "AI: running" while the row for that client said AI OFF --
-        /// measured 2026-11-12, and the operator's report was exactly that disagreement.
-        /// The row and the badge now read one answer: that instance's own loop.
-        /// </summary>
         private void PushAiStateAll()
         {
             try
@@ -1441,25 +1341,14 @@ namespace DofusFarm.UI
             return sb.ToString();
         }
 
-        /// <summary>One tick: read the loop's own state and paint it.</summary>
         private void RefreshAiLive()
         {
             try
             {
                 if (_aiPanel == null || _aiLive == null || _aiLive.IsDisposed) return;
 
-                // The row's AI pill reads the same answer as the badge, but the grid
-                // only repaints when something calls RefreshGrid -- and a loop that
-                // starts after the click, or dies on its own, leaves the cell reading
-                // "AI OFF" until an unrelated event repaints it. Measured 2026-11-12:
-                // the row said AI OFF for a whole run while the window badge said
-                // "AI: running", so the cell the operator clicked to turn the AI ON
-                // was in fact stopping a loop they believed was off. Repaint the one
-                // column whenever this tick learns a different answer.
                 bool aiStateChanged = false;
 
-                // Per instance, not per farm: each open window is told whether ITS
-                // loop is running, and only when that answer changed.
                 List<string> active = null;
                 try { active = new List<string>(_webViewBackend.GetActiveInstanceIds()); } catch { active = null; }
                 if (active != null)
@@ -1482,8 +1371,6 @@ namespace DofusFarm.UI
                         }
                     }
                 }
-                // A client that just closed keeps a stale entry; forget any id that is
-                // no longer active so a relaunch re-pushes from scratch.
                 if (_aiPushedByInstance.Count > 0 && active != null && active.Count == 0)
                 {
                     _aiPushedByInstance.Clear();
@@ -1502,8 +1389,6 @@ namespace DofusFarm.UI
                 Color want = running ? Color.FromArgb(74, 222, 128) : Color.FromArgb(148, 163, 184);
                 if (_aiLive.ForeColor != want) _aiLive.ForeColor = want;
 
-                // The nav button carries the same signal, so the eye finds it even
-                // when the pill is cropped on a narrow window.
                 if (_navButtons.Count > 1 && _navIndex != 1)
                 {
                     _navButtons[1].ForeColor = running ? Color.FromArgb(74, 222, 128)
@@ -1513,15 +1398,6 @@ namespace DofusFarm.UI
             catch (Exception ex) { Trace.WriteLine("[MainForm] RefreshAiLive error: " + ex.Message); }
         }
 
-        /// <summary>Repaint the AI column alone.
-        ///
-        /// The pill is painted from the live loop (`IsRunningFor`), not from the stored
-        /// intent, so it has to be repainted when that answer changes -- the grid only
-        /// repaints on RefreshGrid, which is driven by client-state events and clicks.
-        /// A loop that starts a beat after the click, or ends while nobody is clicking,
-        /// therefore left the cell showing the opposite of the truth. One column, and
-        /// only when the tick actually saw a different answer.
-        /// </summary>
         private void RepaintAiColumn()
         {
             try
@@ -1533,16 +1409,6 @@ namespace DofusFarm.UI
             catch (Exception ex) { Trace.WriteLine("[MainForm] RepaintAiColumn error: " + ex.Message); }
         }
 
-        /// <summary>
-        /// Ask the pipeline who it thinks it is, off the UI thread, on a timer.
-        ///
-        /// The daemon's route comes first, because the daemon is the process that runs `ensure` and
-        /// can say whether the answer came from this run. When it is not up, the file the watchdog
-        /// last wrote is still the truth about the last check -- and its age is the message, which
-        /// is why NetPill turns an old green amber instead of keeping it painted green. Nothing
-        /// here decides anything about the network; it only refuses to be the one component the
-        /// operator was never told about.
-        /// </summary>
         private void RefreshNetLive()
         {
             if (_netLive == null || _netLive.IsDisposed) return;
@@ -1586,7 +1452,6 @@ namespace DofusFarm.UI
             });
         }
 
-        /// <summary>GET on the brain daemon's control plane; null when nothing answers.</summary>
         private static string NetDaemonGet(string path, int timeoutMs)
         {
             System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(
@@ -1594,7 +1459,7 @@ namespace DofusFarm.UI
             req.Method = "GET";
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
-            req.Proxy = null;          // loopback must never leave through a system proxy
+            req.Proxy = null;
             req.KeepAlive = false;
             using (System.Net.WebResponse resp = req.GetResponse())
             using (Stream stream = resp.GetResponseStream())
@@ -1602,10 +1467,6 @@ namespace DofusFarm.UI
                 return reader.ReadToEnd();
         }
 
-        /// <summary>
-        /// The shell pill with several loops: name the instances that are actually
-        /// playing rather than print one client's step count as if it were the farm's.
-        /// </summary>
         private string AggregateAiStatus()
         {
             List<string> ids = _aiPanel.RunningInstances();
@@ -1631,7 +1492,6 @@ namespace DofusFarm.UI
                 _navButtons[i].BackColor = active ? Color.FromArgb(37, 99, 235) : Color.FromArgb(26, 28, 36);
                 _navButtons[i].ForeColor = active ? Color.White : Color.FromArgb(203, 213, 225);
             }
-            // Pages that show live state refresh when opened, not on a hidden timer.
             if (index == 1 && _aiPanel != null) _aiPanel.RefreshTargets();
             if (index == 2 && _pageSettings != null) _pageSettings.ReloadState();
             if (index == 4 && _pageLogs != null) _pageLogs.Reload();
@@ -1659,24 +1519,7 @@ namespace DofusFarm.UI
 
             if (inst == null) return;
 
-#if WINDOWS
-            if (_activeBackend is WebView2Backend || (_webViewBackend != null && _webViewBackend.GetState(inst.Name) == ClientInstanceState.Running))
-#else
-            if (_webViewBackend != null && _webViewBackend.GetState(inst.Name) == ClientInstanceState.Running)
-#endif
-            {
-
-                _webViewBackend.Focus(inst.Name);
-
-            }
-
-            else
-
-            {
-
-                _engine.FocusInstance(inst.Port);
-
-            }
+            _farmController.FocusInstance(inst, _webViewBackend, _engine);
 
         }
 
@@ -1824,16 +1667,8 @@ namespace DofusFarm.UI
 
                 case "Ai":
 
-                    // The pill is the LIVE state, not the stored intent: a loop that
-                    // ended on its own (goals exhausted, a stop file, a stall) must not
-                    // keep showing ON while nothing drives the client.
                     bool aiOn = _aiPanel != null && inst != null
                                 && _aiPanel.IsRunningFor(inst.Name);
-                    // A third state, because two would lie: a launch has asked for this
-                    // slot's loop and is waiting for the client window to register, so
-                    // nothing is running yet but a start is in flight. The cell says so,
-                    // and one click cancels it -- otherwise "off at startup" is a press
-                    // that re-arms the switch and the loop comes up anyway.
                     bool aiPending = !aiOn && _aiPanel != null && inst != null
                                      && _aiPanel.AiEnabledFor(inst.Name)
                                      && _aiPanel.AiStartPendingFor(inst.Name);
@@ -1949,7 +1784,6 @@ namespace DofusFarm.UI
 
 
 
-            // Initialize backends
 
             try
 
@@ -1973,16 +1807,10 @@ namespace DofusFarm.UI
 
                 _webViewBackend.OnStateChanged += delegate { SafeBeginInvoke(delegate { RefreshGrid(true); }); };
 
-                // The in-game HUD's Auto button asks the host to start the loop:
-                // the page has no business spawning python, and this keeps the
-                // shortcut, the AI page and the badge on exactly one code path.
                 _webViewBackend.OnAiRequest += delegate(string instId, string action)
                 {
                     SafeBeginInvoke(delegate
                     {
-                        // A badge press and a page's startup "what is my state?"
-                        // question arrive on the same channel; the old wording made
-                        // every reload look like a human pressing the pill.
                         Log("[AI] page request: " + action + " (" + instId + ")");
                         if (string.Equals(action, "start_auto", StringComparison.OrdinalIgnoreCase))
                         {
@@ -1991,9 +1819,6 @@ namespace DofusFarm.UI
                         }
                         else if (string.Equals(action, "start_one", StringComparison.OrdinalIgnoreCase))
                         {
-                            // The badge in a client window means THIS client. Using
-                            // the panel's shared selection for it made one window's
-                            // button start loops for other instances.
                             ShowPage(1);
                             _aiPanel.StartInstance(instId, true);
                         }
@@ -2005,10 +1830,6 @@ namespace DofusFarm.UI
                         {
                             _aiPanel.StopAuto("in-game badge");
                         }
-                        // Tell the page what actually happened. The badge used to
-                        // paint itself from its own guess, which is how a button
-                        // labelled "AI" could sit there claiming a state the loop was
-                        // not in.
                         PushAiState(instId);
                     });
                 };
@@ -2017,26 +1838,11 @@ namespace DofusFarm.UI
 
 
 
-                // One owner for egress: it probes every candidate, keeps the best,
-                // and rebuilds the running relays (same ports) when it has to switch.
                 ProxySupervisor.Instance.Bind(_engine, Log);
                 ProxySupervisor.Instance.OnActiveChanged += delegate(ProxyCandidate pick)
                 {
                     SafeBeginInvoke(delegate
                     {
-                        // Never rebuild a relay while a client is connected through it.
-                        //
-                        // RebuildAllRelays stops the proxy and starts a new one on the same
-                        // port, which drops every live socket — including the game
-                        // connection — and the reconnect leaves from a different exit IP.
-                        // A session whose IP changes is what the server treats as a hijacked
-                        // account, and it closes the session. From outside that is
-                        // indistinguishable from "running the AI got me kicked".
-                        //
-                        // Deferring costs nothing: the supervisor has already recorded the
-                        // new pick, and the next launch resolves its egress from the
-                        // supervisor, so the switch happens on a fresh connection instead of
-                        // under a live one.
                         int live = 0;
                         try
                         {
@@ -2053,17 +1859,6 @@ namespace DofusFarm.UI
                             return;
                         }
 
-                        // Do not rebuild. A rebuild stops the relay and starts a new one on the
-                        // same port, which drops every request in flight — including a page that
-                        // is still loading. That is what "dofus.local server is busy" followed by
-                        // a loading screen that never finishes actually was: the egress moved
-                        // while the client was fetching the bundle, and the client's own retry
-                        // landed on a relay that had just been torn down.
-                        //
-                        // `live` cannot see that case: an instance is not "running" until it has
-                        // loaded, which is exactly the window being destroyed. The pick is
-                        // recorded, and the next relay start uses it — a new client always begins
-                        // on the newest egress, and nothing in flight is ever cut.
                         Log("[PROXY] egress for the next launch is now " + pick.Label
                             + "; relays already up keep their upstream so nothing in flight is dropped");
                     });
@@ -2132,17 +1927,6 @@ namespace DofusFarm.UI
 
 
 
-        /// <summary>
-        /// Start one configured client from the command line. Same path as the grid's
-        /// Launch cell, so proxy wiring, layout and the AI autostart behave identically;
-        /// the only difference is that nobody has to click an owner-drawn cell.
-        /// </summary>
-        /// <summary>
-        /// The Reset button without its dialog, for a caller that already asked the
-        /// operator. The profile is wiped and the slot relaunched only when the wipe
-        /// is provably complete; a partial wipe must never start a "fresh" guest on
-        /// top of old state.
-        /// </summary>
         public void ResetInstanceFromCommandLine(string name)
         {
             try
@@ -2228,12 +2012,6 @@ namespace DofusFarm.UI
             AutoStartAi(inst.Name);
         }
 
-        /// <summary>
-        /// Always-on AI: a launched client is driven without pressing Start, and the
-        /// number of clients is whatever the farm has. A manual Stop still wins until
-        /// the next launch, and the loop waits for the world itself, so starting it at
-        /// launch is safe even when the character is still at the login screen.
-        /// </summary>
         private void AutoStartAi(string instanceName)
         {
             try
@@ -2256,28 +2034,10 @@ namespace DofusFarm.UI
             catch (Exception ex) { Log("[AI] auto-start failed: " + ex.Message); }
         }
 
-        /// <summary>Wait for this instance's client window, then start its loop.
-        ///
-        /// The client window registers a beat after LaunchInstance returns. Starting
-        /// the loop before that is refused as "no client window", and the launch then
-        /// looks like the AI never started at all: every --launch ended at the login
-        /// screen with no loop. The wait is bounded and runs on a worker so the UI
-        /// thread is free.
-        ///
-        /// Two callers, and both need it: the auto-start at launch, and the row's own
-        /// toggle. An ON press during startup used to be a flat refusal, so the switch
-        /// went on, no loop was ever armed, and the cell kept reading AI OFF --
-        /// measured 2026-11-12, "we cant make it of or on on the startup from it".
-        /// </summary>
         private void ArmInstanceStart(string instanceName)
         {
             if (_aiPanel == null || string.IsNullOrEmpty(instanceName)) return;
             if (_aiPanel.IsRunningFor(instanceName)) return;
-            // Say that a start is in flight, so the row's cell can cancel it. The
-            // switch is also re-read on every tick: the wait can last 20 s, and an
-            // operator who turns the AI off while the client is still booting means
-            // it. Reading it once, before the wait, made that press a no-op and the
-            // loop came up anyway -- measured 2026-11-12.
             _aiPanel.NoteAiStartPending(instanceName, true);
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -2354,9 +2114,6 @@ namespace DofusFarm.UI
 
         }
 
-        // Settings → Runtime. The timer is owned by the UI thread, so the
-        // settings page can retune it directly; the watchdog stays alive but
-        // ignores its ticks while disabled.
         private void ApplyRuntimeSettings()
 
         {
@@ -2413,9 +2170,6 @@ namespace DofusFarm.UI
 
         }
 
-        // The app log is append-only and was never rotated: a long-running farm
-        // eventually fills the disk. Rotate at 64 MB like the other logs, with
-        // a unique name so two rotations cannot silently overwrite each other.
         private void RotateLogLocked()
 
         {
@@ -2462,9 +2216,6 @@ namespace DofusFarm.UI
 
             if (string.IsNullOrEmpty(msg)) return;
 
-            // The dispatcher delivers a whole frame's lines as one newline-joined
-            // batch. Split it so the file writer keeps one record per line and the
-            // status label shows the newest message, not a wall of text.
 
             if (msg.IndexOf('\n') >= 0)
 
@@ -2478,15 +2229,12 @@ namespace DofusFarm.UI
 
             }
 
-            // Disk work lives on the log writer thread. Callers are mostly the
-
-            // UI thread (every bridged JS message, every grid action), and a lock
-
-            // plus a stream write there landed inside the message pump.
 
 
 
-            EnqueueLogLine(msg);
+
+
+            _logController.Enqueue(msg);
 
 
 
@@ -2496,9 +2244,7 @@ namespace DofusFarm.UI
 
             {
 
-                // Coalesce status-label updates: during log floods only the newest message is
 
-                // rendered, and at most one UI callback is queued at any time.
 
                 _pendingStatusText = msg;
 
@@ -2628,7 +2374,6 @@ namespace DofusFarm.UI
 
 
 
-        /// <summary>Drain, flush, stop. Idempotent; call once the window is closed.</summary>
 
 
 
@@ -2848,7 +2593,6 @@ namespace DofusFarm.UI
 
 
 
-            // Flush when the burst is over, not once per line.
 
 
 
@@ -2884,23 +2628,17 @@ namespace DofusFarm.UI
 
 
 
-        private int GetSelectedRam() { return 0; } // 0 = dynamic shared memory
+        private int GetSelectedRam() { return 0; }
 
-        private int GetSelectedCores() { return 0; } // 0 = dynamic shared all cores
+        private int GetSelectedCores() { return 0; }
 
 
 
-        // Derives per-instance defaults from whatever machine the farm happens to run on, so the
 
-        // same build behaves sensibly on a 4-thread laptop and on a 32-thread farm server.
 
-        //  * RAM: never below 1024 MB (Android 29 + WebView + the game need it); the old 512 MB
 
-        //    floor made the guest swap constantly, which is what made everything feel frozen.
 
-        //  * CPU: each instance needs at least 2 logical CPUs. With only 1 the emulator's UI
 
-        //    thread competes with the guest renderer and the screen stops reacting to clicks.
 
         private void ApplyHardwareDefaults(HardwareSpecs specs)
 
@@ -2912,9 +2650,7 @@ namespace DofusFarm.UI
 
 
 
-            // Default to what each instance will actually get once the farm is up. On a 4-core host
 
-            // that is 1 Core, so 4 instances fit exactly on 4 physical cores - the target config.
 
 
 
@@ -2922,7 +2658,6 @@ namespace DofusFarm.UI
 
 
 
-        // One rebuild per state change is unavoidable; a repaint per cell is not.
 
 
 
@@ -3014,8 +2749,6 @@ namespace DofusFarm.UI
 
                     if (_isClosing) return;
 
-                    // The periodic tick may reuse a recent live scan; a forced
-                    // refresh (start/stop, user action) always asks fresh.
                     List<InstanceModel> list = _engine.GetInstances(!forceRedraw);
 
 
@@ -3060,19 +2793,14 @@ namespace DofusFarm.UI
 
                         {
 
-                            // WebView2/Photino windows share the host process; the AVD
-                            // config's emulator RAM/cores are stale and would lie.
 #if WINDOWS
                             bool hostShared = _activeBackend is WebView2Backend;
 #else
                             bool hostShared = _activeBackend is LinuxWebViewBackend || _webViewBackend != null;
 #endif
 
-                            // Reuse the existing rows when the count is unchanged:
 
-                            // Clear+Add reset the scroll position and repainted the
 
-                            // whole body every time one status flipped.
 
 
 
@@ -3410,7 +3138,6 @@ namespace DofusFarm.UI
                                 StartWebView2Instance(im, defaultRam, defaultCores,
                                     existingInsts.Count, existingInsts.IndexOf(im));
 
-                                // Natural human stagger: 2.5s - 3.8s between client connection handshakes
 
                                 int naturalStaggerMs = 2500 + Rng.Next(1300);
 
@@ -3538,61 +3265,7 @@ namespace DofusFarm.UI
 
         {
 
-            if (_activeBackend != null)
-
-            {
-
-                if (tile) _activeBackend.TileWindows(true);
-
-                else _activeBackend.CascadeWindows();
-
-                Log(string.Format("{0} layout applied via {1}.", tile ? "Tile" : "Cascade", _activeBackend.Name));
-
-                return;
-
-            }
-
-
-
-            ThreadPool.QueueUserWorkItem(delegate
-
-            {
-
-                try
-
-                {
-
-                    List<int> pids = _engine.GetInstances().Where(i => i.IsRunning && i.Pid > 0).Select(i => i.Pid).ToList();
-
-                    if (pids.Count == 0)
-
-                    {
-
-                        Process[] procs = Process.GetProcessesByName("qemu-system-x86_64");
-
-                        try { foreach (Process p in procs) pids.Add(p.Id); }
-
-                        finally { foreach (Process p in procs) p.Dispose(); }
-
-                    }
-
-                    if (pids.Count > 0)
-
-                    {
-
-                        if (tile) Win32.ApplyFarmLayout(pids, true);
-
-                        else Win32.ApplyCascadeLayout(pids);
-
-                        Log(string.Format("{0} {1} active window(s).", tile ? "Tiled" : "Cascaded", pids.Count));
-
-                    }
-
-                }
-
-                catch (Exception ex) { Log("Window layout error: " + ex.Message); }
-
-            });
+            _farmController.ApplyWindowLayout(tile, Log);
 
         }
 
@@ -3768,11 +3441,6 @@ namespace DofusFarm.UI
 
 
 
-        // A banned guest cannot be recovered - the account is gone at the server.
-        // Reset is about the *profile*: stop the client, delete every byte of this
-        // slot's WebView2 profile, and let the client register a brand-new guest.
-        // Nothing from the old profile is kept or copied into the new one, the
-        // same way the installer starts every slot from an empty directory.
         private void PromptAndResetInstance(InstanceModel inst)
 
         {
@@ -3791,9 +3459,6 @@ namespace DofusFarm.UI
 
             if (!TryBeginOp(inst.Name)) return;
 
-            // Asked on the worker, not here: the stop now waits for the daemon to confirm
-            // it, and a step can be a fight. On the UI thread that wait would freeze the
-            // manager for as long as the loop takes to notice.
             string slot = inst.Name;
 
             ThreadPool.QueueUserWorkItem(delegate
@@ -3846,8 +3511,6 @@ namespace DofusFarm.UI
 
 
 
-        // Returns true only when the profile is provably gone. A failed wipe must
-        // not relaunch: that would start the "fresh" guest on top of old state.
         private bool ResetInstanceProfile(InstanceModel inst)
 
         {
@@ -3865,8 +3528,6 @@ namespace DofusFarm.UI
 
 
 
-            // WebView2 keeps EBWebView locked until the browser process exits; Stop
-            // only queues the close, so a delete issued now races the shutdown.
 #if WINDOWS
             if (form != null)
             {
@@ -3874,13 +3535,6 @@ namespace DofusFarm.UI
             }
 #endif
 
-            // The loop had to end before the profile goes: it drives the client that is
-            // being closed and writes the log this reset deletes. Closing the client is
-            // itself the strongest stop signal (a loop with no snapshot cannot step), so
-            // the second wait is the one that normally succeeds. Measured 2026-11-12:
-            // the old order wiped the profile 0 ms after asking for the stop, and the
-            // relaunch then asked the daemon for a loop it silently refused, because the
-            // previous one was still in its table.
             if (_aiPanel != null)
             {
                 if (!_aiPanel.StopInstance(inst.Name, "instance reset: client closed"))
@@ -3940,9 +3594,6 @@ namespace DofusFarm.UI
 
                 Directory.CreateDirectory(dir);
 
-                // Same guard the account-collision path uses: even if accounts.txt
-                // holds a saved [GUEST] entry for this slot, nothing is seeded into
-                // the new profile - the client has to register a fresh guest.
                 File.WriteAllText(Path.Combine(dir, "force_fresh_identity.flag"), "1");
 
             }
@@ -3957,15 +3608,10 @@ namespace DofusFarm.UI
 
             }
 
-            // A new device, the way `+ Add` and Clone end in "Unique hardware fingerprint
-            // applied". Without this the "new" instance still arrived as the same phone.
             ResetInstanceDeviceIdentity(inst.Name);
 
             Log(string.Format("[RESET] {0}: profile wiped ({1}); old guest identity and session are gone", inst.Name, dir));
 
-            // After the wipe, not before it: the old loop appends to this log and honours
-            // this stop file while it is still alive, so clearing them first could either
-            // fail on a held handle or, worse, un-stop a loop that had not polled yet.
             ResetInstanceAiState(inst.Name);
 
             return true;
@@ -3974,25 +3620,10 @@ namespace DofusFarm.UI
 
 
 
-        /// <summary>Forget everything the AI knew about this slot.
-        ///
-        /// A reset is a NEW instance, so the stop file and log from the old loop have to
-        /// go with the profile. The OS advisory lock file stays in place to preserve its
-        /// inode across contenders; its lock is released when the process closes it.
-        /// Measured 2026-11-12:
-        /// 17 of the 55 recorded loop ends were "stop file present", and a reset that
-        /// left that file behind produced a "fresh" instance whose loop exited on its
-        /// first check -- the reset looked like it worked and the AI never ran.
-        /// </summary>
         private void ResetInstanceAiState(string slot)
         {
             if (string.IsNullOrEmpty(slot)) return;
-            // The new instance is meant to be driven, so the operator's "off" does not
-            // carry over a reset: the row comes back with the AI switched on.
             if (_aiPanel != null) _aiPanel.SetAiEnabled(slot, true);
-            // A loop that is still alive is polling the stop file we are about to delete,
-            // and deleting it would cancel the stop it is obeying. It gets to finish its
-            // step instead; its own start clears the file (`_make_pilot` unlinks it).
             if (_aiPanel != null && _aiPanel.IsRunningNow(slot, 600))
             {
                 Log("[RESET] " + slot + ": its loop is still alive; leaving its stop file and log alone");
@@ -4003,8 +3634,6 @@ namespace DofusFarm.UI
             {
                 AiPanel.StopFilePath(slot),
                 own,
-                // The OS advisory driver lock is persistent: removing it can split
-                // contenders across different inodes while another process waits.
                 own + ".lock",
             };
             foreach (string path in paths)
@@ -4017,17 +3646,11 @@ namespace DofusFarm.UI
                 }
                 catch (Exception ex)
                 {
-                    // A held lock or a log another writer still has open is not fatal:
-                    // the new loop appends to a fresh file only when this one is gone,
-                    // and the operator sees why if it is not.
                     Log(string.Format("[RESET] {0}: could not clear {1}: {2}",
                                       slot, Path.GetFileName(path), ex.Message));
                 }
             }
 
-            // Named autopilot children keep mutable experience and schedule
-            // state under their instance key. A profile reset is a new client,
-            // so remove those stores with its trajectory and objective ledger.
             string[] learningDirs = new string[]
             {
                 Path.Combine(NetworkSettings.AppDataRoot, "experience", slot),
@@ -4049,20 +3672,6 @@ namespace DofusFarm.UI
             }
         }
 
-        /// <summary>Give the slot a new device, the way adding an instance does.
-        ///
-        /// `+ Add` provisions a fresh instance and Clone ends in "Unique hardware
-        /// fingerprint applied": a new serial and Android id, which the relay stamps on
-        /// every request. A reset kept the old pair, so the "new" instance still reached
-        /// the server as the same phone -- and measured 2026-11-12 the ban followed the
-        /// device rather than the guest (`haapi.ankama.com ... 401 {"reason":"BAN"}` on a
-        /// profile wiped seconds earlier). Deleting the file makes the next launch go
-        /// through the same `LoadInstanceIdentity` a new instance goes through, and the
-        /// relay rebuilds on the new pair (`EnsureProxyRunning` compares the spec).
-        ///
-        /// The per-slot objective ledger goes with it: it is this instance's belief about
-        /// its own goals, and a new instance starts without one.
-        /// </summary>
         private void ResetInstanceDeviceIdentity(string slot)
         {
             if (string.IsNullOrEmpty(slot)) return;
@@ -4338,13 +3947,6 @@ namespace DofusFarm.UI
 
                 {
 
-                    // One cell, one instance: on starts this client's loop, off stops
-                    // only this one. The Launch cell next to it drives the client
-                    // process; this one drives the AI, and they are not the same thing.
-                    // It runs on a worker rather than on the UI thread: the panel now
-                    // waits for the daemon to confirm a stop (a step can be a fight), and
-                    // a click that froze the window for that long would look like the
-                    // crash this cell exists to fix. The panel marshals its own controls.
                     if (_aiPanel == null) return;
                     string aiSlot = inst.Name;
                     ThreadPool.QueueUserWorkItem(delegate
@@ -4494,20 +4096,10 @@ namespace DofusFarm.UI
 
 
 
-        // Routes the WebView2 client through the local Go proxy: it provides
 
-        // the /__cdn/ asset relay (hotlink-safe headers + shared disk cache)
 
-        // and optional upstream egress, mirroring what LaunchInstance does for
 
-        // Android instances.
 
-        /// <summary>
-        /// Returns false when the instance must NOT be started. Fail-closed has to
-        /// cover the launch too: if the egress could not be wired and the mode is
-        /// not "direct", starting the client anyway would put the real IP on the
-        /// wire, which is the one thing the proxy exists to prevent.
-        /// </summary>
         private bool WireWebView2LocalProxy(ClientLaunchOptions opts, InstanceModel inst)
 
         {
@@ -4520,11 +4112,6 @@ namespace DofusFarm.UI
                 int slot = Math.Max(0, (inst.Port - NetworkSettings.AdbBasePort) / 2), localProxyPort = net.BasePort + slot;
                 DeviceProfile profile = _engine.GetInstancePhoneModel(inst.Name);
 
-                // Manual-login mode: do not hand the instance an account from
-                // accounts.txt. Otherwise a successful Google/OAuth login is
-                // overwritten on the next reload by whatever guest this slot was
-                // assigned -- the guest identity is persisted into the profile and
-                // replayed, so the real session never survives the reload.
                 bool manualLogin = false;
                 try
                 {
@@ -4533,15 +4120,6 @@ namespace DofusFarm.UI
                 }
                 catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); }
 
-                // A slot the operator reset must not be handed the pool entry it was reset
-                // to escape. `accounts.txt` is positional, so the banned guest came back on
-                // the very next launch and the "fresh" instance was the old one -- measured
-                // 2026-11-12 in DofusFarm.log: "[RESET] dofus-02: profile wiped" followed by
-                // "assigned visitor/account from accounts.txt: [GUEST]29d3f5e3b27c3f83" and a
-                // login popup reading "Your account has been permanently banned". The flag is
-                // written by the reset and already honoured inside the form; this is the other
-                // half of the same contract. The slot keeps the guest its own profile
-                // registered, which is what makes a reset a new instance.
                 bool freshIdentity = false;
                 try
                 {
@@ -4553,10 +4131,6 @@ namespace DofusFarm.UI
                 System.Collections.Generic.KeyValuePair<string, string>? acc = null;
                 if (!manualLogin && !freshIdentity) acc = FarmEngine.GetAccountForSlot(slot);
 
-                // Account-scoped launches get their own deterministic profile,
-                // device identity and sticky egress. Everything below uses the
-                // capsule, so the slot name no longer decides which browser
-                // storage this login inherits.
                 AccountCapsule capsule = null;
                 if (acc.HasValue)
                 {
@@ -4575,9 +4149,6 @@ namespace DofusFarm.UI
                     if (capsule.Profile != null) profile = capsule.Profile;
                 }
 
-                // The same device every launch, not a new one. Account capsules
-                // derive it from the login; guest/reset launches keep the
-                // instance-persisted pair.
                 string serialNo, androidId;
                 if (capsule != null)
                 {
@@ -4590,9 +4161,6 @@ namespace DofusFarm.UI
                     FarmEngine.LoadInstanceIdentity(inst.Name, serialPrefix, out serialNo, out androidId);
                 }
 
-                // A pinned account keeps its egress even when the farm's network
-                // mode resolves somewhere else. A first launch records whatever
-                // network.ini or the per-instance proxy chose.
                 FarmEngine.UpstreamChoice choice;
                 if (capsule != null && !string.IsNullOrEmpty(capsule.StickyProxy))
                 {
@@ -4619,8 +4187,6 @@ namespace DofusFarm.UI
                 string upstream = choice.Url;
                 Log(string.Format("WebView2 {0}: egress {1} ({2})", inst.Name,
                     choice.Direct ? "DIRECT" : upstream, choice.Reason));
-                // Start the clock: how long this session lasts is the only real evidence about
-                // whether this egress can carry a game.
                 try { ProxySupervisor.Instance.NoteSessionStart(choice.Direct ? "DIRECT" : upstream); } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); }
 
                 bool wired = _engine.EnsureProxyRunning(localProxyPort, upstream, serialNo, androidId, profile);
@@ -4715,7 +4281,7 @@ namespace DofusFarm.UI
 
 
 
-            try { StopLogWriter(); } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); }
+            try { _logController.Stop(); } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); }
 
 
 
@@ -4741,9 +4307,6 @@ namespace DofusFarm.UI
             try { if (_aiLiveTimer != null) { _aiLiveTimer.Stop(); _aiLiveTimer.Dispose(); _aiLiveTimer = null; } } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); }
             try { if (_netLiveTimer != null) { _netLiveTimer.Stop(); _netLiveTimer.Dispose(); _netLiveTimer = null; } } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); }
 
-            // Persist the AI panel's mode, budgets and shortcuts. Doing it here
-            // rather than on every keystroke keeps the file from being rewritten
-            // while the loop is starting up.
             try { if (_aiPanel != null) _aiPanel.SaveSettings(); } catch (Exception ex) { Debug.WriteLine("[WARN] mainform: " + ex.Message); }
 
             if (e.CloseReason == CloseReason.UserClosing && !_isClosing)
@@ -4825,11 +4388,8 @@ namespace DofusFarm.UI
 
 
 
-            // Instance/process teardown used to run synchronously on the UI thread while pumping
 
-            // messages with DoEvents. It now runs on a worker; the window stays up with the status
 
-            // message until teardown finishes, then closes for real.
 
             e.Cancel = true;
 
@@ -4901,7 +4461,6 @@ namespace DofusFarm.UI
                         Debug.WriteLine("[WARN] Scheduling form closure failed: " + ex.GetType().Name);
                         ExitAfterShutdown();
                     }
-                    // Let a stuck UI exit after pending shutdown work completes.
                     try { new System.Threading.Timer(delegate { ExitAfterShutdown(); }, null, 8000, System.Threading.Timeout.Infinite); }
                     catch (Exception ex)
                     {
