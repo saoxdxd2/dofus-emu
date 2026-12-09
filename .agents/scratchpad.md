@@ -534,3 +534,114 @@ class_model_policy; no checkpoint replacement; no in-game; `fight_calibrator.jso
 sim not live; source `FightAdapter` reviewer PASS `c8dbd92`.
 **Automation `aut_259dc4cfc001cLigOPzopYKEMN` paused.**
 Root `git diff --check`.
+
+## 2026-12-09 — full shipped effects/state inventory + verified triggered-damage scan
+Goal verbatim: `only by doing this job it possibility can be better as it lilick game mecaniques even more
+use agents and work for it plz`
+Start SHA `8e48b49e6a83dc45d7ed84b1b00ef745487730de`; root dirty state preserved; no production edits.
+Raw schema + complete inventory `/tmp/opencode/shipped_mechanics_inventory.json`;
+summary `/tmp/opencode/shipped_mechanics_inventory_summary.json`; reproducible scanner `/tmp/opencode/dump_shipped_mechanics.py`.
+Verified shipped counts: class_SpellEffects 69,753 = normal 48,351 + critical 21,402; class_SpellLevels 21,656;
+class_Spells + class_Spells_fr 7,811; class_Monsters + class_Monsters_fr 2,592; class_Effects 703;
+class_SpellStates 970; every effect_id + state_id enumerated; no unknown effect IDs; all spell/level references resolve;
+3,708 monster-referenced spell ids; 11,237 monster-referenced spell levels; 672 levels without effects.
+Current `KINDS`: damage,heal,kill,summon,glyph,state_add,cleanse,push,pull,swap,teleport,ap_gain,ap_loss,mp_gain,mp_loss,stat_up,stat_down,other.
+Current `MODELLED`: damage,heal,kill,push,pull,ap_gain,ap_loss,mp_gain,mp_loss,stat_up,stat_down only.
+Unmodelled kinds include state_add,cleanse,summon,glyph,swap,teleport,other; many `partial` triggered/duration effects;
+`classify_effect` id952 `#3 state deactivated` misclassified as `state_add` (unmodelled anyway); triggered `TB`,`TE`,`D`,`DR`,`H`,`X`,... aren't exact;
+mixed durations + per-instance state details + stacking + cleanup not fully modelled; no claim full poison/status/duration.
+`tools/extract_game_graph.effect_row` currently drops shipped `triggers`,`triggerLimit`,`hidden`,`isPreview`,`order`,`group`,`targetId`,`random`,`modificator`, etc.
+Verified pure `TB` start-of-turn damage count 869; total triggered damage 2,293; source shipped `Insidious Poison` id66/326/98 Sram,
+`Poisoning` id219/1091/97 (not Sadida; `spellBreed=57`, not in Sadida kit), `Scurvion Poison`, `Sram Poisoning`, etc.
+Sram id66 verified kit membership; Sadida id219 verified NOT kit membership; don't misattribute.
+Verified existing `Poisoned Fog` id789 `TB` AP/MP + `spell_duration` scheduling + expiry + ablation path in scalar env; range test used scalar range adjustment only;
+mixed `Poisoned Seed` id1134 currently misclassified `ap_gain`; poison-named doesn't imply poison physics; `Poisoned Wind` id4766 `triggers=I` + separate state not pure `TB`.
+State `state_add` id950 uses `value` state id + `duration`,`delay`,`triggers`,`triggerLimit`,`order`,`group`, source/target, phase;
+`cleanse` id951 `value` names removable state id + fields; `132` dispels magic not targeted-state proof; `952` notification not `state_add`;
+`statesRequired`,`statesForbidden`, `maxStack`, `maxCastPerTurn`,`maxCastPerTarget`,`maxCastPerFight`,`minCastInterval`,`initialCooldown`,`globalCooldown`, `minPlayerLevel`, `spellBreed` recorded;
+8 poison-named shipped states; actual `Poisoning` poison is triggered damage, not proof of `state_add` poison status.
+Scouts dispatched `w1-shipped-spells-scan`, `w1-shipped-monsters-scan`, `w1-combat-mechanic-map`; worker `w1-poison-triggered-damage`;
+worker scope env + live_adapter + extract_game_graph + tests; verified `Poisoning` mislabeled Sadida corrected to Sram `Insidious Poison`.
+Open items: worker results + independent reviewer; generated `triggers` repo patch; matching Sram per-class + per-boss `_max`,`_boss`,`_mech`,`_real`,`_unsupported` recall,
+`_templates`,`_stratify`,`_mask`,`_margin`,`_score`,`_value`,`_hp`,`_solver`,`_value_choice`,`_hp`, candidate + scoring + checkpoint + physics,
+matching paired `greedy`,`sampled_crn`,`stochastic`, `mcnemar`,CI95,`proven+`,`no_measured_regression`,`flip`, per kind per mob per trigger per class per boss;
+WSP `87 vs49` remains; in-game acceptance remains; no full mechanic implementation claimed.
+
+## 2026-12-09 — locale correction (FR game, EN recon dump)
+User correction: `the game is fr so every thing are in fr`. Verified against `recon/static/raw`:
+`class_Spells.json` = English (name `Insidious Poison`), `class_Spells_fr.json` = French (`Poison insidieux`);
+7811 rows each; names differ on 7122/7811; description sentences differ on 2344 of the 2382 EN-nonempty;
+only 38 identical, all stub fragments (`Prespic`, `(air)`).
+`class_Effects.json` `descriptionId` is an English **template**, not prose: 98 `#1{~1~2 to }#2 (Air damage)`,
+101 `-#1{~1~2 to }#2 AP`, 950 `#3 state`, 951 `Removes the #3 state`, 952 `#3 state deactivated`, 132 `Dispels magic effects`;
+950/951/952 all `characteristic=71`, `category=0`; 132 `characteristic=0`. 590/703 nonempty.
+`class_SpellStates.json` has no `_fr` twin; its `nameId` is English (`Drunk`, `Coward`); French state names are absent in-repo.
+`recon/static/raw/text_en.json`, `text_es.json`, `text_fr.json`, `text_pt.json` are all **0 bytes** — those tables are unreachable.
+`dictionary_fr.json` is UI strings only (3989 keys, `ui.*`), not spell/state text.
+`touch.db` / `effects_fr.json` / `spelllevels_fr.json` (the client's French effect sentences) are **not in this checkout**;
+`combat/encounter/touch_source.py:71-109` reads them from `dofus-evidence/touch-data`, which is absent.
+Completeness fact that constrains every prose-based classifier: only **2382/7811** spells have a nonempty EN description
+and **2319/7811** nonempty FR (`descriptionId` absent entirely for 1104, empty for the rest). 63 spells are EN-nonempty
+but FR-empty. So ~70% of spells have no sentence in any locale: `effect_id` + numeric fields are the only complete channel.
+`effect_id`, `state_id`, `spell_id` are locale-independent; names and sentences are not.
+`tools/extract_game_graph.py:71` reads `class_Spells.json` (English) and drops `triggers`; effect 950 `value`=state id,
+`characteristic=71` confirmed against `class_Effects.json`.
+Agents re-dispatched after provider cap reset: worker `w1-poison-triggered-damage` (ses_da4a230f2ffepgQd46G9lNSLo3),
+scout `w1-locale-source-audit` (ses_da4a230f1ffe0K2L0WcDqk2wqk), scout `w1-fr-poison-enumeration` (ses_da4a230f1ffdtTQJ06JB5r9NTv).
+Earlier four agents (`w1-poison-triggered-damage` old, `w1-shipped-spells-scan`, `w1-shipped-monsters-scan`,
+`w1-combat-mechanic-map`) all died with `state=error` / `Free usage limit reached`; no output was produced by them.
+
+### Verified mechanic surface (independent recount, `class_SpellLevels.json` + `class_Monsters.json`)
+Only `criticalEffect` (singular) exists on levels (21,656/21,656); `criticalEffects` never appears.
+Monster spell kits are a top-level `spells` list of ints on `class_Monsters.json` rows, **not** inside `grades`.
+Element-damage effect ids are 96 water, 97 earth, 98 air, 99 fire, 100 neutral (`mechanics.ELEMENT_DAMAGE`).
+With `duration>0`, by shipped `triggers`:
+| triggers | spells | effect rows |
+|---|---|---|
+| `TB` | **140** | 846 |
+| `TE` | 17 | 85 |
+| `I` | 21 | 60 |
+| `MD` | 5 | 28 |
+| `H` | 3 | 22 |
+| `D` | 3 | 14 |
+| `A` | 2 | 7 |
+| `X` 2/3, `DA`,`DW`,`DF`,`DN`,`DE`,`DG`,`DM`,`M`,`R`,`tF` 1 each, `m` 1, `Y` 1 | — | ≤6 each |
+Union across all trigger strings: 198 spells, 1,089 rows.
+TB monsters: **132 monsters**, **11 bosses** (`Minotot`, `Kanniboul Ebil`, `Belladone Exaltée`, `Péki Péki`×4,
+`Réplique du Minotot`, `Trancharnier`, `Toxoliath`, `Kabahal`), **24 mini-bosses**.
+TE monsters: 21, bosses `Klime`, `Réplique de Klime`, `Toxoliath`, 2 mini-bosses.
+This is the decisive recall number: the FR/EN name sweep found 60 `TB` spells, the mechanic scan finds **140** —
+**80 of 140 TB damage spells carry no poison/burn/DoT word in either locale**, so name-based enumeration
+under-counts the mechanic by 57%. Implement from `triggers` + `effect_id` + `duration`, then use names only as labels.
+Context facts: `mechanics.py` `_MP` regex already carries `\bPO\b|\bPM\b`, `_STATE` carries `\betat\b`,
+`_STOLEN` carries `volant` (French keys exist); but `grep -n triggers mechanics.py` matches only the module
+docstring line 19, so `triggers`/`TB`/`TE` timing is parsed **nowhere** in that module.
+Steal effects 82/91-95 are classified `stat_up` by fallthrough (`category==2`, bonus>0), not `damage` — separate defect, not fixed here.
+65 of the 287 name-matched poison spells carry zero effect rows (no published levels) — text-only, unimplementable.
+Name-sweep artifacts: `/tmp/opencode/poison_enumeration.tsv`, `/tmp/opencode/monster_coverage.tsv`, `/tmp/opencode/final.json`.
+
+### Locale audit verdict (verified independently)
+`locale_affects_ids = false` — only `nameId`/`descriptionId` differ between EN and FR tables; `id`, `spellLevels`,
+`effectId`, `diceNum`, `diceSide`, `targetMask`, `duration`, `value` are byte-identical. 7,122/7,811 spell names
+and 2,254/2,592 monster names change with locale; 2,344 descriptions change.
+`text_{en,es,fr,pt}.json` are 0 bytes and marked `empty_expected: true` — `/data/text` needs explicit `ids`.
+`class_SpellStates` and `class_Effects` have no `_fr` twin; `class/fr` fetch returns `HTTP 400`.
+Repo actually consumes: `class_Spells.json`, `class_Monsters.json`, `class_Effects.json`, `class_SpellLevels.json`.
+**Unread by any code:** `class_Spells_fr.json`, `class_Monsters_fr.json`, `class_SpellStates.json`, `dictionary_fr.json`.
+
+### Live defect: French actor names do not resolve, so the enemy slot is empty
+`combat/encounter/live_adapter.py:77-81` builds `name_to_id` **only** from
+`data/dataset_v2/entities_monsters.jsonl` (`r["name"]`, English). Verified at runtime:
+`load_graph()` → 2,248 names; `'Blue Larva'→31`, `'Larve Bleue'→None`, `'Bouftou'→None`, `'Kanniboul Sarbak'→None`,
+`'Toxoliath'→5171`, `'Minotot'→827`.
+Miss path: `live_adapter.py:319` / `:391` → `self.assumptions.append(f"enemy {name} not resolved in graph")`,
+`return []` (no spell kit) and grade lookup `{}` (max_hp falls back to wire hp, all resists 0).
+So on a French client every enemy is statless and spell-less, silently.
+`data/cache/monsters_full.json` already carries `name_fr`/`name_en`/`name_es` for 2,870 rows and is **read by nothing**.
+Union map from it: 6,189 distinct names; covers **2,540 of 2,592** graph monsters (52 graph ids absent from the cache).
+Second, English-side gap: **363 of 2,592** graph monsters have an `entities_monsters.jsonl` name that does not match
+`monsters_full.name_en` (e.g. id 2960 `Kanniball Ebil` vs `Kanniboul Ebil`; id 55 dataset name vs `Blueberry Jelly`),
+so even the English path loses 363 monsters.
+Third, grade tables disagree: `entities_monsters` id 31 grade 1 = level 29 / hp 240; `monsters_full` id 31 grade 1 = level 16 / hp 90.
+Fix is a name-map change in `live_adapter.load_graph` only — **deferred until `w1-poison-triggered-damage` lands**,
+because `live_adapter.py` is in that worker's write-set and the two must not share a checkout.

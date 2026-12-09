@@ -2,7 +2,7 @@
 
 The model consumes three arrays per board:
 
-    cells    [560, 12]   flags, occupancy, distance, line of sight, coordinates
+    cells    [560, 14]   flags, occupancy, distance, line of sight, coordinates
     fighters [16, 20]    HP/AP/MP, cell, team, resists, boss flags
     plans    [16, 16]    solver plan features, bucket, score
 
@@ -37,6 +37,16 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_OUT = Path(__file__).resolve().parent.parent / "data" / "combat_grid"
 BUCKETS = ("damage", "displacement", "setup", "boss", "pass")
+
+#: Map extents in client grid units, measured over all 560 cells (x 0-32, y 0-33).
+#: Every coordinate channel is written as ``coord / span`` so it lands in [0, 1]
+#: like every other channel. These were two separate literals: the cell tensor was
+#: corrected to /32 and /33, but the fighter tensor kept /20 -- so fighter
+#: coordinates reached 1.6 and 1.65, outside [0, 1] and in a *different*
+#: coordinate system from the cell stream that ``forward`` fuses them with via
+#: ``grid + fighter_pool``. 310 of 560 cells (55%) were affected.
+CELL_X_SPAN = 32.0
+CELL_Y_SPAN = 33.0
 
 
 def _board_rows(path: Path) -> Iterable[Dict[str, Any]]:
@@ -74,14 +84,14 @@ def _cells(board: Board, me: Fighter) -> np.ndarray:
     reach lives in the fighter tensor (slot 18), and without a per-cell coverage
     channel the two could not be combined.
 
-        index 11  covered_by_enemy   a living enemy has line of sight to this
+        index 12  covered_by_enemy   a living enemy has line of sight to this
                                      cell and can reach it -- i.e. standing here
                                      invites damage. LOS is directed (measured:
                                      the client's own `getLine` is
                                      origin-exclusive, and 5.8% of sampled pairs
                                      disagree with their reverse), so this cannot
                                      be derived from `los_from_me`.
-        index 12  reachable_now      inside the character's MP budget this turn.
+        index 13  reachable_now      inside the character's MP budget this turn.
                                      `walkable` is not the same statement: a
                                      walkable cell nine MP away is not somewhere
                                      the character can stand and still act.
@@ -134,8 +144,8 @@ def _cells(board: Board, me: Fighter) -> np.ndarray:
             float(by_cell.get(cell, 0)),
             1.0 if cell == me.cell else 0.0,
             0.0 if distance is None else min(1.0, distance / 30.0),
-            x / 32.0,
-            y / 33.0,
+            x / CELL_X_SPAN,
+            y / CELL_Y_SPAN,
             1.0 if walkable and not by_cell.get(cell) else 0.0,
             1.0 if flags & 4 else 0.0,
             1.0 if flags & 8 else 0.0,
@@ -168,8 +178,8 @@ def _fighters(board: Board, me: Fighter) -> Tuple[np.ndarray, np.ndarray]:
             1.0 if fighter.is_companion else 0.0,
             _resist(fighter, "resist_percent"),
             _resist(fighter, "resist_fixed"),
-            x / 20.0,
-            y / 20.0,
+            x / CELL_X_SPAN,
+            y / CELL_Y_SPAN,
             0.0 if distance is None else min(1.0, distance / 30.0),
             1.0 if fighter.team == me.team and fighter.id == me.id else 0.0,
             # How far this fighter can damage in one turn, /30 like the distance
@@ -215,7 +225,12 @@ def plan_rows(board: Board, plans: Optional[List[Any]] = None
         first = plan.actions[0] if plan.actions else None
         target_cells = [action.target_cell for action in plan.actions
                         if getattr(action, "target_cell", None) is not None]
-        target_cell = float(np.mean(target_cells)) / NB_CELLS if target_cells else 0.0
+        # -1.0 means "this plan names no cell". This slot used to fall back to
+        # 0.0, which is also the encoding of cell 0 -- a real, walkable cell -- so
+        # "cast nowhere" and "cast on cell 0" produced the same input row. The
+        # sentinel sits outside [0, 1] so no real cell can collide with it, and
+        # the feature count is unchanged (the shipped checkpoint still loads).
+        target_cell = float(np.mean(target_cells)) / NB_CELLS if target_cells else -1.0
         out[index] = np.asarray([
             min(1.0, plan.expected_damage / 1000.0),
             min(1.0, plan.expected_healing / 1000.0),

@@ -322,5 +322,95 @@ class StaleCheckpointTests(unittest.TestCase):
         self.assertEqual(grid_dataset._cells(board, me).shape[1], grid_model.CELL_FEATS)
 
 
+class CoordinateChannelTests(unittest.TestCase):
+    """Cell and fighter coordinates must share one [0, 1] coordinate system.
+
+    The cell tensor divided by the map extent (x 0-32, y 0-33) while the fighter
+    tensor kept an older /20, so 310 of 560 cells produced fighter coordinates up
+    to 1.6 -- outside [0, 1] and in a different frame from the cell stream that
+    `grid_model.forward` fuses with `grid + fighter_pool`.
+    """
+
+    def _board(self, me_cell, foe_cell):
+        from combat.battle_solver import Board, CellMap, Fighter, NB_CELLS
+
+        flags = tuple([3] * NB_CELLS)
+        me = Fighter(id=1, name="Me", cell=me_cell, team="player",
+                     hp=140, max_hp=140, ap=6, mp=2, shield=0, level=12,
+                     alive=True, by_me=True, resist_percent=(),
+                     resist_fixed=(), critical_resistance=0)
+        foe = Fighter(id=-1, name="F", cell=foe_cell, team="enemy",
+                      hp=200, max_hp=200, ap=6, mp=2, shield=0, level=5,
+                      alive=True, by_me=False, resist_percent=(),
+                      resist_fixed=(), critical_resistance=0)
+        return Board(map_id=1, in_fight=True, in_preparation=False,
+                     is_my_turn=True, my_id=1, my_cell=me.cell, my_ap=6,
+                     my_mp=2, fighters=[me, foe], spells=[], my_stats={},
+                     cells=CellMap(flags)), me
+
+    def test_coordinates_stay_inside_the_unit_interval(self):
+        # Cell 13 is the far-x corner (32, 13); cell 559 is the far-y corner
+        # (13, 33) -- the two extremes the old /20 overflowed.
+        board, me = self._board(13, 559)
+        fighters, _mask = grid_dataset._fighters(board, me)
+        cells = grid_dataset._cells(board, me)
+        self.assertTrue(bool(((fighters[:, 14] >= 0) & (fighters[:, 14] <= 1)).all()),
+                        f"fighter x out of range: {fighters[:, 14]}")
+        self.assertTrue(bool(((fighters[:, 15] >= 0) & (fighters[:, 15] <= 1)).all()),
+                        f"fighter y out of range: {fighters[:, 15]}")
+        self.assertAlmostEqual(float(fighters[0, 14]), 32.0 / 32.0, places=5)
+        self.assertAlmostEqual(float(fighters[1, 15]), 33.0 / 33.0, places=5)
+        self.assertTrue(bool(((cells[:, 7] >= 0) & (cells[:, 7] <= 1)).all()))
+        self.assertTrue(bool(((cells[:, 8] >= 0) & (cells[:, 8] <= 1)).all()))
+
+    def test_fighters_and_cells_agree_on_the_same_cell(self):
+        board, me = self._board(13, 559)
+        fighters, _mask = grid_dataset._fighters(board, me)
+        cells = grid_dataset._cells(board, me)
+        # The player's fighter token and its own cell token must map to the same
+        # point, or the two streams disagree about where the fight is.
+        self.assertAlmostEqual(float(fighters[0, 14]), float(cells[13, 7]), places=5)
+        self.assertAlmostEqual(float(fighters[0, 15]), float(cells[13, 8]), places=5)
+
+
+class PlanTargetCellSentinelTests(unittest.TestCase):
+    """A plan that names no cell must not look like a plan on cell 0."""
+
+    def _plan(self, target_cells):
+        from types import SimpleNamespace
+
+        actions = [SimpleNamespace(kind="cast", ap_cost=3, mp_cost=0, moved=False,
+                                   target_cell=cell) for cell in target_cells]
+        return SimpleNamespace(
+            bucket="damage", actions=actions, expected_damage=100.0,
+            expected_healing=0.0, kills=[], remaining_ap=3, score=100.0,
+            notes=[])
+
+    def test_absent_target_cell_is_not_cell_zero(self):
+        from combat.battle_solver import NB_CELLS
+
+        board = _empty_board()
+        absent, _m, _s, _n = grid_dataset.plan_rows(
+            board, [self._plan([])], )
+        on_zero = grid_dataset.plan_rows(board, [self._plan([0])])[0]
+        self.assertLess(float(absent[0, 14]), 0.0,
+                        "absent target cell must not encode as a real cell")
+        self.assertGreaterEqual(float(on_zero[0, 14]), 0.0)
+        self.assertAlmostEqual(float(on_zero[0, 14]), 0.0 / NB_CELLS, places=6)
+
+
+def _empty_board():
+    from combat.battle_solver import Board, CellMap, Fighter, NB_CELLS, _POINTS
+
+    flags = tuple([3] * NB_CELLS)
+    me = Fighter(id=1, name="Me", cell=_POINTS[(20, 20)], team="player",
+                 hp=140, max_hp=140, ap=6, mp=2, shield=0, level=12,
+                 alive=True, by_me=True, resist_percent=(), resist_fixed=(),
+                 critical_resistance=0)
+    return Board(map_id=1, in_fight=True, in_preparation=False, is_my_turn=True,
+                 my_id=1, my_cell=me.cell, my_ap=6, my_mp=2, fighters=[me],
+                 spells=[], my_stats={}, cells=CellMap(flags))
+
+
 if __name__ == "__main__":
     unittest.main()

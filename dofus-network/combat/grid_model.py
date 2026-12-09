@@ -51,6 +51,12 @@ DEFAULT_FIGHTER_LAYERS = 2
 DEFAULT_PLAN_LAYERS = 1
 DEFAULT_HEADS = 8
 
+#: Init scale for the tanh-bounded value head. ``_dense``'s default (2.0) is a He
+#: scale meant for layers followed by relu; on the last layer before ``tanh`` it
+#: saturates the head at birth (see ``init_params``). Small enough that
+#: tanh' stays near 1, large enough that ``value1`` still receives gradient.
+VALUE_HEAD_INIT_SCALE = 0.01
+
 
 def _block(key: Any, hidden: int) -> Dict[str, Any]:
     keys = iter(random.split(key, 8))
@@ -215,7 +221,15 @@ def init_params(key: Any,
     p["grid_query"] = _dense(next(keys), hidden, hidden)
     p["plan_query"] = _dense(next(keys), hidden, hidden)
     p["value1"] = _dense(next(keys), 2 * hidden, hidden)
-    p["value2"] = _dense(next(keys), hidden, 1, scale=1.0)
+    # The value head is tanh-bounded, so its *pre-activation* has to start near
+    # zero or the head is born saturated. With the default He scale (2.0) the
+    # pre-activation measured -3.4 on a random board, i.e. value = tanh(-3.4) =
+    # -0.997: pinned at the edge of the range where tanh'(x) = 1 - tanh(x)^2 =
+    # 7e-3. The head then cannot move, which is exactly what the recorded run in
+    # models/combat_grid/metrics.json shows -- `vloss` never improves. A small
+    # scale starts the head at tanh(~0) = 0, mid-range, with the full tanh
+    # gradient. Parameter count is unchanged.
+    p["value2"] = _dense(next(keys), hidden, 1, scale=VALUE_HEAD_INIT_SCALE)
     return p
 
 
@@ -252,7 +266,7 @@ def forward(params: Dict[str, Any],
     (see ``prune_board``); pass 0 to run over all 560 tokens, which is what the
     pruning parity test compares against.
     """
-    cells, cell_mask, _index = prune_board(cells, cell_mask, active_cells)
+    cells, cell_mask, cell_index = prune_board(cells, cell_mask, active_cells)
     cell = relu(_dense_apply(cells, params["cell_in"]))
     cell = cell + params["cell_type"]
     cell = _encode(cell, params["cell_blocks"], cell_mask, heads)
@@ -276,7 +290,10 @@ def forward(params: Dict[str, Any],
     pooled = XP.concatenate([grid, fighter_pool], axis=-1)
     pooled = relu(_dense_apply(pooled, params["value1"]))
     value = XP.tanh(_dense_apply(pooled, params["value2"]))[:, 0]
-    return {"scores": scores, "value": value}
+    # ``cell_index`` is None when pruning is off. ``prune_board`` documents it as
+    # "so a caller can map a pruned token back to its cell id", but ``forward``
+    # used to drop it on the floor, so no caller could ever get it.
+    return {"scores": scores, "value": value, "cell_index": cell_index}
 
 
 def param_count(params: Any) -> int:

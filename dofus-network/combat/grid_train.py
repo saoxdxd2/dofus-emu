@@ -34,6 +34,17 @@ except ImportError:  # Kaggle standalone: grid_model.py sits beside this script
     import grid_model
 
 
+#: Divisor that maps a solver plan score (raw damage-like units: `dealt` plus a
+#: kill bonus plus utility, so roughly -500..3000) onto the tanh-bounded value
+#: head's range. This was an inline ``/ 1000.0`` literal. It is a *contract* with
+#: the output layer -- the head is tanh-bounded, so any score above ~3x this
+#: divisor lands at 0.99 and carries no gradient -- and naming it makes the two
+#: halves of that contract visible in one place instead of one being a magic
+#: number inside a loss. See ``grid_model.VALUE_HEAD_INIT_SCALE`` for the other
+#: half.
+VALUE_SCALE = 1000.0
+
+
 def _tree_zeros(params) -> Any:
     return jax.tree_util.tree_map(jnp.zeros_like, params)
 
@@ -141,7 +152,7 @@ def _loss(params, batch) -> Tuple[jax.Array, Dict[str, jax.Array]]:
     # a hard label there would have to invent a preference.
     ce = -jnp.mean(jnp.sum(batch["targets"] * logp, axis=-1))
     best = jnp.sum(batch["targets"] * batch["scores"], axis=-1)
-    value_target = jnp.tanh(best / 1000.0)
+    value_target = jnp.tanh(best / VALUE_SCALE)
     vloss = jnp.mean(jnp.square(out["value"] - value_target))
     rows = jnp.arange(logp.shape[0])
     picked = out["scores"].argmax(axis=-1)
