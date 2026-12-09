@@ -62,6 +62,7 @@
     <Compile Include="DeviceProfile.cs" />
     <Compile Include="InstanceModel.cs" />
     <Compile Include="FarmEngine.cs" />
+    <Compile Include="ProcessManager.cs" />
     <Compile Include="proxysupervisor.cs" />
     <Compile Include="watchdog.cs" />
     <Compile Include="prioritygovernor.cs" />
@@ -83,6 +84,10 @@
     <Compile Include="CloneDialog.cs" />
     <Compile Include="pages.cs" />
     <Compile Include="SafeDataGridView.cs" />
+    <Compile Include="InstanceController.cs" />
+    <Compile Include="FarmController.cs" />
+    <Compile Include="LogController.cs" />
+    <Compile Include="AiController.cs" />
     <Compile Include="win32.cs" />
     <Compile Include="Linux/LinuxProgram.cs" />
     <Compile Include="Linux/LinuxClientWindow.cs" />
@@ -111,6 +116,7 @@
     <Compile Include="DeviceProfile.cs" />
     <Compile Include="InstanceModel.cs" />
     <Compile Include="FarmEngine.cs" />
+    <Compile Include="ProcessManager.cs" />
     <Compile Include="hardware.cs" />
     <Compile Include="IClientBackend.cs" />
     <Compile Include="Ini.cs" />
@@ -134,6 +140,10 @@
     <Compile Include="NetPill.cs" />
     <Compile Include="pages.cs" />
     <Compile Include="SafeDataGridView.cs" />
+    <Compile Include="InstanceController.cs" />
+    <Compile Include="FarmController.cs" />
+    <Compile Include="LogController.cs" />
+    <Compile Include="AiController.cs" />
     <Compile Include="program.cs" />
     <Compile Include="WebView2Backend.cs" />
     <Compile Include="WebView2ClientForm.cs" />
