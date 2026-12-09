@@ -172,6 +172,9 @@ class TouchData:
                                                          "mp_delta", "summon_ids"))))
         empty = {"ap": 6.0, "rmin": 0.0, "rmax": 0.0, "damage": 0.0,
                  "damage_elem": [0.0] * 5,
+                 "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
+                 "triggered_start_of_turn_elem": [0.0] * 5,
+                 "triggered_end_of_turn_elem": [0.0] * 5,
                  "heal": 0.0, "element": 0, "ally": False,
                  "kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0,
                  "duration": 0.0, "summon_ids": []}
@@ -193,6 +196,12 @@ class TouchData:
     def slot(self, level: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         damage = 0.0
         damage_elem = [0.0] * 5
+        # TB/TE tick partitions, Touch-native (NdS `_expected` per row, summed
+        # per element like the instant below): `mechanics.partition_damage_by_elem`
+        # is the spells.jsonl port (diceNum/diceSide as min/max, strongest tier
+        # per element) and would misprice this table on both axes.
+        tick_elem: Dict[str, List[float]] = {"TB": [0.0] * 5, "TE": [0.0] * 5}
+        tick_durations: Dict[str, set] = {"TB": set(), "TE": set()}
         heal = 0.0
         counts: Dict[str, float] = {}
         mechanics: set = set()
@@ -201,6 +210,16 @@ class TouchData:
             kind = MECHANIC_BY_EFFECT.get(effect_id)
             if kind:
                 mechanics.add(kind)
+            trigger = str(effect.get("triggers") or "")
+            if trigger in tick_elem and (effect_id in DAMAGE_KINDS
+                                         or effect_id in ELEMENT_BY_EFFECT):
+                tick_amount = _expected(effect)
+                tick_element = (DAMAGE_KINDS.get(effect_id)
+                                or ELEMENT_BY_EFFECT[effect_id][1])
+                tick_idx = ELEMENT_INDEX.get(str(tick_element).lower())
+                if tick_amount > 0.0 and tick_idx is not None:
+                    tick_elem[trigger][tick_idx] += tick_amount
+                    tick_durations[trigger].add(int(effect.get("duration") or 0))
             # "Tue la cible" used to be written into the damage line as a 9,999 sentinel, because
             # nothing else in the simulator could express removal. `env.step` now applies the kill
             # column for real, so the sentinel is a lie twice over: the fight reads a 9,999-damage
@@ -230,6 +249,31 @@ class TouchData:
         # five entries with the same id is five of the same creature. Carrying the ids here (and not
         # a resolved stat line) is deliberate: the grade that decides the creature's HP belongs to
         # the *summoner's* level, which only the generator knows.
+        # Live-partition guards, Touch-native pricing: a tick partition arms at
+        # one uniform positive duration, and TB+TE sharing one `duration`
+        # column must agree -- an irregular partition reads zero here (its
+        # rows were already skipped as instant damage above) rather than
+        # arming a timer at the mechanic-max duration.
+        def _uniform(durations: set) -> bool:
+            return len(durations) == 1 and 0 < next(iter(durations))
+        if (any(tick_elem["TB"]) and any(tick_elem["TE"])
+                and tick_durations["TB"] != tick_durations["TE"]):
+            tick_elem = {"TB": [0.0] * 5, "TE": [0.0] * 5}
+        else:
+            for trigger in ("TB", "TE"):
+                if tick_elem[trigger] and not _uniform(tick_durations[trigger]):
+                    tick_elem[trigger] = [0.0] * 5
+        columns["triggered_start_of_turn"] = sum(tick_elem["TB"])
+        columns["triggered_end_of_turn"] = sum(tick_elem["TE"])
+        columns["triggered_start_of_turn_elem"] = list(tick_elem["TB"])
+        columns["triggered_end_of_turn_elem"] = list(tick_elem["TE"])
+        tick_duration = None
+        if any(tick_elem["TB"]):
+            tick_duration = next(iter(tick_durations["TB"]))
+        elif any(tick_elem["TE"]):
+            tick_duration = next(iter(tick_durations["TE"]))
+        if tick_duration is not None:
+            columns["duration"] = float(tick_duration)
         columns["summon_ids"] = [int(e.get("diceNum") or 0) for e in (level.get("effects") or [])
                                  if int(e.get("effectId") or 0) in SUMMON_EFFECTS]
         summoned = [i for i in columns["summon_ids"] if i > 0 and self.monster(i)]
@@ -240,11 +284,15 @@ class TouchData:
         # unmodelled instead of vanishing -- the summon pattern before physics.
         has_mechanic = (any(columns[k] for k in ("kill", "push", "ap_delta", "mp_delta"))
                         or bool(summoned)
-                        or bool(mechanics & {"glyph", "teleport", "swap", "carry"}))
+                        or bool(mechanics & {"glyph", "teleport", "swap", "carry"})
+                        or any(tick_elem["TB"]) or any(tick_elem["TE"]))
         if damage <= 0.0 and heal <= 0.0 and not has_mechanic:
             return None
         dominant = max(counts, key=counts.get) if counts else "NEUTRAL"
         element = 0 if dominant == "HEAL" else ELEMENT_INDEX.get(dominant.lower(), 0)
+        if damage <= 0.0 and (any(tick_elem["TB"]) or any(tick_elem["TE"])):
+            tick_vec = tick_elem["TB"] if any(tick_elem["TB"]) else tick_elem["TE"]
+            element = max(range(5), key=lambda i: tick_vec[i])
         return {"ap": float(level.get("apCost") or 0),
                 "mechanics": sorted(mechanics),
                 "unmodelled": sorted(mechanics & UNMODELLED),

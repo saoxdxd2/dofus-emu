@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+import numpy as np
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 EVIDENCE = pathlib.Path(os.environ.get(
@@ -69,7 +71,62 @@ class MultiElementSlotTests(unittest.TestCase):
         kit = data.kit(999, 2)
         for row in kit:
             self.assertEqual([0.0] * 5, row["damage_elem"])
+            self.assertEqual([0.0] * 5, row["triggered_start_of_turn_elem"])
+            self.assertEqual([0.0] * 5, row["triggered_end_of_turn_elem"])
             self.assertEqual(0.0, row["damage"])
+
+    def test_mixed_instant_tb_te_level_partitions_ticks_by_element(self):
+        # NdS convention, Touch-native: instant fire 2d6 (EV 7); TB water
+        # 1d4 (EV 2.5, duration 2); TE air 1d6 (EV 3.5, duration 2). The
+        # instant stays duration-0 only; tick scalars are their vec sums.
+        level = {"spellId": 1, "apCost": 4, "minRange": 1, "range": 3, "effects": [
+            {"effectId": 99, "diceNum": 2, "diceSide": 6, "duration": 0,
+             "triggers": "I", "value": 0},
+            {"effectId": 96, "diceNum": 1, "diceSide": 4, "duration": 2,
+             "triggers": "TB", "value": 0},
+            {"effectId": 98, "diceNum": 1, "diceSide": 6, "duration": 2,
+             "triggers": "TE", "value": 0}]}
+        row = self._slot(level)
+        self.assertEqual(7.0, row["damage"])
+        self.assertEqual([0.0, 0.0, 7.0, 0.0, 0.0], row["damage_elem"])
+        self.assertEqual([0.0, 0.0, 0.0, 2.5, 0.0],
+                         row["triggered_start_of_turn_elem"])
+        self.assertEqual(2.5, row["triggered_start_of_turn"])
+        self.assertEqual([0.0, 0.0, 0.0, 0.0, 3.5],
+                         row["triggered_end_of_turn_elem"])
+        self.assertEqual(3.5, row["triggered_end_of_turn"])
+        self.assertEqual(2.0, row["duration"])
+        self.assertEqual(2, row["element"])   # instant dominant still wins
+
+    def test_pure_tb_level_is_retained_and_priced_as_a_tick_only(self):
+        level = {"spellId": 1, "apCost": 4, "minRange": 1, "range": 3, "effects": [
+            {"effectId": 99, "diceNum": 2, "diceSide": 6, "duration": 3,
+             "triggers": "TB", "value": 0}]}
+        row = self._slot(level)
+        self.assertIsNotNone(row)
+        self.assertEqual(0.0, row["damage"])
+        self.assertEqual([0.0] * 5, row["damage_elem"])
+        self.assertEqual([0.0, 0.0, 7.0, 0.0, 0.0],
+                         row["triggered_start_of_turn_elem"])
+        self.assertEqual(7.0, row["triggered_start_of_turn"])
+        self.assertEqual(3.0, row["duration"])
+        self.assertEqual(2, row["element"])   # tick dominant, no instant
+
+    def test_irregular_tick_durations_read_zero_not_a_misarm(self):
+        # TB rows at durations 2 and 3 cannot arm one timer: the partition
+        # reads zero (as it already did as instant damage) instead of
+        # inventing a duration.
+        level = {"spellId": 1, "apCost": 4, "minRange": 1, "range": 3, "effects": [
+            {"effectId": 100, "diceNum": 1, "diceSide": 4, "duration": 0,
+             "triggers": "I", "value": 0},
+            {"effectId": 99, "diceNum": 1, "diceSide": 4, "duration": 2,
+             "triggers": "TB", "value": 0},
+            {"effectId": 99, "diceNum": 1, "diceSide": 4, "duration": 3,
+             "triggers": "TB", "value": 0}]}
+        row = self._slot(level)
+        self.assertEqual(2.5, row["damage"])
+        self.assertEqual([0.0] * 5, row["triggered_start_of_turn_elem"])
+        self.assertEqual(0.0, row["triggered_start_of_turn"])
 
 
 class PositionalRetentionSyntheticTests(unittest.TestCase):
@@ -249,6 +306,167 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(slot["heal"], 0.0)
         self.assertEqual(slot["rmax"], 2.0)
         self.assertFalse(slot["ally"])
+
+
+class _FakeTouch:
+    """One-species Touch stand-in for `build_dataset.build(touch=...)`.
+
+    `kit` returns fresh row copies per call (the builder reads rows across
+    samples); the grade sits at level 5 so every picked enemy is this
+    species at every sample.
+    """
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def monster_rows(self):
+        return [{"id": 101, "is_boss": False, "spells": [1], "grades": [{
+            "grade": 1, "level": 5, "life_points": 100, "action_points": 6,
+            "movement_points": 3, "neutral_res": 0, "earth_res": 0,
+            "fire_res": 0, "water_res": 0, "air_res": 0}]}]
+
+    def kit(self, monster_id, slots, grade=1):
+        out = []
+        for row in self._rows:
+            copied = dict(row)
+            for key, value in copied.items():
+                if isinstance(value, list):
+                    copied[key] = list(value)
+            out.append(copied)
+        while len(out) < slots:
+            out.append(dict(out[-1], ap=6.0, rmin=0.0, rmax=0.0, damage=0.0,
+                            heal=0.0, element=0, ally=False))
+        return out[:slots]
+
+    def boss_levels(self):
+        return {}
+
+    def summon_line(self, ids, level):
+        return (0, 0.0, 0.0)
+
+
+ELEM_TABLES = ("spell_damage_elem", "spell_triggered_start_of_turn_elem",
+               "spell_triggered_end_of_turn_elem")
+
+
+class BuildDatasetElemTests(unittest.TestCase):
+    """w30: `build_dataset` registers and writes the three per-element
+    tables; Touch rows fill them, rows without elem keys read zero vectors,
+    and the env's per-row fallback keeps those rows' scalar damage alive."""
+
+    @staticmethod
+    def _rows():
+        multi = {"ap": 4.0, "rmin": 1.0, "rmax": 3.0, "damage": 9.5,
+                 "damage_elem": [0.0, 0.0, 7.0, 2.5, 0.0], "heal": 0.0,
+                 "element": 2, "ally": False,
+                 "triggered_start_of_turn": 2.5,
+                 "triggered_start_of_turn_elem": [0.0, 0.0, 0.0, 2.5, 0.0],
+                 "triggered_end_of_turn": 0.0,
+                 "triggered_end_of_turn_elem": [0.0] * 5}
+        mono = {"ap": 4.0, "rmin": 1.0, "rmax": 3.0, "damage": 20.0,
+                "heal": 0.0, "element": 1, "ally": False}
+        return [multi, mono]
+
+    def test_fake_touch_build_writes_elem_vectors_at_the_enemy_slot(self):
+        data = build_dataset.build(4, 11, touch=_FakeTouch(self._rows()),
+                                   level_min=5, level_max=5)
+        for col in ELEM_TABLES:
+            self.assertEqual((4, 5, 4, 5), data[col].shape, col)
+        occupied = [(b, a) for b in range(4) for a in range(1, 5)
+                    if data["hp"][b, a] > 0]
+        self.assertTrue(occupied)
+        for b, a in occupied:
+            # Slot 0: the multi-element row, verbatim, TB tick included.
+            np.testing.assert_allclose(data["spell_damage_elem"][b, a, 0],
+                                       [0.0, 0.0, 7.0, 2.5, 0.0])
+            np.testing.assert_allclose(
+                data["spell_triggered_start_of_turn_elem"][b, a, 0],
+                [0.0, 0.0, 0.0, 2.5, 0.0])
+            np.testing.assert_allclose(
+                data["spell_triggered_end_of_turn_elem"][b, a, 0], 0.0)
+            self.assertEqual(9.5, float(data["spell_damage"][b, a, 0]))
+            self.assertEqual(2.5, float(
+                data["spell_triggered_start_of_turn"][b, a, 0]))
+            # Slot 1: scalar-only row -> zero vectors, scalar intact.
+            self.assertEqual(20.0, float(data["spell_damage"][b, a, 1]))
+            for col in ELEM_TABLES:
+                np.testing.assert_allclose(data[col][b, a, 1], 0.0)
+
+    def test_invented_build_registers_all_zero_elem_tables(self):
+        data = build_dataset.build(4, 5)
+        for col in ELEM_TABLES:
+            self.assertEqual((4, 5, 4, 5), data[col].shape, col)
+            np.testing.assert_array_equal(data[col], np.zeros_like(data[col]))
+        self.assertGreater(float(data["spell_damage"].max()), 0.0)
+
+    def test_mixed_pack_zero_vector_rows_still_deal_scalar_damage_in_env(self):
+        # The critical presence check: elem tables present pack-wide, one
+        # multi-element row and scalar-only rows (zero vectors) side by
+        # side. The mono row must pay its scalar column at the dominant
+        # element's resistance, and a scalar-only TB row must arm and pay
+        # its scalar tick -- a pack-level vector switch would zero both.
+        from combat.encounter import env as enc_env
+
+        cfg = enc_env.Config(allies=1, enemies=1, spells=2)
+        jnp = enc_env.jnp
+        spec = {
+            "hp": jnp.asarray(np.full((3, 2), 200.0, np.float32)),
+            "max_hp": jnp.asarray(np.full((3, 2), 200.0, np.float32)),
+            "ap_max": jnp.asarray(np.tile([[12.0, 6.0]], (3, 1)).astype(np.float32)),
+            "mp_max": jnp.asarray(np.tile([[6.0, 3.0]], (3, 1)).astype(np.float32)),
+            "power": jnp.zeros((3, 2), np.float32),
+            "res": jnp.asarray(np.zeros((3, 2, 5), np.float32)),
+            "dist": jnp.asarray(np.full((3, 2), 3.0, np.float32)),
+            "initiative": jnp.asarray(np.tile([[0.0, 1.0]], (3, 1)).astype(np.float32)),
+            "alive": jnp.asarray(np.ones((3, 2), bool)),
+            "first_team": jnp.zeros((3,), np.int32),
+        }
+        res = np.zeros((3, 2, 5), np.float32)
+        res[0, 1, 1] = 50.0   # earth resist on the instant boards
+        res[1, 1, 1] = 50.0
+        spec["res"] = jnp.asarray(res)
+
+        def col(values, dtype=np.float32):
+            return jnp.asarray(np.asarray(values, dtype).reshape(3, 2, 2),
+                               dtype)
+
+        damage = np.zeros((3, 2, 2), np.float32)
+        damage[:, 0, 0] = [30.0, 20.0, 0.0]   # multi / mono-scalar / pure-TB
+        elem = np.zeros((3, 2, 2, 5), np.float32)
+        elem[0, 0, 0] = [0.0, 20.0, 10.0, 0.0, 0.0]
+        tick = np.zeros((3, 2, 2), np.float32)
+        tick[:, 0, 0] = [0.0, 0.0, 12.0]
+        duration = np.zeros((3, 2, 2), np.float32)
+        duration[2, 0, 0] = 2.0
+        tables = {
+            "spell_ap": col(np.full((3, 2, 2), 12.0)),
+            "spell_rmin": col(np.full((3, 2, 2), 1.0)),
+            "spell_rmax": col(np.full((3, 2, 2), 6.0)),
+            "spell_damage": jnp.asarray(damage),
+            "spell_heal": col(np.zeros((3, 2, 2))),
+            "spell_element": col(np.ones((3, 2, 2)), np.int32),
+            "spell_ally": col(np.zeros((3, 2, 2), bool), bool),
+            "spell_damage_elem": jnp.asarray(elem),
+            "spell_triggered_start_of_turn": jnp.asarray(tick),
+            "spell_triggered_start_of_turn_elem": jnp.zeros((3, 2, 2, 5), np.float32),
+            "spell_triggered_end_of_turn_elem": jnp.zeros((3, 2, 2, 5), np.float32),
+            "spell_duration": jnp.asarray(duration),
+        }
+        # Premise: the mono and tick rows carry present-but-zero vectors.
+        self.assertEqual(20.0, float(np.asarray(tables["spell_damage"])[1, 0, 0]))
+        np.testing.assert_allclose(np.asarray(tables["spell_damage_elem"])[1, 0, 0], 0.0)
+        acts = {"move": jnp.ones((3, 2), np.int32),
+                "spell": jnp.asarray([[0, cfg.spells]] * 3, np.int32),
+                "target": jnp.asarray([[1, 0]] * 3, np.int32)}
+        state = enc_env.step(enc_env.initial_state(spec, tables, cfg), acts,
+                             tables, cfg)
+        hp = np.asarray(state["hp"])[:, 1]
+        # Multi: earth 20 at 50% (10) + fire 10 (10) = 20. Mono scalar-only:
+        # floor(20 * 0.5) = 10 -- not zeroed by its zero vector.
+        np.testing.assert_allclose(hp, [180.0, 190.0, 188.0])
+        # Scalar TB armed at 12 and already ticked once at the flip.
+        self.assertEqual(12.0, float(np.asarray(state["dot_damage"])[2, 1]))
+        np.testing.assert_allclose(np.asarray(state["dot_damage_elem"])[2, 1], 0.0)
 
 
 class GeneratorTests(unittest.TestCase):

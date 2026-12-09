@@ -263,6 +263,11 @@ def _fill_ally(b: int, a: int, level: int,
             if key not in ("duration", "state_duration") and value:
                 stats["player_slots_with_a_forced_effect"] = \
                     stats.get("player_slots_with_a_forced_effect", 0) + 1
+        for key in ("damage_elem", "triggered_start_of_turn_elem",
+                    "triggered_end_of_turn_elem"):
+            vec = row.get(key)
+            if vec is not None:
+                tables["spell_" + key][b, a, s] = vec
 
     # `pstats`, not `stats`: this name shadowed the counters dict the caller passes in, so
     # the first truncated kit in the run raised KeyError and the meta's `source_stats`
@@ -362,15 +367,23 @@ def build(samples: int, seed: int, max_enemies: int = 4,
     # generator, so a player spell that dispels is still invisible here -- recorded rather than
     # silently assumed, because an absent column and a zero column mean the same thing to the
     # environment and only one of them is true. The triggered/state columns below are registered
-    # the same way (`row.get(key, 0)` at every write loop): neither source row builder emits
-    # them yet -- `columns_from_record` types no TB/TE/state, `touch.kit` drops duration!=0
-    # effects -- so they read zero until those builders do, instead of being absent.
+    # the same way (`row.get(key, 0)` at every write loop): `columns_from_record` types no
+    # TB/TE/state, so official rows read zero there, while Touch rows carry the tick scalars
+    # (and vectors below) from `touch_source.slot`.
     for key in ("spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
                 "spell_duration", "spell_summon_bodies", "spell_summon_hp",
                 "spell_summon_damage", "spell_triggered_start_of_turn",
                 "spell_triggered_end_of_turn", "spell_state_add",
                 "spell_state_remove", "spell_state_duration"):
         tables[key] = np.zeros((samples, n, slots), dtype=np.float32)
+    # Per-element vectors [B, N, S, 5], always registered like the mechanic
+    # columns above: Touch rows fill them (`damage_elem` / tick `_elem` keys),
+    # official and invented rows carry no such keys and read the zero vector.
+    # Presence is therefore per-pack, so the env prices a zero vector row from
+    # its scalar column (per-row fallback in `env`), never as zero damage.
+    for key in ("spell_damage_elem", "spell_triggered_start_of_turn_elem",
+                "spell_triggered_end_of_turn_elem"):
+        tables[key] = np.zeros((samples, n, slots, 5), dtype=np.float32)
 
     spec = {
         "hp": np.zeros((samples, n), dtype=np.float32),
@@ -501,6 +514,11 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                     if key not in ("duration", "state_duration") and row.get(key):
                         stats["enemy_slots_with_a_forced_effect"] = (
                             stats.get("enemy_slots_with_a_forced_effect", 0) + 1)
+                for key in ("damage_elem", "triggered_start_of_turn_elem",
+                            "triggered_end_of_turn_elem"):
+                    vec = row.get(key)
+                    if vec is not None:
+                        tables["spell_" + key][b, slot, s] = vec
                 # Bodies, per body's HP, per body's best damage line -- resolved here rather than in
                 # `slot()` because the grade that decides them is the *summoner's*, which this loop
                 # knows and the row builder does not.

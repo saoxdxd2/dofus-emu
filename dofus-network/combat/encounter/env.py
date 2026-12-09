@@ -95,10 +95,13 @@ STATE_TABLES = ("spell_state_add", "spell_state_remove", "spell_state_duration")
 # the summed EV exactly when this table is present (see `live_adapter`:
 # builders emit the sum only under the same mech gating that emits these
 # vectors, so a legacy pack's `spell_damage` stays the dominant-element
-# EV and the scalar path below stays bit-identical). When present, the
-# vectors are authoritative for physics: total =
-# sum_e floor(dmg_e * (100 + power_e) / 100 * (100 - res_e) / 100), with
-# power_e read through the per-element picker (neutral -> earth slot).
+# EV and the scalar path below stays bit-identical). Presence is per-pack
+# but authority is per-row: a nonzero raw vector is authoritative for
+# physics (total = sum_e floor(...) below, power_e through the picker,
+# neutral -> earth slot), while a present-but-zero vector -- the registered
+# zeros `build_dataset` writes for official/invented rows -- falls back to
+# that row's scalar column, so registering the tables can never zero a
+# damaging spell's cast.
 # That mirrors the client, which computes each elementary damage
 # separately (`_computeDamage`, beautified/script.js:87044), applies that
 # element's resistance and truncates per element (script.js:87160-87163;
@@ -370,6 +373,16 @@ def _elem_total(dmg_vec: jax.Array, power_vec: jax.Array,
     return jnp.sum(_elem_priced(dmg_vec, power_vec, res_vec), axis=1)
 
 
+def _vec_or_scalar(vec_total: jax.Array, scalar_total: jax.Array,
+                   raw_vec: jax.Array) -> jax.Array:
+    """Per-row vector authority: `vec_total` where the raw vector is nonzero,
+    else the scalar total. The condition reads the RAW vector, not the priced
+    total: a nonzero vector whose per-element floors all land on zero still
+    owns the row (the client's per-element truncation), while a zero vector
+    is a legacy row carrying no split at all."""
+    return jnp.where(jnp.sum(raw_vec, axis=1) > 0.0, vec_total, scalar_total)
+
+
 def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
                rule_kind, rule_p1, rule_p2, rule_p3, rule_window, res_strip,
                strip_rounds, boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
@@ -411,8 +424,11 @@ def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
     dmg_power = _power_row_pick(power_i, f["element"])
     heal_power = (power_i if power_i.ndim == 1
                   else power_i[:, _HEAL_POWER_INDEX])
+    raw = f["damage"] * (100.0 + dmg_power) / 100.0
+    raw = jnp.where(kind_t == _R_FLAT, jnp.maximum(raw - p1t, 0.0), raw)
+    scalar_damage = jnp.floor(raw * (100.0 - resist) / 100.0)
     if f.get("damage_elem") is not None:
-        # Per-element twin of the scalar below: each element's raw damage
+        # Per-element twin of the scalar line: each element's raw damage
         # scales by its own power slot, takes its own (stripped) resistance
         # -- a vulnerable window zeroes every element's resistance -- and
         # floors; the cast pays the sum. The flat reduction is a cast-level
@@ -420,7 +436,8 @@ def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
         # their raw damage (`raw_e - p1 * raw_e / total`, clamped at 0):
         # a mono-element cast then reduces by exactly p1 before resistance,
         # bit-identical to the scalar line. Rule triggers below still key
-        # on the dominant `spell_element` column, as before.
+        # on the dominant `spell_element` column, as before. A zero raw
+        # vector is a legacy row and pays the scalar line (per-row fallback).
         res_vec = _gather_target(res, tgt) - strip_row
         res_vec = jnp.where(vulnerable[:, None], 0.0, res_vec)
         raw_vec = f["damage_elem"] * (100.0 + _power_row_elems(power_i)) / 100.0
@@ -429,11 +446,10 @@ def _rule_cast(hp, max_hp, team, alive, dist, power_i, res, round_b, acting,
         raw_vec = jnp.where(
             (kind_t == _R_FLAT)[:, None],
             jnp.maximum(raw_vec - share * p1t[:, None], 0.0), raw_vec)
-        damage = jnp.sum(jnp.floor(raw_vec * (100.0 - res_vec) / 100.0), axis=1)
+        vec_damage = jnp.sum(jnp.floor(raw_vec * (100.0 - res_vec) / 100.0), axis=1)
+        damage = _vec_or_scalar(vec_damage, scalar_damage, f["damage_elem"])
     else:
-        raw = f["damage"] * (100.0 + dmg_power) / 100.0
-        raw = jnp.where(kind_t == _R_FLAT, jnp.maximum(raw - p1t, 0.0), raw)
-        damage = jnp.floor(raw * (100.0 - resist) / 100.0)
+        damage = scalar_damage
 
     # Phase damage is the caster's own outgoing multiplier while its life is low.
     kind_c = rule_kind[:, caster]
@@ -797,16 +813,20 @@ def step(state: Dict[str, jax.Array],
         # board both pickers return the legacy scalar, unchanged.
         spell_power = _power_for(power, i, f["element"])
         heal_power = _heal_power(power, i)
+        scalar_damage = jnp.floor(f["damage"] * (100.0 + spell_power) / 100.0
+                                  * (100.0 - resist) / 100.0)
         if f["damage_elem"] is not None:
             # Per-element pricing (see DAMAGE_ELEM_TABLES): each nonzero
             # element floors against its own resistance and power slot,
             # then the cast pays the sum. A mono-element vector takes
-            # exactly the scalar line's arithmetic on its one element.
-            damage = _elem_total(f["damage_elem"], _power_for_elems(power, i),
-                                 _gather_target(res, tgt))
+            # exactly the scalar line's arithmetic on its one element. A
+            # zero raw vector pays `scalar_damage` instead (per-row fallback).
+            damage = _vec_or_scalar(
+                _elem_total(f["damage_elem"], _power_for_elems(power, i),
+                            _gather_target(res, tgt)),
+                scalar_damage, f["damage_elem"])
         else:
-            damage = jnp.floor(f["damage"] * (100.0 + spell_power) / 100.0
-                               * (100.0 - resist) / 100.0)
+            damage = scalar_damage
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
 
         for _ in range(cfg.casts_per_turn):
@@ -867,11 +887,19 @@ def step(state: Dict[str, jax.Array],
                     # resistance as they stand now), stored as a vector so
                     # each tick pays its own element against the resistance
                     # the cast saw -- exactly the scalar tick's contract,
-                    # per element. `dot_damage` keeps the stored sum.
+                    # per element. `dot_damage` keeps the stored sum. A zero
+                    # raw tick vector arms the scalar tick instead (per-row
+                    # fallback; the stored vector stays zero and the tick
+                    # payment below reads the scalar `dot_damage`).
                     tick_vec = _elem_priced(f["triggered_start_of_turn_elem"],
                                             _power_for_elems(power, i),
                                             _gather_target(res, tgt))
-                    tick = jnp.sum(tick_vec, axis=1)
+                    tick = _vec_or_scalar(
+                        jnp.sum(tick_vec, axis=1),
+                        jnp.floor(f["triggered_start_of_turn"]
+                                  * (100.0 + spell_power) / 100.0
+                                  * (100.0 - resist) / 100.0),
+                        f["triggered_start_of_turn_elem"])
                     dot_damage_elem = at(dot_damage_elem)[rows, tgt].set(
                         jnp.where(armed[:, None], tick_vec,
                                   dot_damage_elem[rows, tgt]))
@@ -893,7 +921,12 @@ def step(state: Dict[str, jax.Array],
                     tick_vec_eot = _elem_priced(
                         f["triggered_end_of_turn_elem"],
                         _power_for_elems(power, i), _gather_target(res, tgt))
-                    tick_eot = jnp.sum(tick_vec_eot, axis=1)
+                    tick_eot = _vec_or_scalar(
+                        jnp.sum(tick_vec_eot, axis=1),
+                        jnp.floor(f["triggered_end_of_turn"]
+                                  * (100.0 + spell_power) / 100.0
+                                  * (100.0 - resist) / 100.0),
+                        f["triggered_end_of_turn_elem"])
                     dot_eot_damage_elem = at(dot_eot_damage_elem)[rows, tgt].set(
                         jnp.where(armed_eot[:, None], tick_vec_eot,
                                   dot_eot_damage_elem[rows, tgt]))
@@ -1055,8 +1088,15 @@ def step(state: Dict[str, jax.Array],
         # both columns cannot cross-fire at one boundary.
         ending = (team == acting[:, None]) & alive & still_running[:, None]
         tick_eot_now = ending & (dot_eot_rounds > 0.0)
-        eot_amt = (jnp.sum(dot_eot_damage_elem, axis=-1) if has_dot_eot_elem
-                   else dot_eot_damage)
+        # Per-row fallback at payment: a scalar-armed tick stores a zero
+        # vector beside a nonzero `dot_eot_damage` (arm site above), so a
+        # zero vector sum pays the scalar. A vector-armed tick whose priced
+        # floors are all zero stored `dot_eot_damage` 0 at arm time, so the
+        # same where still pays 0 there.
+        _vec_amt = (jnp.sum(dot_eot_damage_elem, axis=-1) if has_dot_eot_elem
+                    else None)
+        eot_amt = (jnp.where(_vec_amt > 0.0, _vec_amt, dot_eot_damage)
+                   if has_dot_eot_elem else dot_eot_damage)
         hp = hp - jnp.where(tick_eot_now, eot_amt, 0.0)
         dot_eot_rounds = jnp.where(tick_eot_now, dot_eot_rounds - 1.0, dot_eot_rounds)
         dot_eot_damage = jnp.where(dot_eot_rounds > 0.0, dot_eot_damage, 0.0)
@@ -1071,8 +1111,10 @@ def step(state: Dict[str, jax.Array],
         # is gone, with no tick before the first one and none after expiry.
         incoming = (team == (1 - acting)[:, None]) & alive & still_running[:, None]
         tick_now = incoming & (dot_rounds > 0.0)
-        tick_amt = (jnp.sum(dot_damage_elem, axis=-1) if has_dot_elem
-                    else dot_damage)
+        _vec_amt = (jnp.sum(dot_damage_elem, axis=-1) if has_dot_elem
+                    else None)
+        tick_amt = (jnp.where(_vec_amt > 0.0, _vec_amt, dot_damage)
+                    if has_dot_elem else dot_damage)
         hp = hp - jnp.where(tick_now, tick_amt, 0.0)
         dot_rounds = jnp.where(tick_now, dot_rounds - 1.0, dot_rounds)
         dot_damage = jnp.where(dot_rounds > 0.0, dot_damage, 0.0)
@@ -1281,12 +1323,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             damage = jnp.floor(_roll * (100.0 + spell_power) / 100.0
                                * (100.0 - resist) / 100.0)
         elif f["damage_elem"] is not None:
-            # Same per-element pricing as the legacy body. The stochastic
+            # Same per-element pricing as the legacy body, including the
+            # per-row zero-vector fallback to the scalar line. The stochastic
             # branch above keeps the scalar summed-bounds roll at the
             # dominant element (one roll cannot price five elements);
             # that residual is unchanged from the dominant-only bounds.
-            damage = _elem_total(f["damage_elem"], _power_for_elems(power, i),
-                                 _gather_target(res, tgt))
+            damage = _vec_or_scalar(
+                _elem_total(f["damage_elem"], _power_for_elems(power, i),
+                            _gather_target(res, tgt)),
+                jnp.floor(f["damage"] * (100.0 + spell_power) / 100.0
+                          * (100.0 - resist) / 100.0),
+                f["damage_elem"])
         else:
             damage = jnp.floor(f["damage"] * (100.0 + spell_power) / 100.0
                                * (100.0 - resist) / 100.0)
@@ -1328,7 +1375,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 tick_vec = _elem_priced(f["triggered_start_of_turn_elem"],
                                         _power_for_elems(power, i),
                                         _gather_target(res, tgt))
-                tick = jnp.sum(tick_vec, axis=1)
+                tick = _vec_or_scalar(
+                    jnp.sum(tick_vec, axis=1),
+                    jnp.floor(f["triggered_start_of_turn"]
+                              * (100.0 + spell_power) / 100.0
+                              * (100.0 - resist) / 100.0),
+                    f["triggered_start_of_turn_elem"])
                 dot_damage_elem = at(dot_damage_elem)[rows, tgt].set(
                     jnp.where(armed[:, None], tick_vec,
                               dot_damage_elem[rows, tgt]))
@@ -1346,7 +1398,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 tick_vec_eot = _elem_priced(
                     f["triggered_end_of_turn_elem"],
                     _power_for_elems(power, i), _gather_target(res, tgt))
-                tick_eot = jnp.sum(tick_vec_eot, axis=1)
+                tick_eot = _vec_or_scalar(
+                    jnp.sum(tick_vec_eot, axis=1),
+                    jnp.floor(f["triggered_end_of_turn"]
+                              * (100.0 + spell_power) / 100.0
+                              * (100.0 - resist) / 100.0),
+                    f["triggered_end_of_turn_elem"])
                 dot_eot_damage_elem = at(dot_eot_damage_elem)[rows, tgt].set(
                     jnp.where(armed_eot[:, None], tick_vec_eot,
                               dot_eot_damage_elem[rows, tgt]))
@@ -1483,8 +1540,15 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         ending = ((team == acting[:, None]) & alive
                   & (flip & still_running)[:, None])
         tick_eot_now = ending & (dot_eot_rounds > 0.0)
-        eot_amt = (jnp.sum(dot_eot_damage_elem, axis=-1) if has_dot_eot_elem
-                   else dot_eot_damage)
+        # Per-row fallback at payment: a scalar-armed tick stores a zero
+        # vector beside a nonzero `dot_eot_damage` (arm site above), so a
+        # zero vector sum pays the scalar. A vector-armed tick whose priced
+        # floors are all zero stored `dot_eot_damage` 0 at arm time, so the
+        # same where still pays 0 there.
+        _vec_amt = (jnp.sum(dot_eot_damage_elem, axis=-1) if has_dot_eot_elem
+                    else None)
+        eot_amt = (jnp.where(_vec_amt > 0.0, _vec_amt, dot_eot_damage)
+                   if has_dot_eot_elem else dot_eot_damage)
         hp = hp - jnp.where(tick_eot_now, eot_amt, 0.0)
         dot_eot_rounds = jnp.where(tick_eot_now, dot_eot_rounds - 1.0, dot_eot_rounds)
         dot_eot_damage = jnp.where(dot_eot_rounds > 0.0, dot_eot_damage, 0.0)
@@ -1498,8 +1562,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         incoming = ((team == (1 - acting)[:, None]) & alive
                     & (flip & still_running)[:, None])
         tick_now = incoming & (dot_rounds > 0.0)
-        tick_amt = (jnp.sum(dot_damage_elem, axis=-1) if has_dot_elem
-                    else dot_damage)
+        _vec_amt = (jnp.sum(dot_damage_elem, axis=-1) if has_dot_elem
+                    else None)
+        tick_amt = (jnp.where(_vec_amt > 0.0, _vec_amt, dot_damage)
+                    if has_dot_elem else dot_damage)
         hp = hp - jnp.where(tick_now, tick_amt, 0.0)
         dot_rounds = jnp.where(tick_now, dot_rounds - 1.0, dot_rounds)
         dot_damage = jnp.where(dot_rounds > 0.0, dot_damage, 0.0)
