@@ -280,6 +280,39 @@ class PairedCorpusTests(unittest.TestCase):
         self.assertLess(float(returns.min()), 0.0)
         self.assertGreater(float(returns.max()), 0.0)
 
+    def test_paired_halves_agree_in_sign_when_initiative_ties(self):
+        """The tied-initiative reversal must not flip a half's return sign.
+
+        On the kept tables initiative takes a handful of values (97-100), so
+        most sampled pairs tie and the reversal in `_paired_chunk` -- not the
+        initiative order -- is what puts the same build first in both halves,
+        from opposite seats. The actor is then the same build on the same
+        turn, and its actor-relative returns must *agree*: mean |r1 - r2| over
+        pairs must be well below mean |r1 + r2|. A sign flip in the reversed
+        half would invert that inequality (measured here: 0.057 against
+        0.149, same-signed in 24 of 25 pairs).
+        """
+        _, X, _groups, returns, seats, pairs, _meta = self.rows
+        self.assertGreater(len(X), 0, "cannot check a pairing that is empty")
+        first, second = [], []
+        for pid in np.unique(pairs):
+            rows = np.flatnonzero(pairs == pid)
+            seat1 = returns[rows[seats[rows] == 1]]
+            seat2 = returns[rows[seats[rows] == 2]]
+            if len(seat1) and len(seat2):
+                first.append(float(seat1.mean()))
+                second.append(float(seat2.mean()))
+        first = np.asarray(first)
+        second = np.asarray(second)
+        self.assertGreater(len(first), 0)
+        self.assertLess(float(np.abs(first - second).mean()),
+                        float(np.abs(first + second).mean()),
+                        "reversed half's returns are sign-flipped against "
+                        "its pair: |r1-r2|=%r |r1+r2|=%r over %d pairs"
+                        % (float(np.abs(first - second).mean()),
+                           float(np.abs(first + second).mean()),
+                           len(first)))
+
 
 class DuelingHeadTests(unittest.TestCase):
     """The decomposition, tested as a property rather than as a shape."""
@@ -386,6 +419,23 @@ class CVaRTests(unittest.TestCase):
         self.assertAlmostEqual(float(dv.cvar_of(logits, 1.0)[0]),
                                float(dv.value_of(logits)[0]), places=4)
 
+    def test_the_downside_target_is_each_plans_own_normalised_return(self):
+        """Regression pin for the `train_dueling` downside estimand.
+
+        The target is per plan, in the normalised units `cvar_of` decodes --
+        not one board-level worst-tail number broadcast to every plan in raw
+        units, which pushed the best plans' tails down to the board minimum
+        and anti-ranked held-out boards at small corpus sizes.
+        """
+        from combat import duel_value as dv
+
+        td = np.array([[0.4, -0.2, 0.1, 0.0]], np.float32)
+        got = dv._plan_tail_targets(td, 0.5)
+        np.testing.assert_allclose(got, [[0.8, -0.4, 0.2, 0.0]])
+        self.assertEqual(len(set(np.round(got[0], 6).tolist())), 4,
+                         "plans on one board share a downside target: %r"
+                         % (got,))
+
     def test_cvar_ranks_a_safe_plan_over_a_gamble_with_the_same_mean(self):
         """The reason the policy ranks by CVaR at all.
 
@@ -425,7 +475,12 @@ class PairedFitTests(unittest.TestCase):
             import jax  # noqa: F401
         except ImportError:
             raise unittest.SkipTest("the dueling fit needs the optional jax dependency")
-        dv, X, groups, returns, seats, pairs, meta = _paired_rows(games=20)
+        # 40 games, not 20: at 20 the corpus held 72 boards and only 11 landed
+        # in validation, so `val_cvar_top1 > 0.5` was a coin flip over 11
+        # boards -- it passed on the tpu table (all-groups tail correlation
+        # still negative there) and failed deterministically on gen. 40 games
+        # puts 21 boards in validation; the threshold is unchanged.
+        dv, X, groups, returns, seats, pairs, meta = _paired_rows(games=40)
         if len(set(groups.tolist())) < 8:
             raise unittest.SkipTest("not enough decision points to fit")
         cls.fitted = dv.train_dueling(X, groups, returns, seats, pairs=pairs,

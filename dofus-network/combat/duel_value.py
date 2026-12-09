@@ -1405,21 +1405,26 @@ def train_listwise(X: np.ndarray, groups: np.ndarray, returns: np.ndarray,
     return {"params": served, "report": report}
 
 
-def _tail_targets(values: np.ndarray, mask: np.ndarray, alpha: float) -> np.ndarray:
-    """Per row, the mean of the worst ``alpha`` of that board's measured returns.
+def _plan_tail_targets(values: np.ndarray, scale: float) -> np.ndarray:
+    """Per-plan downside targets, in the units :func:`cvar_of` decodes.
 
-    Computed from the measured returns directly, not from the decoded two-hot
-    target: the head is being taught what the tail *is*, so deriving the target
-    from the encoding would make the objective a reconstruction of itself.
+    Each plan's measured tail proxy is its own measured return, normalised by
+    the same percentile scale as the two-hot targets. The corpus stores one
+    scalar per plan (``rollout_truth`` averages its rollouts), so no per-plan
+    tail spread beyond the return itself is in the data to fit.
+
+    The previous target broadcast one board-level number -- the mean of the
+    board's worst ``alpha`` returns, in *raw* return units -- to every plan on
+    the board, against a prediction decoded in *normalised* units: wrong
+    estimand (every plan's tail taught to equal the board minimum, hardest on
+    the best plans, whose predicted tails sat furthest above it; measured
+    mean-minus-CVaR gap 1.19 for best plans vs 1.01 for worst under the old
+    loss) and wrong units (raw targets against normalised predictions, scale
+    0.46 on the gen corpus). On that corpus at test scale the fitted tail
+    ranked held-out plans anti-correlated with their returns (pooled
+    within-board ``r = -0.46``) while the mean ranked them at ``r = +0.87``.
     """
-    order = np.argsort(np.where(mask > 0, values, 1e9), axis=1, kind="stable")
-    sorted_values = np.take_along_axis(values, order, axis=1)
-    count = np.maximum(mask.sum(axis=1, keepdims=True), 1.0)
-    keep = np.maximum(np.round(count * alpha), 1.0)
-    positions = np.arange(values.shape[1])[None, :]
-    weight = positions < keep
-    total = np.where(weight, sorted_values, 0.0).sum(axis=1)
-    return (total / keep.reshape(-1)).astype(np.float32)
+    return np.clip(values / scale, -1.0, 1.0).astype(np.float32)
 
 
 def _seat_slots(groups: np.ndarray, seats: np.ndarray, ids: np.ndarray,
@@ -1469,10 +1474,23 @@ def train_dueling(X: np.ndarray, groups: np.ndarray, returns: np.ndarray,
                 is what teaches the *shape* of the return, not just an order.
     ``listwise`` conditional logit on the board's softmaxed returns. This is the
                 within-board signal, and it is what makes the head rank at all.
-    ``0.1 * downside`` |CVaR_alpha(predicted) - CVaR_alpha(measured)|. Without
-                it the second moment the policy reads is never fitted directly:
-                a two-hot head trained only on cross-entropy reproduces the mean
-                well and its tail is whatever the bins happen to imply.
+    ``0.1 * downside`` |CVaR_alpha(predicted) - measured return| per plan, in
+                the normalised units the head decodes (see
+                :func:`_plan_tail_targets`). Without it the second moment the
+                policy reads is never fitted directly: a two-hot head trained
+                only on cross-entropy reproduces the mean well and its tail is
+                whatever the bins happen to imply.
+    ``tail-listwise`` the same conditional logit as ``listwise`` but scored on
+                the predicted CVaR. The policy ranks plans by the tail, so the
+                tail's *ordering* is fitted directly rather than hoped for as a
+                side effect of the mean's. The absolute downside term alone
+                cannot do this: its gradient reaches only the lowest bins, and
+                measured replacing its target (board broadcast, raw units ->
+                per plan, normalised) changed no reported metric at 4 decimal
+                places -- the term was not reaching the ordering at all. At
+                small corpus sizes the unfitted tail anti-ranked plans
+                (measured pooled within-board ``r = -0.46`` on the gen corpus
+                at 72 boards, against ``+0.87`` for the mean).
 
     The split is by **board**. ``generate_paired`` emits two groups per physical
     board (one per seat assignment), and they are separate groups here, so the
@@ -1490,12 +1508,12 @@ def train_dueling(X: np.ndarray, groups: np.ndarray, returns: np.ndarray,
     seats = np.asarray(seats, np.int32)
     sd = _seat_slots(groups, seats, ids, Xd.shape[1])
     q = _soft_targets(td, mask, temp)
-    tail = _tail_targets(td, mask, alpha)
 
     # Percentile scaling, then symlog, then two-hot -- the order `train` uses and
     # for the same reason: two-hot before scaling puts the mass in two centre
     # bins and the head never sees the tails it is asked to predict.
     scale = float(np.percentile(np.abs(returns), 95)) or 1.0
+    tail = _plan_tail_targets(td, scale)
     normalised = np.clip(returns / scale, -1.0, 1.0)
     encoded = two_hot(symlog(normalised))
     T = np.zeros((len(ids), Xd.shape[1], BINS), np.float32)
@@ -1545,13 +1563,22 @@ def train_dueling(X: np.ndarray, groups: np.ndarray, returns: np.ndarray,
         values = jnp.where(batch_mask > 0, values, -1e9)
         log_p = values - jax.nn.logsumexp(values, axis=1, keepdims=True)
         listwise = -jnp.sum(batch_q * log_p * batch_mask) / batch_x.shape[0]
-        # A board's tail is one number, but it is compared against every plan's
-        # predicted tail, so it has to broadcast across the plan axis.
+        # Per plan: the tail the policy will read for this plan, against this
+        # plan's own measured return in the same normalised units.
         predicted_tail = cvar_of(logits, alpha)
-        want_tail = batch_tail[:, None]
-        downside = jnp.sum(jnp.abs(predicted_tail - want_tail) * batch_mask) \
+        downside = jnp.sum(jnp.abs(predicted_tail - batch_tail) * batch_mask) \
             / jnp.maximum(jnp.sum(batch_mask), 1.0)
-        return cross + listwise + 0.1 * downside
+        # And its ordering, directly: softmax over the board's predicted tails
+        # against the same soft targets the mean is ranked by. `temp` is in raw
+        # return units, the predicted tail in units scaled by `scale`, hence
+        # the conversion that keeps the two listwise terms comparable.
+        tail_values = jnp.where(batch_mask > 0, predicted_tail, -1e9) \
+            / (temp / scale)
+        tail_logp = tail_values - jax.nn.logsumexp(tail_values, axis=1,
+                                                   keepdims=True)
+        tail_listwise = -jnp.sum(batch_q * tail_logp * batch_mask) \
+            / batch_x.shape[0]
+        return cross + listwise + tail_listwise + 0.1 * downside
 
     grad_fn = jax.jit(jax.value_and_grad(loss_fn))
     steps_per_epoch = max(1, math.ceil(len(train_idx) / batch))
