@@ -12,6 +12,7 @@ Run: PYTHONPATH=/tmp/opencode/pylibs DOFUS_FIGHT_BACKEND=numpy python3 tools/opp
 """
 from __future__ import annotations
 
+import inspect
 import json
 import sys
 from collections import Counter, defaultdict
@@ -47,15 +48,74 @@ def fight_casts(rec: dict):
     return casts, id2name, player_id
 
 
-def observed_counts(records, name_to_id):
+def _as_resolver(resolve):
+    """Normalise `resolve` to a `(name, hp=0) -> Optional[int]` callable.
+
+    Accepts a FightAdapter (uses its `resolve_actor`), a
+    `resolve(name, hp)` callable, or a `resolve(name)` callable.
+    """
+    resolve_actor = getattr(resolve, "resolve_actor", None)
+    if callable(resolve_actor):
+        return lambda name, hp=0: resolve_actor(name, hp)
+    if not callable(resolve):
+        raise TypeError("resolve must be callable or expose resolve_actor")
+    try:
+        params = list(inspect.signature(resolve).parameters.values())
+    except (TypeError, ValueError):
+        return lambda name, hp=0: resolve(name, hp)
+    positional = (inspect.Parameter.POSITIONAL_ONLY,
+                  inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    arity = sum(p.kind in positional for p in params)
+    if arity >= 2 or any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
+        return lambda name, hp=0: resolve(name, hp)
+    return lambda name, hp=0: resolve(name)
+
+
+def observed_counts(records, resolve):
+    """Per-monster observed spell counts: `{monster_id: Counter[spell_id]}`.
+
+    `resolve` is a FightAdapter or a resolver callable (see `_as_resolver`);
+    routing through `FightAdapter.resolve_actor` (not the English-only
+    `name_to_id` map) is what makes French capture names count. The hp
+    passed to the resolver is the fighter's hp at its first poll appearance
+    (starting/max hp -- later polls carry damaged hp, which would mis-pick
+    the grade for ambiguous names) or 0 when no poll fighter matches, so
+    multi-candidate names with no hp resolve deterministically (with
+    `resolve_actor`, hp=0 picks the candidate whose closest grade
+    life_points is nearest 0 -- e.g. Bouftou -> 36, the lowest id).
+    Unresolved names (`resolve` -> None) are skipped, as before.
+    """
+    resolve_name = _as_resolver(resolve)
     obs: dict[int, Counter] = defaultdict(Counter)
+    cache = {}
     for rec in records:
         casts, id2name, _pid = fight_casts(rec)
+        id2hp = {}
+        for p in rec.get("polls") or []:
+            for f in p.get("fighters") or []:
+                fid = f.get("id")
+                if fid is not None and fid not in id2hp and f.get("hp") is not None:
+                    id2hp[fid] = f["hp"] or 0
         for c in casts:
-            mid = name_to_id.get(id2name.get(c.get("source")))
+            src = c.get("source")
+            key = (id2name.get(src) or "", id2hp.get(src) or 0)
+            if key not in cache:
+                cache[key] = resolve_name(key[0], key[1])
+            mid = cache[key]
             if mid is not None:
                 obs[mid][int(c["spell"])] += 1
     return obs
+
+
+def monster_id_row(adapter, slot_actors, n_actors):
+    """`(1, n_actors)` monster_id table: player slot 0, enemies via resolve_actor."""
+    mids = np.zeros((1, n_actors), dtype=np.int32)
+    for si, f in enumerate(slot_actors):
+        if si == 0 or f.get("is_me"):
+            mids[0, si] = 0
+        else:
+            mids[0, si] = adapter.resolve_actor(f.get("name"), f.get("hp") or 0) or 0
+    return mids
 
 
 def probs_to_matrix(probs: dict) -> np.ndarray:
@@ -89,7 +149,8 @@ def main() -> int:
 
     for held_name, rec in records.items():
         train_records = [r for n, r in records.items() if n != held_name]
-        obs = observed_counts(train_records, adapter.name_to_id)
+        obs = observed_counts(train_records,
+                              lambda name, hp=0: adapter.resolve_actor(name, hp))
         probs = build_probs(obs, static_by_id, race_by_id)
         kits_mat = probs_to_matrix(probs)
         polls = rec.get("polls") or []
@@ -117,10 +178,7 @@ def main() -> int:
             slot_actors = [next(f for f in snap_fighters if f.get("is_me"))] + \
                           [f for f in snap_fighters if not f.get("is_me")]
             tables = dict(tables)
-            mids = np.zeros((1, cfg.n_actors), dtype=np.int32)
-            for si, f in enumerate(slot_actors):
-                mids[0, si] = adapter.name_to_id.get(f.get("name"), 0) or 0
-            tables["monster_id"] = mids
+            tables["monster_id"] = monster_id_row(adapter, slot_actors, cfg.n_actors)
             # per-actor dist sync
             dists = []
             for f in slot_actors:
