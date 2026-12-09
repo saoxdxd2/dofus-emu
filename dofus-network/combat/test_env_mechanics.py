@@ -577,6 +577,12 @@ MIXED_SPELL = 469        # immediate fire + TB fire on one shipped level
 MIXED_LEVEL = 2343       # effect 99 'I' 11-25 dur 0, effect 99 'TB' 10 dur 1
 TB_DURATION_SPELL = 339  # TB duration 1, another effect on the level has duration 2
 TB_DURATION_LEVEL = 1691  # effect 100 'TB' dice 12 dur 1 (mechanic max duration 2)
+TE_SPELL = 282            # "Flechette Empoisonnee" / "Poisoned Dart"
+TE_LEVEL = 1406           # effect 100 (Neutral), triggers TE, dice 1-5, duration 3
+TE_KLIME_SPELL = 3490     # Klime kit spell, effect 99 (Fire), triggers TE, dice 21-30
+TE_KLIME_LEVEL = 20653    # duration 3
+MIXED_TE_SPELL = 1014     # immediate Earth + TE Earth on one shipped level
+MIXED_TE_LEVEL = 5536     # effect 97 'I' 26-35 dur 0, effect 97 'TE' 11-35 dur 2
 
 
 def _to_xp(mapping):
@@ -882,6 +888,255 @@ class StartOfTurnParityTests(unittest.TestCase):
                 np.testing.assert_allclose(np.asarray(without[key]),
                                            np.asarray(with_zero[key]),
                                            err_msg="%s moved at step %d" % (key, k))
+
+
+class EndOfTurnDamageTests(unittest.TestCase):
+    """`triggers="TE"` is the client's end-of-turn trigger: the mirror of TB.
+
+    `Flechette Empoisonnee` (spell 282 / level 1406 / effect 100, Neutral
+    1-5, duration 3) is the shipped witness. Pre-patch the adapter averaged
+    the dice into `spell_damage` and the cast paid them once, immediately.
+    The channel now arms a per-tick damage on the target and spends one turn
+    of it at each of the target's own turn-ends -- never on cast, never at
+    the target's turn-start, exactly `duration` times. Per-tick damage is
+    floor((1+5)/2) = 3 under the same dice expectation the TB tests pin.
+    """
+
+    def _ticks(self, seq):
+        return [d for d in deltas(enemy_hp_track(seq)) if d > 0]
+
+    def test_the_shipped_te_spell_ticks_exactly_its_duration(self):
+        spec, tables = poison_board(spell_id=TE_SPELL, level_id=TE_LEVEL)
+        self.assertEqual(0.0, float(np.asarray(tables["spell_damage"])[0, 0, 0]))
+        self.assertEqual(3.0, float(np.asarray(tables["spell_triggered_end_of_turn"])[0, 0, 0]))
+        self.assertEqual(3.0, float(np.asarray(tables["spell_duration"])[0, 0, 0]))
+        seq, state = run_poison(spec, tables, steps=8)
+        track = enemy_hp_track(seq)
+        self.assertEqual(300.0, track[1],
+                         "TE damage was paid on cast, like the old lumped hit")
+        ticks = self._ticks(seq)
+        self.assertEqual(3, len(ticks), "duration 3 produced %r ticks" % (ticks,))
+        for tick in ticks:
+            self.assertAlmostEqual(3.0, tick, places=5,
+                                   msg="tick is not floor((1+5)/2)")
+        # Cast on step 0, then a tick at each enemy turn-end: steps 1, 3, 5.
+        self.assertEqual([0.0, 3.0, 0.0, 3.0, 0.0, 3.0, 0.0, 0.0], deltas(track))
+        self.assertAlmostEqual(291.0, track[-1], places=5)
+        self.assertEqual(0.0, float(np.asarray(state["dot_eot_rounds"])[0, 1]))
+        self.assertEqual(0.0, float(np.asarray(state["dot_eot_damage"])[0, 1]))
+        self.assertEqual(0.0, float(np.asarray(state["dot_rounds"])[0, 1]),
+                         "a TE cast armed the TB timer")
+
+    def test_one_turn_te_expires_after_a_single_tick(self):
+        spec, tables = poison_board(spell_id=TE_SPELL, level_id=TE_LEVEL, duration=1)
+        seq, state = run_poison(spec, tables, steps=8)
+        self.assertEqual([3.0], self._ticks(seq))
+        self.assertAlmostEqual(297.0, enemy_hp_track(seq)[-1], places=5)
+        self.assertEqual(0.0, float(np.asarray(state["dot_eot_rounds"])[0, 1]))
+
+    def test_no_te_tick_at_the_victims_turn_start(self):
+        # Enemy acts first. Its pre-cast turn-end cannot tick (nothing armed),
+        # the cast step ends at the enemy's turn-START (that boundary is the
+        # TB slot, not TE), and the first tick is its next turn-end.
+        spec, tables = poison_board(spell_id=TE_SPELL, level_id=TE_LEVEL, first_team=1)
+        state = initial_state(spec, tables, POISON_CFG)
+        self.assertEqual(0.0, float(np.asarray(state["dot_eot_rounds"])[0, 1]))
+        state = step(state, poison_actions(cast=False), tables, POISON_CFG)
+        self.assertEqual(300.0, float(np.asarray(state["hp"])[0, 1]),
+                         "a TE tick fired before the spell was cast")
+        state = step(state, poison_actions(cast=True), tables, POISON_CFG)
+        self.assertEqual(300.0, float(np.asarray(state["hp"])[0, 1]),
+                         "TE ticked at the victim's turn-start -- that is TB")
+        self.assertEqual(3.0, float(np.asarray(state["dot_eot_rounds"])[0, 1]))
+        state = step(state, poison_actions(cast=False), tables, POISON_CFG)
+        self.assertAlmostEqual(297.0, float(np.asarray(state["hp"])[0, 1]), places=5,
+                               msg="the first post-cast victim turn-end did not tick")
+
+    def test_the_klime_te_spell_ticks_its_shipped_dice(self):
+        spec, tables = poison_board(spell_id=TE_KLIME_SPELL, level_id=TE_KLIME_LEVEL)
+        self.assertEqual(25.5, float(np.asarray(tables["spell_triggered_end_of_turn"])[0, 0, 0]))
+        seq, _state = run_poison(spec, tables, steps=8)
+        self.assertEqual([25.0, 25.0, 25.0], self._ticks(seq))   # floor((21+30)/2)
+
+    def test_the_sequential_path_ticks_exactly_its_duration(self):
+        spec, tables = poison_board(spell_id=TE_SPELL, level_id=TE_LEVEL)
+        cfg = replace(POISON_CFG, sequential_casts=True)
+        state = initial_state(spec, tables, cfg)
+        self.assertIn("dot_eot_rounds", state)
+        self.assertIn("turn_pos", state)
+        pass_index = cfg.spells
+        cast = False
+        seq = []
+        for _k in range(10):
+            turn_pos = int(np.asarray(state["turn_pos"])[0])
+            acting = int(np.asarray(state["acting_team"])[0])
+            spell = np.full((1, 2), pass_index, dtype=np.int32)
+            target = np.zeros((1, 2), dtype=np.int32)
+            if acting == 0 and turn_pos == 0 and not cast:
+                spell[0, 0] = 0
+                target[0, 0] = 1
+                cast = True
+            acts = {"move": XP.asarray([[1, 1]], dtype="int32"),
+                    "spell": XP.asarray(spell, dtype="int32"),
+                    "target": XP.asarray(target, dtype="int32")}
+            state = step(state, acts, tables, cfg)
+            seq.append((float(np.asarray(state["hp"])[0, 0]),
+                        float(np.asarray(state["hp"])[0, 1])))
+        self.assertTrue(cast)
+        self.assertEqual(300.0, seq[0][1], "sequential TE was paid on cast")
+        self.assertEqual([3.0, 3.0, 3.0], self._ticks(seq))
+        self.assertAlmostEqual(291.0, enemy_hp_track(seq)[-1], places=5)
+        self.assertTrue(all(player == 300.0 for player, _enemy in seq))
+        self.assertEqual(0.0, float(np.asarray(state["dot_eot_rounds"])[0, 1]))
+        self.assertEqual(0.0, float(np.asarray(state["dot_eot_damage"])[0, 1]))
+
+    def test_tb_and_te_on_one_board_do_not_cross_fire(self):
+        # Both columns present, one victim per trigger: the player casts a
+        # TE spell (tick 3, duration 3) on the enemy; the enemy casts a TB
+        # spell (tick floor(3.5)=3, duration 2) on the player. At the flip
+        # after the enemy's cast both boundaries fire -- enemy END (TE) and
+        # player START (TB) -- each on its own victim and its own timer.
+        spec, tables = board(player_hp=300.0, enemy_hp=300.0, player_ap=3.0,
+                             enemy_ap=3.0, spell_ap=3.0, spell_damage=0.0)
+        spec["first_team"] = XP.asarray([0], dtype="int32")
+
+        def col(player_value, enemy_value):
+            arr = np.zeros((1, 2, CFG.spells), np.float32)
+            arr[0, 0, 0] = player_value
+            arr[0, 1, 0] = enemy_value
+            return XP.asarray(arr)
+
+        tables["spell_triggered_end_of_turn"] = col(3.0, 0.0)
+        tables["spell_triggered_start_of_turn"] = col(0.0, 3.5)
+        tables["spell_duration"] = col(3.0, 2.0)
+        state = initial_state(spec, tables, CFG)
+        pass_index = CFG.spells
+        # (player spell, enemy spell) per step: P casts TE, E casts TB, then
+        # passes. Target is always the opponent; the non-acting entry is inert.
+        plan = [(0, pass_index), (pass_index, 0)] + [(pass_index, pass_index)] * 6
+        want_hp = [(300.0, 300.0), (297.0, 297.0), (297.0, 297.0), (294.0, 294.0),
+                   (294.0, 294.0), (294.0, 291.0), (294.0, 291.0), (294.0, 291.0)]
+        for k, (spell_p, spell_e) in enumerate(plan):
+            acts = {"move": XP.asarray([[1, 1]], dtype="int32"),
+                    "spell": XP.asarray([[spell_p, spell_e]], dtype="int32"),
+                    "target": XP.asarray([[1, 0]], dtype="int32")}
+            state = step(state, acts, tables, CFG)
+            got = (float(np.asarray(state["hp"])[0, 0]),
+                   float(np.asarray(state["hp"])[0, 1]))
+            self.assertEqual(want_hp[k], got, "step %d: timers crossed" % k)
+            # No cross-arming at any point: TB lives only on the player, TE
+            # only on the enemy.
+            self.assertEqual(0.0, float(np.asarray(state["dot_rounds"])[0, 1]))
+            self.assertEqual(0.0, float(np.asarray(state["dot_eot_rounds"])[0, 0]))
+            if k == 0:
+                self.assertEqual(3.0, float(np.asarray(state["dot_eot_rounds"])[0, 1]))
+                self.assertEqual(0.0, float(np.asarray(state["dot_rounds"])[0, 0]))
+            if k == 1:
+                self.assertEqual(1.0, float(np.asarray(state["dot_rounds"])[0, 0]))
+                self.assertEqual(2.0, float(np.asarray(state["dot_eot_rounds"])[0, 1]))
+        self.assertEqual(0.0, float(np.asarray(state["dot_rounds"])[0, 0]))
+        self.assertEqual(0.0, float(np.asarray(state["dot_eot_rounds"])[0, 1]))
+
+    def test_zeroing_the_te_column_kills_the_ticks_and_nothing_else(self):
+        spec, tables = poison_board(spell_id=TE_SPELL, level_id=TE_LEVEL)
+        zeroed = dict(tables)
+        zeroed["spell_triggered_end_of_turn"] = XP.zeros_like(
+            tables["spell_triggered_end_of_turn"])
+        for key, value in tables.items():
+            if key != "spell_triggered_end_of_turn":
+                np.testing.assert_array_equal(np.asarray(value),
+                                              np.asarray(zeroed[key]),
+                                              err_msg="%s moved with the TE column" % key)
+        seq_open, state_open = run_poison(spec, tables, steps=8)
+        seq_zero, state_zero = run_poison(spec, zeroed, steps=8)
+        self.assertEqual([], [d for d in deltas(enemy_hp_track(seq_zero)) if d > 0],
+                         "zeroing the TE column still produced damage")
+        self.assertEqual([player for player, _enemy in seq_open],
+                         [player for player, _enemy in seq_zero])
+        cumulative = [round(zero_enemy - open_enemy, 6)
+                      for (_p, open_enemy), (_q, zero_enemy)
+                      in zip(seq_open, seq_zero)]
+        self.assertEqual([0.0, 3.0, 3.0, 6.0, 6.0, 9.0, 9.0, 9.0], cumulative)
+        for key in state_open:
+            if key == "hp":
+                continue
+            np.testing.assert_array_equal(
+                np.asarray(state_open[key]), np.asarray(state_zero[key]),
+                err_msg="%s moved when the TE column was zeroed" % key)
+        self.assertEqual([300.0, 300.0],
+                         [float(v) for v in np.asarray(state_zero["hp"])[0]])
+        self.assertEqual([300.0, 291.0],
+                         [float(v) for v in np.asarray(state_open["hp"])[0]])
+
+    def test_mixed_immediate_and_te_level_hits_once_and_never_ticks(self):
+        # Level 5536 (spell 1014) mixes an immediate Earth hit with a TE Earth
+        # effect. It is not pure TE: the instant damage lands once
+        # (floor((26+35)/2)) and no TE tick is ever armed.
+        spec, tables = poison_board(spell_id=MIXED_TE_SPELL, level_id=MIXED_TE_LEVEL)
+        self.assertEqual(30.5, float(np.asarray(tables["spell_damage"])[0, 0, 0]))
+        self.assertEqual(0.0, float(np.asarray(tables["spell_triggered_end_of_turn"])[0, 0, 0]))
+        seq, state = run_poison(spec, tables, steps=8)
+        track = enemy_hp_track(seq)
+        self.assertEqual([30.0] + [0.0] * 7, deltas(track))
+        self.assertAlmostEqual(270.0, track[-1], places=5)
+        self.assertEqual(0.0, float(np.asarray(state["dot_eot_rounds"])[0, 1]))
+        self.assertEqual(0.0, float(np.asarray(state["dot_eot_damage"])[0, 1]))
+
+    def test_an_immediate_damage_spell_still_hits_once_and_never_ticks_at_end(self):
+        spec, tables = poison_board(spell_id=IMMEDIATE_SPELL, level_id=IMMEDIATE_LEVEL)
+        self.assertEqual(0.0, float(np.asarray(tables["spell_triggered_end_of_turn"])[0, 0, 0]))
+        seq, state = run_poison(spec, tables, steps=8)
+        track = enemy_hp_track(seq)
+        self.assertAlmostEqual(280.0, track[1], places=5,       # floor(20.5)
+                               msg="the immediate hit changed")
+        self.assertEqual([0.0] * 7, deltas(track)[1:],
+                         "an instant damage spell started ticking at turn-end")
+        self.assertEqual(0.0, float(np.asarray(state["dot_eot_rounds"])[0, 1]))
+
+
+class EndOfTurnParityTests(unittest.TestCase):
+    """Absent/zero TE column must reproduce the pre-TE fight exactly."""
+
+    def test_a_board_without_the_te_column_has_no_eot_state_and_same_fight(self):
+        spec, tables = board(player_hp=300.0, spell_damage=10.0)
+        self.assertNotIn("spell_triggered_end_of_turn", tables)
+        zed = dict(tables)
+        zed["spell_triggered_end_of_turn"] = XP.zeros((1, 2, CFG.spells))
+        zed["spell_duration"] = XP.zeros((1, 2, CFG.spells))
+        without = initial_state(spec, tables, CFG)
+        with_zero = initial_state(spec, zed, CFG)
+        self.assertNotIn("dot_eot_rounds", without)
+        self.assertNotIn("dot_eot_damage", without)
+        self.assertIn("dot_eot_rounds", with_zero)
+        self.assertIn("dot_eot_damage", with_zero)
+        self.assertNotIn("dot_rounds", without)
+        for k in range(4):
+            acts = act(spell=0, target=0) if k % 2 == 0 else act(spell=0, target=1)
+            without = step(without, acts, tables, CFG)
+            with_zero = step(with_zero, acts, zed, CFG)
+            for key in ("hp", "ap", "mp", "dist", "alive"):
+                np.testing.assert_allclose(np.asarray(without[key]),
+                                           np.asarray(with_zero[key]),
+                                           err_msg="%s moved at step %d" % (key, k))
+
+    def test_a_te_only_board_ticks_without_any_tb_state(self):
+        # Only the TE column present (no TB table): the EOT timer exists, the
+        # TB timer does not, and the tick lands at the victim's turn-ends.
+        spec, tables = board(player_hp=300.0, enemy_hp=300.0, spell_damage=0.0,
+                             triggered_end_of_turn=3.0, duration=3.0)
+        self.assertNotIn("spell_triggered_start_of_turn", tables)
+        spec["first_team"] = XP.asarray([0], dtype="int32")
+        state = initial_state(spec, tables, CFG)
+        self.assertIn("dot_eot_rounds", state)
+        self.assertNotIn("dot_rounds", state)
+        state = step(state, act(spell=0, target=1), tables, CFG)   # player casts TE
+        self.assertEqual(300.0, float(np.asarray(state["hp"])[0, 1]))
+        for _ in range(6):
+            state = step(state, act(spell=1, target=0), tables, CFG)
+        self.assertEqual(291.0, float(np.asarray(state["hp"])[0, 1]))
+        self.assertEqual(300.0, float(np.asarray(state["hp"])[0, 0]))
+        self.assertEqual(0.0, float(np.asarray(state["dot_eot_rounds"])[0, 1]))
+        self.assertNotIn("dot_rounds", state)
 
 
 if __name__ == "__main__":
