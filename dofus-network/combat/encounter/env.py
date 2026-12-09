@@ -106,9 +106,17 @@ RULE_KINDS = ("none", "invuln_trigger", "flat_reduction", "reflect", "heal_on_hi
 RULE_INDEX = {name: index for index, name in enumerate(RULE_KINDS)}
 
 # `rule_p1` when `rule_kind == invuln_trigger`: which event opens the vulnerable window.
+# `element_pair` (11, appended) is Kimbo's shipped trigger, distinct from
+# `multi_element` (8): a complementary earth/water or fire/air pair in one
+# opposing turn (`boss_mechanics_150_160.json` Kimbo: "Choose an element pair
+# (Earth/Water or Fire/Air), hit Kimbo with that pair"). Code 8 keeps its
+# contract meaning (>= 2 distinct elements) for the rows that shipped it
+# (Hanshi, Kralamoure). The glyph/checkerboard half of Kimbo's rule is a
+# per-cell grid mechanic and stays deferred per the contract's non-goals;
+# only the pair half is carried here.
 TRIGGERS = ("none", "heal_ally", "push_hit", "summon_bodies", "kill_body",
             "ap_at_least", "mp_drain", "no_damage_round", "multi_element",
-            "element_hit", "weapon_hit")
+            "element_hit", "weapon_hit", "element_pair")
 TRIGGER_INDEX = {name: index for index, name in enumerate(TRIGGERS)}
 
 # Local short names; the numbers are what the traces carry.
@@ -117,7 +125,8 @@ TRIGGER_INDEX = {name: index for index, name in enumerate(TRIGGERS)}
  _R_HEAL_PUNISH, _R_SUMMON_VULN, _R_MP_INV, _R_MELEE_DEATH, _R_AURA) = range(16)
 
 (_TR_NONE, _TR_HEAL_ALLY, _TR_PUSH, _TR_SUMMON, _TR_KILL_BODY, _TR_AP_AT_LEAST,
- _TR_MP_DRAIN, _TR_NO_DAMAGE, _TR_MULTI_ELEM, _TR_ELEMENT, _TR_WEAPON) = range(11)
+ _TR_MP_DRAIN, _TR_NO_DAMAGE, _TR_MULTI_ELEM, _TR_ELEMENT, _TR_WEAPON,
+ _TR_ELEMENT_PAIR) = range(12)
 
 
 def team_of(cfg: Config) -> jax.Array:
@@ -622,25 +631,49 @@ def _rule_end_of_turn(hp, alive, team, dist, legacy, ap_spent, round_b, ending,
               & (team != ending[:, None]) & alive_after & (boss_dmg_taken <= 0.0))
     multi = ((rule_kind == _R_INVULN) & (rule_p1 == _TR_MULTI_ELEM)
              & (team != ending[:, None]) & alive_after & (bits >= 2))
-    opened = no_dmg | multi
+    # Complementary pair (element_pair): earth(1)+water(3) or fire(2)+air(4)
+    # bits both present in this opposing turn's mask. Any other two distinct
+    # elements (earth+fire included) do not open it. Element indices are the
+    # corpus-wide order at `_HEAL_POWER_INDEX` above.
+    def _bit(mask, k):
+        return jnp.right_shift(mask, k) & 1
+    pair = ((_bit(elem_mask, 1) & _bit(elem_mask, 3))
+            | (_bit(elem_mask, 2) & _bit(elem_mask, 4)))
+    pair_open = ((rule_kind == _R_INVULN) & (rule_p1 == _TR_ELEMENT_PAIR)
+                 & (team != ending[:, None]) & alive_after & (pair > 0))
+    opened = no_dmg | multi | pair_open
+    window_before = rule_window
     rule_window = jnp.where(opened, jnp.maximum(rule_window, rule_p2), rule_window)
+    # Raised at this boundary: the caller must not tick it at the start-of-turn
+    # phase of the same flip (see `_rule_start_of_turn`); it gets its first tick
+    # at the holder's next turn start, so `p2` counts usable opposing turns.
+    just_opened = opened & (rule_window > window_before)
 
     return {"hp": hp, "alive": alive_after,
             "boss_dmg_taken": jnp.zeros_like(boss_dmg_taken),
             "elem_mask": jnp.zeros_like(elem_mask),
             "ap_spent": jnp.zeros_like(ap_spent),
-            "rule_window": rule_window}
+            "rule_window": rule_window, "just_opened": just_opened}
 
 
 def _rule_start_of_turn(hp, max_hp, alive, team, starting, rule_kind, rule_p1,
                         rule_p2, rule_window, rule_progress, res_strip,
-                        strip_rounds, pool_bodies):
+                        strip_rounds, pool_bodies, just_opened=None):
     """Windows, strips, summon-vulnerability checks and revives at a team's turn start."""
     rows = jnp.arange(hp.shape[0])
     n = hp.shape[1]
     incoming = (team == starting[:, None])
 
-    rule_window = jnp.where(incoming & (rule_window > 0.0), rule_window - 1.0, rule_window)
+    # A window raised by the end-of-turn phase of this same flip is not ticked
+    # here: ticks land at the holder's turn starts, and an end-of-turn opening
+    # coincides with the incoming holder's start, so ticking it now would
+    # spend `p2` before any opposing turn could use it (a `p2 == 1` window
+    # would never be usable). Windows opened mid-turn by a cast still tick at
+    # the next holder start, exactly as before (`just_opened` is False there).
+    if just_opened is None:
+        just_opened = jnp.zeros_like(rule_window, dtype=bool)
+    rule_window = jnp.where(incoming & (rule_window > 0.0) & ~just_opened,
+                            rule_window - 1.0, rule_window)
     strip_rounds = jnp.where(incoming & (strip_rounds > 0.0), strip_rounds - 1.0,
                              strip_rounds)
     res_strip = jnp.where((incoming & (strip_rounds <= 0.0))[:, :, None], 0.0, res_strip)
@@ -1064,7 +1097,7 @@ def step(state: Dict[str, jax.Array],
         start = _rule_start_of_turn(hp, max_hp, alive, team, 1 - acting,
                                     rule_kind, rule_p1, rule_p2, rule_window,
                                     rule_progress, res_strip, strip_rounds,
-                                    pool_bodies)
+                                    pool_bodies, end["just_opened"])
         hp = jnp.where(run[:, None], start["hp"], hp)
         alive = jnp.where(run[:, None], start["alive"], alive)
         rule_window = jnp.where(run[:, None], start["rule_window"], rule_window)
@@ -1465,7 +1498,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         start = _rule_start_of_turn(hp, max_hp, alive, team, 1 - acting,
                                     rule_kind, rule_p1, rule_p2, rule_window,
                                     rule_progress, res_strip, strip_rounds,
-                                    pool_bodies)
+                                    pool_bodies, end["just_opened"])
         hp = jnp.where(run[:, None], start["hp"], hp)
         alive = jnp.where(run[:, None], start["alive"], alive)
         rule_window = jnp.where(run[:, None], start["rule_window"], rule_window)

@@ -9,6 +9,26 @@ A row marked `supported: false` still yields a board -- the boss's stats and kit
 are real and worth training on -- but its rule columns are all zero, which is
 exactly the old fight. The `note` says which condition is not simulated, so the
 win rate on that boss is never read as "the policy learned the condition".
+
+Two translation decisions live here because the shipped table cannot express
+them without renumbering a code other bosses use:
+
+* Kimbo (1045) ships with trigger code 8 (`multi_element`, ">= 2 distinct
+  elements"), but its mechanics row (`boss_mechanics_150_160.json`) requires
+  the complementary pair -- earth/water or fire/air -- in one opposing turn.
+  `columns_for` re-encodes that one row to `element_pair` (11); Hanshi (3924)
+  and Kralamoure Géant (423), whose shipped notes really do say ">= 2 distinct
+  elements", keep code 8. The glyph/checkerboard half of Kimbo's rule stays
+  deferred: per-cell glyphs are a contract non-goal for the distance model.
+* The three `supported: false` bosses are zeroed on evidence, not oversight.
+  Katamashii (4411) needs a per-monster Résonance/Dissonance gauge driven by
+  line/diagonal landing cells (`boss_mechanics_200.json`); Ul'Khan (3647)
+  needs Shushboul cells pulled toward him and a Shushboul starting in melee to
+  explode; Skeunk (780) is a three-room dungeon progression, not a single-fight
+  condition (`boss_mechanics_100_140.json`: "No invulnerability; room mechanics
+  gate progress"). No shipped row gives a window/trigger param for any of
+  them, and the distance env has no cells or gauges to hang one on, so they
+  keep `primitive: none` with the blocker in their `note` until a grid wave.
 """
 
 from __future__ import annotations
@@ -20,7 +40,12 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from combat.encounter.env import RULE_INDEX
+from combat.encounter.env import RULE_INDEX, TRIGGER_INDEX
+
+# Kimbo: shipped table row carries the legacy `multi_element` code, but the
+# mechanics require the complementary earth/water or fire/air pair. See the
+# module docstring; the env owns the `element_pair` physics.
+_KIMBO_MONSTER_ID = 1045
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 RULES_PATH = REPO_ROOT / "data" / "game_graph" / "boss_env_rules.json"
@@ -69,5 +94,9 @@ def columns_for(monster_ids: Sequence[int], n_actors: int, pad: int = 0,
         kind[slot] = RULE_INDEX[row.get("primitive") or "none"]
         for name in ("p1", "p2", "p3"):
             params[name][slot] = float(row.get(name) or 0.0)
+        if (int(mid) == _KIMBO_MONSTER_ID
+                and kind[slot] == RULE_INDEX["invuln_trigger"]
+                and params["p1"][slot] == float(TRIGGER_INDEX["multi_element"])):
+            params["p1"][slot] = float(TRIGGER_INDEX["element_pair"])
     return {"rule_kind": kind, "rule_p1": params["p1"],
             "rule_p2": params["p2"], "rule_p3": params["p3"]}

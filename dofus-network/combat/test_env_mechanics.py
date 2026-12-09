@@ -31,9 +31,10 @@ from importlib.util import find_spec
 
 import numpy as np
 
+from combat.encounter import boss_rules
 from combat.encounter.backend import XP
-from combat.encounter.env import (Config, action_masks, initial_state, observe,
-                                  step)
+from combat.encounter.env import (Config, RULE_INDEX, TRIGGER_INDEX, action_masks,
+                                  initial_state, observe, step)
 
 CFG = Config(allies=1, enemies=1, spells=2, max_rounds=8, max_dist=12,
              casts_per_turn=4)
@@ -2236,6 +2237,167 @@ class PerElementPowerTests(unittest.TestCase):
         # the resists shifted +4 to offset 12.
         np.testing.assert_allclose(obs[0, 0, 7:12], [0.0, 0.5, 0.25, 0.0, 0.0])
         np.testing.assert_allclose(obs[0, 0, 12:17], [0.1, 0.2, 0.3, 0.4, 0.5])
+
+
+class BossRulePairWindowTests(unittest.TestCase):
+    """Kimbo's pair trigger and the end-of-turn window tick.
+
+    Shipped evidence: `boss_mechanics_150_160.json` Kimbo -- "Choose an
+    element pair (Earth/Water or Fire/Air), hit Kimbo with that pair" -- and
+    `notes/boss_rules_contract.md` ("The window decrements at the start of
+    `i`'s team turn"). Element indices are the corpus order: neutral 0,
+    earth 1, fire 2, water 3, air 4. The board is synthetic and labelled as
+    such: two allies each cast one element at the boss in the same turn.
+    """
+
+    CFG_BOSS = Config(allies=2, enemies=1, spells=2, max_rounds=16,
+                      max_dist=12, casts_per_turn=4)
+
+    def _board(self, elem0, elem1, trigger, window):
+        cfg = self.CFG_BOSS
+        n, s = cfg.n_actors, cfg.spells
+
+        def table(values, dtype=np.float32):
+            arr = np.zeros((1, n, s), dtype)
+            for actor, value in enumerate(values):
+                arr[0, actor, 0] = value
+            return XP.asarray(arr)
+
+        tables = {
+            "spell_ap": table([5.0, 5.0, 5.0]),
+            "spell_rmin": table([1.0, 1.0, 1.0]),
+            "spell_rmax": table([12.0, 12.0, 12.0]),
+            "spell_damage": table([10.0, 10.0, 0.0]),
+            "spell_heal": table([0.0, 0.0, 0.0]),
+            "spell_element": table([elem0, elem1, 0], np.int32),
+            "spell_ally": table([False, False, False], bool),
+        }
+        spec = {
+            "hp": XP.asarray([[1000.0, 1000.0, 1000.0]]),
+            "max_hp": XP.asarray([[1000.0, 1000.0, 1000.0]]),
+            "ap_max": XP.asarray([[12.0, 12.0, 5.0]]),
+            "mp_max": XP.asarray([[6.0, 6.0, 3.0]]),
+            "power": XP.asarray([[0.0, 0.0, 0.0]]),
+            "res": XP.zeros((1, n, 5)),
+            "dist": XP.asarray([[3.0, 3.0, 3.0]]),
+            "initiative": XP.asarray([[0, 1, 2]], dtype="int32"),
+            "alive": XP.asarray([[True, True, True]]),
+            "first_team": XP.asarray([0], dtype="int32"),
+            "rule_kind": XP.asarray([[0, 0, RULE_INDEX["invuln_trigger"]]],
+                                    dtype="int32"),
+            "rule_p1": XP.asarray([[0.0, 0.0, float(TRIGGER_INDEX[trigger])]]),
+            "rule_p2": XP.asarray([[0.0, 0.0, float(window)]]),
+            "rule_p3": XP.asarray([[0.0, 0.0, 0.0]]),
+        }
+        return spec, tables
+
+    def _acts(self, spells, targets):
+        return {"move": XP.asarray([[1, 1, 1]], dtype="int32"),
+                "spell": XP.asarray([spells], dtype="int32"),
+                "target": XP.asarray([targets], dtype="int32")}
+
+    def _player_turn(self, state, tables, casters=(0, 1)):
+        cfg = self.CFG_BOSS
+        spells = [cfg.spells] * cfg.n_actors
+        targets = [0] * cfg.n_actors
+        for actor in casters:
+            spells[actor] = 0
+            targets[actor] = 2
+        return step(state, self._acts(spells, targets), tables, cfg)
+
+    def _boss_pass(self, state, tables):
+        cfg = self.CFG_BOSS
+        return step(state,
+                    self._acts([cfg.spells] * cfg.n_actors, [0] * cfg.n_actors),
+                    tables, cfg)
+
+    def _window(self, state):
+        return float(np.asarray(state["rule_window"])[0, 2])
+
+    def _boss_hp(self, state):
+        return float(np.asarray(state["hp"])[0, 2])
+
+    def test_boss_rule_pair_trigger_needs_the_complementary_pair(self):
+        # (ally0 element, ally1 element, opens) in env element order.
+        cases = [(1, 3, True),    # earth + water
+                 (2, 4, True),    # fire + air
+                 (1, 2, False),   # earth + fire: two distinct, not a pair
+                 (3, 4, False),   # water + air
+                 (1, 1, False),   # one element only
+                 (0, 1, False)]   # neutral + earth
+        for elem0, elem1, opens in cases:
+            with self.subTest(elem0=elem0, elem1=elem1):
+                spec, tables = self._board(elem0, elem1, "element_pair", 1)
+                state = initial_state(spec, tables, self.CFG_BOSS)
+                after_open = self._player_turn(state, tables)
+                self.assertEqual(self._window(after_open), 1.0 if opens else 0.0)
+                self.assertEqual(self._boss_hp(after_open), 1000.0,
+                                 "the opening turn itself is inside the closed window")
+                after_boss = self._boss_pass(after_open, tables)
+                after_next = self._player_turn(after_boss, tables)
+                # Window open: 2 allies x 2 casts x 10 damage land next turn.
+                self.assertEqual(self._boss_hp(after_next), 960.0 if opens else 1000.0)
+
+    def test_boss_rule_window_not_decremented_on_the_opening_flip(self):
+        # p2 = 2: the tick at the holder's next-but-one turn start spends the
+        # second round, so exactly two opposing turns are usable -- not one
+        # (the total used to be decremented on the flip that opened it).
+        spec, tables = self._board(1, 3, "element_pair", 2)
+        state = initial_state(spec, tables, self.CFG_BOSS)
+        opened = self._player_turn(state, tables)
+        self.assertEqual(self._window(opened), 2.0,
+                         "window ticked on the flip that opened it")
+        after_boss = self._boss_pass(opened, tables)
+        self.assertEqual(self._window(after_boss), 2.0)
+        # One element only from here: no re-open, so the ticks are observable.
+        turn2 = self._player_turn(after_boss, tables, casters=(0,))
+        self.assertEqual(self._boss_hp(turn2), 980.0)
+        self.assertEqual(self._window(turn2), 1.0)
+        turn3 = self._player_turn(self._boss_pass(turn2, tables), tables,
+                                  casters=(0,))
+        self.assertEqual(self._boss_hp(turn3), 960.0)
+        self.assertEqual(self._window(turn3), 0.0)
+        turn4 = self._player_turn(self._boss_pass(turn3, tables), tables,
+                                  casters=(0,))
+        self.assertEqual(self._boss_hp(turn4), 960.0,
+                         "damage landed through an expired window")
+
+    def test_boss_rule_multi_element_keeps_its_distinct_elements_meaning(self):
+        # Contract code 8 (Hanshi/Kralamoure rows): any two distinct elements.
+        spec, tables = self._board(1, 2, "multi_element", 1)
+        state = initial_state(spec, tables, self.CFG_BOSS)
+        opened = self._player_turn(state, tables)
+        self.assertEqual(self._window(opened), 1.0)
+        after_next = self._player_turn(self._boss_pass(opened, tables), tables)
+        self.assertEqual(self._boss_hp(after_next), 960.0)
+
+    def test_boss_rule_kimbo_columns_use_the_element_pair_trigger(self):
+        kimbo = boss_rules.columns_for([1045], 1)
+        self.assertEqual(int(kimbo["rule_kind"][0]),
+                         RULE_INDEX["invuln_trigger"])
+        self.assertEqual(float(kimbo["rule_p1"][0]),
+                         float(TRIGGER_INDEX["element_pair"]))
+        self.assertEqual(float(kimbo["rule_p2"][0]), 1.0)
+        for mid in (3924, 423):  # Hanshi, Kralamoure Géant keep code 8
+            cols = boss_rules.columns_for([mid], 1)
+            self.assertEqual(float(cols["rule_p1"][0]),
+                             float(TRIGGER_INDEX["multi_element"]), mid)
+
+    def test_boss_rule_zeroed_bosses_stay_zeroed_with_a_blocker(self):
+        # 4411 Katamashii (gauge + line/diagonal), 3647 Ul'Khan (Shushboul
+        # cells), 780 Skeunk (three-room progression): no shipped param and
+        # no cells/gauges in the distance env, so the columns stay zero and
+        # the row says why -- evidence, not a silent omission.
+        for mid in (4411, 3647, 780):
+            with self.subTest(monster_id=mid):
+                cols = boss_rules.columns_for([mid], 1)
+                for values in cols.values():
+                    self.assertEqual(float(np.asarray(values)[0]), 0.0)
+                row = boss_rules.by_monster()[mid]
+                self.assertFalse(row["supported"])
+                self.assertEqual(row["primitive"], "none")
+                self.assertTrue(row["note"])
+                self.assertNotIn(mid, boss_rules.supported_ids())
 
 
 if __name__ == "__main__":
