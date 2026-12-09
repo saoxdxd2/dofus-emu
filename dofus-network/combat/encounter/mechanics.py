@@ -51,9 +51,12 @@ MODELLED = frozenset({"damage", "heal", "kill", "push", "pull", "ap_gain", "ap_l
                       "mp_gain", "mp_loss", "stat_up", "stat_down"})
 
 # Effect ids whose semantics are settled by the client's own text, not by inference.
+# 952 "#3 state deactivated" is the notification printed when a state ends (98
+# shipped rows, 85 on state 56), not an add: the `_STATE` regex below would
+# type it `state_add`, so it is settled here as `other`.
 NAMED_KIND = {
     141: "kill", 181: "summon", 1011: "summon", 400: "glyph", 401: "glyph", 1091: "glyph",
-    950: "state_add", 951: "cleanse", 132: "cleanse",
+    950: "state_add", 951: "cleanse", 952: "other", 132: "cleanse",
     4: "teleport", 5: "push", 1041: "push", 6: "pull", 1042: "pull", 8: "swap",
 }
 ELEMENT_DAMAGE = {96: "water", 97: "earth", 98: "air", 99: "fire", 100: "neutral"}
@@ -324,6 +327,9 @@ _OFFICIAL_KIND = (
     (re.compile(r"pushes? (back|away)|repel", re.I), "push"),
     (re.compile(r"\bpull|draw|attract", re.I), "pull"),
     (re.compile(r"teleport", re.I), "teleport"),
+    # "state deactivated" is the 952 notification above, not an add -- the
+    # generic state wording below must not re-type it on the official path.
+    (re.compile(r"deactivated", re.I), "other"),
     (re.compile(r"state|curse|bless", re.I), "state_add"),
     (re.compile(r"removes? (all|the)", re.I), "cleanse"),
     (re.compile(r"steals?", re.I), "stat_down"),

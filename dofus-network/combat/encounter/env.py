@@ -75,6 +75,17 @@ MECH_TABLES = ("spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
 # like `MECH_TABLES`: a corpus that predates them gets the old fight, bit for bit.
 SUMMON_TABLES = ("spell_summon_bodies", "spell_summon_hp", "spell_summon_damage")
 
+# State identity carriage (effect 950 adds state `spell_state_add` for
+# `spell_state_duration` of the victim's own turn-starts; effect 951 removes
+# `spell_state_remove`). Physics-only like the TB/TE tables: deliberately NOT
+# part of `MECH_TABLES`, so `observe` never emits them and the observation
+# width is unchanged. No shipped evidence carries class_SpellStates flag
+# semantics (preventsFight / preventsSpellCast / critical), so none is
+# modelled -- this is id carriage + remove-by-id bookkeeping only. One scalar
+# slot per actor (`state_id`/`state_rounds`): shipped data allows many
+# simultaneous states, so a new add overwrites the stored one, dot-style.
+STATE_TABLES = ("spell_state_add", "spell_state_remove", "spell_state_duration")
+
 # Boss-rule vocabulary, append-only, index == the `rule_kind` column value. `notes/boss_rules_contract.md`
 # is the source of truth; these tuples are the only copy of the codes in code so the corpus compiler
 # and the environment cannot disagree about what rule 6 means.
@@ -170,6 +181,11 @@ def initial_state(spec: Dict[str, jax.Array],
         # bit-for-bit like the pre-TE fight, TB column included.
         state["dot_eot_rounds"] = jnp.zeros((batch, cfg.n_actors))
         state["dot_eot_damage"] = jnp.zeros((batch, cfg.n_actors))
+    if any(key in tables for key in STATE_TABLES):
+        # Presence-gated like the dot timers: a corpus without the columns
+        # has no state arrays and plays bit-for-bit like the pre-state fight.
+        state["state_id"] = jnp.zeros((batch, cfg.n_actors))
+        state["state_rounds"] = jnp.zeros((batch, cfg.n_actors))
     if "rule_kind" in spec:
         # Rule columns are corpus-level, not per-spell: one boss rule per actor slot.
         state["rule_kind"] = spec["rule_kind"].astype(jnp.int32)
@@ -215,6 +231,9 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("push", "spell_push", 0.0), ("duration", "spell_duration", 0.0),
             ("triggered_start_of_turn", "spell_triggered_start_of_turn", 0.0),
             ("triggered_end_of_turn", "spell_triggered_end_of_turn", 0.0),
+            ("state_add", "spell_state_add", 0.0),
+            ("state_remove", "spell_state_remove", 0.0),
+            ("state_duration", "spell_state_duration", 0.0),
             ("bodies", "spell_summon_bodies", 0.0), ("summon_hp", "spell_summon_hp", 0.0),
             ("summon_damage", "spell_summon_damage", 0.0),
             ("kill", "spell_kill", False)):
@@ -539,6 +558,10 @@ def step(state: Dict[str, jax.Array],
     if has_dot_eot:
         dot_eot_rounds = state.get("dot_eot_rounds", jnp.zeros((batch, cfg.n_actors)))
         dot_eot_damage = state.get("dot_eot_damage", jnp.zeros((batch, cfg.n_actors)))
+    has_state = any(key in tables for key in STATE_TABLES)
+    if has_state:
+        state_id = state.get("state_id", jnp.zeros((batch, cfg.n_actors)))
+        state_rounds = state.get("state_rounds", jnp.zeros((batch, cfg.n_actors)))
     # Boss-rule physics is presence-gated on the corpus column. With no `rule_kind` every
     # block below is skipped and the old fight is reproduced bit for bit.
     has_rules = "rule_kind" in state
@@ -699,6 +722,28 @@ def step(state: Dict[str, jax.Array],
                     jnp.where(armed_eot, f["duration"], dot_eot_rounds[rows, tgt]))
                 dot_eot_damage = at(dot_eot_damage)[rows, tgt].set(
                     jnp.where(armed_eot, tick_eot, dot_eot_damage[rows, tgt]))
+            if has_state:
+                # Remove-by-id first, then add (shipped effect order on levels
+                # carrying both is remove-then-add, e.g. spell 2987 level
+                # 19189: 951 removes 105, then 950 adds 106): a 951 whose id
+                # does not match the stored one is a no-op. An add overwrites
+                # whatever sat in the one scalar slot; duration 0 stores
+                # nothing; -1 is stored verbatim (no shipped expiry semantics;
+                # -1 stored verbatim, and the boundary below never decrements
+                # it). Like the dot arming above, this fires on a landed
+                # (non-ally) cast only.
+                rem = (landed & (f["state_remove"] > 0.0)
+                       & (state_id[rows, tgt] == f["state_remove"]))
+                state_id = at(state_id)[rows, tgt].set(
+                    jnp.where(rem, 0.0, state_id[rows, tgt]))
+                state_rounds = at(state_rounds)[rows, tgt].set(
+                    jnp.where(rem, 0.0, state_rounds[rows, tgt]))
+                add = (landed & (f["state_add"] > 0.0)
+                       & (f["state_duration"] != 0.0))
+                state_id = at(state_id)[rows, tgt].set(
+                    jnp.where(add, f["state_add"], state_id[rows, tgt]))
+                state_rounds = at(state_rounds)[rows, tgt].set(
+                    jnp.where(add, f["state_duration"], state_rounds[rows, tgt]))
             if has_summons:
                 # The bodies arrive on every legal repetition of the cast, which is what the AP
                 # economy already does for damage: a summoner that can afford the spell four times
@@ -841,6 +886,16 @@ def step(state: Dict[str, jax.Array],
         dot_rounds = jnp.where(tick_now, dot_rounds - 1.0, dot_rounds)
         dot_damage = jnp.where(dot_rounds > 0.0, dot_damage, 0.0)
 
+    if has_state:
+        # The victim's own turn-start, the same boundary the TB tick spends
+        # its turn on: a positive duration counts down there and clears the
+        # id at 0. Duration -1 never decrements (stored verbatim above), so
+        # only `state_rounds > 0` rows move.
+        incoming = (team == (1 - acting)[:, None]) & alive & still_running[:, None]
+        dec = incoming & (state_rounds > 0.0)
+        state_rounds = jnp.where(dec, state_rounds - 1.0, state_rounds)
+        state_id = jnp.where(dec & (state_rounds <= 0.0), 0.0, state_id)
+
     hp = jnp.clip(hp, 0.0, max_hp)
     alive = hp > 0.0
 
@@ -904,6 +959,9 @@ def step(state: Dict[str, jax.Array],
     if has_dot_eot:
         out["dot_eot_rounds"] = dot_eot_rounds
         out["dot_eot_damage"] = dot_eot_damage
+    if has_state:
+        out["state_id"] = state_id
+        out["state_rounds"] = state_rounds
     if has_rules:
         out["rule_window"] = rule_window
         out["rule_progress"] = rule_progress
@@ -963,6 +1021,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_dot_eot:
         dot_eot_rounds = state.get("dot_eot_rounds", jnp.zeros((batch, n)))
         dot_eot_damage = state.get("dot_eot_damage", jnp.zeros((batch, n)))
+    has_state = any(key in tables for key in STATE_TABLES)
+    if has_state:
+        state_id = state.get("state_id", jnp.zeros((batch, n)))
+        state_rounds = state.get("state_rounds", jnp.zeros((batch, n)))
     move_a = actions["move"].astype(jnp.int32)
     spell_a = actions["spell"].astype(jnp.int32)
     target_a = actions["target"].astype(jnp.int32)
@@ -1059,6 +1121,22 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.where(armed_eot, f["duration"], dot_eot_rounds[rows, tgt]))
             dot_eot_damage = at(dot_eot_damage)[rows, tgt].set(
                 jnp.where(armed_eot, tick_eot, dot_eot_damage[rows, tgt]))
+        if has_state:
+            # Same remove-then-add bookkeeping as the legacy body: matching-id
+            # 951 clears, a non-matching one is a no-op, a 950 overwrites the
+            # one slot, and duration 0 stores nothing (-1 verbatim).
+            rem = (landed & (f["state_remove"] > 0.0)
+                   & (state_id[rows, tgt] == f["state_remove"]))
+            state_id = at(state_id)[rows, tgt].set(
+                jnp.where(rem, 0.0, state_id[rows, tgt]))
+            state_rounds = at(state_rounds)[rows, tgt].set(
+                jnp.where(rem, 0.0, state_rounds[rows, tgt]))
+            add = (landed & (f["state_add"] > 0.0)
+                   & (f["state_duration"] != 0.0))
+            state_id = at(state_id)[rows, tgt].set(
+                jnp.where(add, f["state_add"], state_id[rows, tgt]))
+            state_rounds = at(state_rounds)[rows, tgt].set(
+                jnp.where(add, f["state_duration"], state_rounds[rows, tgt]))
         if has_summons:
             called = legal & (f["bodies"] > 0)
             own = team[:, i]
@@ -1184,6 +1262,15 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         dot_rounds = jnp.where(tick_now, dot_rounds - 1.0, dot_rounds)
         dot_damage = jnp.where(dot_rounds > 0.0, dot_damage, 0.0)
 
+    if has_state:
+        # A flip is the incoming team's turn start, exactly like the legacy
+        # body: positive durations count down there, -1 never decrements.
+        incoming = ((team == (1 - acting)[:, None]) & alive
+                    & (flip & still_running)[:, None])
+        dec = incoming & (state_rounds > 0.0)
+        state_rounds = jnp.where(dec, state_rounds - 1.0, state_rounds)
+        state_id = jnp.where(dec & (state_rounds <= 0.0), 0.0, state_id)
+
     hp = jnp.clip(hp, 0.0, max_hp)
     alive = hp > 0.0
     acted = (team == acting[:, None])
@@ -1235,6 +1322,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_dot_eot:
         out["dot_eot_rounds"] = dot_eot_rounds
         out["dot_eot_damage"] = dot_eot_damage
+    if has_state:
+        out["state_id"] = state_id
+        out["state_rounds"] = state_rounds
     if has_rules:
         out["rule_window"] = rule_window
         out["rule_progress"] = rule_progress

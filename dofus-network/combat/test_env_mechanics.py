@@ -1196,5 +1196,291 @@ class EndOfTurnParityTests(unittest.TestCase):
         self.assertNotIn("dot_rounds", state)
 
 
+STATE_CFG = Config(allies=1, enemies=1, spells=2, max_rounds=32, casts_per_turn=1)
+STATE_ADD_SPELL, STATE_ADD_LEVEL = 851, 4721        # 950 value 12, duration 2
+STATE_REMOVE_SPELL, STATE_REMOVE_LEVEL = 852, 4726  # 951 value 12, duration 0
+STATE_MINUS1_SPELL, STATE_MINUS1_LEVEL = 2987, 19189  # 951 v105 d0, 950 v106 d-1
+
+
+def state_board(pairs=((STATE_ADD_SPELL, STATE_ADD_LEVEL),
+                       (STATE_REMOVE_SPELL, STATE_REMOVE_LEVEL)),
+                dist=1.0, mutate=None):
+    """Player carries the shipped state spells; the enemy never acts (0 AP).
+
+    Built through the adapter so the tables are the shipped ones: slot 0 is
+    spell 851 / level 4721 (950 adds state 12 for 2, beside a duration-3 TB
+    effect), slot 1 spell 852 / level 4726 (951 removes state 12). `mutate`
+    (labelled per-test) edits table arrays before conversion, like the
+    duration override in `poison_board`.
+    """
+    from combat.encounter.live_adapter import FightAdapter
+
+    adapter = FightAdapter(STATE_CFG, mech_tables=True)
+    spells = [{"id": sid, "spell_level_id": lid} for sid, lid in pairs]
+    fighters = [
+        {"id": 1, "is_me": True, "name": "me", "hp": 300, "ap": 4, "mp": 3,
+         "cell": 0},
+        {"id": 2, "is_me": False, "name": "Gobball", "hp": 300, "ap": 0,
+         "mp": 0, "cell": 2},
+    ]
+    spec, tables, slots, _grades = adapter.build(
+        fighters, spells, pins={0: [sid for sid, _lid in pairs]})
+    assert slots[0] == [sid for sid, _lid in pairs], slots
+    if mutate is not None:
+        mutate(tables)
+    spec["hp"][0] = [300.0, 300.0]
+    spec["max_hp"][0] = [300.0, 300.0]
+    spec["res"][0] = 0.0
+    spec["power"][0] = 0.0
+    spec["ap_max"][0] = [4.0, 0.0]
+    spec["dist"][0] = [dist, dist]
+    spec["first_team"] = np.asarray([0], dtype=np.int32)
+    return _to_xp(spec), _to_xp(tables)
+
+
+def _set_cell(key, actor, slot, value):
+    def mutate(tables):
+        arr = np.asarray(tables[key]).copy()
+        arr[0, actor, slot] = value
+        tables[key] = arr
+    return mutate
+
+
+def state_acts(player_spell, enemy_spell=2, player_move=1):
+    return {"move": XP.asarray([[player_move, 1]], dtype="int32"),
+            "spell": XP.asarray([[player_spell, enemy_spell]], dtype="int32"),
+            "target": XP.asarray([[1, 0]], dtype="int32")}
+
+
+def victim_state(state):
+    return (float(np.asarray(state["state_id"])[0, 1]),
+            float(np.asarray(state["state_rounds"])[0, 1]))
+
+
+class StateCarriageEnvTests(unittest.TestCase):
+    """950 stores `(value, duration)` on the victim; 951 removes by id.
+
+    Identity carriage only: no SpellStates flag semantics (preventsFight /
+    preventsSpellCast / critical) is modelled -- there is no shipped evidence
+    for any of it -- so a stored state changes no HP, AP, mask or legality.
+    Duration counts the victim's own turn-starts, the boundary the TB tick
+    spends a turn on: the cast step ends at the victim's turn-start, so a
+    duration-2 add reads rounds=1 in the state the cast returns.
+    """
+
+    def test_shipped_add_stores_persists_and_matching_remove_clears(self):
+        spec, tables = state_board()
+        self.assertEqual(12.0, float(np.asarray(tables["spell_state_add"])[0, 0, 0]))
+        self.assertEqual(2.0, float(np.asarray(
+            tables["spell_state_duration"])[0, 0, 0]))
+        self.assertEqual(12.0, float(np.asarray(
+            tables["spell_state_remove"])[0, 0, 1]))
+        state = initial_state(spec, tables, STATE_CFG)
+        self.assertIn("state_id", state)
+        self.assertEqual((0.0, 0.0), victim_state(state))
+        # Cast the add (spell 851, dist 1 = its rmax): stores state 12.
+        state = step(state, state_acts(0), tables, STATE_CFG)
+        self.assertEqual((12.0, 1.0), victim_state(state))
+        self.assertEqual(287.0, float(np.asarray(state["hp"])[0, 1]))
+        # Enemy passes; the boundary is the caster's turn-start, so the
+        # victim's timer does not move -- still stored, verbatim id.
+        state = step(state, state_acts(2), tables, STATE_CFG)
+        self.assertEqual((12.0, 1.0), victim_state(state))
+        # Cast the matching remove (spell 852): the walk opens distance to
+        # its 2-4 window, 951 value 12 matches, slot clears.
+        state = step(state, state_acts(1, player_move=2), tables, STATE_CFG)
+        self.assertEqual((0.0, 0.0), victim_state(state))
+        self.assertEqual(278.0, float(np.asarray(state["hp"])[0, 1]))
+        self.assertEqual(0.0, float(np.asarray(state["state_id"])[0, 0]),
+                         "the state landed on its own caster")
+
+    def test_duration_two_expires_after_two_victim_turn_starts(self):
+        spec, tables = state_board()
+        state = initial_state(spec, tables, STATE_CFG)
+        state = step(state, state_acts(0), tables, STATE_CFG)
+        # Victim turn-start 1: the boundary ending the cast step (2 -> 1).
+        self.assertEqual((12.0, 1.0), victim_state(state))
+        state = step(state, state_acts(2), tables, STATE_CFG)
+        # Caster turn-start: not spent.
+        self.assertEqual((12.0, 1.0), victim_state(state))
+        state = step(state, state_acts(2), tables, STATE_CFG)
+        # Victim turn-start 2: 1 -> 0, id cleared with it.
+        self.assertEqual((0.0, 0.0), victim_state(state))
+        state = step(state, state_acts(2), tables, STATE_CFG)
+        self.assertEqual((0.0, 0.0), victim_state(state))
+
+    def test_wrong_id_remove_is_a_noop(self):
+        # Labelled synthetic mutation of the shipped board: duration padded
+        # to 5 so the boundary decrement cannot mask a wrongful clear, and
+        # the remove id swapped to 60 (a shipped 951 value -- spell 1923 /
+        # level 10081) which does not match the stored 12.
+        def mutate(tables):
+            _set_cell("spell_state_duration", 0, 0, 5.0)(tables)
+            _set_cell("spell_state_remove", 0, 1, 60.0)(tables)
+
+        spec, tables = state_board(mutate=mutate)
+        state = initial_state(spec, tables, STATE_CFG)
+        state = step(state, state_acts(0), tables, STATE_CFG)
+        self.assertEqual((12.0, 4.0), victim_state(state))
+        state = step(state, state_acts(2), tables, STATE_CFG)
+        state = step(state, state_acts(1, player_move=2), tables, STATE_CFG)
+        # Only the victim turn-start decrement moved it (4 -> 3).
+        self.assertEqual((12.0, 3.0), victim_state(state))
+
+    def test_duration_zero_add_stores_nothing(self):
+        # Labelled synthetic mutation: shipped 950 rows do carry duration 0
+        # (e.g. spell 3222 / level 19816, value 604); such an add stores
+        # nothing rather than a state that expires at the next boundary.
+        spec, tables = state_board(
+            mutate=_set_cell("spell_state_duration", 0, 0, 0.0))
+        self.assertEqual(12.0, float(np.asarray(tables["spell_state_add"])[0, 0, 0]))
+        state = initial_state(spec, tables, STATE_CFG)
+        state = step(state, state_acts(0), tables, STATE_CFG)
+        self.assertEqual((0.0, 0.0), victim_state(state))
+
+    def test_minus_one_duration_persists_verbatim_for_twenty_steps(self):
+        # Shipped witness: spell 2987 / level 19189 -- 951 removes 105, then
+        # 950 adds 106 with duration -1. Stored verbatim (-1), never
+        # decremented: no shipped expiry semantics are invented for it.
+        spec, tables = state_board(
+            pairs=((STATE_MINUS1_SPELL, STATE_MINUS1_LEVEL),
+                   (STATE_REMOVE_SPELL, STATE_REMOVE_LEVEL)), dist=2.0)
+        self.assertEqual(106.0, float(np.asarray(tables["spell_state_add"])[0, 0, 0]))
+        self.assertEqual(-1.0, float(np.asarray(
+            tables["spell_state_duration"])[0, 0, 0]))
+        self.assertEqual(105.0, float(np.asarray(
+            tables["spell_state_remove"])[0, 0, 0]))
+        state = initial_state(spec, tables, STATE_CFG)
+        state = step(state, state_acts(0), tables, STATE_CFG)
+        self.assertEqual((106.0, -1.0), victim_state(state))
+        self.assertEqual(260.0, float(np.asarray(state["hp"])[0, 1]))
+        for _ in range(19):
+            state = step(state, state_acts(2), tables, STATE_CFG)
+            self.assertEqual((106.0, -1.0), victim_state(state))
+        self.assertEqual(300.0, float(np.asarray(state["hp"])[0, 0]))
+
+    def test_ablation_zeroing_state_add_kills_storage_only(self):
+        spec, tables = state_board()
+        zeroed = dict(tables)
+        zeroed["spell_state_add"] = XP.zeros_like(tables["spell_state_add"])
+
+        def run(tbls):
+            state = initial_state(spec, tbls, STATE_CFG)
+            track = []
+            for player_spell, move in ((0, 1), (2, 1), (1, 2)):
+                state = step(state, state_acts(player_spell, player_move=move),
+                             tbls, STATE_CFG)
+                track.append((float(np.asarray(state["hp"])[0, 1]),
+                              victim_state(state)))
+            return track, state
+
+        open_track, open_state = run(tables)
+        zero_track, zero_state = run(zeroed)
+        # Storage is the only thing the column bought: HP identical step for
+        # step (13 on the add cast, 9 more on the remove cast), state gone.
+        self.assertEqual([hp for hp, _s in open_track],
+                         [hp for hp, _s in zero_track])
+        self.assertEqual([(12.0, 1.0), (12.0, 1.0), (0.0, 0.0)],
+                         [s for _hp, s in open_track])
+        self.assertEqual([(0.0, 0.0)] * 3, [s for _hp, s in zero_track])
+        for key in open_state:
+            if key in ("state_id", "state_rounds"):
+                continue
+            np.testing.assert_array_equal(
+                np.asarray(open_state[key]), np.asarray(zero_state[key]),
+                err_msg="%s moved when spell_state_add was zeroed" % key)
+
+    def test_sequential_path_stores_and_expires_on_flips(self):
+        spec, tables = state_board()
+        cfg = replace(STATE_CFG, sequential_casts=True)
+        state = initial_state(spec, tables, cfg)
+        self.assertIn("state_id", state)
+        pass_index = cfg.spells
+        cast = False
+        seen = []
+        for _k in range(4):
+            turn_pos = int(np.asarray(state["turn_pos"])[0])
+            acting = int(np.asarray(state["acting_team"])[0])
+            spell = np.full((1, 2), pass_index, dtype=np.int32)
+            target = np.zeros((1, 2), dtype=np.int32)
+            if acting == 0 and turn_pos == 0 and not cast:
+                spell[0, 0] = 0
+                target[0, 0] = 1
+                cast = True
+            acts = {"move": XP.asarray([[1, 1]], dtype="int32"),
+                    "spell": XP.asarray(spell, dtype="int32"),
+                    "target": XP.asarray(target, dtype="int32")}
+            state = step(state, acts, tables, cfg)
+            seen.append(victim_state(state))
+        self.assertTrue(cast)
+        # Cast step flips to the victim (auto-done at 0 AP): 2 -> 1. The
+        # victim's pass flips back without spending; the caster's pass flips
+        # to the victim again: 1 -> 0 and the id clears.
+        self.assertEqual([(12.0, 1.0), (12.0, 1.0), (0.0, 0.0), (0.0, 0.0)], seen)
+        self.assertEqual(287.0, float(np.asarray(state["hp"])[0, 1]))
+        self.assertEqual(300.0, float(np.asarray(state["hp"])[0, 0]))
+
+
+class StateParityTests(unittest.TestCase):
+    """No STATE tables, no state arrays, same fight -- and even with them,
+    the observation is the old width (STATE_TABLES is not MECH_TABLES)."""
+
+    def test_a_board_without_state_tables_matches_pre_patch_trajectory(self):
+        spec, tables = board(player_hp=200.0, enemy_hp=200.0, player_ap=12.0,
+                             enemy_ap=6.0, spell_damage=3.5, spell_ap=3.0,
+                             spell_rmax=4.0, player_mp=3.0)
+        self.assertNotIn("spell_state_add", tables)
+        state = initial_state(spec, tables, CFG)
+        self.assertNotIn("state_id", state)
+        self.assertNotIn("state_rounds", state)
+        for k, want in enumerate(StartOfTurnParityTests.PRE_PATCH_HP):
+            acts = act(spell=0, target=0) if k % 2 == 0 else act(spell=0, target=1)
+            state = step(state, acts, tables, CFG)
+            got = [float(np.asarray(state["hp"])[0, j]) for j in range(2)]
+            np.testing.assert_allclose(got, want, rtol=0, atol=1e-6,
+                                       err_msg="step %d moved" % k)
+        self.assertNotIn("state_id", state)
+        self.assertNotIn("state_rounds", state)
+
+    def test_absent_and_explicit_zero_state_tables_play_the_same_fight(self):
+        spec, tables = board(player_hp=300.0, spell_damage=10.0)
+        zed = dict(tables)
+        for key in ("spell_state_add", "spell_state_remove",
+                    "spell_state_duration"):
+            zed[key] = XP.zeros((1, 2, CFG.spells))
+        without = initial_state(spec, tables, CFG)
+        with_zero = initial_state(spec, zed, CFG)
+        self.assertNotIn("state_id", without)
+        self.assertIn("state_id", with_zero)
+        self.assertIn("state_rounds", with_zero)
+        # Presence of any one column gates the arrays (others gather as 0).
+        only_add = dict(tables)
+        only_add["spell_state_add"] = XP.zeros((1, 2, CFG.spells))
+        self.assertIn("state_id", initial_state(spec, only_add, CFG))
+        for k in range(4):
+            acts = act(spell=0, target=0) if k % 2 == 0 else act(spell=0, target=1)
+            without = step(without, acts, tables, CFG)
+            with_zero = step(with_zero, acts, zed, CFG)
+            for key in ("hp", "ap", "mp", "dist", "alive"):
+                np.testing.assert_allclose(np.asarray(without[key]),
+                                           np.asarray(with_zero[key]),
+                                           err_msg="%s moved at step %d" % (key, k))
+            self.assertNotIn("state_id", without)
+            np.testing.assert_allclose(np.asarray(with_zero["state_id"]), 0.0)
+
+    def test_observe_width_is_unchanged_by_state_tables(self):
+        from combat.encounter.env import MECH_TABLES, STATE_TABLES
+        self.assertTrue(set(STATE_TABLES).isdisjoint(MECH_TABLES))
+        spec, plain = board(player_hp=300.0, spell_damage=10.0)
+        spec2, stated = board(player_hp=300.0, spell_damage=10.0,
+                              state_add=12.0, state_remove=12.0,
+                              state_duration=2.0)
+        for tbls in (plain, stated):
+            obs, _glob, _mask = observe(initial_state(spec2, tbls, CFG),
+                                        tbls, CFG)
+            self.assertEqual(int(np.asarray(obs).shape[-1]),
+                             13 + CFG.spells * 9)
+
+
 if __name__ == "__main__":
     unittest.main()

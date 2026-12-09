@@ -13,7 +13,8 @@ from __future__ import annotations
 import unittest
 
 from combat.encounter.mechanics import (KINDS, KIND_INDEX, MechanicVocabulary,
-                                        classify_effect, encode_level)
+                                        classify_effect, encode_level,
+                                        encode_official)
 
 
 def _defn(eid, description):
@@ -56,6 +57,55 @@ class StealClassifyTests(unittest.TestCase):
     def test_heal_wordings_classify_as_heal(self):
         self.assertEqual("heal", classify_effect(_defn(81, "#1{~1~2 to }#2 (HP restored)")))
         self.assertEqual("heal", classify_effect(_defn(143, "#1{~1~2 to }#2 (HP restored)")))
+
+
+class StateClassifyTests(unittest.TestCase):
+    """950 adds, 951 removes, 952 only *reports* a removal.
+
+    Descriptions and characteristic/category are the shipped `class_Effects`
+    rows. 952 ("#3 state deactivated", 98 shipped rows, 85 on state 56) was
+    typed `state_add` by the generic `_STATE` regex; it is a notification the
+    client prints when a state ends, so it is settled as `other` in
+    `NAMED_KIND` (and on the official-text path, by the `deactivated`
+    wording). The other regex-path state ids keep their typing: 806
+    ("State - #1") and 2898/2900/2902/2904 ("#3 state") are adds, checked
+    before touching anything -- only 952 is a notification.
+    """
+
+    @staticmethod
+    def _state_defn(eid, description):
+        return {"id": eid, "descriptionId": description, "category": 0,
+                "characteristic": 71, "bonusType": 0}
+
+    def test_950_adds_951_cleanses_952_is_other(self):
+        self.assertEqual("state_add", classify_effect(
+            self._state_defn(950, "#3 state")))
+        self.assertEqual("cleanse", classify_effect(
+            self._state_defn(951, "Removes the #3 state")))
+        self.assertEqual("other", classify_effect(
+            self._state_defn(952, "#3 state deactivated")))
+
+    def test_other_regex_path_state_ids_stay_state_add(self):
+        cases = {806: "State - #1", 2898: "#3 state", 2900: "#3 state",
+                 2902: "#3 state", 2904: "#3 state"}
+        for eid, text in cases.items():
+            with self.subTest(effect_id=eid):
+                self.assertEqual("state_add", classify_effect(
+                    self._state_defn(eid, text)))
+
+    def test_kinds_layout_unchanged_by_952(self):
+        self.assertEqual(18, len(KINDS))
+        self.assertEqual(5, KIND_INDEX["state_add"])
+        self.assertEqual(17, KIND_INDEX["other"])
+
+    def test_official_deactivated_wording_is_other_not_state_add(self):
+        spell = {"levels": [{
+            "ap_cost": 3, "max_range": 4,
+            "normal_effects": [{"text": "Invulnerable state deactivated"},
+                               {"text": "Applies the Weird state"}]}]}
+        rec = encode_official(spell)
+        self.assertEqual(1.0, rec["kinds"][KIND_INDEX["other"]])
+        self.assertEqual(1.0, rec["kinds"][KIND_INDEX["state_add"]])
 
 
 class StealEncodeLevelTests(unittest.TestCase):
