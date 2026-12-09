@@ -771,15 +771,24 @@ class FightAdapter:
                             # only under mech_tables -- off keeps the lumped row.
                             _apply_triggered_split(row, lv)
                             _apply_state_columns(row, mech)
-                            # The player path has no grade and no `ref_level`:
-                            # the fighter dict is the level source it actually
-                            # carries (`level`, present on capture/observation
-                            # fighters), defaulting to 1 when absent -- the
-                            # same fallback `monster_mech` uses for a fighter
-                            # level. Enemy rows instead price at their grade
-                            # level via `_rows_for_spell_ids`' `ref_level`.
+                            # The player path has no grade and no `ref_level`.
+                            # Capture/live fighters do NOT carry `level`
+                            # (verified: fight_capture player fighters 26/26
+                            # lack it, live_fights polls 175/175 lack it;
+                            # tools/generate_encounters.py builds player
+                            # fighters without it and tools/replay_losses.py
+                            # strips it), so the picked level row's own
+                            # `min_player_level` is the level source real
+                            # callers actually have -- spell 41 level 205
+                            # (min 51) prices species 237 at its level-6 grade.
+                            # An explicit actor `level` still wins when a
+                            # caller supplies one; 1 is the last resort.
+                            # Enemy rows instead price at their grade level
+                            # via `_rows_for_spell_ids`' `ref_level`.
                             _apply_summon_columns(
-                                row, lv, int(actor.get("level") or 1),
+                                row, lv,
+                                int(actor.get("level")
+                                    or lv.get("min_player_level") or 1),
                                 self.monsters, self.levels)
                         rows.append(row)
                     else:

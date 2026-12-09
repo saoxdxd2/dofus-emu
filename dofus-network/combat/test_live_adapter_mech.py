@@ -1541,13 +1541,25 @@ class SummonEmissionTests(unittest.TestCase):
         return adapter, tables, lv
 
     def test_player_path_real_summon_spell_41_uses_actor_level(self):
-        # Real player spell (spell 41, levels 201-205): the player path has
-        # no grade/ref_level, so it prices at the fighter dict's `level`.
-        # Level 51 -> species 237 nearest grade is level 6 (220 HP).
-        _ad, tables, lv = self._player_tables(41, 205, actor_level=51)
+        # Real player spell (spell 41, levels 201-205). NO real caller
+        # supplies a fighter `level` (capture/live fighters lack it), so the
+        # picked level's `min_player_level` is the source: level 205 has
+        # min 51. Independently recomputed from the graph grades: species
+        # 237's nearest grade to 51 is level 6 (220 HP).
+        adapter, tables, lv = self._player_tables(41, 205)
+        self.assertEqual(51, lv["min_player_level"])
+        nearest = min(adapter.monsters[237]["grades"],
+                      key=lambda g: abs(g["level"] - 51))
+        self.assertEqual((6, 220), (nearest["level"], nearest["life_points"]))
+        self.assertEqual(self._expected_summon(adapter, lv, 51),
+                         tuple(float(tables[k][0, 0, 0]) for k in SUMMON_TABLES))
         self.assertEqual((1.0, 220.0, 0.0),
                          tuple(float(tables[k][0, 0, 0]) for k in SUMMON_TABLES))
-        # No level on the fighter: documented fallback 1 -> grade level 1.
+        # An explicit actor level still wins over min_player_level: level 1
+        # on the same picked row prices at species 237's grade level 1.
+        _ad, tables, _lv = self._player_tables(41, 205, actor_level=1)
+        self.assertEqual((79.0,), (float(tables["spell_summon_hp"][0, 0, 0]),))
+        # Level 201 (min 1) with no actor level prices at grade level 1.
         adapter, tables, lv = self._player_tables(41, 201)
         self.assertEqual((79.0,), (float(tables["spell_summon_hp"][0, 0, 0]),))
         self.assertEqual(self._expected_summon(adapter, lv, 1)[1],
