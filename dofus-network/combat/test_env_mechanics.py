@@ -1955,5 +1955,268 @@ class PerElementPowerTests(unittest.TestCase):
         np.testing.assert_allclose(obs[0, 0, 12:17], [0.1, 0.2, 0.3, 0.4, 0.5])
 
 
+ME_CFG = Config(allies=1, enemies=1, spells=1, max_rounds=8, max_dist=12,
+                casts_per_turn=4)
+
+
+def me_board(damage_elem=None, spell_damage=30.0, element=1, res=None,
+             power=None, spell_ap=12.0, player_ap=12.0, enemy_hp=200.0,
+             tick_tb=0.0, tick_tb_elem=None, tick_te=0.0, tick_te_elem=None,
+             duration=0.0, flat=None, cfg=ME_CFG):
+    """1v1 board, one spell slot: the player (slot 0, acts first) carries the
+    spell under test in both actor rows (AP keeps the enemy from casting the
+    12-AP row). `damage_elem`/`tick_*_elem` are 5-vectors in env order;
+    passing them emits the per-element tables, omitting them leaves the
+    legacy scalar-only board."""
+    spec = {
+        "hp": XP.asarray([[200.0, enemy_hp]]),
+        "max_hp": XP.asarray([[200.0, enemy_hp]]),
+        "ap_max": XP.asarray([[player_ap, 6.0]]),
+        "mp_max": XP.asarray([[6.0, 3.0]]),
+        "power": XP.asarray(power if power is not None
+                            else np.zeros((1, 2), np.float32)),
+        "res": XP.asarray(res if res is not None else np.zeros((1, 2, 5))),
+        "dist": XP.asarray([[3.0, 3.0]]),
+        "initiative": XP.asarray([[0.0, 1.0]]),
+        "alive": XP.asarray([[True, True]]),
+        "first_team": XP.asarray([0], dtype="int32"),
+    }
+    if flat is not None:
+        spec["rule_kind"] = XP.asarray([[0, 2]], dtype="int32")  # flat_reduction on enemy
+        spec["rule_p1"] = XP.asarray([[0.0, float(flat)]])
+        spec["rule_p2"] = XP.zeros((1, 2))
+        spec["rule_p3"] = XP.zeros((1, 2))
+
+    def col(value, dtype=np.float32):
+        return XP.asarray(np.full((1, 2, cfg.spells), value, dtype))
+
+    tables = {
+        "spell_ap": col(spell_ap), "spell_rmin": col(1.0), "spell_rmax": col(6.0),
+        "spell_damage": col(spell_damage), "spell_heal": col(0.0),
+        "spell_element": col(element, np.int32), "spell_ally": col(False, bool),
+    }
+    if damage_elem is not None:
+        vec = np.zeros((2, cfg.spells, 5), np.float32)
+        vec[:, 0, :] = damage_elem
+        tables["spell_damage_elem"] = XP.asarray(vec.reshape(1, 2, cfg.spells, 5))
+    if tick_tb_elem is not None or tick_tb:
+        tables["spell_triggered_start_of_turn"] = col(tick_tb)
+        tables["spell_duration"] = col(duration)
+    if tick_tb_elem is not None:
+        vec = np.zeros((2, cfg.spells, 5), np.float32)
+        vec[:, 0, :] = tick_tb_elem
+        tables["spell_triggered_start_of_turn_elem"] = XP.asarray(
+            vec.reshape(1, 2, cfg.spells, 5))
+    if tick_te_elem is not None or tick_te:
+        tables["spell_triggered_end_of_turn"] = col(tick_te)
+        if "spell_duration" not in tables:
+            tables["spell_duration"] = col(duration)
+    if tick_te_elem is not None:
+        vec = np.zeros((2, cfg.spells, 5), np.float32)
+        vec[:, 0, :] = tick_te_elem
+        tables["spell_triggered_end_of_turn_elem"] = XP.asarray(
+            vec.reshape(1, 2, cfg.spells, 5))
+    return spec, tables
+
+
+def me_act(cfg=ME_CFG, cast=True):
+    spell = 0 if cast else cfg.spells
+    return {"move": XP.asarray([[1, 1]], dtype="int32"),
+            "spell": XP.asarray([[spell, cfg.spells]], dtype="int32"),
+            "target": XP.asarray([[1, 0]], dtype="int32")}
+
+
+def me_res(enemy=(0.0, 0.0, 0.0, 0.0, 0.0)):
+    res = np.zeros((1, 2, 5), np.float32)
+    res[0, 1] = enemy
+    return res
+
+
+class MultiElementEnvTests(unittest.TestCase):
+    """Per-element damage through env (w27): the client computes each
+    elementary damage with its own resistance and truncates per element
+    (beautified/script.js:87044, 87160-87163) before summing the components
+    (script.js:86997) -- so env floors per element, then sums."""
+
+    def test_two_element_cast_pays_each_element_at_its_own_resist(self):
+        # earth 20 at 50% resist + fire 10 at 0%: floor(20*.5)+floor(10) = 20,
+        # where the scalar summed column at the dominant (earth) resist
+        # would pay floor(30*.5) = 15 and dominant-only would pay 10.
+        spec, tables = me_board(damage_elem=[0, 20, 10, 0, 0], spell_damage=30.0,
+                                res=me_res((0, 50, 0, 0, 0)))
+        state = step(initial_state(spec, tables, ME_CFG), me_act(), tables, ME_CFG)
+        self.assertEqual(180.0, float(np.asarray(state["hp"])[0, 1]))
+
+    def test_per_element_power_slots_and_neutral_reads_earth(self):
+        # power [neutral0, earth100, fire50, water0, air0]: neutral 10 reads
+        # the earth slot (x2 -> 20), earth 20 x2 at 50% -> 20, fire 10 x1.5
+        # -> 15. Total 55. A neutral->slot0 picker would pay 35.
+        power = XP.asarray([[[0.0, 100.0, 50.0, 0.0, 0.0], [0.0] * 5]], np.float32)
+        spec, tables = me_board(damage_elem=[10, 20, 10, 0, 0], spell_damage=40.0,
+                                res=me_res((0, 50, 0, 0, 0)), power=power)
+        state = step(initial_state(spec, tables, ME_CFG), me_act(), tables, ME_CFG)
+        self.assertEqual(145.0, float(np.asarray(state["hp"])[0, 1]))
+
+    def test_mono_element_vector_matches_the_scalar_board_bit_for_bit(self):
+        # One-hot vector == scalar column: identical trajectories, and the
+        # absent-vector board is the legacy scalar path (pinned trajectory).
+        res = me_res((0, 50, 0, 0, 0))
+        spec, vec_tables = me_board(damage_elem=[0, 20, 0, 0, 0],
+                                    spell_damage=20.0, res=res)
+        _s, scalar_tables = me_board(spell_damage=20.0, res=res)
+        vec_state = initial_state(spec, vec_tables, ME_CFG)
+        scalar_state = initial_state(spec, scalar_tables, ME_CFG)
+        for cast in (True, False, False, False):
+            act = me_act(cast=cast)
+            vec_state = step(vec_state, act, vec_tables, ME_CFG)
+            scalar_state = step(scalar_state, act, scalar_tables, ME_CFG)
+            np.testing.assert_array_equal(np.asarray(vec_state["hp"]),
+                                          np.asarray(scalar_state["hp"]))
+        self.assertEqual(190.0, float(np.asarray(scalar_state["hp"])[0, 1]))
+
+    def test_tb_tick_prices_each_element_at_arm_time_and_clears(self):
+        # TB earth 5 + fire 7, duration 2, enemy earth resist 50%:
+        # tick = floor(5*.5) + floor(7) = 2 + 7 = 9, priced once at the cast.
+        spec, tables = me_board(
+            damage_elem=[0, 0, 0, 0, 0], spell_damage=0.0,
+            res=me_res((0, 50, 0, 0, 0)), tick_tb=12.0,
+            tick_tb_elem=[0, 5, 7, 0, 0], duration=2.0)
+        state = initial_state(spec, tables, ME_CFG)
+        self.assertIn("dot_damage_elem", state)
+        state = step(state, me_act(), tables, ME_CFG)
+        # first tick lands at the flip ending the cast step (TB semantics)
+        self.assertEqual(191.0, float(np.asarray(state["hp"])[0, 1]))
+        self.assertEqual(9.0, float(np.asarray(state["dot_damage"])[0, 1]))
+        np.testing.assert_allclose(np.asarray(state["dot_damage_elem"])[0, 1],
+                                   [0, 2, 7, 0, 0])
+        self.assertEqual(1.0, float(np.asarray(state["dot_rounds"])[0, 1]))
+        for _ in range(3):
+            state = step(state, me_act(cast=False), tables, ME_CFG)
+        self.assertEqual(182.0, float(np.asarray(state["hp"])[0, 1]))
+        self.assertEqual(0.0, float(np.asarray(state["dot_damage"])[0, 1]))
+        np.testing.assert_allclose(np.asarray(state["dot_damage_elem"])[0, 1],
+                                   [0, 0, 0, 0, 0])
+
+    def test_te_tick_prices_each_element_at_arm_time(self):
+        # TE twin: earth 5 + fire 7 at earth 50% -> 9/tick at the victim's
+        # own turn ends (steps 1 and 3), duration 2.
+        spec, tables = me_board(
+            damage_elem=[0, 0, 0, 0, 0], spell_damage=0.0,
+            res=me_res((0, 50, 0, 0, 0)), tick_te=12.0,
+            tick_te_elem=[0, 5, 7, 0, 0], duration=2.0)
+        state = initial_state(spec, tables, ME_CFG)
+        self.assertIn("dot_eot_damage_elem", state)
+        state = step(state, me_act(), tables, ME_CFG)
+        self.assertEqual(200.0, float(np.asarray(state["hp"])[0, 1]),
+                         "a TE tick fired before the victim's first turn end")
+        np.testing.assert_allclose(np.asarray(state["dot_eot_damage_elem"])[0, 1],
+                                   [0, 2, 7, 0, 0])
+        hp_track = [200.0]
+        for _ in range(5):
+            state = step(state, me_act(cast=False), tables, ME_CFG)
+            hp_track.append(float(np.asarray(state["hp"])[0, 1]))
+        self.assertEqual(182.0, hp_track[-1])
+        self.assertEqual([9.0, 0.0, 9.0], [hp_track[i] - hp_track[i + 1]
+                                           for i in (0, 1, 2)])
+        np.testing.assert_allclose(np.asarray(state["dot_eot_damage_elem"])[0, 1],
+                                   [0, 0, 0, 0, 0])
+
+    def test_sequential_tb_ticks_multi_element(self):
+        cfg = replace(ME_CFG, sequential_casts=True)
+        spec, tables = me_board(
+            damage_elem=[0, 0, 0, 0, 0], spell_damage=0.0,
+            res=me_res((0, 50, 0, 0, 0)), tick_tb=12.0,
+            tick_tb_elem=[0, 5, 7, 0, 0], duration=2.0, cfg=cfg)
+        tables["spell_ap"] = XP.asarray(
+            np.full((1, 2, cfg.spells), 12.0, np.float32))
+        state = initial_state(spec, tables, cfg)
+        cast = False
+        for _k in range(10):
+            turn_pos = int(np.asarray(state["turn_pos"])[0])
+            acting = int(np.asarray(state["acting_team"])[0])
+            spell = np.full((1, 2), cfg.spells, dtype=np.int32)
+            target = np.zeros((1, 2), dtype=np.int32)
+            if acting == 0 and turn_pos == 0 and not cast:
+                spell[0, 0] = 0
+                target[0, 0] = 1
+                cast = True
+            acts = {"move": XP.asarray([[1, 1]], dtype="int32"),
+                    "spell": XP.asarray(spell, dtype="int32"),
+                    "target": XP.asarray(target, dtype="int32")}
+            state = step(state, acts, tables, cfg)
+        self.assertTrue(cast)
+        self.assertEqual(182.0, float(np.asarray(state["hp"])[0, 1]),
+                         "sequential TB ticks (9+9) did not land")
+        np.testing.assert_allclose(np.asarray(state["dot_damage_elem"])[0, 1],
+                                   [0, 0, 0, 0, 0])
+
+    def test_rule_path_sums_elements_and_flat_reduction_is_cast_level(self):
+        # No rule (kind 0 on both): summed per-element pricing on the rule path.
+        spec, tables = me_board(damage_elem=[0, 20, 10, 0, 0], spell_damage=30.0,
+                                res=me_res((0, 50, 0, 0, 0)), flat=0.0)
+        spec["rule_kind"] = XP.zeros((1, 2), dtype="int32")
+        state = step(initial_state(spec, tables, ME_CFG), me_act(), tables, ME_CFG)
+        self.assertEqual(180.0, float(np.asarray(state["hp"])[0, 1]))
+        # flat_reduction p1=6 on the target: distributed over earth20+fire10
+        # in proportion (earth -4, fire -2), then earth at 50%: 8 + 8 = 16.
+        spec, tables = me_board(damage_elem=[0, 20, 10, 0, 0], spell_damage=30.0,
+                                res=me_res((0, 50, 0, 0, 0)), flat=6.0)
+        state = step(initial_state(spec, tables, ME_CFG), me_act(), tables, ME_CFG)
+        self.assertEqual(184.0, float(np.asarray(state["hp"])[0, 1]))
+
+    @unittest.skipUnless(find_spec("jax"), "the heuristic requires JAX")
+    def test_heuristic_values_the_summed_resisted_ev(self):
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        spells = [(20.0, 0.0, 1, False, 3.0), (15.0, 0.0, 4, False, 3.0)]
+        spec, tables, cfg = powervec_board([0.0, 100.0, 100.0, 0.0, 0.0], spells)
+        vec = np.zeros((1, 2, 2, 5), np.float32)
+        vec[0, :, 0, 1] = 10.0   # slot 0: earth 10 + fire 10 (summed scalar 20)
+        vec[0, :, 0, 2] = 10.0
+        vec[0, :, 1, 4] = 15.0   # slot 1: mono air 15
+        tables["spell_damage_elem"] = XP.asarray(vec)
+        state = initial_state(spec, tables, cfg)
+        value, _legal, _acting = action_values(state, tables, cfg)
+        # earth 10 x2 (earth power) + fire 10 x2 = 40, beating mono air 15 x1
+        self.assertEqual(40.0, float(np.asarray(value)[0, 0, 0, 1]))
+        self.assertEqual(15.0, float(np.asarray(value)[0, 0, 1, 1]))
+        actions = heuristic_actions(state, tables, cfg)
+        self.assertEqual(int(np.asarray(actions["spell"])[0, 0]), 0)
+        # Immune to earth and fire: the multi-element spell is worth 0.
+        spec2 = dict(spec)
+        res = np.zeros((1, 2, 5), np.float32)
+        res[0, 1, 1] = 100.0
+        res[0, 1, 2] = 100.0
+        spec2["res"] = XP.asarray(res)
+        state2 = initial_state(spec2, tables, cfg)
+        value2, _l, _a = action_values(state2, tables, cfg)
+        self.assertEqual(0.0, float(np.asarray(value2)[0, 0, 0, 1]))
+
+
+@unittest.skipUnless(find_spec("jax"), "labels imports jax directly")
+class MultiElementLabelTests(unittest.TestCase):
+    def test_player_facts_credit_each_element_at_its_power_slot(self):
+        from combat.encounter.labels import _player_facts
+
+        tables = {
+            "spell_ap": np.asarray([[[3.0]]]),
+            "spell_damage": np.asarray([[[100.0]]]),
+            "spell_heal": np.asarray([[[0.0]]]),
+            "spell_element": np.asarray([[[1]]], dtype=np.int32),
+            "spell_ally": np.asarray([[[False]]]),
+            "spell_damage_elem": np.asarray([[[[0.0, 50.0, 50.0, 0.0, 0.0]]]]),
+        }
+        spec = {
+            "hp": np.asarray([[200.0]]), "max_hp": np.asarray([[200.0]]),
+            "power": np.asarray([[[0.0, 100.0, 0.0, 0.0, 0.0]]]),
+            "res": np.zeros((1, 1, 5)), "level": np.asarray([[10]]),
+        }
+        facts = _player_facts(spec, tables, 0, 12)
+        # earth: 50 x2 /3*12 = 400; fire: 50 x1 /3*12 = 200 (not dominant-only)
+        self.assertAlmostEqual(400.0, facts.dpt_by_element["earth"])
+        self.assertAlmostEqual(200.0, facts.dpt_by_element["fire"])
+        self.assertEqual(2, facts.damage_lines)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -725,7 +725,7 @@ def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None) -> dict:
     row["triggered_end_of_turn"] = te[0] if te else 0.0
     vec_split = _partition_damage_by_elem(level_row, caster_ctx)
     if vec_split is None:
-        vec, dmin_vec, dmax_vec, _heal = expected_damage_by_elem(
+        vec, _heal, dmin_vec, dmax_vec = expected_damage_by_elem(
             level_row, caster_ctx)
         row["damage_elem"] = vec
         row["triggered_start_of_turn_elem"] = (0.0,) * 5
