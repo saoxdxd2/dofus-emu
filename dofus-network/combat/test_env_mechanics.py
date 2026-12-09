@@ -573,6 +573,10 @@ POISONING_SPELL = 219    # second shipped TB vector ("Poisoning")
 POISONING_LEVEL = 1091   # effect 97 (Earth), dice 5, duration 3
 IMMEDIATE_SPELL = 202    # "Gobball Bite", effect 100 (Neutral), dice 18-23, no TB
 IMMEDIATE_LEVEL = 1006
+MIXED_SPELL = 469        # immediate fire + TB fire on one shipped level
+MIXED_LEVEL = 2343       # effect 99 'I' 11-25 dur 0, effect 99 'TB' 10 dur 1
+TB_DURATION_SPELL = 339  # TB duration 1, another effect on the level has duration 2
+TB_DURATION_LEVEL = 1691  # effect 100 'TB' dice 12 dur 1 (mechanic max duration 2)
 
 
 def _to_xp(mapping):
@@ -694,6 +698,69 @@ class StartOfTurnDamageTests(unittest.TestCase):
         for tick in ticks:
             self.assertAlmostEqual(5.0, tick, places=5)
 
+    def test_tick_count_equals_the_tb_duration_not_the_mechanic_max(self):
+        # Level 1691 (spell 339): the TB effect is duration 1, but another
+        # effect on the level carries duration 2. Arming from the mechanic
+        # max ticked twice; the shipped TB duration ticks exactly once.
+        spec, tables = poison_board(spell_id=TB_DURATION_SPELL,
+                                    level_id=TB_DURATION_LEVEL)
+        self.assertEqual(1.0, float(np.asarray(tables["spell_duration"])[0, 0, 0]))
+        self.assertEqual(12.0, float(np.asarray(
+            tables["spell_triggered_start_of_turn"])[0, 0, 0]))
+        seq, state = run_poison(spec, tables, steps=8)
+        self.assertEqual([12.0], self._ticks(seq))
+        self.assertAlmostEqual(288.0, enemy_hp_track(seq)[-1], places=5)
+        self.assertEqual(0.0, float(np.asarray(state["dot_rounds"])[0, 1]))
+
+    def test_mixed_immediate_and_tb_level_hits_once_and_never_ticks(self):
+        # Level 2343 (spell 469) mixes an immediate fire hit with a TB fire
+        # effect. It is not a pure-TB level: the instant damage lands once
+        # (floor((11+25)/2)) and no tick is ever armed.
+        spec, tables = poison_board(spell_id=MIXED_SPELL, level_id=MIXED_LEVEL)
+        self.assertEqual(18.0, float(np.asarray(tables["spell_damage"])[0, 0, 0]))
+        self.assertEqual(0.0, float(np.asarray(
+            tables["spell_triggered_start_of_turn"])[0, 0, 0]))
+        seq, state = run_poison(spec, tables, steps=8)
+        track = enemy_hp_track(seq)
+        self.assertEqual([18.0] + [0.0] * 7, deltas(track))
+        self.assertAlmostEqual(282.0, track[-1], places=5)
+        self.assertEqual(0.0, float(np.asarray(state["dot_rounds"])[0, 1]))
+        self.assertEqual(0.0, float(np.asarray(state["dot_damage"])[0, 1]))
+
+    def test_the_sequential_path_ticks_exactly_its_duration(self):
+        # `_step_sequential` (cfg.sequential_casts) arms/ticks on team flips
+        # exactly like the legacy body: level 326 ticks twice, never the
+        # caster, and is spent afterwards.
+        spec, tables = poison_board()
+        cfg = replace(POISON_CFG, sequential_casts=True)
+        state = initial_state(spec, tables, cfg)
+        self.assertIn("dot_rounds", state)
+        self.assertIn("turn_pos", state)
+        pass_index = cfg.spells
+        cast = False
+        seq = []
+        for _k in range(8):
+            turn_pos = int(np.asarray(state["turn_pos"])[0])
+            acting = int(np.asarray(state["acting_team"])[0])
+            spell = np.full((1, 2), pass_index, dtype=np.int32)
+            target = np.zeros((1, 2), dtype=np.int32)
+            if acting == 0 and turn_pos == 0 and not cast:
+                spell[0, 0] = 0
+                target[0, 0] = 1
+                cast = True
+            acts = {"move": XP.asarray([[1, 1]], dtype="int32"),
+                    "spell": XP.asarray(spell, dtype="int32"),
+                    "target": XP.asarray(target, dtype="int32")}
+            state = step(state, acts, tables, cfg)
+            seq.append((float(np.asarray(state["hp"])[0, 0]),
+                        float(np.asarray(state["hp"])[0, 1])))
+        self.assertTrue(cast)
+        self.assertEqual([3.0, 3.0], self._ticks(seq))
+        self.assertAlmostEqual(294.0, enemy_hp_track(seq)[-1], places=5)
+        self.assertTrue(all(player == 300.0 for player, _enemy in seq))
+        self.assertEqual(0.0, float(np.asarray(state["dot_rounds"])[0, 1]))
+        self.assertEqual(0.0, float(np.asarray(state["dot_damage"])[0, 1]))
+
     def test_the_tick_reaches_the_target_and_never_the_caster(self):
         spec, tables = poison_board()
         seq, _state = run_poison(spec, tables, steps=8)
@@ -727,6 +794,35 @@ class StartOfTurnDamageTests(unittest.TestCase):
         self.assertEqual([], [d for d in deltas(enemy_hp_track(seq)) if d > 0],
                          "zeroing the tick column still produced damage")
         self.assertAlmostEqual(300.0, enemy_hp_track(seq)[-1], places=5)
+
+    def test_zeroing_the_tick_column_leaves_the_rest_of_the_trajectory(self):
+        # Full-trajectory ablation: same actions, tick column zeroed. The
+        # caster's HP track is identical step for step, the enemy track
+        # differs by exactly the two ticks (3 then 6 cumulative), and every
+        # final-state field except hp -- ap/mp/dist/alive/turn bookkeeping
+        # and the spent dot timers -- is bit-identical to the unablated run.
+        spec, tables = poison_board()
+        zeroed = dict(tables)
+        zeroed["spell_triggered_start_of_turn"] = XP.zeros_like(
+            tables["spell_triggered_start_of_turn"])
+        seq_open, state_open = run_poison(spec, tables, steps=8)
+        seq_zero, state_zero = run_poison(spec, zeroed, steps=8)
+        self.assertEqual([player for player, _enemy in seq_open],
+                         [player for player, _enemy in seq_zero])
+        cumulative = [round(zero_enemy - open_enemy, 6)
+                      for (_p, open_enemy), (_q, zero_enemy)
+                      in zip(seq_open, seq_zero)]
+        self.assertEqual([3.0, 3.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0], cumulative)
+        for key in state_open:
+            if key == "hp":
+                continue
+            np.testing.assert_array_equal(
+                np.asarray(state_open[key]), np.asarray(state_zero[key]),
+                err_msg="%s moved when the tick column was zeroed" % key)
+        self.assertEqual([300.0, 300.0],
+                         [float(v) for v in np.asarray(state_zero["hp"])[0]])
+        self.assertEqual([300.0, 294.0],
+                         [float(v) for v in np.asarray(state_open["hp"])[0]])
 
     def test_an_immediate_damage_spell_still_hits_once_and_never_ticks(self):
         # Effect 100 is ordinary instant damage; it must keep the old behaviour.

@@ -50,6 +50,7 @@ HEAL_EFFECTS = {108}
 
 GG = ROOT / "data" / "game_graph"
 DSV2 = ROOT / "data" / "dataset_v2"
+MONSTERS_FULL_PATH = ROOT / "data" / "cache" / "monsters_full.json"
 
 _RAW_TRIGGERS = None  # level_id -> [triggers per effect], lazily loaded once
 
@@ -93,7 +94,40 @@ def manhattan(a: int, b: int) -> int:
     return abs(pa[0] - pb[0]) + abs(pa[1] - pb[1])
 
 
-def load_graph():
+def _load_names_to_ids(monsters, path=None) -> Dict[str, List[int]]:
+    """`name -> [monster_id, ...]` multimap from `data/cache/monsters_full.json`.
+
+    One bucket per distinct `name_fr`/`name_en`/`name_es` string, ids sorted
+    ascending and filtered to ids present in the monsters graph (`monsters`).
+    This is only a fallback: `load_graph`'s English `name_to_id` is consulted
+    first, so a name resolving there today keeps the exact same id. A missing
+    or malformed cache degrades to `{}` (English-only behaviour), never raises.
+    """
+    try:
+        resolved = Path(path) if path is not None else MONSTERS_FULL_PATH
+        raw = json.loads(resolved.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, list):
+        return {}
+    buckets: Dict[str, set] = {}
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        try:
+            mid = int(row.get("id"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if mid not in monsters:
+            continue
+        for key in ("name_fr", "name_en", "name_es"):
+            name = row.get(key)
+            if isinstance(name, str) and name:
+                buckets.setdefault(name, set()).add(mid)
+    return {name: sorted(ids) for name, ids in buckets.items()}
+
+
+def load_graph(monsters_full_path=None):
     levels: Dict[int, dict] = {}
     spell_of_level: Dict[int, int] = {}
     for line in (GG / "spells.jsonl").read_text(encoding="utf-8").splitlines():
@@ -118,7 +152,8 @@ def load_graph():
         if l.strip():
             r = json.loads(l)
             name_to_id[r["name"]] = r["id"]
-    return levels, monsters, name_to_id
+    names_to_ids = _load_names_to_ids(monsters, monsters_full_path)
+    return levels, monsters, name_to_id, names_to_ids
 
 
 def expected_damage(level_row: dict) -> Tuple[float, int, float, float, float]:
@@ -217,9 +252,10 @@ def triggered_start_of_turn(level_row: dict) -> Optional[Tuple[float, int, int]]
 def _rank_damage(row: dict) -> float:
     """Damage used to order a kit: an instant hit plus a fresh poison's first tick.
 
-    Kept as the pre-patch number for a pure-TB spell (the adapter zeroes its
-    `damage` column), so kit membership and slot order do not shift when the
-    start-of-turn channel is on.
+    `triggered_start_of_turn` is only present on mech-tables rows, where a
+    pure-TB spell's instant `damage` is zeroed, so instant+tick reproduces
+    the pre-patch averaged damage exactly. Without mech tables the tick key
+    is absent and this is just `damage`, bit-identical to main.
     """
     return float(row.get("damage", 0.0)) + float(row.get("triggered_start_of_turn", 0.0))
 
@@ -329,10 +365,11 @@ def grade_for_hp(grades: List[dict], hp: int) -> dict:
 
 
 class FightAdapter:
-    def __init__(self, cfg: Config, mech_tables: bool = False):
+    def __init__(self, cfg: Config, mech_tables: bool = False, monsters_full_path=None):
         self.cfg = cfg
         self.mech_tables = bool(mech_tables)
-        self.levels, self.monsters, self.name_to_id = load_graph()
+        (self.levels, self.monsters, self.name_to_id,
+         self.names_to_ids) = load_graph(monsters_full_path)
         self.assumptions: List[str] = []
         # Learned enemy kits (observed live casts union static lists): static
         # class_Monsters spell lists are incomplete vs behavior (measured:
@@ -344,6 +381,36 @@ class FightAdapter:
                 if line.strip():
                     r = json.loads(line)
                     self.learned_kits[r["name"]] = r.get("union_spell_ids") or []
+
+    def resolve_actor(self, name, hp=None) -> Optional[int]:
+        """Monster id for an actor display name, or `None` if unresolved.
+
+        The English dataset map (`name_to_id`, last-row-wins) is consulted
+        first, so every name resolving today keeps its current id. Only on a
+        miss does the fr/en/es multimap (`names_to_ids`, loaded once in
+        `__init__`) apply. With multiple fallback candidates the winner is
+        the one whose closest graph grade `life_points` is nearest `hp`
+        (the `grade_for_hp` notion), ties to the lowest id; a single
+        candidate ignores `hp`.
+        """
+        if not name:
+            return None
+        mid = self.name_to_id.get(name)
+        if mid is not None:
+            return mid
+        candidates = self.names_to_ids.get(name) or []
+        if not candidates:
+            return None
+        if len(candidates) == 1 or hp is None:
+            return min(candidates)
+
+        def distance(mid):
+            grades = (self.monsters.get(mid) or {}).get("grades") or []
+            if not grades:
+                return float("inf")
+            return min(abs((g.get("life_points") or 0) - hp) for g in grades)
+
+        return min(candidates, key=lambda mid: (distance(mid), mid))
 
     def _rows_for_spell_ids(self, spell_ids: List[int], ref_level: int) -> List[dict]:
         rows = []
@@ -360,15 +427,19 @@ class FightAdapter:
             row.update({"kill": mech["kill"], "push": mech["push"],
                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
                         "duration": mech["duration"]})
-            tb = triggered_start_of_turn(lv)
-            row["triggered_start_of_turn"] = tb[0] if tb else 0.0
-            if tb and self.mech_tables:
-                # The poison column carries the per-tick damage; the instant
-                # `damage` column must stay at zero or the first turn is paid twice.
-                row["damage"] = 0.0
-                row["dmg_min"] = 0.0
-                row["dmg_max"] = 0.0
-                row["element"] = tb[1]
+            if self.mech_tables:
+                tb = triggered_start_of_turn(lv)
+                row["triggered_start_of_turn"] = tb[0] if tb else 0.0
+                if tb:
+                    # The poison column carries the per-tick damage; the instant
+                    # `damage` column must stay at zero or the first turn is paid twice.
+                    row["damage"] = 0.0
+                    row["dmg_min"] = 0.0
+                    row["dmg_max"] = 0.0
+                    row["element"] = tb[1]
+                    # The armed duration is the TB effect's own, not the max
+                    # duration across every effect on the level.
+                    row["duration"] = float(tb[2])
             picked.append((row, _spell_conditions(lv)))
         picked.sort(key=lambda rc: (-_rank_damage(rc[0]), -rc[0]["heal"], -rc[1]))
         return [r for r, _cond in picked]
@@ -420,6 +491,9 @@ class FightAdapter:
                                 row["dmg_min"] = 0.0
                                 row["dmg_max"] = 0.0
                                 row["element"] = tb[1]
+                                # Armed duration is the TB effect's own, not
+                                # the max across every effect on the level.
+                                row["duration"] = float(tb[2])
                         rows.append(row)
                     else:
                         rows.append({"spell_id": sp.get("id"), "ap": float(sp.get("ap_cost") or 0),
@@ -427,7 +501,7 @@ class FightAdapter:
                                      "rmax": float(sp.get("range") or 0), "damage": 0.0,
                                      "heal": 0.0, "element": 0, "ally": False})
                 return apply_pins(rows, pin_ids)
-            mid = self.name_to_id.get(actor.get("name"))
+            mid = self.resolve_actor(actor.get("name"), actor.get("hp") or 0)
             mon = self.monsters.get(mid) if mid is not None else None
             if mon is None:
                 self.assumptions.append(f"enemy {actor.get('name')} not resolved in graph")
@@ -505,7 +579,7 @@ class FightAdapter:
             if idx == 0:
                 max_hp[0, idx] = actor.get("hp") or 1
             else:
-                mid = self.name_to_id.get(actor.get("name"))
+                mid = self.resolve_actor(actor.get("name"), actor.get("hp") or 0)
                 mon = self.monsters.get(mid) if mid is not None else None
                 grade = grade_for_hp((mon or {}).get("grades") or [], actor.get("hp") or 0)
                 grades_used[actor.get("name")] = {"monster_id": mid, "grade": grade.get("grade"),
