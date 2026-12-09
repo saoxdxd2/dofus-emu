@@ -19,7 +19,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from combat.battle_solver import ELEMENT_BY_EFFECT, HEAL_EFFECT_IDS
-from combat.encounter.mechanics import NAMED_KIND, MechanicVocabulary, mechanic_columns
+from combat.encounter.mechanics import (NAMED_KIND, MechanicVocabulary,
+                                        has_triggered_damage, lumped_damage,
+                                        mechanic_columns, partition_damage)
 
 SUMMON_EFFECTS = frozenset(eid for eid, kind in NAMED_KIND.items() if kind == "summon")
 
@@ -173,7 +175,9 @@ class TouchData:
         empty = {"ap": 6.0, "rmin": 0.0, "rmax": 0.0, "damage": 0.0,
                  "heal": 0.0, "element": 0, "ally": False,
                  "kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0,
-                 "duration": 0.0, "summon_ids": []}
+                 "duration": 0.0, "summon_ids": [],
+                 "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
+                 "state_add": 0.0, "state_remove": 0.0, "state_duration": 0.0}
         while len(rows) < slots:
             rows.append(dict(empty))
         return rows[:slots]
@@ -207,6 +211,12 @@ class TouchData:
             # network a boss's most decisive spell as a number 33x any real hit. The kill is the
             # `kill` column now, and the damage line stays whatever the client actually priced.
             if int(effect.get("duration") or 0) != 0:
+                # Not this cast's instant damage/heal in the legacy pricing
+                # below. TB/TE damage and 950/951 state rows also land here
+                # (they are timed by definition); they are *not* dropped --
+                # `mechanic_columns`/`partition_damage` below re-read them
+                # into the tick/state columns and the retention predicate,
+                # and tick spells get their instant repriced by partition.
                 continue          # over-time buff, not this cast's damage or heal
             amount = _expected(effect)
             if effect_id in HEAL_EFFECT_IDS or effect_id in (81,):
@@ -228,18 +238,55 @@ class TouchData:
         columns["summon_ids"] = [int(e.get("diceNum") or 0) for e in (level.get("effects") or [])
                                  if int(e.get("effectId") or 0) in SUMMON_EFFECTS]
         summoned = [i for i in columns["summon_ids"] if i > 0 and self.monster(i)]
+        # TB/TE partition (mechanics.partition_damage, the live-adapter
+        # semantics): a split level with a tick partition reprices the instant
+        # from the I partition alone -- pure TB/TE therefore instants at 0,
+        # never double-counted with its tick -- priced per-element tier-max
+        # then dominant, element from the instant partition when it hits and
+        # from the tick otherwise, exactly like `live_adapter._apply_triggered_split`.
+        # A TB/TE level the partition refuses (duration <= 0, non-uniform tick
+        # durations, TB+TE at distinct durations) falls back lumped: every
+        # damage effect tier-maxed into the instant, ticks zero. Every other
+        # spell keeps the legacy loop above bit-for-bit -- in particular a
+        # non-triggered spell's `_expected` pricing is untouched, and a pure
+        # I heal/buff with duration > 0 still drops (it has no tick/state
+        # column to retain it by). Tick/state values themselves ride in
+        # `columns` from `mechanic_columns`.
+        split = partition_damage(level)
+        tick = (split[1] or split[2]) if split else None
+        triggered_element = None
+        if split is not None and tick:
+            instant = split[0]
+            damage = instant[0]
+            triggered_element = instant[1] if instant[0] > 0 else tick[1]
+        elif split is None and has_triggered_damage(level):
+            lumped = lumped_damage(level)
+            damage = lumped[0]
+            if lumped[0] > 0:
+                triggered_element = lumped[1]
         # Positional kinds (glyph/trap 400/401/1091, teleport 4, swap 8, carry 50)
         # retain the slot too, via this module's own effect-id map: they get no
         # damage/heal line and no env physics (scalar-dist obs cannot express a
         # position or a zone), but the spell occupies its kit slot labelled
         # unmodelled instead of vanishing -- the summon pattern before physics.
+        # TB/TE ticks and 950/951 state identity retain the slot the same way:
+        # a pure poison instants at 0 and a state-only cast carries no damage
+        # line, so without this both vanish from the kit (952 is in neither
+        # map, so the notification row retains nothing, as live).
         has_mechanic = (any(columns[k] for k in ("kill", "push", "ap_delta", "mp_delta"))
                         or bool(summoned)
-                        or bool(mechanics & {"glyph", "teleport", "swap", "carry"}))
+                        or bool(mechanics & {"glyph", "teleport", "swap", "carry"})
+                        or bool(columns.get("triggered_start_of_turn")
+                                or columns.get("triggered_end_of_turn"))
+                        or bool(columns.get("state_add") or columns.get("state_remove"))
+                        or bool(mechanics & {"state_add", "state_remove"}))
         if damage <= 0.0 and heal <= 0.0 and not has_mechanic:
             return None
-        dominant = max(counts, key=counts.get) if counts else "NEUTRAL"
-        element = 0 if dominant == "HEAL" else ELEMENT_INDEX.get(dominant.lower(), 0)
+        if triggered_element is not None:
+            element = triggered_element
+        else:
+            dominant = max(counts, key=counts.get) if counts else "NEUTRAL"
+            element = 0 if dominant == "HEAL" else ELEMENT_INDEX.get(dominant.lower(), 0)
         return {"ap": float(level.get("apCost") or 0),
                 "mechanics": sorted(mechanics),
                 "unmodelled": sorted(mechanics & UNMODELLED),

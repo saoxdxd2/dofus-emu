@@ -238,7 +238,17 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
         masks.append(mask_code(effect.get("targetMask")))
 
     dominant = max(range(len(elements)), key=lambda i: per_element[i]) if damage > 0 else 0
+    # TB/TE tick and state identity, extracted from the raw effects with the
+    # live-adapter partition/state semantics (see `triggered_state_columns`).
+    # Carried on the record so `columns_from_record` can emit the tick/state
+    # columns without re-walking effects; `damage`/`duration` keep their
+    # existing meanings here (NdS-valued, mechanic-max), and the tick's own
+    # armed duration travels separately as `triggered_duration`.
+    _split, _tick_state = _triggered_state_and_partition(level)
+    _tick = (_split[1] or _split[2]) if _split else None
     return {
+        **_tick_state,
+        "triggered_duration": float(_tick[2]) if _tick else 0.0,
         "ap": float(level.get("apCost") or 0),
         "rmin": float(level.get("minRange") or 0),
         "rmax": float(level.get("range") or 0),
@@ -411,7 +421,14 @@ def encode_official(spell: Dict[str, Any]) -> Dict[str, Any]:
     def _yes(key: str) -> float:
         return 1.0 if str(chars.get(key, "")).lower().startswith("y") else 0.0
 
-    rec = {"ap": float(spell.get("ap_cost") or spell.get("actionPoints") or 0),
+    # The encyclopedia prose carries no TB/TE timing and no state ids, so the
+    # tick/state columns are honest zeros here (`columns_from_record` below
+    # still emits the keys); only effect-row records (`encode_level`) can
+    # fill them from the client's `triggers`/`value` fields.
+    rec = {"triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
+           "state_add": 0.0, "state_remove": 0.0, "state_duration": 0.0,
+           "triggered_duration": 0.0,
+           "ap": float(spell.get("ap_cost") or spell.get("actionPoints") or 0),
            "rmin": float(spell.get("min_range") or 0),
            "rmax": float(spell.get("max_range") or 0),
            "damage": damage, "heal": heal, "element": dominant,
@@ -435,6 +452,162 @@ def encode_official(spell: Dict[str, Any]) -> Dict[str, Any]:
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 ELEMENT_INDEX_LIST = ELEMENTS
 
+# ------------------------------------------------------------------- triggered/state
+# Canonical semantics: `combat.encounter.live_adapter._partition_damage` /
+# `_triggered_damage` (TB/TE partition, per-element tier-max then dominant,
+# tick armed at its own partition's uniform duration, fallbacks lumped) and
+# the state handling in `live_adapter.mechanic_columns_jsonl` /
+# `_apply_state_columns` (950 `value` = state id added with its own duration
+# verbatim, -1 included, last row wins; 951 `value` = state id removed; 952
+# carries neither). This is a deliberate *duplicate*, not an import: the live
+# helpers read graph snake_case rows (`effect_id`/`dice_num`/`dice_side` =
+# roll min/max) through `live_adapter.EFFECT_ELEMENT`, while the Touch corpus
+# rows are raw spelllevels (`effectId`/`diceNum`/`diceSide`, same numerals --
+# the client's `getMinMaxDamageFromRawEffect` reads them min/max too), and
+# `live_adapter` is outside this change's write-set. The cross-path tests in
+# `test_mechanics_vocab` pin the two implementations to the same values on
+# the shipped vectors; if they ever drift, that test is where it shows.
+# Pricing note: partition prices use the live min/max expectation
+# `(lo + hi) / 2` with `hi = diceSide or lo` (a fixed roll), exactly like
+# `live_adapter.expected_damage` -- *not* `roll_expectation`'s NdS reading,
+# which remains the legacy pricing basis of `encode_level`/`touch_source`
+# for spells with no TB/TE partition (see `touch_source.slot`).
+STATE_ADD_EFFECTS = frozenset({950})
+STATE_REMOVE_EFFECTS = frozenset({951})
+TRIGGERED_STATE_KEYS = ("triggered_start_of_turn", "triggered_end_of_turn",
+                        "state_add", "state_remove", "state_duration")
+DAMAGE_ELEMENT_INDEX = {eid: ELEMENTS.index(name) for eid, name in
+                        {**ELEMENT_DAMAGE, **STEAL_ELEMENTS}.items()}
+
+
+def _effect_row(effect: Dict[str, Any]) -> Tuple[int, int, int, float, int, str]:
+    """(effect_id, lo, hi, value, duration, triggers) for either key convention."""
+    def _int(*keys: str) -> int:
+        for key in keys:
+            if effect.get(key) is not None:
+                return int(effect.get(key) or 0)
+        return 0
+
+    eid = _int("effectId", "effect_id") or -1
+    lo = _int("diceNum", "dice_num")
+    hi = _int("diceSide", "dice_side") or lo
+    return (eid, lo, hi, float(effect.get("value") or 0.0),
+            _int("duration"), str(effect.get("triggers") or ""))
+
+
+def _damage_rows(level: Dict[str, Any]) -> List[Tuple[int, int, int, float, int, str]]:
+    """Damage-classified effects, mirroring `live_adapter._damage_effects`:
+    a roll in EFFECT_ELEMENT (96-100 plus steals 82/91-95) that is not a
+    sentinel/mechanic row (`lo >= 10000 or hi >= 100000`)."""
+    picked = []
+    for effect in (level.get("effects") or []):
+        row = _effect_row(effect)
+        _eid, lo, hi = row[0], row[1], row[2]
+        if lo >= 10000 or hi >= 100000:
+            continue
+        if row[0] not in DAMAGE_ELEMENT_INDEX or not (lo or hi):
+            continue
+        picked.append(row)
+    return picked
+
+
+def _price_damage_rows(rows: List[Tuple[int, int, int, float, int, str]]
+                       ) -> Tuple[float, int, float, float]:
+    """`(damage, element_idx, dmg_min, dmg_max)`: strongest tier per element,
+    then dominant element -- `live_adapter.expected_damage`'s rule, verbatim."""
+    by_elem: Dict[int, Tuple[float, float, float]] = {}
+    for eid, lo, hi, value, _duration, _triggers in rows:
+        avg = (lo + hi) / 2.0 if (lo or hi) else float(value)
+        elem = DAMAGE_ELEMENT_INDEX[eid]
+        prev = by_elem.get(elem)
+        if prev is None or avg > prev[0]:
+            by_elem[elem] = (avg, float(lo), float(hi))
+    if not by_elem:
+        return 0.0, 0, 0.0, 0.0
+    elem = max(by_elem, key=lambda e: by_elem[e][0])
+    dmg, dmin, dmax = by_elem[elem]
+    return dmg, elem, dmin, dmax
+
+
+def partition_damage(level: Dict[str, Any]):
+    """Split a level's damage effects by `triggers` in {I, TB, TE}.
+
+    Returns `(instant, tb, te)`: `instant` is the I partition priced alone,
+    `tb`/`te` are `(per-tick damage, element_idx, duration)` (`None` when
+    that partition is empty). Returns `None` -- stay lumped-instant, zero
+    ticks -- when there are no damage effects, any damage effect triggers
+    outside {I, TB, TE}, a TB/TE partition's duration is `<= 0` or
+    non-uniform, or TB and TE partitions carry different durations (the one
+    `spell_duration` column cannot arm both). Mirror of
+    `live_adapter._partition_damage`; see the note above.
+    """
+    rows = _damage_rows(level)
+    if not rows:
+        return None
+    if any(row[5] not in ("I", "TB", "TE") for row in rows):
+        return None
+    parts = {trigger: [row for row in rows if row[5] == trigger]
+             for trigger in ("I", "TB", "TE")}
+    durations: Dict[str, int] = {}
+    for trigger in ("TB", "TE"):
+        if parts[trigger]:
+            ds = {row[4] for row in parts[trigger]}
+            if len(ds) != 1 or next(iter(ds)) <= 0:
+                return None
+            durations[trigger] = next(iter(ds))
+    if len(durations) == 2 and durations["TB"] != durations["TE"]:
+        return None
+    instant = _price_damage_rows(parts["I"])
+    tb = te = None
+    if parts["TB"]:
+        dmg, elem, _dmin, _dmax = _price_damage_rows(parts["TB"])
+        tb = (dmg, elem, durations["TB"])
+    if parts["TE"]:
+        dmg, elem, _dmin, _dmax = _price_damage_rows(parts["TE"])
+        te = (dmg, elem, durations["TE"])
+    return instant, tb, te
+
+
+def lumped_damage(level: Dict[str, Any]) -> Tuple[float, int, float, float]:
+    """`(damage, element_idx, dmg_min, dmg_max)` over *all* damage effects,
+    the fallback lumped pricing `live_adapter._partition_damage` keeps."""
+    return _price_damage_rows(_damage_rows(level))
+
+
+def has_triggered_damage(level: Dict[str, Any]) -> bool:
+    """Any damage-classified effect (sentinels excluded) triggers TB or TE."""
+    return any(row[5] in ("TB", "TE") for row in _damage_rows(level))
+
+
+def _triggered_state_and_partition(level: Dict[str, Any]):
+    """(partition, tick/state columns) in one effect walk of the partition.
+
+    State columns use the `build_dataset` row-key names (`state_add` /
+    `state_remove` / `state_duration`, where live_adapter calls them
+    `state_add_id` / `state_remove_id` / `state_add_duration`): 950's
+    `value` and its own duration verbatim (-1 included), last row wins;
+    951's `value`; 952 nothing.
+    """
+    split = partition_damage(level)
+    tb = split[1] if split else None
+    te = split[2] if split else None
+    out = {"triggered_start_of_turn": float(tb[0]) if tb else 0.0,
+           "triggered_end_of_turn": float(te[0]) if te else 0.0,
+           "state_add": 0.0, "state_remove": 0.0, "state_duration": 0.0}
+    for effect in (level.get("effects") or []):
+        eid, _lo, _hi, value, duration, _triggers = _effect_row(effect)
+        if eid in STATE_ADD_EFFECTS:
+            out["state_add"] = float(value)
+            out["state_duration"] = float(duration)
+        elif eid in STATE_REMOVE_EFFECTS:
+            out["state_remove"] = float(value)
+    return split, out
+
+
+def triggered_state_columns(level: Dict[str, Any]) -> Dict[str, float]:
+    """The five TB/TE/state row values for one raw (or graph-shaped) level."""
+    return _triggered_state_and_partition(level)[1]
+
 
 def mechanic_columns(level: Dict[str, Any],
                      vocab: Optional[MechanicVocabulary] = None) -> Dict[str, float]:
@@ -445,6 +618,12 @@ def mechanic_columns(level: Dict[str, Any],
     ids that can drift apart is how a "summon" ended up priced as a hit. A spell can now reach the
     board with no damage line at all and still change the fight, which is the difference between
     typing a mechanic and simulating it.
+
+    Also carries the TB/TE tick and state-identity columns
+    (`triggered_state_columns`): when a tick partition exists the `duration`
+    column is the tick partition's own uniform duration, mirroring
+    `live_adapter._apply_triggered_split`; fallback levels keep the
+    mechanic-max duration above and zero ticks.
     """
     vocab = vocab or MechanicVocabulary({})
     out = {"kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0}
@@ -471,16 +650,31 @@ def mechanic_columns(level: Dict[str, Any],
             out["mp_delta"] -= amount
         elif kind == "mp_gain":
             out["mp_delta"] += amount
+    split, tick_state = _triggered_state_and_partition(level)
+    out.update(tick_state)
+    tick = (split[1] or split[2]) if split else None
+    if tick:
+        out["duration"] = float(tick[2])
     return out
 
 
 def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
-    """The five environment columns, read off a typed record instead of effect ids.
+    """The environment columns, read off a typed record instead of effect ids.
 
     `mechanic_columns` walks a monster spell's `effects` list; the class-spell encyclopedia
     describes the same cast in prose, which `encode_official` has already typed into `kinds`.
     Deriving the columns from the record keeps one mapping from semantics to physics: a spell that
     the encoder says drains AP drains AP in the fight, whichever table it came from.
+
+    The TB/TE tick and state columns ride along: explicit `triggered_*` /
+    `state_*` values on the record (as `encode_level` stores them) win;
+    a level-shaped record carrying `effects` has them computed with the
+    live-adapter partition/state semantics; anything else -- official
+    prose records included -- reads honest zeros, because neither TB/TE
+    timing nor state ids survive that prose. When a tick exists, `duration`
+    is the tick partition's own duration (`triggered_duration`, or the
+    partition computed from `effects`), exactly as the live row builder
+    arms it; fallback records keep their mechanic-max duration.
     """
     k = rec.get("kinds") or []
     a = rec.get("amounts") or []
@@ -489,13 +683,26 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         i = KIND_INDEX[name]
         return float(a[i]) if i < len(a) else (float(k[i]) if i < len(k) else 0.0)
 
-    return {
+    computed: Dict[str, float] = {}
+    tick_duration = float(rec.get("triggered_duration") or 0.0) or None
+    if rec.get("effects") is not None:
+        split, computed = _triggered_state_and_partition(rec)
+        tick = (split[1] or split[2]) if split else None
+        if tick_duration is None and tick:
+            tick_duration = float(tick[2])
+    out = {
         "kill": 1.0 if (k[KIND_INDEX["kill"]] if KIND_INDEX["kill"] < len(k) else 0) else 0.0,
         "push": count("push") - count("pull"),
         "ap_delta": count("ap_gain") - count("ap_loss"),
         "mp_delta": count("mp_gain") - count("mp_loss"),
         "duration": float(rec.get("duration") or 0.0),
     }
+    for key in TRIGGERED_STATE_KEYS:
+        value = rec.get(key)
+        out[key] = float(value) if value is not None else float(computed.get(key, 0.0))
+    if tick_duration:
+        out["duration"] = float(tick_duration)
+    return out
 
 
 # --------------------------------------------------------------------------- report
