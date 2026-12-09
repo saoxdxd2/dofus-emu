@@ -22,7 +22,9 @@ from typing import Dict
 # invisible because the training box always has jax.
 from combat.encounter.backend import XP as jnp, at, jax
 
-from combat.encounter.env import Config, _HEAL_POWER_INDEX, _power_row_pick, action_masks
+from combat.encounter.env import (Config, _HEAL_POWER_INDEX, _as_pairwise,
+                                  _dist_legacy, _power_row_pick, action_masks,
+                                  dist_summary)
 
 
 def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
@@ -119,7 +121,12 @@ def heuristic_actions(state: Dict[str, jax.Array],
     spell = jnp.where(has_real, spell, cfg.spells)
     target = jnp.where(has_real, target, 0)
 
-    dist = state["dist"][..., None]
+    # Movement is priced off the distance summary: the authored scalar on a
+    # legacy board (bit-identical), the nearest living enemy on a pairwise
+    # board. Per-target legality itself comes from `action_masks`, which is
+    # already pairwise; the chosen ally target's own pair gap is applied to
+    # the move below on vector boards.
+    dist = dist_summary(state, cfg)[..., None]
     rmin = jnp.maximum(tables["spell_rmin"], 1)
     rmax = jnp.minimum(tables["spell_rmax"], cfg.max_dist)
     gap = jnp.clip(dist, rmin, rmax) - dist
@@ -129,10 +136,23 @@ def heuristic_actions(state: Dict[str, jax.Array],
                  & (rmin <= rmax))
     nearest = jnp.argmin(jnp.where(candidate, jnp.abs(gap), jnp.inf), axis=2)
     destination = jnp.where(spell < cfg.spells, spell, nearest)[..., None]
-    # Ally casts ignore distance in this simulator. Holding is also preferable
-    # when the actor has no affordable enemy spell to move into range for.
-    gap = jnp.where(tables["spell_ally"], 0, gap)
+    # Ally casts ignore distance only on legacy boards, where the env keeps
+    # its bypass. On a pairwise board the walk is priced against the chosen
+    # ally's own pair distance (below), so no zeroing applies there. Holding
+    # is also preferable when the actor has no affordable enemy spell to move
+    # into range for.
+    legacy = _dist_legacy(state)
+    gap = jnp.where(tables["spell_ally"] & legacy[:, None, None], 0, gap)
     delta = jnp.take_along_axis(gap, destination, axis=2)[..., 0]
+    pair = _as_pairwise(state["dist"])
+    pair_chosen = jnp.take_along_axis(pair, target[:, :, None], axis=2)[:, :, 0]
+    rmin_chosen = jnp.take_along_axis(tables["spell_rmin"], destination, axis=2)[:, :, 0]
+    rmax_chosen = jnp.take_along_axis(tables["spell_rmax"], destination, axis=2)[:, :, 0]
+    ally_chosen = jnp.take_along_axis(
+        tables["spell_ally"], destination, axis=2)[:, :, 0]
+    pair_gap = (jnp.clip(pair_chosen, rmin_chosen,
+                         jnp.maximum(rmax_chosen, rmin_chosen)) - pair_chosen)
+    delta = jnp.where(ally_chosen & ~legacy, pair_gap, delta)
     away = 4 if cfg.n_moves == 5 else 2
     move = jnp.where(delta < 0, 0, jnp.where(delta > 0, away, 1))
     move = jnp.where(acting_actor & (has_real | jnp.any(candidate, axis=2)), move, 1)

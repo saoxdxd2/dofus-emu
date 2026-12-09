@@ -143,7 +143,9 @@ class OpponentMovementTests(unittest.TestCase):
         for distance, hp in ((6, 200), (3, 200), (1, 190)):
             actions = heuristic_actions(state, tables, CFG)
             state = step(state, actions, tables, CFG)
-            self.assertEqual(float(state["dist"][0, 1]), distance)
+            # Diagonal of the pairwise matrix: on this legacy scalar board it
+            # carries the enemy actor's authored scalar unchanged.
+            self.assertEqual(float(state["dist"][0, 1, 1]), distance)
             self.assertEqual(float(state["hp"][0, 0]), hp)
             state = step(state, act(spell=CFG.spells), tables, CFG)
 
@@ -159,7 +161,7 @@ class OpponentMovementTests(unittest.TestCase):
                 actions = heuristic_actions(state, tables, cfg)
                 self.assertEqual(int(actions["spell"][0, 1]), cfg.spells)
                 state = step(state, actions, tables, cfg)
-                self.assertEqual(float(state["dist"][0, 1]), 4)
+                self.assertEqual(float(state["dist"][0, 1, 1]), 4)
 
     def test_unaffordable_and_empty_spell_slots_do_not_trigger_a_walk(self):
         from combat.encounter.heuristic import heuristic_actions
@@ -167,7 +169,7 @@ class OpponentMovementTests(unittest.TestCase):
         spec, tables = board(enemy_dist=9, spell_rmax=1, enemy_ap=1)
         state = initial_state(spec, tables, CFG)
         state = step(state, heuristic_actions(state, tables, CFG), tables, CFG)
-        self.assertEqual(float(state["dist"][0, 1]), 9)
+        self.assertEqual(float(state["dist"][0, 1, 1]), 9)
 
 
 @unittest.skipUnless(find_spec("jax"), "the offline scripted opponent requires JAX")
@@ -322,7 +324,8 @@ class PushTests(unittest.TestCase):
         spec, tables = board(player_dist=3.0, spell_rmax=6.0, push=4.0)
         state = initial_state(spec, tables, CFG)
         pushed = step(state, act(spell=0, target=0), tables, CFG)
-        self.assertAlmostEqual(float(np.asarray(pushed["dist"])[0, 0]), 7.0, places=5,
+        # Legacy scalar board: diagonal [victim, victim] is the victim's scalar.
+        self.assertAlmostEqual(float(np.asarray(pushed["dist"])[0, 0, 0]), 7.0, places=5,
                                msg="the push column reached the environment and moved nothing")
 
     def test_pushed_past_the_range_window_with_no_movement_left_the_cast_gone(self):
@@ -336,8 +339,245 @@ class PushTests(unittest.TestCase):
     def test_the_same_push_number_cleared_keeps_the_cast_available(self):
         spec, tables = board(player_dist=3.0, spell_rmax=6.0, push=0.0, player_mp=0.0)
         pushed = step(initial_state(spec, tables, CFG), act(spell=0, target=0), tables, CFG)
-        self.assertAlmostEqual(float(np.asarray(pushed["dist"])[0, 0]), 3.0, places=5)
+        self.assertAlmostEqual(float(np.asarray(pushed["dist"])[0, 0, 0]), 3.0, places=5)
         self.assertTrue(legal_player_spell(pushed, tables))
+
+
+class PairwiseDistTests(unittest.TestCase):
+    """Pairwise [B, N, N] geometry: range is per target pair on vector boards,
+    movement is the landed-delta hybrid stated in env's docstring, push/pull
+    move only the caster-victim pair, and legacy scalar boards keep the old
+    trajectory (ally bypass included) behind `dist_scalar_legacy`."""
+
+    CFG3 = Config(allies=1, enemies=2, spells=2, max_rounds=8, max_dist=12,
+                  casts_per_turn=1)
+    # Player at 0, enemy 1 adjacent, enemy 2 twelve cells away (a line board).
+    LINE = [[0.0, 1.0, 12.0], [1.0, 0.0, 11.0], [12.0, 11.0, 0.0]]
+    PASS = {"move": 1, "spell": 2, "target": 0}
+
+    def _board(self, dist, spells, mp=0.0, cfg=None, first_team=0):
+        cfg = cfg or self.CFG3
+        n = cfg.n_actors
+
+        def column(values, dtype=np.float32):
+            arr = np.zeros((1, n, cfg.spells), dtype)
+            for s, value in enumerate(values):
+                arr[0, :, s] = value
+            return XP.asarray(arr)
+
+        tables = {
+            "spell_ap": column([sp["ap"] for sp in spells]),
+            "spell_rmin": column([sp["rmin"] for sp in spells]),
+            "spell_rmax": column([sp["rmax"] for sp in spells]),
+            "spell_damage": column([sp["damage"] for sp in spells]),
+            "spell_heal": column([sp["heal"] for sp in spells]),
+            "spell_element": column([0] * cfg.spells, np.int32),
+            "spell_ally": column([sp["ally"] for sp in spells], bool),
+            "spell_push": column([sp["push"] for sp in spells]),
+        }
+        spec = {
+            "hp": XP.asarray(np.full((1, n), 200.0, np.float32)),
+            "max_hp": XP.asarray(np.full((1, n), 200.0, np.float32)),
+            "ap_max": XP.asarray(np.full((1, n), 12.0, np.float32)),
+            "mp_max": XP.asarray(np.full((1, n), mp, np.float32)),
+            "power": XP.zeros((1, n)),
+            "res": XP.zeros((1, n, 5)),
+            "dist": XP.asarray(np.asarray([dist], dtype=np.float32)),
+            "initiative": XP.asarray(np.arange(n, dtype=np.float32)[None, :]),
+            "alive": XP.asarray(np.ones((1, n), bool)),
+            "first_team": XP.asarray([first_team], dtype="int32"),
+        }
+        return spec, tables, cfg
+
+    @staticmethod
+    def _act(spell, target, move=1, n=3):
+        return {"move": XP.asarray([[move] * n], dtype="int32"),
+                "spell": XP.asarray([[spell] * n], dtype="int32"),
+                "target": XP.asarray([[target] * n], dtype="int32")}
+
+    @staticmethod
+    def _melee_tables():
+        melee = {"ap": 3.0, "rmin": 1.0, "rmax": 1.0, "damage": 10.0,
+                 "heal": 0.0, "ally": False, "push": 0.0}
+        zero = {"ap": 0.0, "rmin": 0.0, "rmax": 0.0, "damage": 0.0,
+                "heal": 0.0, "ally": False, "push": 0.0}
+        return [melee, zero]
+
+    def test_initial_state_shapes_and_diagonal(self):
+        spec, tables, cfg = self._board([3.0, 3.0], self._melee_tables(),
+                                        cfg=Config(allies=1, enemies=1, spells=2, casts_per_turn=1))
+        state = initial_state(spec, tables, cfg)
+        self.assertEqual((1, 2, 2), np.asarray(state["dist"]).shape)
+        self.assertTrue(bool(np.asarray(state["dist_scalar_legacy"])[0]))
+        np.testing.assert_allclose(np.asarray(state["dist"])[0], [[3.0, 3.0], [3.0, 3.0]])
+        # Vector board: authored diagonals are forced to 0 (distance to self).
+        spec, tables, cfg = self._board([[5.0, 4.0, 4.0], [4.0, 5.0, 4.0], [4.0, 4.0, 5.0]],
+                                        self._melee_tables())
+        state = initial_state(spec, tables, cfg)
+        self.assertFalse(bool(np.asarray(state["dist_scalar_legacy"])[0]))
+        np.testing.assert_allclose(np.diag(np.asarray(state["dist"])[0]), [0.0, 0.0, 0.0])
+
+    def test_melee_on_far_foe_blocked_adjacent_foe_hits(self):
+        spec, tables, cfg = self._board(self.LINE, self._melee_tables())
+        state = initial_state(spec, tables, cfg)
+        far = step(state, self._act(0, 2), tables, cfg)
+        self.assertEqual(float(np.asarray(far["hp"])[0, 2]), 200.0,
+                         "melee landed on a foe 12 cells away")
+        near = step(state, self._act(0, 1), tables, cfg)
+        self.assertEqual(float(np.asarray(near["hp"])[0, 1]), 190.0)
+        masks = action_masks(state, tables, cfg)
+        self.assertEqual(np.asarray(masks["target"])[0, 0, 0].tolist(),
+                         [False, True, False])
+
+    def test_push_moves_only_victim_pair_then_melee_is_gone(self):
+        spells = [{"ap": 3.0, "rmin": 1.0, "rmax": 6.0, "damage": 0.0,
+                   "heal": 0.0, "ally": False, "push": 3.0},
+                  {"ap": 3.0, "rmin": 1.0, "rmax": 1.0, "damage": 10.0,
+                   "heal": 0.0, "ally": False, "push": 0.0}]
+        spec, tables, cfg = self._board(self.LINE, spells)
+        pushed = step(initial_state(spec, tables, cfg), self._act(0, 1), tables, cfg)
+        dist = np.asarray(pushed["dist"])[0]
+        self.assertEqual((dist[0, 1], dist[1, 0]), (4.0, 4.0))
+        self.assertEqual(dist[0, 2], 12.0, "push moved a pair it never touched")
+        self.assertEqual(dist[1, 2], 11.0, "push moved a pair it never touched")
+        played = step(pushed, self._act(2, 0), tables, cfg)      # enemy passes
+        meleed = step(played, self._act(1, 1), tables, cfg)       # player melee now
+        self.assertEqual(float(np.asarray(meleed["hp"])[0, 1]), 200.0,
+                         "melee still landed after the push opened the pair to 4")
+        # Control: the same board with the push number cleared keeps the hit.
+        tables["spell_push"] = XP.asarray(np.zeros((1, 3, 2), np.float32))
+        cleared = step(initial_state(spec, tables, cfg), self._act(0, 1), tables, cfg)
+        cleared = step(cleared, self._act(2, 0), tables, cfg)
+        cleared = step(cleared, self._act(1, 1), tables, cfg)
+        self.assertEqual(float(np.asarray(cleared["hp"])[0, 1]), 190.0)
+
+    def test_pull_moves_only_victim_pair(self):
+        spells = [{"ap": 3.0, "rmin": 1.0, "rmax": 6.0, "damage": 0.0,
+                   "heal": 0.0, "ally": False, "push": -3.0},
+                  self._melee_tables()[1]]
+        dist0 = [[0.0, 5.0, 9.0], [5.0, 0.0, 4.0], [9.0, 4.0, 0.0]]
+        spec, tables, cfg = self._board(dist0, spells)
+        pulled = step(initial_state(spec, tables, cfg), self._act(0, 1), tables, cfg)
+        dist = np.asarray(pulled["dist"])[0]
+        self.assertEqual((dist[0, 1], dist[1, 0]), (2.0, 2.0))
+        self.assertEqual((dist[0, 2], dist[1, 2]), (9.0, 4.0))
+
+    def test_pass_walk_approach_retreat_hold_and_clamp(self):
+        dist0 = [[0.0, 5.0, 9.0], [5.0, 0.0, 4.0], [9.0, 4.0, 0.0]]
+        spec, tables, cfg = self._board(dist0, self._melee_tables(), mp=3.0)
+        state = initial_state(spec, tables, cfg)
+        approached = np.asarray(step(state, self._act(2, 0, move=0), tables, cfg)["dist"])[0]
+        self.assertEqual((approached[0, 1], approached[0, 2]), (2.0, 6.0))
+        self.assertEqual(approached[1, 2], 4.0, "approach moved an enemy-enemy pair")
+        retreated = np.asarray(step(state, self._act(2, 0, move=2), tables, cfg)["dist"])[0]
+        self.assertEqual((retreated[0, 1], retreated[0, 2]), (8.0, 12.0))
+        held = np.asarray(step(state, self._act(2, 0, move=1), tables, cfg)["dist"])[0]
+        np.testing.assert_allclose(held, dist0)
+        # Approach warp clamps at 1 against the nearest enemy: the landed
+        # delta is -1, so the far pair only closes by that landed amount.
+        near = [[0.0, 2.0, 9.0], [2.0, 0.0, 7.0], [9.0, 7.0, 0.0]]
+        spec, tables, cfg = self._board(near, self._melee_tables(), mp=6.0)
+        clamped = np.asarray(step(initial_state(spec, tables, cfg),
+                                  self._act(2, 0, move=0), tables, cfg)["dist"])[0]
+        self.assertEqual((clamped[0, 1], clamped[0, 2]), (1.0, 8.0))
+
+    def test_symmetry_invariant_over_random_steps_both_modes(self):
+        spells = [{"ap": 3.0, "rmin": 1.0, "rmax": 6.0, "damage": 5.0,
+                   "heal": 0.0, "ally": False, "push": 2.0},
+                  {"ap": 3.0, "rmin": 1.0, "rmax": 2.0, "damage": 10.0,
+                   "heal": 0.0, "ally": False, "push": 0.0}]
+        for sequential in (False, True):
+            with self.subTest(sequential=sequential):
+                cfg = replace(self.CFG3, sequential_casts=sequential)
+                spec, tables, _ = self._board(self.LINE, spells, mp=3.0)
+                spec["hp"] = XP.asarray(np.full((1, 3), 10000.0, np.float32))
+                spec["max_hp"] = XP.asarray(np.full((1, 3), 10000.0, np.float32))
+                state = initial_state(spec, tables, cfg)
+                rng = np.random.default_rng(7)
+                for _ in range(10):
+                    acts = {"move": XP.asarray(rng.integers(0, 3, (1, 3)), dtype="int32"),
+                            "spell": XP.asarray(rng.integers(0, 3, (1, 3)), dtype="int32"),
+                            "target": XP.asarray(rng.integers(0, 3, (1, 3)), dtype="int32")}
+                    state = step(state, acts, tables, cfg)
+                    dist = np.asarray(state["dist"])[0]
+                    np.testing.assert_allclose(dist, dist.T)
+                    np.testing.assert_allclose(np.diag(dist), 0.0)
+                    if bool(np.asarray(state["done"])[0]):
+                        break
+
+    def test_ally_heal_range_enforced_vector_bypassed_legacy(self):
+        cfg = Config(allies=2, enemies=1, spells=2, max_rounds=8, max_dist=12,
+                     casts_per_turn=1)
+        heal = {"ap": 3.0, "rmin": 0.0, "rmax": 2.0, "damage": 0.0,
+                "heal": 10.0, "ally": True, "push": 0.0}
+        zero = self._melee_tables()[1]
+        matrix = [[0.0, 10.0, 3.0], [10.0, 0.0, 7.0], [3.0, 7.0, 0.0]]
+        spec, tables, _ = self._board(matrix, [heal, zero], cfg=cfg)
+        spec["hp"] = XP.asarray(np.array([[200.0, 100.0, 200.0]], dtype=np.float32))
+        state = initial_state(spec, tables, cfg)
+        self.assertFalse(bool(np.asarray(action_masks(state, tables, cfg)["target"])[0, 0, 0, 1]))
+        # Only actor 0 acts (the other ally passes, or its self-heal would land).
+        only0 = {"move": XP.asarray([[1, 1, 1]], dtype="int32"),
+                 "spell": XP.asarray([[0, 2, 2]], dtype="int32"),
+                 "target": XP.asarray([[1, 0, 0]], dtype="int32")}
+        blocked = step(state, only0, tables, cfg)
+        self.assertEqual(float(np.asarray(blocked["hp"])[0, 1]), 100.0,
+                         "ally heal landed 10 cells past its rmax on a vector board")
+        # Same board authored scalar: the legacy bypass keeps the heal legal.
+        spec["dist"] = XP.asarray(np.array([[3.0, 3.0, 3.0]], dtype=np.float32))
+        spec["hp"] = XP.asarray(np.array([[200.0, 100.0, 200.0]], dtype=np.float32))
+        state = initial_state(spec, tables, cfg)
+        self.assertTrue(bool(np.asarray(state["dist_scalar_legacy"])[0]))
+        healed = step(state, only0, tables, cfg)
+        self.assertEqual(float(np.asarray(healed["hp"])[0, 1]), 110.0)
+        # Vector board with the MP to walk into heal range: mask and step agree.
+        spec, tables, _ = self._board(matrix, [heal, zero], mp=10.0, cfg=cfg)
+        spec["hp"] = XP.asarray(np.array([[200.0, 100.0, 200.0]], dtype=np.float32))
+        state = initial_state(spec, tables, cfg)
+        self.assertTrue(bool(np.asarray(action_masks(state, tables, cfg)["target"])[0, 0, 0, 1]))
+        only0_walk = {"move": XP.asarray([[0, 1, 1]], dtype="int32"),
+                      "spell": XP.asarray([[0, 2, 2]], dtype="int32"),
+                      "target": XP.asarray([[1, 0, 0]], dtype="int32")}
+        walked = step(state, only0_walk, tables, cfg)
+        self.assertEqual(float(np.asarray(walked["hp"])[0, 1]), 110.0)
+        self.assertEqual(float(np.asarray(walked["dist"])[0, 0, 1]), 1.0)
+
+    def test_both_step_modes_agree_on_pairwise_cast(self):
+        for target, want_hp in ((1, 190.0), (2, 200.0)):
+            with self.subTest(target=target):
+                outcomes = []
+                for sequential in (False, True):
+                    cfg = replace(self.CFG3, sequential_casts=sequential)
+                    spec, tables, _ = self._board(self.LINE, self._melee_tables(), cfg=cfg)
+                    out = step(initial_state(spec, tables, cfg),
+                               self._act(0, target), tables, cfg)
+                    outcomes.append((float(np.asarray(out["hp"])[0, target]),
+                                     np.asarray(out["dist"])[0]))
+                self.assertEqual(outcomes[0][0], want_hp)
+                self.assertEqual(outcomes[1][0], want_hp)
+                np.testing.assert_allclose(outcomes[0][1], outcomes[1][1])
+
+    def test_observe_summary_is_nearest_enemy_width_unchanged(self):
+        spec, tables, cfg = self._board(self.LINE, self._melee_tables())
+        obs, glob, _mask = observe(initial_state(spec, tables, cfg), tables, cfg)
+        self.assertEqual(31, np.asarray(obs).shape[-1])   # 13 base + 2 spells x 9
+        self.assertAlmostEqual(float(np.asarray(obs)[0, 0, 5]), 1.0 / 12.0, places=5)
+        self.assertAlmostEqual(float(np.asarray(obs)[0, 2, 5]), 1.0, places=5)
+        self.assertAlmostEqual(float(np.asarray(glob)[0, 5]), 1.0 / 12.0, places=5)
+        self.assertAlmostEqual(float(np.asarray(glob)[0, 6]),
+                               (1.0 / 12.0 + 1.0) / 2.0, places=5)
+
+    def test_legacy_push_keeps_old_scalar_semantics(self):
+        # Bit-identical pin: on a scalar board the push moves only the victim's
+        # scalar (its row/diagonal); the caster's row -- and its next cast --
+        # is untouched, exactly as before pairwise.
+        spec, tables = board(player_dist=3.0, spell_rmax=6.0, push=4.0)
+        pushed = step(initial_state(spec, tables, CFG), act(spell=0, target=0), tables, CFG)
+        self.assertTrue(bool(np.asarray(pushed["dist_scalar_legacy"])[0]))
+        self.assertAlmostEqual(float(np.asarray(pushed["dist"])[0, 0, 0]), 7.0, places=5)
+        self.assertAlmostEqual(float(np.asarray(pushed["dist"])[0, 0, 1]), 7.0, places=5)
+        self.assertAlmostEqual(float(np.asarray(pushed["dist"])[0, 1, 0]), 3.0, places=5,
+                               msg="legacy push changed the caster's scalar")
 
 
 class ActionPointTests(unittest.TestCase):

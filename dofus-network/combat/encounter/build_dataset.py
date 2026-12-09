@@ -280,6 +280,7 @@ def _fill_ally(b: int, a: int, level: int,
     # and tick slot alike, which is exactly the pre-vector arithmetic.
     spec["power"][b, a] = pstats["power"]
     spec["res"][b, a] = rng.integers(0, 20, size=5)
+    # Scalar scratch (converted to pairwise at the end of `build`).
     spec["dist"][b, a] = rng.integers(1, 9)
     spec["initiative"][b, a] = level + rng.integers(0, 10)
     spec["alive"][b, a] = True
@@ -379,6 +380,9 @@ def build(samples: int, seed: int, max_enemies: int = 4,
         "mp_max": np.zeros((samples, n), dtype=np.float32),
         "power": np.zeros((samples, n), dtype=np.float32),
         "res": np.zeros((samples, n, 5), dtype=np.float32),
+        # Scalar scratch during the draw loop below (the enemy draw reads the
+        # player's slot): converted to the pairwise [B, N, N] matrix the env
+        # consumes once every sample is drawn -- see the end of `build`.
         "dist": np.zeros((samples, n), dtype=np.float32),
         "initiative": np.zeros((samples, n), dtype=np.float32),
         "alive": np.zeros((samples, n), dtype=bool),
@@ -536,6 +540,22 @@ def build(samples: int, seed: int, max_enemies: int = 4,
         # actor's number and the coordination gain would be confounded with who gets to act first.
         best_ally = float(np.asarray(spec["initiative"][b, :allies]).max())
         spec["first_team"][b] = 0 if best_ally >= fastest else 1
+
+    # Pairwise emission from the same scalar draws, in the same RNG order (no
+    # extra draws, so every other column of every board is unchanged): the
+    # authored scalar reads as distance to the opposing reference, so a
+    # cross-team pair averages the two scalars (the enemy scalars were drawn
+    # as player-scalar + jitter, so player<->enemy pairs stay at the authored
+    # engagement distance) and a same-team pair takes their separation along
+    # that axis. Diagonal 0; dead padding slots keep finite values.
+    _scalar = spec["dist"]
+    _team = (np.arange(n) >= allies)
+    _cross = _team[None, :, None] != _team[None, None, :]
+    _avg = np.clip(np.round((_scalar[:, :, None] + _scalar[:, None, :]) / 2.0), 1, 12)
+    _sep = np.clip(np.abs(_scalar[:, :, None] - _scalar[:, None, :]), 1, 12)
+    spec["dist"] = np.where(_cross, _avg, _sep).astype(np.float32)
+    _idx = np.arange(n)
+    spec["dist"][:, _idx, _idx] = 0.0
 
     data = {**tables, **spec, "_classes": np.asarray(meta_classes)}
     if allies > 1:

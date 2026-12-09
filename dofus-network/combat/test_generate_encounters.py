@@ -86,6 +86,16 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
                 self.assertEqual((pack["hp"].shape[0], cfg.n_actors, cfg.spells),
                                  pack[col].shape, col)
 
+    def test_generated_dist_is_pairwise_symmetric_zero_diagonal(self):
+        cfg = Config()
+        for pack in (self.sram_mech, self.sram_legacy):
+            dist = pack["dist"]
+            self.assertEqual((pack["hp"].shape[0], cfg.n_actors, cfg.n_actors), dist.shape)
+            np.testing.assert_allclose(dist, np.swapaxes(dist, 1, 2))
+            idx = np.arange(cfg.n_actors)
+            np.testing.assert_allclose(dist[:, idx, idx], 0.0)
+            self.assertTrue(np.all(np.isfinite(dist)))
+
     def test_mech_tables_carry_nonzero_triggered_state_and_summon(self):
         pack = self.sram_mech
         self.assertGreater(int(np.count_nonzero(pack["spell_triggered_start_of_turn"])), 0,
@@ -198,6 +208,8 @@ class GeneratedPackBuildArchetypeTests(unittest.TestCase):
             cwd=str(DN), check=True, capture_output=True, text=True)
         tables, spec = enc_train.load_encounters(path)
         self.assertEqual(2, np.asarray(spec["power"]).ndim)
+        # Generated packs now carry pairwise dist even in the legacy-power mode.
+        self.assertEqual(3, np.asarray(spec["dist"]).ndim)
         cfg = Config()
         state = initial_state(spec, tables, cfg)
         obs, _glob, _mask = observe(state, tables, cfg)
@@ -260,6 +272,15 @@ class BuildDatasetColumnRegistrationTests(unittest.TestCase):
         for col in OPTIONAL_MECH_COLUMNS:
             self.assertIn(col, data, col)
             self.assertEqual((8, cfg.n_actors, cfg.spells), data[col].shape, col)
+        # `dist` is emitted pairwise [B, N, N], symmetric with a zero diagonal.
+        dist = data["dist"]
+        self.assertEqual((8, cfg.n_actors, cfg.n_actors), dist.shape)
+        np.testing.assert_allclose(dist, np.swapaxes(dist, 1, 2))
+        idx = np.arange(cfg.n_actors)
+        np.testing.assert_allclose(dist[:, idx, idx], 0.0)
+        self.assertTrue(np.all((dist[:, idx, idx] == 0)))
+        off = ~np.eye(cfg.n_actors, dtype=bool)[None]
+        self.assertTrue(np.all((dist >= 1.0) & (dist <= 12.0) | ~off))
 
 
 if __name__ == "__main__":

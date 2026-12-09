@@ -1138,7 +1138,7 @@ class FightAdapter:
         ap_max = np.zeros((1, n), dtype=np.float32)
         mp_max = np.zeros((1, n), dtype=np.float32)
         res = np.zeros((1, n, 5), dtype=np.float32)
-        dist = np.zeros((1, n), dtype=np.float32)
+        dist = np.zeros((1, n, n), dtype=np.float32)
         initiative = np.zeros((1, n), dtype=np.float32)
         alive = np.zeros((1, n), dtype=bool)
         base_dist = 0
@@ -1163,8 +1163,19 @@ class FightAdapter:
                                grade.get("air_res") or 0]
         if len(actors) > 1 and actors[0].get("cell") is not None and actors[1].get("cell") is not None:
             base_dist = manhattan(actors[0]["cell"], actors[1]["cell"])
-        for idx in range(n):
-            dist[0, idx] = base_dist if idx > 0 else base_dist
+        # Pairwise Manhattan from the recorded cells, exact for every pair
+        # whose cells are both known; pairs touching a cell-less or padding
+        # slot fall back to the player<->first-foe base distance, diagonal 0.
+        for i in range(n):
+            for j in range(n):
+                if i == j:
+                    dist[0, i, j] = 0.0
+                elif (i < len(actors) and j < len(actors)
+                      and actors[i].get("cell") is not None
+                      and actors[j].get("cell") is not None):
+                    dist[0, i, j] = float(manhattan(actors[i]["cell"], actors[j]["cell"]))
+                else:
+                    dist[0, i, j] = float(base_dist)
         spec = {
             "hp": hp, "max_hp": max_hp, "ap_max": ap_max, "mp_max": mp_max,
             # Scalar power alloc: the adapter carries no per-element stats
@@ -1270,6 +1281,37 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
             if opps:
                 out[f.get("id")] = min(manhattan(c, o["cell"]) for o in opps)
         return out
+
+    def snap_pairwise_matrix(snap_row, slot_actors):
+        """[N, N] pairwise Manhattan aligned to slots from a snapshot's cells.
+
+        Pairs whose cells are both recorded are exact; the rest keep the env
+        matrix's current entry (scalar fallback if a legacy state slips in).
+        """
+        cells = {f.get("id"): f.get("cell") for f in (snap_row.get("fighters") or [])
+                 if f.get("cell") is not None}
+        mat = np.zeros((cfg.n_actors, cfg.n_actors), dtype=np.float32)
+        cur = np.asarray(state["dist"])
+        for i in range(cfg.n_actors):
+            for j in range(cfg.n_actors):
+                if i == j:
+                    continue
+                idi = slot_actors[i].get("id") if i < len(slot_actors) else None
+                idj = slot_actors[j].get("id") if j < len(slot_actors) else None
+                if idi in cells and idj in cells:
+                    mat[i, j] = float(manhattan(cells[idi], cells[idj]))
+                elif cur.ndim == 3:
+                    mat[i, j] = float(cur[0, i, j])
+                elif cur.ndim == 2:
+                    mat[i, j] = float(cur[0, i])
+        return mat
+
+    def sync_pairwise_dist(snap_row, slot_actors):
+        """Re-impose the snapshot's pairwise matrix on the env state."""
+        from combat.encounter.backend import XP
+        mat = snap_pairwise_matrix(snap_row, slot_actors)
+        return {**state, "dist": XP.asarray([mat], dtype=XP.float32),
+                "dist_scalar_legacy": XP.asarray([False])}
 
     # -- Phase 1.5 instrumentation -------------------------------------------
     # Per-actor-step clean definition (replaces the old global
@@ -1493,12 +1535,8 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
                 continue
             _pd = snap_actor_dists(snap_before_idx(cast.get("_seg_idx", 0)))
             if _pd:
-                from combat.encounter.backend import XP
-                _dists = [float(_pd.get(f.get("id"), int(state["dist"][0, i])))
-                          for i, f in enumerate(_slot_actors)]
-                _dists += [float(state["dist"][0, i])
-                           for i in range(len(_slot_actors), cfg.n_actors)]
-                state = {**state, "dist": XP.asarray([_dists], dtype=XP.float32)}
+                state = sync_pairwise_dist(snap_before_idx(cast.get("_seg_idx", 0)),
+                                           _slot_actors)
             _mv = 1
             if not bool(state["moved"][0, want_slot]):
                 _adb = snap_actor_dists(snap_before_idx(cast.get("_seg_idx", 0)))
@@ -1634,19 +1672,16 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
         sid = first.get("spell")
         spell_slot = int(acts["spell"][0, actor_slot])
         target_slot = int(acts["target"][0, actor_slot])
-        # Sync dist from recorded cells (env dist is per-actor; only the
-        # caster's entry updates on walk, so per-actor nearest-opponent
-        # distances from the pre-cast snapshot are re-imposed for all slots
-        # before the step, matching the training distribution).
+        # Sync dist from recorded cells: the pre-cast snapshot's pairwise
+        # Manhattan matrix is re-imposed for all slots before the step, so a
+        # melee cast on a far foe is illegal in replay exactly as it would be
+        # judged pairwise there.
         _pd = snap_actor_dists(snap_before_idx(first.get("_seg_idx", 0)))
         if _pd:
-            from combat.encounter.backend import XP
             _slot_actors = [next(f for f in fighters0 if f.get("is_me"))] + \
                            [f for f in fighters0 if not f.get("is_me")]
-            _dists = [float(_pd.get(f.get("id"), int(state["dist"][0, i])))
-                      for i, f in enumerate(_slot_actors)]
-            _dists += [float(state["dist"][0, i]) for i in range(len(_slot_actors), cfg.n_actors)]
-            state = {**state, "dist": XP.asarray([_dists], dtype=XP.float32)}
+            state = sync_pairwise_dist(snap_before_idx(first.get("_seg_idx", 0)),
+                                       _slot_actors)
         state = enc_env.step(state, acts, tables, cfg)
         # compare vs the recorded snapshot at/after the run's LAST cast
         snap_seg, snap = snap_at_or_after_idx(run_casts[-1].get("_seg_idx", 0))
