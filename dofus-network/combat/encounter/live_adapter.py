@@ -56,6 +56,9 @@ except Exception:
 # the damage component of a steal is modelled (see `mechanics.STEAL_ELEMENTS`):
 # heal-back-to-caster is not, so no steal id belongs in this set.
 HEAL_EFFECTS = {81, 108, 143}
+# Steal ids stay out of HEAL_EFFECTS: their heal-back half is priced apart
+# (`_steal_component` -> `spell_steal_damage`) and paid by the env at half the
+# steal component's post-resist damage, client-preview style.
 # Effect 1200 "(best element)" is deliberately absent from EFFECT_ELEMENT: no
 # shipped handler prices it caster-independently -- `battle_solver` /
 # `data.game_data_extractor.ELEMENT_BY_EFFECT`, `monster_mech.DAMAGE_EFFECTS`
@@ -497,7 +500,8 @@ def _partition_damage(level_row: dict, caster_ctx=None) -> Optional[Tuple[Tuple[
     partition (strongest per element, then dominant element) -- never summed,
     and never tiered across partitions. Membership is `EFFECT_ELEMENT`, so
     steal partitions (82, 91-95) tick their damage component; the
-    heal-back-to-caster half of a steal is not modelled.
+    heal-back-to-caster half of a steal is priced apart by
+    `_steal_component` (instant partition only).
 
     Crit blend, per partition: the partition STRUCTURE (which triggers
     exist, their durations, every fallback guard) is determined by the
@@ -618,6 +622,79 @@ def triggered_end_of_turn(level_row: dict, caster_ctx=None) -> Optional[Tuple[fl
     return _triggered_damage(level_row, "TE", caster_ctx)
 
 
+def _triggered_heal(level_row: dict, trigger: str) -> Optional[Tuple[float, int]]:
+    """`(per_tick_expected_heal, duration)` for one heal trigger partition.
+
+    Mirror of the damage TB/TE partition guards: heal effects (81/108/143 --
+    `HEAL_EFFECTS`) carrying `triggers == trigger` with a positive, uniform
+    duration. Shipped counts (raw `class_SpellLevels`): TB 89 instances over
+    25 spells (e.g. spell 728 level 4100, effect 108 16-20 for 4), TE 5 over
+    1 (spell 283 level 1411, effect 108 11-40 for 3). The per-tick EV is the
+    `_price_effects` max-heal rule over the partition, normal tier only --
+    `expected_damage` likewise keeps heal on the normal line (the crit blend
+    prices damage only). `None` when the partition is empty or its durations
+    are non-uniform/non-positive: the heal then stays on the lumped instant
+    line exactly as before (fallback, stated not hidden).
+    """
+    part = [eff for eff in (level_row.get("effects") or [])
+            if eff.get("effect_id") in HEAL_EFFECTS
+            and str(eff.get("triggers") or "") == trigger]
+    if not part:
+        return None
+    durations = {int(eff.get("duration") or 0) for eff in part}
+    # Duration -1 is the client's permanent buff: it ticks every boundary and
+    # never expires (2 shipped TB heal rows). 0 is not a timer at all.
+    if len(durations) != 1 or next(iter(durations)) == 0:
+        return None
+    _by_elem, heal = _price_effects(part)
+    return heal, next(iter(durations))
+
+
+def _steal_component(level_row: dict, caster_ctx=None) -> Tuple[float, int]:
+    """`(expected_steal_damage, element_idx)` -- the steal half of a cast.
+
+    The client's preview pays a steal effect's damage and heals the caster by
+    half of it, recomputed post-resist (`_computeDamage(i, {extraMultiplier:
+    .5})` over `EFFECTS_IDS.STEALING` = {82, 91, 92, 93, 94, 95, 1207}). This
+    prices the same component with the damage pricer restricted to the steal
+    ids in `EFFECT_ELEMENT` (1207 best-element has no caster-independent
+    element, excluded everywhere -- see `HEAL_EFFECTS` note): strongest tier
+    per element, dominant element, crit-blended exactly like the instant
+    damage it rides beside. Partition-aware like `_partition_damage`: when
+    the level splits by trigger, only the instant (`I`) partition's steals
+    heal back (tick steals pay damage per tick with no client-previewed
+    heal-back); on a fallback level every steal row is in the lumped instant
+    and prices here. `(0.0, 0)` when the level carries no steal row.
+    """
+    def steals(effects):
+        return [eff for eff in (effects or [])
+                if eff.get("effect_id") in _STEAL_IDS
+                and eff.get("effect_id") in EFFECT_ELEMENT
+                and (eff.get("dice_num") or eff.get("dice_side"))]
+    split = _partition_damage(level_row, caster_ctx)
+    if split is not None:
+        normal = [eff for eff in steals(level_row.get("effects") or [])
+                  if str(eff.get("triggers") or "") == "I"]
+        crit = [eff for eff in steals(_critical_effects(level_row))
+                if str(eff.get("triggers") or "") == "I"]
+    else:
+        normal = steals(level_row.get("effects") or [])
+        crit = steals(_crit_damage_effects(level_row))
+    if not normal:
+        return 0.0, 0
+    by_elem, _heal = _price_effects(normal)
+    p = _crit_probability(level_row, caster_ctx)
+    if p > 0 and crit:
+        crit_by, _crit_heal = _price_effects(crit)
+        if crit_by:
+            by_elem = _blended_by_elem(by_elem, crit_by, p,
+                                       _critical_damage_bonus(caster_ctx))
+    if not by_elem:
+        return 0.0, 0
+    elem = max(by_elem, key=lambda e: by_elem[e][0])
+    return by_elem[elem][0], elem
+
+
 def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None) -> dict:
     """Set the mech-table tick columns and the I-only instant on `row` in place.
 
@@ -636,7 +713,30 @@ def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None) -> dict:
     te = split[2] if split is not None else None
     row["triggered_start_of_turn"] = tb[0] if tb else 0.0
     row["triggered_end_of_turn"] = te[0] if te else 0.0
+    # Heal-over-time twin: TB/TE heal partitions arm timers on the target and
+    # pay per tick instead of once now, so a split heal partition leaves the
+    # instant line (its EV would otherwise be paid twice -- instantly by
+    # `spell_heal` and again per tick). A guard-failed partition (None from
+    # `_triggered_heal` with rows present) keeps the lumped instant heal.
+    hot_tb = _triggered_heal(level_row, "TB")
+    hot_te = _triggered_heal(level_row, "TE")
+    row["triggered_start_of_turn_heal"] = hot_tb[0] if hot_tb else 0.0
+    row["triggered_end_of_turn_heal"] = hot_te[0] if hot_te else 0.0
+    if hot_tb or hot_te:
+        instant_heal_effects = [
+            eff for eff in (level_row.get("effects") or [])
+            if eff.get("effect_id") in HEAL_EFFECTS
+            and str(eff.get("triggers") or "") not in ("TB", "TE")]
+        _by_elem, instant_heal = _price_effects(instant_heal_effects)
+        row["heal"] = instant_heal
+        # A pure heal-over-time spell (spell 728: TB heal only) has no instant
+        # heal line left; it stays an ally cast so the env can land it on the
+        # ally it then ticks on -- `ally` was priced off the lumped heal.
+        if instant_heal == 0.0 and float(row.get("damage", 0.0)) == 0.0:
+            row["ally"] = True
     if split is None:
+        if hot_tb or hot_te:
+            row["duration"] = float((hot_tb or hot_te)[1])
         return row
     dmg, elem, dmin, dmax = split[0]
     row["damage"] = dmg
@@ -651,6 +751,12 @@ def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None) -> dict:
         # Armed duration is the tick partition's own (both partitions share it
         # when both are present; `_partition_damage` fell back otherwise).
         row["duration"] = float(tick[2])
+    elif hot_tb or hot_te:
+        # No damage tick to borrow the duration from: the HoT timers arm at
+        # their own partition duration. (A level carrying both a damage tick
+        # and a heal tick at different durations keeps the damage tick's --
+        # no shipped level carries TB damage and TB heal together.)
+        row["duration"] = float((hot_tb or hot_te)[1])
     return row
 
 
@@ -666,7 +772,9 @@ def _rank_damage(row: dict) -> float:
     """
     return (float(row.get("damage", 0.0))
             + float(row.get("triggered_start_of_turn", 0.0))
-            + float(row.get("triggered_end_of_turn", 0.0)))
+            + float(row.get("triggered_end_of_turn", 0.0))
+            + float(row.get("triggered_start_of_turn_heal", 0.0))
+            + float(row.get("triggered_end_of_turn_heal", 0.0)))
 
 
 # Condition-carrying spells compete with damage for the four kit slots. Same retention
@@ -679,11 +787,21 @@ def _rank_damage(row: dict) -> float:
 _KILL_IDS = {141}
 _PUSH_IDS = {5, 1041}
 _PULL_IDS = {6, 1042}
+# Timer/dispel/clamp families compete for kit slots on retention alone, like
+# the positional kinds: 1075 cuts effect durations, 406 removes the effects of
+# the spell in its `value`, 132 dispels broadly, 781/782 clamp the holder's
+# damage rolls for their duration. All five are physics-only env columns
+# (zero damage/heal of their own, modulo rows shipped beside them).
+_TIMER_DISPEL_CLAMP_IDS = {1075, 406, 132, 781, 782, 1044, 1035, 1036, 1045}
+# 1207 (best-element steal) is in the client's STEALING set but has no
+# caster-independent element in EFFECT_ELEMENT, so it is excluded from the
+# priced steal component here (same residual as 1200 damage). 82/91-95 only.
+_STEAL_IDS = {82, 91, 92, 93, 94, 95}
 # 1008 joins 181/1011: its shipped `class_Effects` text is "Summons #1",
 # byte-identical to both (see `mechanics.NAMED_KIND`). 180/405 are not here:
 # different shipped texts, different semantics, and no species payload priced.
 _SUMMON_IDS = {181, 1011, 1008}
-_CONDITION_IDS = _KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS
+_CONDITION_IDS = _KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS | _TIMER_DISPEL_CLAMP_IDS
 # State identity by effect id, not by kind: 950's `value` is the state id it
 # adds and 951's `value` the id it removes. 952 ("#3 state deactivated", a
 # notification -- see mechanics.NAMED_KIND) carries neither.
@@ -763,13 +881,51 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None) -> Dict[str, float]:
     vocab = vocab if vocab is not None else _mechanic_vocab()
     kinds = getattr(vocab, "kind", {}) or {}
     out = {"kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
-           "state_add_id": 0.0, "state_add_duration": 0.0, "state_remove_id": 0.0}
+           "state_add_id": 0.0, "state_add_duration": 0.0, "state_remove_id": 0.0,
+           "duration_cut": 0.0, "dispel_spell": 0.0, "dispel_all": 0.0,
+           "roll_clamp": 0.0, "roll_clamp_duration": 0.0,
+           "immunity_spell": 0.0, "immunity_duration": 0.0,
+           "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0, "cooldown_set": -1.0}
     for effect in (level_row.get("effects") or []):
         eid = int(effect.get("effect_id") or -1)
         kind = kinds.get(eid) or "other"
         duration = int(effect.get("duration") or 0)
         if duration:
             out["duration"] = max(out["duration"], float(duration))
+        # Timer/dispel/clamp families. `dice_num`/`dice_side` here are the
+        # jsonl min/max convention: 1075 ships `dice_side` 0 with the signed
+        # delta in `dice_num`, so the cut is `value + dice_num` (last row
+        # wins, one scalar slot -- see `mechanics.mechanic_columns`). 406's
+        # `value` is the originated spell id; 781/782 arm roll clamp for the
+        # row's own duration.
+        if eid == 1075:
+            if int(effect.get("dice_side") or 0):
+                out["duration_cut"] = _roll_mean(effect)
+            else:
+                out["duration_cut"] = (float(effect.get("value") or 0.0)
+                                       + float(effect.get("dice_num") or 0.0))
+        elif eid == 406:
+            out["dispel_spell"] = float(effect.get("value") or 0.0)
+        elif eid == 132:
+            out["dispel_all"] = 1.0
+        elif eid == 781:
+            out["roll_clamp"] = -1.0
+            out["roll_clamp_duration"] = float(duration)
+        elif eid == 782:
+            out["roll_clamp"] = 1.0
+            out["roll_clamp_duration"] = float(duration)
+        elif eid == 1044:
+            out["immunity_spell"] = float(effect.get("dice_num") or 0.0)
+            out["immunity_duration"] = float(duration)
+        elif eid == 1035:
+            out["cooldown_mod_spell"] = float(effect.get("dice_num") or 0.0)
+            out["cooldown_mod"] = float(effect.get("value") or 0.0)
+        elif eid == 1036:
+            out["cooldown_mod_spell"] = float(effect.get("dice_num") or 0.0)
+            out["cooldown_mod"] = -float(effect.get("value") or 0.0)
+        elif eid == 1045:
+            out["cooldown_mod_spell"] = float(effect.get("dice_num") or 0.0)
+            out["cooldown_set"] = float(effect.get("value") or 0.0)
         if eid in _STATE_ADD_IDS:
             out["state_add_id"] = float(effect.get("value") or 0.0)
             out["state_add_duration"] = float(duration)
@@ -791,6 +947,34 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None) -> Dict[str, float]:
         elif kind in _MP_GAIN:
             out["mp_delta"] += amount
     return out
+
+
+def _apply_family_columns(row: dict, level_row: dict, mech: dict,
+                          caster_ctx=None) -> dict:
+    """Copy the duration-cut / dispel / roll-clamp / steal columns onto a row.
+
+    Callers gate this on `mech_tables=True` only, exactly like the TB/TE tick
+    and state keys: off, rows carry none of these keys and the fight is
+    bit-identical to the pre-family one. The first five ride `mech` (the
+    effect-id reading in `mechanic_columns_jsonl`); the steal pair is priced
+    by `_steal_component` because it needs the crit-blend pricer, not a
+    vocabulary lookup. None of them feed `_rank_damage` beyond the existing
+    condition retention in `_spell_conditions`.
+    """
+    row["duration_cut"] = mech.get("duration_cut", 0.0)
+    row["dispel_spell"] = mech.get("dispel_spell", 0.0)
+    row["dispel_all"] = mech.get("dispel_all", 0.0)
+    row["roll_clamp"] = mech.get("roll_clamp", 0.0)
+    row["roll_clamp_duration"] = mech.get("roll_clamp_duration", 0.0)
+    steal_damage, steal_element = _steal_component(level_row, caster_ctx)
+    row["steal_damage"] = steal_damage
+    row["steal_element"] = float(steal_element)
+    row["immunity_spell"] = mech.get("immunity_spell", 0.0)
+    row["immunity_duration"] = mech.get("immunity_duration", 0.0)
+    row["cooldown_mod_spell"] = mech.get("cooldown_mod_spell", 0.0)
+    row["cooldown_mod"] = mech.get("cooldown_mod", 0.0)
+    row["cooldown_set"] = mech.get("cooldown_set", -1.0)
+    return row
 
 
 def _apply_state_columns(row: dict, mech: dict) -> dict:
@@ -959,6 +1143,7 @@ class FightAdapter:
                 # mech_tables=False above keeps the lumped row bit-identical.
                 _apply_triggered_split(row, lv, caster_ctx)
                 _apply_state_columns(row, mech)
+                _apply_family_columns(row, lv, mech, caster_ctx)
                 # Summoner level on this path is the `ref_level` the caller
                 # passed: for enemies, the selected grade's level.
                 _apply_summon_columns(row, lv, ref_level, self.monsters, self.levels)
@@ -1015,6 +1200,7 @@ class FightAdapter:
                             # only under mech_tables -- off keeps the lumped row.
                             _apply_triggered_split(row, lv, crit_ctx)
                             _apply_state_columns(row, mech)
+                            _apply_family_columns(row, lv, mech, crit_ctx)
                             # The player path has no grade and no `ref_level`.
                             # Capture/live fighters do NOT carry `level`
                             # (verified: fight_capture player fighters 26/26
@@ -1125,6 +1311,40 @@ class FightAdapter:
                 "summon_hp", lambda r: r.get("summon_hp", 0.0))
             tables["spell_summon_damage"] = table(
                 "summon_damage", lambda r: r.get("summon_damage", 0.0))
+            # Duration-cut / dispel / roll-clamp / steal / heal-over-time
+            # columns: physics-only like TB/TE and state (env applies them,
+            # `observe` never emits them), presence-gated on this same flag,
+            # so a `mech_tables=False` board keeps its exact legacy key set.
+            tables["spell_duration_cut"] = table(
+                "duration_cut", lambda r: r.get("duration_cut", 0.0))
+            tables["spell_dispel_spell"] = table(
+                "dispel_spell", lambda r: r.get("dispel_spell", 0.0))
+            tables["spell_dispel_all"] = table(
+                "dispel_all", lambda r: r.get("dispel_all", 0.0))
+            tables["spell_roll_clamp"] = table(
+                "roll_clamp", lambda r: r.get("roll_clamp", 0.0))
+            tables["spell_roll_clamp_duration"] = table(
+                "roll_clamp_duration", lambda r: r.get("roll_clamp_duration", 0.0))
+            tables["spell_steal_damage"] = table(
+                "steal_damage", lambda r: r.get("steal_damage", 0.0))
+            tables["spell_steal_element"] = table(
+                "steal_element", lambda r: r.get("steal_element", 0.0))
+            tables["spell_triggered_start_of_turn_heal"] = table(
+                "triggered_start_of_turn_heal",
+                lambda r: r.get("triggered_start_of_turn_heal", 0.0))
+            tables["spell_triggered_end_of_turn_heal"] = table(
+                "triggered_end_of_turn_heal",
+                lambda r: r.get("triggered_end_of_turn_heal", 0.0))
+            tables["spell_immunity_spell"] = table(
+                "immunity_spell", lambda r: r.get("immunity_spell", 0.0))
+            tables["spell_immunity_duration"] = table(
+                "immunity_duration", lambda r: r.get("immunity_duration", 0.0))
+            tables["spell_cooldown_mod_spell"] = table(
+                "cooldown_mod_spell", lambda r: r.get("cooldown_mod_spell", 0.0))
+            tables["spell_cooldown_mod"] = table(
+                "cooldown_mod", lambda r: r.get("cooldown_mod", 0.0))
+            tables["spell_cooldown_set"] = table(
+                "cooldown_set", lambda r: r.get("cooldown_set", -1.0))
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
         for _ai, _rows in slots.items():
             for _si, _r in enumerate(_rows):

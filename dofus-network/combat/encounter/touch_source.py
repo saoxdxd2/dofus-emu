@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from combat.battle_solver import ELEMENT_BY_EFFECT, HEAL_EFFECT_IDS
-from combat.encounter.mechanics import NAMED_KIND, MechanicVocabulary, mechanic_columns
+from combat.encounter.mechanics import (NAMED_KIND, STEAL_ELEMENTS,
+                                        MechanicVocabulary, mechanic_columns)
 
 SUMMON_EFFECTS = frozenset(eid for eid, kind in NAMED_KIND.items() if kind == "summon")
 
@@ -194,6 +195,22 @@ class TouchData:
         heal = 0.0
         counts: Dict[str, float] = {}
         mechanics: set = set()
+        # Steal / heal-over-time halves, priced apart from the instant lines
+        # below exactly like the live adapter: timed effects are skipped for
+        # the instant damage/heal (the `duration` continue), so a steal row
+        # here is instant-only by construction and a TB/TE heal row arms a
+        # tick instead of paying now. Strongest-per-element dominant for
+        # steals; max-EV uniform-duration partition for HoT heals.
+        steal_by_elem: Dict[str, float] = {}
+        hot: Dict[str, Tuple[float, int]] = {}
+        for trigger in ("TB", "TE"):
+            part = [e for e in (level.get("effects") or [])
+                    if int(e.get("effectId") or -1) in HEAL_EFFECT_IDS | {81}
+                    and str(e.get("triggers") or "") == trigger]
+            durations = {int(e.get("duration") or 0) for e in part}
+            if part and len(durations) == 1 and next(iter(durations)) != 0:
+                hot[trigger] = (max(_expected(e) for e in part),
+                                next(iter(durations)))
         for effect in (level.get("effects") or []):
             effect_id = int(effect.get("effectId") or -1)
             kind = MECHANIC_BY_EFFECT.get(effect_id)
@@ -209,6 +226,10 @@ class TouchData:
             if int(effect.get("duration") or 0) != 0:
                 continue          # over-time buff, not this cast's damage or heal
             amount = _expected(effect)
+            if effect_id in STEAL_ELEMENTS and amount > 0:
+                elem_name = STEAL_ELEMENTS[effect_id]
+                if amount > steal_by_elem.get(elem_name, 0.0):
+                    steal_by_elem[elem_name] = amount
             if effect_id in HEAL_EFFECT_IDS or effect_id in (81,):
                 heal += amount
                 counts["HEAL"] = counts.get("HEAL", 0.0) + amount
@@ -221,6 +242,17 @@ class TouchData:
         # unknown effect id from the client's own fields when it has no vocabulary, which is the
         # same answer -- just not the cached one.
         columns = mechanic_columns(level, getattr(self, "vocab", None))
+        # Steal / HoT halves priced apart above (instant steal EV + element,
+        # TB/TE heal ticks); `mechanic_columns` now also carries the
+        # duration-cut / dispel / roll-clamp / immunity / cooldown-mod
+        # readings, which ride the same row spread below.
+        steal_elem = max(steal_by_elem, key=steal_by_elem.get) if steal_by_elem else None
+        columns["steal_damage"] = steal_by_elem[steal_elem] if steal_elem else 0.0
+        columns["steal_element"] = ELEMENT_INDEX[steal_elem] if steal_elem else 0
+        columns["triggered_start_of_turn_heal"] = hot.get("TB", (0.0, 0))[0]
+        columns["triggered_end_of_turn_heal"] = hot.get("TE", (0.0, 0))[0]
+        if hot and "duration" not in columns:
+            columns["duration"] = float(max(d for _v, d in hot.values()))
         # A summon writes its species id into `diceNum` and one entry per body into `diceSide`, so
         # five entries with the same id is five of the same creature. Carrying the ids here (and not
         # a resolved stat line) is deliberate: the grade that decides the creature's HP belongs to
@@ -233,7 +265,12 @@ class TouchData:
         # damage/heal line and no env physics (scalar-dist obs cannot express a
         # position or a zone), but the spell occupies its kit slot labelled
         # unmodelled instead of vanishing -- the summon pattern before physics.
-        has_mechanic = (any(columns[k] for k in ("kill", "push", "ap_delta", "mp_delta"))
+        has_mechanic = (any(columns[k] for k in ("kill", "push", "ap_delta", "mp_delta",
+                                                  "duration_cut", "dispel_spell",
+                                                  "dispel_all", "roll_clamp",
+                                                  "immunity_spell", "cooldown_mod_spell",
+                                                  "triggered_start_of_turn_heal",
+                                                  "triggered_end_of_turn_heal"))
                         or bool(summoned)
                         or bool(mechanics & {"glyph", "teleport", "swap", "carry"}))
         if damage <= 0.0 and heal <= 0.0 and not has_mechanic:
@@ -253,7 +290,13 @@ class TouchData:
                 # and lands on the caster's own side, which is what `env.step` then spends as
                 # bodies. Left hostile instead, a 0-0 range summon would be uncastable, and the
                 # mechanic would be typed, priced and never applied.
-                "ally": (heal > damage) or bool(summoned), **columns}
+                # A pure heal-over-time spell has no instant heal line (timed
+                # rows are skipped above) but is still an ally cast: it lands
+                # on the ally it then ticks on.
+                "ally": (heal > damage) or bool(summoned)
+                        or (damage == 0.0 and (columns["triggered_start_of_turn_heal"] > 0
+                                               or columns["triggered_end_of_turn_heal"] > 0)),
+                **columns}
 
     def spec(self, monster_id: int, grade_index: int = 0) -> Optional[Dict[str, Any]]:
         monster = self.monster(monster_id)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import unittest
 
 from combat.encounter.mechanics import (KINDS, KIND_INDEX, MechanicVocabulary,
+                                        mechanic_columns,
                                         classify_effect, crit_probability,
                                         encode_level, encode_official,
                                         lumped_damage, partition_damage)
@@ -221,3 +222,31 @@ class CritProbabilitySeamTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TimerDispelClampVocabularyTests(unittest.TestCase):
+    def test_1075_duration_cut_reads_signed_dice_num(self):
+        # Witness: 1075 rows ship diceNum delta, diceSide 0 (client increments duration).
+        level = {"effects": [{"effectId": 1075, "diceNum": -2, "diceSide": 0, "value": 0, "duration": 0}]}
+        cols = mechanic_columns(level, MechanicVocabulary({}))
+        self.assertEqual(cols["duration_cut"], -2.0)
+
+    def test_406_dispel_spell_reads_value_as_origin_spell_id(self):
+        level = {"effects": [{"effectId": 406, "diceNum": 0, "diceSide": 0, "value": 1234, "duration": 0}]}
+        cols = mechanic_columns(level, MechanicVocabulary({}))
+        self.assertEqual(cols["dispel_spell"], 1234.0)
+
+    def test_781_782_roll_clamp_sets_direction_and_duration(self):
+        unlucky = mechanic_columns({"effects": [{"effectId": 781, "diceNum": 1, "diceSide": 0, "value": 0, "duration": 2}]}, MechanicVocabulary({}))
+        maxi = mechanic_columns({"effects": [{"effectId": 782, "diceNum": 1, "diceSide": 0, "value": 0, "duration": 3}]}, MechanicVocabulary({}))
+        self.assertEqual((unlucky["roll_clamp"], unlucky["roll_clamp_duration"]), (-1.0, 2.0))
+        self.assertEqual((maxi["roll_clamp"], maxi["roll_clamp_duration"]), (1.0, 3.0))
+
+    def test_1044_immunity_and_1035_1036_1045_cooldown_mods(self):
+        imm = mechanic_columns({"effects": [{"effectId": 1044, "diceNum": 432, "diceSide": 0, "value": 0, "duration": 2}]}, MechanicVocabulary({}))
+        add = mechanic_columns({"effects": [{"effectId": 1035, "diceNum": 50, "diceSide": 0, "value": 2, "duration": 0}]}, MechanicVocabulary({}))
+        sub = mechanic_columns({"effects": [{"effectId": 1036, "diceNum": 50, "diceSide": 0, "value": 1, "duration": 0}]}, MechanicVocabulary({}))
+        setv = mechanic_columns({"effects": [{"effectId": 1045, "diceNum": 50, "diceSide": 0, "value": 3, "duration": 0}]}, MechanicVocabulary({}))
+        self.assertEqual((imm["immunity_spell"], imm["immunity_duration"]), (432.0, 2.0))
+        self.assertEqual((add["cooldown_mod_spell"], add["cooldown_mod"]), (50.0, 2.0))
+        self.assertEqual((sub["cooldown_mod_spell"], sub["cooldown_mod"]), (50.0, -1.0))
+        self.assertEqual((setv["cooldown_mod_spell"], setv["cooldown_set"]), (50.0, 3.0))
