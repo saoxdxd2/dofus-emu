@@ -171,6 +171,7 @@ class TouchData:
                                  -any(r.get(k) for k in ("kill", "push", "ap_delta",
                                                          "mp_delta", "summon_ids"))))
         empty = {"ap": 6.0, "rmin": 0.0, "rmax": 0.0, "damage": 0.0,
+                 "damage_elem": [0.0] * 5,
                  "heal": 0.0, "element": 0, "ally": False,
                  "kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0,
                  "duration": 0.0, "summon_ids": []}
@@ -191,6 +192,7 @@ class TouchData:
 
     def slot(self, level: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         damage = 0.0
+        damage_elem = [0.0] * 5
         heal = 0.0
         counts: Dict[str, float] = {}
         mechanics: set = set()
@@ -216,6 +218,9 @@ class TouchData:
                 damage += amount
                 element = DAMAGE_KINDS.get(effect_id) or ELEMENT_BY_EFFECT[effect_id][1]
                 counts[element] = counts.get(element, 0.0) + amount
+                idx = ELEMENT_INDEX.get(str(element).lower())
+                if idx is not None:
+                    damage_elem[idx] += amount
         # `getattr`, not `self.vocab`: `slot` is called in the suite without the constructor (the
         # purity of the row builder is what is under test), and `mechanic_columns` classifies an
         # unknown effect id from the client's own fields when it has no vocabulary, which is the
@@ -246,7 +251,16 @@ class TouchData:
                 "saturates_feature": damage > FEATURE_DAMAGE_CEILING,
                 "rmin": float(level.get("minRange") or 0),
                 "rmax": float(level.get("range") or 0),
-                "damage": damage, "heal": heal, "element": element,
+                # `damage` was already the sum over every damage row (all
+                # elements); `damage_elem` exposes that same sum split by
+                # element (env order) so a corpus builder can price each
+                # element against its own resistance. Kit ordering reads
+                # `damage`, so it is unchanged by the split. Which rows
+                # sum here is the Touch NdS convention `_expected` prices
+                # (each duration-0 row is a component) -- unlike the live
+                # graph's strongest-per-element tier rule.
+                "damage": damage, "damage_elem": damage_elem,
+                "heal": heal, "element": element,
                 # A summon fills an empty cell next to the caster, not a foe: it has no hostile
                 # target, and the mask's only two options are "some enemy in range" and "a friendly
                 # actor". Reading it as friendly is the one that is true -- the cast ignores range

@@ -369,9 +369,19 @@ def _blended_by_elem(normal_by, crit_by, p: float, crit_bonus: float
                      ) -> Dict[int, Tuple[float, float, float]]:
     """Element-wise crit EV: `(1-p)*normal + p*(crit + bonus)` per element.
 
+    Crit bonus, per element: the client computes each elementary damage
+    separately (`_computeDamage`, beautified/script.js:87044) and, on a
+    crit, adds the caster's `criticalDamageBonus` to that element's
+    damage bonus (`w += h`, script.js:87096 with `h` read at
+    script.js:87053) before the per-element resistance applies. So the
+    bonus lands in the crit component of EVERY element carrying a crit
+    tier -- the summed EV carries `p*bonus` once per crit element, not
+    once per cast and not on the dominant element only. (Elements with
+    no crit tier get no bonus: `(crit + bonus) if crit else 0`.)
+
     Blending happens BEFORE the dominant-element pick (the bonus shifts
-    every crit element equally, so the dominant pick is unchanged by it and
-    the result carries `p*bonus` exactly once). Bounds blend analogously --
+    every crit element equally, so the dominant pick is unchanged by it).
+    Bounds blend analogously --
     `(1-p)*min + p*(crit_min + bonus)`, same for max -- because
     `dmg_min`/`dmg_max` are the roll bounds the sequential stochastic path
     draws from, and a crit roll's bounds shift by the same flat bonus. An
@@ -407,6 +417,46 @@ def _damage_effects_from(effects) -> List[dict]:
 def _crit_damage_effects(level_row: dict) -> List[dict]:
     """Damage-classified crit effects -- the set the blend prices on the crit side."""
     return _damage_effects_from(_critical_effects(level_row))
+
+
+def _vec_from_by_elem(by_elem) -> Tuple[Tuple[float, ...], Tuple[float, ...],
+                                        Tuple[float, ...], int]:
+    """`(vec, min_vec, max_vec, dominant)` in env element order from a
+    `_price_effects`/`_blended_by_elem` map. Dominant is the same pick
+    `expected_damage` makes (first maximal entry in map order)."""
+    vec = [0.0] * 5
+    dmin = [0.0] * 5
+    dmax = [0.0] * 5
+    for elem, (avg, lo, hi) in (by_elem or {}).items():
+        vec[elem] = avg
+        dmin[elem] = lo
+        dmax[elem] = hi
+    dominant = max(by_elem, key=lambda e: by_elem[e][0]) if by_elem else 0
+    return tuple(vec), tuple(dmin), tuple(dmax), int(dominant)
+
+
+def expected_damage_by_elem(level_row: dict, caster_ctx=None
+                            ) -> Tuple[Tuple[float, ...], float, Tuple[float, ...],
+                                       Tuple[float, ...]]:
+    """`(vec, heal, min_vec, max_vec)`: per-element expected damage (env
+    element order) with the crit EV-blend applied per element.
+
+    The multi-element twin of `expected_damage`: same tier rule (strongest
+    per element), same blend, but every element's EV is kept instead of
+    only the dominant one's -- a real multi-element cast pays all of them
+    (Pink Piwi's Steamy Pecking, spell 7669: fire 8-10 + air 8-10, EV 9+9
+    = 18, where the dominant-only price is 9). Heal stays the normal
+    line's EV, exactly as in `expected_damage`.
+    """
+    by_elem, heal = _price_effects(level_row.get("effects") or [])
+    p = _crit_probability(level_row, caster_ctx)
+    if p > 0:
+        crit_by, _crit_heal = _price_effects(_critical_effects(level_row))
+        if crit_by:
+            by_elem = _blended_by_elem(by_elem, crit_by, p,
+                                       _critical_damage_bonus(caster_ctx))
+    vec, dmin, dmax, _elem = _vec_from_by_elem(by_elem)
+    return vec, heal, dmin, dmax
 
 
 def expected_damage(level_row: dict, caster_ctx=None) -> Tuple[float, int, float, float, float]:
@@ -484,44 +534,25 @@ def _damage_effects(level_row: dict) -> List[dict]:
     return _damage_effects_from(level_row.get("effects") or [])
 
 
-def _partition_damage(level_row: dict, caster_ctx=None) -> Optional[Tuple[Tuple[float, int, float, float],
-                                                         Optional[Tuple[float, int, int]],
-                                                         Optional[Tuple[float, int, int]]]]:
-    """Split a level's damage effects by `triggers` in {I, TB, TE}.
+def _partition_maps(level_row: dict, caster_ctx=None):
+    """`(instant_by, tb_by, te_by, durations)` or `None` (stay lumped).
 
-    Returns `(instant, tb, te)`: `instant` is `expected_damage`'s
-    `(damage, element, dmg_min, dmg_max)` over the `I` partition alone,
-    `tb`/`te` are `(per-tick damage, element, duration)` over their partitions
-    (`None` when that partition is empty). Each partition prices its effects
-    on that partition only, so duplicate same-id rows are tiers within the
-    partition (strongest per element, then dominant element) -- never summed,
-    and never tiered across partitions. Membership is `EFFECT_ELEMENT`, so
-    steal partitions (82, 91-95) tick their damage component; the
-    heal-back-to-caster half of a steal is not modelled.
+    Each map is the blended per-element pricing of that trigger partition
+    alone; `tb_by`/`te_by` are `None` when their partition is empty.
+    Shared by the dominant pick (`_partition_damage`) and the per-element
+    vectors (`_partition_damage_by_elem`) so the two cannot drift.
 
-    Crit blend, per partition: the partition STRUCTURE (which triggers
-    exist, their durations, every fallback guard) is determined by the
-    NORMAL damage effects exactly as before this channel existed. Pricing
-    inside each existing partition then blends element-wise with the crit
-    damage effects carrying the same trigger (`load_graph` backfills those
-    triggers from the raw class table; crit lists mirror the normal
-    partitions on shipped mixed levels). Residuals, stated rather than
-    hidden: a crit damage effect whose trigger has no normal partition (or
-    no trigger at all) is ignored by partition pricing -- the lumped path
-    still blends it -- and a tick partition arms at the NORMAL partition's
-    duration even when the crit tick's duration differs (spell 469 level
-    2343: normal TB duration 1, crit TB duration 3; the per-tick EV blends,
-    the armed timer is the normal one).
-
-    Returns `None` -- stay lumped-instant, zero ticks, exactly the pre-split
-    row -- when the level has no damage effects, or any damage effect carries
-    a trigger outside {I, TB, TE}, or a TB/TE partition has a
-    `duration <= 0`, or durations within one tick partition are non-uniform
-    (the shipped TB/TE partitions are uniform, so this is a guard, not a
-    shipped path). A level carrying both TB and TE partitions at different
-    durations also falls back: the one `spell_duration` column cannot arm two
-    timers at two durations (no shipped level carries TB and TE together).
-    """
+    Structure and fallback guards come from the NORMAL damage effects:
+    `None` when there are none, when any carries a trigger outside
+    {I, TB, TE}, when a TB/TE partition has `duration <= 0` or
+    non-uniform durations, or when TB and TE durations differ (the one
+    `spell_duration` column cannot arm two durations). Crit blend is per
+    partition: each existing partition blends element-wise with the crit
+    damage effects carrying the same trigger. Residuals: a crit damage
+    effect whose trigger has no normal partition (or none at all) is
+    ignored here -- the lumped path still blends it -- and a tick arms at
+    the NORMAL partition's duration even when the crit tick's differs
+    (spell 469 level 2343: normal TB duration 1, crit TB duration 3)."""
     effects = _damage_effects(level_row)
     if not effects:
         return None
@@ -550,28 +581,73 @@ def _partition_damage(level_row: dict, caster_ctx=None) -> Optional[Tuple[Tuple[
             if trig in crit_parts:
                 crit_parts[trig].append(eff)
 
-    def price(partition, trigger) -> Tuple[float, int, float, float]:
-        normal_by, _heal = _price_effects(partition)
+    def price_map(partition, trigger):
+        by, _heal = _price_effects(partition)
         if p > 0 and crit_parts[trigger]:
             crit_by, _crit_heal = _price_effects(crit_parts[trigger])
             if crit_by:
-                normal_by = _blended_by_elem(
-                    normal_by, crit_by, p, _critical_damage_bonus(caster_ctx))
-        if normal_by:
-            elem = max(normal_by, key=lambda e: normal_by[e][0])
-            dmg, dmin, dmax = normal_by[elem]
+                by = _blended_by_elem(
+                    by, crit_by, p, _critical_damage_bonus(caster_ctx))
+        return by
+
+    instant_by = price_map(parts["I"], "I")
+    tb_by = price_map(parts["TB"], "TB") if parts["TB"] else None
+    te_by = price_map(parts["TE"], "TE") if parts["TE"] else None
+    return instant_by, tb_by, te_by, durations
+
+
+def _partition_damage(level_row: dict, caster_ctx=None) -> Optional[Tuple[Tuple[float, int, float, float],
+                                                         Optional[Tuple[float, int, int]],
+                                                         Optional[Tuple[float, int, int]]]]:
+    """Dominant-element split by trigger; see `_partition_maps` for the
+    guards and the crit-blend residuals (unchanged from the pre-vector
+    pricing: this is the legacy dominant pick over those same maps)."""
+    maps = _partition_maps(level_row, caster_ctx)
+    if maps is None:
+        return None
+    instant_by, tb_by, te_by, durations = maps
+
+    def dominant(by):
+        if by:
+            elem = max(by, key=lambda e: by[e][0])
+            dmg, dmin, dmax = by[elem]
             return dmg, elem, dmin, dmax
         return 0.0, 0, 0.0, 0.0
 
-    instant = price(parts["I"], "I")
+    instant = dominant(instant_by)
     tb = None
-    if parts["TB"]:
-        dmg, elem, _dmin, _dmax = price(parts["TB"], "TB")
+    if tb_by is not None:
+        dmg, elem, _dmin, _dmax = dominant(tb_by)
         tb = (dmg, elem, durations["TB"])
     te = None
-    if parts["TE"]:
-        dmg, elem, _dmin, _dmax = price(parts["TE"], "TE")
+    if te_by is not None:
+        dmg, elem, _dmin, _dmax = dominant(te_by)
         te = (dmg, elem, durations["TE"])
+    return instant, tb, te
+
+
+def _partition_damage_by_elem(level_row: dict, caster_ctx=None):
+    """Per-element twin of `_partition_damage` over the same maps.
+
+    Returns `(instant, tb, te)` or `None` under exactly the same guards.
+    `instant` is `(vec, dominant_elem, min_vec, max_vec)`; `tb`/`te` are
+    `(vec, dominant_elem, duration)` or `None`. Every element's EV is
+    kept, so a multi-element tick arms all of its elements.
+    """
+    maps = _partition_maps(level_row, caster_ctx)
+    if maps is None:
+        return None
+    instant_by, tb_by, te_by, durations = maps
+    vec, dmin, dmax, elem = _vec_from_by_elem(instant_by)
+    instant = (vec, elem, dmin, dmax)
+    tb = None
+    if tb_by is not None:
+        tvec, _tmin, _tmax, telem = _vec_from_by_elem(tb_by)
+        tb = (tvec, telem, durations["TB"])
+    te = None
+    if te_by is not None:
+        tvec, _tmin, _tmax, telem = _vec_from_by_elem(te_by)
+        te = (tvec, telem, durations["TE"])
     return instant, tb, te
 
 
@@ -624,24 +700,50 @@ def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None) -> dict:
     Callers gate this on `mech_tables=True` only: with `mech_tables=False` the
     row keeps the lumped instant (TB/TE damage included, never ticking),
     bit-identical to the pre-split fight. Under mech tables a fallback level
-    (`_partition_damage` is `None`) likewise keeps its lumped row untouched
-    apart from zero tick columns. A tick partition arms at its own duration
+    (`_partition_damage` is `None`) likewise keeps its lumped instant apart
+    from zero tick columns. A tick partition arms at its own duration
     (the mechanic-max duration across every effect is not used for it); with
     no `I` partition the instant stays zero and the row element is the tick's,
     as the pure channels already did. `heal`/`ally` are left as
     `spell_row_from_level` set them.
+
+    Per-element columns (same gating): `damage_elem` and the two tick
+    vectors carry every element's EV from `_partition_damage_by_elem`
+    (the lumped `expected_damage_by_elem` vector on a fallback), and the
+    scalar companions switch to summed semantics -- `damage` is the sum
+    of the instant vector, `dmg_min`/`dmg_max` the summed bounds, the
+    tick scalars the summed tick vectors. `element` stays the dominant
+    element (the argmax), so `observe`'s element feature and every
+    dominant-keyed reader keep their meaning; only the magnitude the
+    scalar column carries changes, and only inside a mech-gated pack.
+    A mono-element spell's row is unchanged apart from the new keys.
     """
     split = _partition_damage(level_row, caster_ctx)
     tb = split[1] if split is not None else None
     te = split[2] if split is not None else None
     row["triggered_start_of_turn"] = tb[0] if tb else 0.0
     row["triggered_end_of_turn"] = te[0] if te else 0.0
-    if split is None:
+    vec_split = _partition_damage_by_elem(level_row, caster_ctx)
+    if vec_split is None:
+        vec, dmin_vec, dmax_vec, _heal = expected_damage_by_elem(
+            level_row, caster_ctx)
+        row["damage_elem"] = vec
+        row["triggered_start_of_turn_elem"] = (0.0,) * 5
+        row["triggered_end_of_turn_elem"] = (0.0,) * 5
+        row["damage"] = sum(vec)
+        row["dmg_min"] = sum(dmin_vec)
+        row["dmg_max"] = sum(dmax_vec)
         return row
-    dmg, elem, dmin, dmax = split[0]
+    (ivec, elem, dmin_vec, dmax_vec), itb, ite = vec_split
+    row["damage_elem"] = ivec
+    row["triggered_start_of_turn_elem"] = itb[0] if itb else (0.0,) * 5
+    row["triggered_end_of_turn_elem"] = ite[0] if ite else (0.0,) * 5
+    row["triggered_start_of_turn"] = sum(row["triggered_start_of_turn_elem"])
+    row["triggered_end_of_turn"] = sum(row["triggered_end_of_turn_elem"])
+    dmg = sum(ivec)
     row["damage"] = dmg
-    row["dmg_min"] = dmin
-    row["dmg_max"] = dmax
+    row["dmg_min"] = sum(dmin_vec)
+    row["dmg_max"] = sum(dmax_vec)
     tick = tb or te
     if dmg > 0:
         row["element"] = elem
@@ -663,6 +765,10 @@ def _rank_damage(row: dict) -> float:
     I+tick spell ranks by its I instant plus its first tick. Without mech
     tables the tick keys are absent and this is just `damage`, bit-identical to
     main -- the tick columns enter the ranking only when `mech_tables` set them.
+    Under mech tables `damage` itself is the summed per-element EV (see
+    `_apply_triggered_split`), so a multi-element spell now ranks by what
+    the cast actually pays -- Steamy Pecking (7669) ranks at 18 beside
+    Aqueous Pecking (7653), not at its old dominant-only 9.
     """
     return (float(row.get("damage", 0.0))
             + float(row.get("triggered_start_of_turn", 0.0))
@@ -1060,6 +1166,13 @@ class FightAdapter:
         for idx, actor in enumerate(actors):
             slots[idx] = row_for(actor, idx)
 
+        def table_elem(key):
+            arr = np.zeros((1, n, cfg.spells, 5), dtype=np.float32)
+            for ai, rows in slots.items():
+                for si, r in enumerate(rows):
+                    arr[0, ai, si] = r.get(key) or (0.0,) * 5
+            return arr
+
         def table(key, cast):
             arr = np.zeros((1, n, cfg.spells), dtype=np.float32)
             for ai, rows in slots.items():
@@ -1125,6 +1238,18 @@ class FightAdapter:
                 "summon_hp", lambda r: r.get("summon_hp", 0.0))
             tables["spell_summon_damage"] = table(
                 "summon_damage", lambda r: r.get("summon_damage", 0.0))
+            # Per-element damage vectors (physics-only, `env.DAMAGE_ELEM_TABLES`):
+            # instant + TB/TE tick EVs per element, set by
+            # `_apply_triggered_split` under this same flag. Present only
+            # here, so a legacy pack carries no vector and `spell_damage`
+            # keeps its dominant-element meaning bit for bit; in a mech
+            # pack the env prices the vectors per element and the scalar
+            # column carries their sum (observe width unchanged).
+            tables["spell_damage_elem"] = table_elem("damage_elem")
+            tables["spell_triggered_start_of_turn_elem"] = table_elem(
+                "triggered_start_of_turn_elem")
+            tables["spell_triggered_end_of_turn_elem"] = table_elem(
+                "triggered_end_of_turn_elem")
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
         for _ai, _rows in slots.items():
             for _si, _r in enumerate(_rows):

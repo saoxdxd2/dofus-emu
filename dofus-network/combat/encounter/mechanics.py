@@ -509,7 +509,10 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
 # `dice_num`/`diceSide` are the roll MIN/MAX. This is NOT the Touch
 # `spelllevels_fr` NdS convention `touch_source._expected` prices; feeding
 # NdS rows here would misprice, and `touch_source.slot` does not call these
-# yet (its pricer is unchanged, out of this port's scope).
+# yet (its pricer is unchanged, out of this port's scope). The
+# `lumped_damage_by_elem` / `partition_damage_by_elem` twins below keep
+# every element's blended EV instead of the dominant pick, over the same
+# maps and guards -- the dominant functions above are unchanged.
 _PORT_ELEMENT = {**ELEMENT_DAMAGE, **STEAL_ELEMENTS}
 _PORT_CRIT_HIT_KEYS = ("critical_hit", "criticalHit", "critical_hit_bonus", "crit_bonus")
 _PORT_CRIT_DMG_KEYS = ("damage_critical", "critical_damage", "damage_critical_bonus",
@@ -697,6 +700,100 @@ def partition_damage(level: Dict[str, Any], caster_ctx=None):
     if parts["TE"]:
         d = price(parts["TE"], "TE")
         te = (d[0], d[1], durations["TE"])
+    return instant, tb, te
+
+
+def _port_vec(by_elem):
+    """`(vec, min_vec, max_vec, dominant)` in env element order -- the
+    per-element twin of `_port_dominant` over the same blended map."""
+    vec = [0.0] * 5
+    dmin = [0.0] * 5
+    dmax = [0.0] * 5
+    for elem, (avg, lo, hi) in (by_elem or {}).items():
+        vec[elem] = avg
+        dmin[elem] = lo
+        dmax[elem] = hi
+    dominant = max(by_elem, key=lambda e: by_elem[e][0]) if by_elem else 0
+    return tuple(vec), tuple(dmin), tuple(dmax), int(dominant)
+
+
+def lumped_damage_by_elem(level: Dict[str, Any], caster_ctx=None):
+    """`(vec, element_idx, min_vec, max_vec)`: per-element expected damage
+    over all damage effects -- the port of
+    `live_adapter.expected_damage_by_elem`. Every element's blended EV is
+    kept (`_port_blend` adds `damage_critical` to each crit element's crit
+    component, as the client does per elementary damage), so the sum is
+    what a multi-element cast pays before resistance."""
+    p = crit_probability(level, caster_ctx)
+    bonus = _port_ctx_stat(caster_ctx, _PORT_CRIT_DMG_KEYS)
+    vec, dmin, dmax, elem = _port_vec(
+        _port_blended(level, level.get("effects") or [], p, bonus))
+    return vec, elem, dmin, dmax
+
+
+def partition_damage_by_elem(level: Dict[str, Any], caster_ctx=None):
+    """`(instant, tb, te)` mirroring `live_adapter._partition_damage_by_elem`
+    over exactly `partition_damage`'s guards: `instant` is
+    `(vec, element_idx, min_vec, max_vec)`, `tb`/`te` are
+    `(vec, element_idx, duration)` or `None`, and the whole return is
+    `None` under the same fallback conditions."""
+    def is_damage(eff) -> bool:
+        eid = eff.get("effect_id")
+        if eid is None:
+            eid = eff.get("effectId")
+        lo = eff.get("dice_num")
+        if lo is None:
+            lo = eff.get("diceNum") or 0
+        hi = eff.get("dice_side")
+        if hi is None:
+            hi = eff.get("diceSide")
+        hi = hi or lo
+        if lo >= 10000 or hi >= 100000:
+            return False
+        return eid in _PORT_ELEMENT and bool(lo or hi)
+
+    effects = [e for e in (level.get("effects") or []) if is_damage(e)]
+    if not effects:
+        return None
+    if any(str(e.get("triggers") or "") not in ("I", "TB", "TE") for e in effects):
+        return None
+    parts = {t: [e for e in effects if str(e.get("triggers") or "") == t]
+             for t in ("I", "TB", "TE")}
+    durations: Dict[str, int] = {}
+    for trigger in ("TB", "TE"):
+        if parts[trigger]:
+            ds = {int(e.get("duration") or 0) for e in parts[trigger]}
+            if len(ds) != 1 or next(iter(ds)) <= 0:
+                return None
+            durations[trigger] = next(iter(ds))
+    if len(durations) == 2 and durations["TB"] != durations["TE"]:
+        return None
+    p = crit_probability(level, caster_ctx)
+    bonus = _port_ctx_stat(caster_ctx, _PORT_CRIT_DMG_KEYS)
+    crit_parts = {t: [] for t in ("I", "TB", "TE")}
+    if p > 0:
+        for eff in _port_critical_effects(level):
+            if is_damage(eff) and str(eff.get("triggers") or "") in crit_parts:
+                crit_parts[str(eff.get("triggers") or "")].append(eff)
+
+    def price_vec(partition, trigger):
+        by_elem = _port_by_element(partition)
+        if p > 0 and crit_parts[trigger]:
+            crit_by = _port_by_element(crit_parts[trigger])
+            if crit_by:
+                by_elem = _port_blend(by_elem, crit_by, p, bonus)
+        return _port_vec(by_elem)
+
+    ivec, idmin, idmax, ielem = price_vec(parts["I"], "I")
+    instant = (ivec, ielem, idmin, idmax)
+    tb = None
+    if parts["TB"]:
+        tvec, _tmin, _tmax, telem = price_vec(parts["TB"], "TB")
+        tb = (tvec, telem, durations["TB"])
+    te = None
+    if parts["TE"]:
+        tvec, _tmin, _tmax, telem = price_vec(parts["TE"], "TE")
+        te = (tvec, telem, durations["TE"])
     return instant, tb, te
 
 
