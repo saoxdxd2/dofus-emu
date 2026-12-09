@@ -25,13 +25,6 @@ namespace DofusFarm.Engine
         {
             try
             {
-                // This executable has no app.config, so the CLR keeps its
-                // legacy SecurityProtocol default (Ssl3 | Tls) and every
-                // .NET fetch to the CDN dies with SecureChannelFailure
-                // ("Could not create SSL/TLS secure channel"), which the
-                // intercept surfaced as 502 Bad Gateway -> black maps.
-                // CloudFront requires TLS 1.2, so opt into modern TLS once
-                // for the whole process.
                 ServicePointManager.SecurityProtocol =
                     (SecurityProtocolType)3072 | (SecurityProtocolType)768;
             }
@@ -59,36 +52,6 @@ namespace DofusFarm.Engine
         private OAuthLoginForm _activeOAuthDialog;
         private bool _cloudFrontBlockLogged;
 
-        // ---- CDN asset repair (WebResourceRequested) ----
-        // Ankama's CDN hotlink-checks asset requests: XHRs from the virtual
-        // origin https://dofus.local/ get 403 because the browser's CDN
-        // cookies are cross-site and the Referer is not on the allowlist.
-        // Fetched CDN assets are re-issued here via .NET with the full
-        // WebView2 cookie jar (including HttpOnly/SameSite cookies) and the
-        // official web-client Referer/Origin.
-        private static readonly string CdnReferer = Environment.GetEnvironmentVariable("DOFUS_CDN_REFERER") ?? ("https://" + "www.dofus-touch.com/");
-        private static readonly int CdnCookieTtlSeconds = int.TryParse(Environment.GetEnvironmentVariable("DOFUS_CDN_COOKIE_TTL") ?? "", out var _ttl) && _ttl > 0 ? _ttl : 45;
-        private static readonly Regex CdnAssetUriRe = new Regex(
-            @"^https?://(?:[a-z0-9-]+\.)*cdn\.ankama(?:-games)?\.com/(?:assets|ui|export-web)/",
-            RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-        // Ankama web-shop artwork (bonus packs, store articles) and store
-        // banners/news (ankama/cms) live on static.ankama.com and answer 403
-        // when the request carries the virtual-origin Referer
-        // (https://dofus.local/...). Routed through the same repair path,
-        // which re-fetches it with the official web-client Referer/Origin
-        // (verified: 200). Only GET/HEAD/OPTIONS are repaired; everything
-        // else passes through untouched.
-        private static readonly Regex StaticAssetUriRe = new Regex(
-            @"^https?://static\.ankama\.com/",
-            RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-        // CloudFront's WAF answers with an HTML error page, not an Ankama
-        // login page. It is not an HTTP-client failure -- WebView2 reports
-        // the navigation as successful and renders the block as content.
-        // Recognize it by its text, keep the Request ID (the only handle the
-        // CDN gives for this exact request), and name the cause instead of
-        // showing the raw page.
         internal static bool LooksLikeCloudFrontBlock(string text)
         {
             if (string.IsNullOrEmpty(text)) return false;
@@ -116,10 +79,6 @@ namespace DofusFarm.Engine
             catch { return null; }
         }
 
-        // Only the login hosts are behind the WAF that blocks datacenter exits.
-        // A CloudFront 403 on a CDN asset is the unrelated S3 "missing key"
-        // case documented in STATUS.md and must not be labelled an egress
-        // block.
         internal static bool IsAnkamaAuthUri(string uri)
         {
             if (string.IsNullOrEmpty(uri)) return false;
@@ -129,10 +88,6 @@ namespace DofusFarm.Engine
                 || uri.IndexOf(NetworkSettings.AnkamaHosts.LoginProxy, StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        // One message for the log, the popup and the docs: a WAF block on the
-        // auth host is an egress-IP decision, not an account or client fault.
-        // The fix has to be applied to the whole session, because the popup
-        // deliberately shares the game's pinned exit.
         internal static string CloudFrontBlockAdvice(string requestId, string url)
         {
             StringBuilder sb = new StringBuilder();
@@ -150,15 +105,12 @@ namespace DofusFarm.Engine
             }
             if (!string.IsNullOrEmpty(url))
             {
-                // Drop the query: an OAuth URL can carry a one-time code, and
-                // the log must not become a second credential store.
                 int query = url.IndexOf('?');
                 sb.Append(" URL: ").Append(query >= 0 ? url.Substring(0, query) : url);
             }
             return sb.ToString();
         }
 
-        // Compiled once: OnWebMessageReceived runs for every bridged message.
         private static readonly Regex WmConsoleTextRe = new Regex("\"text\"\\s*:\\s*\"((?:\\\\\"|[^\"])*)\"", RegexOptions.Compiled);
         private static readonly Regex WmConsoleLevelRe = new Regex("\"level\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.Compiled);
         private static readonly Regex WmUrlRe = new Regex("\"url\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.Compiled);
@@ -168,47 +120,11 @@ namespace DofusFarm.Engine
         private static readonly Regex WmBootOkRe = new Regex("\"ok\"\\s*:\\s*(true|false)", RegexOptions.Compiled);
         private static readonly Regex WmBootStampRe = new Regex("\"stamp\"\\s*:\\s*\"([^\"]*)\"", RegexOptions.Compiled);
         private static readonly Regex WmBootReasonRe = new Regex("\"reason\"\\s*:\\s*\"((?:\\\\\"|[^\"])*)\"", RegexOptions.Compiled);
-        private static readonly string[] CdnCookieOrigins = new[]
-        {
-            ("https://" + "dofustouch.cdn.ankama.com/"),
-            "https://dofus-touch.com/",
-            "https://www.dofus-touch.com/",
-            "https://" + NetworkSettings.AnkamaHosts.Account + "/",
-            "https://" + NetworkSettings.AnkamaHosts.Www + "/",
-            ("https://" + NetworkSettings.AnkamaHosts.LoginProxy + "/")
-        };
-        private readonly object _cdnCookieLock = new object();
-        private string _cdnCookieHeader = "";
-        private DateTime _cdnCookieRefreshedUtc = DateTime.MinValue;
-        private string _cleanUa;
-
-        // Intercept telemetry: summed in the log to keep it flood-free but
-        // still observable (a silent black screen produced zero diagnostics
-        // the first time this shipped).
-        private int _cdnInterceptTotal;
-        private int _cdnInterceptOk;
-        private int _cdnInterceptFail;
-        private int _cdnInterceptLoggedErrors;
-        private int _cdnInterceptReqLog;
-        private bool _cdnInterceptFirstOkLogged;
-
-        private sealed class CdnFetchResult
-        {
-            public int Status;
-            public string Reason;
-            public MemoryStream Body;
-            public string Headers;
-        }
-
-        // Small pool for the CDN copy buffer: asset bursts otherwise allocate
-        // a fresh 80 KB byte[] per response (gen2 churn during map loads).
-        private static readonly ConcurrentQueue<byte[]> CdnCopyBufferPool = new ConcurrentQueue<byte[]>();
 
         private WebView2 _webView;
         private Icon _formIcon;
+        private CdnRepairService _cdnService;
 
-        // Every window reports the host process's memory, so reading it once
-        // per window every 2 s created N Process objects for the same values.
         private static readonly object HostMemoryLock = new object();
         private static DateTime HostMemoryAt = DateTime.MinValue;
         private static double HostWorkingSetMb;
@@ -241,8 +157,6 @@ namespace DofusFarm.Engine
         private bool _isUpdatingZoom = false;
         private double _currentZoomFactor = 1.0;
 
-        // F11 fullscreen toggle (driven by the page: WebView2 no longer
-        // implements F11 itself, so the key reaches JS and is bridged here).
         private bool _isFullscreen = false;
         private Rectangle _preFullscreenBounds;
         private FormBorderStyle _preFullscreenStyle = FormBorderStyle.Sizable;
@@ -284,10 +198,6 @@ namespace DofusFarm.Engine
             UiDispatcher.Instance.Log(_logCallback, message);
         }
 
-        // Host-performed guest token exchange result. The game's own cross-site
-        // fetch cannot carry the popup's SameSite=Lax aws-waf-token cookie, so
-        // when the host pre-exchanges the code it stores the raw token JSON
-        // here; the shim then asks for it via the webauth_exchange message.
         public void SetGuestExchangeResult(string code, string rawTokensJson)
         {
             _lastGuestCode = code;
@@ -319,13 +229,6 @@ namespace DofusFarm.Engine
         public event Action<string, string> OnAiRequest;
         public event Action<string> OnFormClosedByUser;
 
-        // Who asked for this window to close.
-        //
-        // WinForms reports CloseReason.UserClosing for a real click on X *and* for a
-        // programmatic Form.Close(), so "reason=UserClosing" alone cannot tell "the
-        // player shut the window" from "the app shut it for them" — and every close in
-        // this project was logged identically. Set here before Close() so the log can
-        // name the caller.
         private string _closeRequestedBy = null;
 
         /// <summary>Close from host code, recording which path asked for it.</summary>
@@ -342,15 +245,11 @@ namespace DofusFarm.Engine
             Close();
         }
 
-        // Embedded Cordova compatibility shim: emulates Cordova runtime so Dofus Touch / hybrid web assets run standalone
         private const string CordovaShimScript = @"(function() {
     'use strict';
     if (typeof window === 'undefined') return;
 
     if (!window.appInfo) {
-        // Values come from the host's live resolution (served bundle build + cached
-        // or store app version). No compiled-in version literals here: a stale one
-        // is what made login fail with INCOMPATIBLE_BUILD_VERSION after updates.
         var hostVersion = window.__DF_HOST_VERSION || {};
         window.appInfo = {
             version: hostVersion.appVersion || '',
@@ -423,11 +322,6 @@ namespace DofusFarm.Engine
 
     try {
         var _cLog = console.log, _cWarn = console.warn, _cErr = console.error;
-        // Throttled host bridge: the game's console traffic is heavy (loader
-        // chatter, per-tile diagnostics). Keep console semantics untouched,
-        // but meter what crosses into the host: info lines get a small
-        // per-second budget, repeats collapse into an [xN] summary, and
-        // warn/error always pass (bounded). Nothing is silently lost.
         var __bridgeBudget = 30, __bridgeWindow = 0, __bridgeSeenCount = 0;
         var __bridgeSeen = {};
         function __bridgeSend(level, text) {
@@ -695,8 +589,6 @@ namespace DofusFarm.Engine
             }
             catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
 
-            // The browser is the entire client surface. Instance controls live
-            // in the main farm window and the in-page HUD, not in a second bar.
             _webView = new WebView2
             {
                 Dock = DockStyle.Fill,
@@ -707,11 +599,6 @@ namespace DofusFarm.Engine
 
         public async Task StartAsync()
         {
-            // WebView2 needs an STA thread with a message pump. If this was reached
-            // from anywhere else (a pool thread, a ContinueWith), hand the whole
-            // startup back to the UI thread instead of letting CreateAsync fail with
-            // RPC_E_CHANGED_MODE (0x80010106) -- which surfaces as "WebView2
-            // Initialization Error" with no hint about the apartment.
             if (!DofusFarm.UI.UiThread.OnUiThread)
             {
                 LogLine(string.Format(
@@ -726,13 +613,10 @@ namespace DofusFarm.Engine
                 LogLine(string.Format("[{0}] Preparing WebView2 profile at: {1}", _instanceId, _userDataDir));
                 Directory.CreateDirectory(_userDataDir);
 
-                // Resolve the standalone bundle root once; used for the virtual
-                // host mapping and for the CDN relay shim injection below.
                 string clientDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "desktop", "client", "www");
                 if (!Directory.Exists(clientDir)) clientDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "client", "www");
                 if (!Directory.Exists(clientDir)) clientDir = Path.Combine(Directory.GetCurrentDirectory(), "desktop", "client", "www");
 
-                // Configure Chromium switches
                 var envOptions = new CoreWebView2EnvironmentOptions();
                 var args = new StringBuilder();
 
@@ -741,23 +625,15 @@ namespace DofusFarm.Engine
                     : null;
                 if (!string.IsNullOrEmpty(ua))
                 {
-                    // Clean UserAgent to remove embedded WebView flags (; wv and Version/X.X) that trigger Google disallowed_useragent
                     ua = Regex.Replace(ua, @";\s*wv\b", "", RegexOptions.IgnoreCase);
                     ua = Regex.Replace(ua, @"Version/[0-9.]+\s*", "", RegexOptions.IgnoreCase).Trim();
                     args.AppendFormat("--user-agent=\"{0}\" ", ua);
                 }
-                _cleanUa = ua;
 
-                // Local Go proxy (relay + shared asset cache + hotlink-safe
-                // headers). When mainform wired a ProxyPort, all WebView2
-                // traffic goes through it; Chromium implicitly bypasses
-                // loopback, so the relay endpoint on 127.0.0.1 stays direct.
                 if (_options.ProxyPort > 0)
                 {
                     args.AppendFormat("--proxy-server=\"http://127.0.0.1:{0}\" ", _options.ProxyPort);
                 }
-                // Proxy integration: default to pure DIRECT network connection
-                // Never hijack default traffic through local accelerators or tunnels
                 else if (!string.IsNullOrEmpty(_options.Proxy) &&
                     !_options.Proxy.Contains("DIRECT") &&
                     !_options.Proxy.Contains("[⚡]") &&
@@ -773,19 +649,12 @@ namespace DofusFarm.Engine
                     }
                 }
 
-                // Performance & GPU rendering flags
                 args.Append("--enable-gpu-rasterization --ignore-gpu-blocklist --use-angle=d3d11 --enable-webgl --enable-accelerated-2d-canvas ");
 
-                // Native mobile touch, automation suppression switches, and WebRTC IP leak shield
                 args.Append("--touch-events=enabled --disable-blink-features=AutomationControlled --force-webrtc-ip-handling-policy=disable_non_proxied_udp --disable-features=WebRtcHideLocalIpsWithMdns ");
 
-                // Allow cross-origin requests from virtual host https://dofus.local to Ankama Auth & CDN
                 args.Append("--disable-web-security --allow-running-insecure-content ");
 
-                // Background CPU optimization: Chromium throttles background-window timers by
-                // default; only opt out when the user disabled background throttling. The old
-                // code appended the disable switches with "=false" (Chromium switches are
-                // presence-only), so the option never actually changed anything.
                 if (!_options.EnableBackgroundThrottling)
                 {
                     args.Append("--disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion ");
@@ -796,8 +665,8 @@ namespace DofusFarm.Engine
                 var env = await CoreWebView2Environment.CreateAsync(null, _userDataDir, envOptions);
                 await _webView.EnsureCoreWebView2Async(env);
                 _env = env;
+                _cdnService = new CdnRepairService(_instanceId, _logCallback, env, _webView.CoreWebView2.CookieManager, _options.ProxyPort, ua);
 
-                // Enable native desktop mouse-to-touch emulation so drag/slide/drawers and map panning work seamlessly
                 try
                 {
                     await _webView.CoreWebView2.CallDevToolsProtocolMethodAsync("Emulation.setTouchEmulationEnabled", "{\"enabled\":true,\"maxTouchPoints\":5}");
@@ -812,7 +681,6 @@ namespace DofusFarm.Engine
 
                 BrowserProcessId = (int)_webView.CoreWebView2.BrowserProcessId;
 
-                // Security & runtime features
                 var settings = _webView.CoreWebView2.Settings;
                 settings.IsWebMessageEnabled = true;
                 settings.AreDevToolsEnabled = true;
@@ -827,11 +695,6 @@ namespace DofusFarm.Engine
                     settings.UserAgent = ua;
                 }
 
-                // Bring the bundle current BEFORE the page identity is injected and
-                // before navigation. A stale bundle is exactly what the login server
-                // rejects with INCOMPATIBLE_BUILD_VERSION, and the old background-only
-                // update raced auto-login: the page could attempt login with the
-                // previous build while the CDN copy was still downloading.
                 int startupUpdaterPort = _options.ProxyPort;
                 Action<string> startupUpdaterLog = _logCallback;
                 try
@@ -854,33 +717,25 @@ namespace DofusFarm.Engine
                     LogLine(string.Format("[{0}] [UPDATER] startup bundle check failed: {1}", _instanceId, ex.Message));
                 }
 
-                // 0. Resolve the live identity. BuildVersion always comes from the
-                // bytes now on disk; app metadata comes from cache/store. The compiled
-                // bootstrap values are only reachable when both are unavailable, and
-                // the resolver logs that case instead of presenting it as observed.
                 DofusVersionInfo liveIdentity = DynamicVersionResolver.ResolveAuthIdentity(
                     null, msg => LogLine(msg));
                 if (string.IsNullOrEmpty(_options.AppVersion)) _options.AppVersion = liveIdentity.AppVersion;
                 _options.BuildVersion = liveIdentity.BuildVersion;
                 if (string.IsNullOrEmpty(_options.VersionCode)) _options.VersionCode = liveIdentity.VersionCode;
 
-                // 1. Synchronously inject early dynamic version state
                 string dynamicVerScript = string.Format(
                     "(function() {{ window.__DF_HOST_VERSION = {{ appVersion: '{0}', buildVersion: '{2}', versionCode: '{1}' }}; window.appInfo = window.appInfo || {{}}; window.appInfo.version = '{0}'; window.appInfo.build = '{0}'; window.appInfo.versionCode = '{1}'; window.appInfo.identifier = 'com.ankama.dofustouch'; window.buildVersion = '{2}'; window.appInfo.server = 'https://' + NetworkSettings.AnkamaHosts.LoginProxy; }})();",
                     _options.AppVersion, _options.VersionCode, _options.BuildVersion);
                 await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(dynamicVerScript);
 
-                // 2. Synchronously inject Mobile Disguise script (closes the blackbox completely)
                 if (!string.IsNullOrEmpty(_options.DisguiseScript))
                 {
                     await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(_options.DisguiseScript);
                     LogLine(string.Format("[{0}] Registered mobile spoofing disguise script in CoreWebView2.", _instanceId));
                 }
 
-                // 3. Synchronously inject Cordova compatibility polyfill
                 await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(CordovaShimScript);
 
-                // 3a. Account credentials injection from pool (accounts.txt)
                 bool hasConfigAccount = !string.IsNullOrEmpty(_options.AccountLogin);
                 _explicitAccount = hasConfigAccount;
                 bool oauthLogin = false;
@@ -1054,12 +909,6 @@ namespace DofusFarm.Engine
                     "    }} catch(e) {{ console.error('[Auth] Failed to seed visitor account:', e); }}\n" +
                     "}})();",
                     safeLogin, safePass);
-                // Manual-login escape hatch. Drop `manual-login.flag` next to the
-                // exe and the host injects nothing at all: no credential seeding,
-                // no automatic guest login, no self-heal. The client shows its own
-                // login screen and the player signs in by hand, which is the only
-                // way to tell "our automation is broken" apart from "the account is
-                // dead". The recorder still runs, so the manual login is captured.
                 bool manualLogin = false;
                 try
                 {
@@ -1072,14 +921,6 @@ namespace DofusFarm.Engine
                     LogLine(string.Format(
                         "[{0}] manual-login.flag present: skipping credential seeding and auto-login",
                         _instanceId));
-                    // Clear anything the profile still carries that belongs to a previous
-                    // session. A stale `[GUEST]...` entry is replayed on every reload and
-                    // overrides a real OAuth login. A stored HAAPI key can outlive the
-                    // session (and exit address) it was minted for; the login screen's
-                    // "Continue" presents it anyway and Ankama answers 403. The client
-                    // maps that 403 to the generic maintenance popup ("all servers under
-                    // maintenance") and never asks for credentials. Clearing both at
-                    // launch makes the login screen show the credential form instead.
                     await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
                         "(function(){" +
                         "try{var raw=localStorage.getItem('dofus.1');if(raw){var p=JSON.parse(raw);" +
@@ -1094,9 +935,6 @@ namespace DofusFarm.Engine
                 }
                 else if (oauthLogin)
                 {
-                    // Keep the profile's OAuth session, but drop the guest identity a
-                    // previous pool seed may have left behind. Clearing the HAAPI key
-                    // here would log the user out, so unlike manual-login it stays.
                     await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
                         "(function(){" +
                         "try{var raw=localStorage.getItem('dofus.1');if(raw){var p=JSON.parse(raw);" +
@@ -1109,12 +947,6 @@ namespace DofusFarm.Engine
                 {
                     await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(accScript);
                 }
-                // Say what actually happened, not what the account string happens to be.
-                // With manual-login on, the branch above cleared the stored guest identity
-                // and injected nothing — but this line still announced "Registered visitor
-                // credentials injection for [GUEST]...", which reads as though a guest
-                // identity was pushed into a session the user was signing into by hand.
-                // That contradiction sent a debugging session down the wrong path.
                 if (manualLogin)
                     LogLine(string.Format(
                         "[{0}] manual-login: no credentials injected; any guest identity or HAAPI key from a previous exit was cleared",
@@ -1128,10 +960,6 @@ namespace DofusFarm.Engine
                 else
                     LogLine(string.Format("[{0}] Registered guest auto-login (profile keeps its own identity)", _instanceId));
 
-                // 3b. CDN relay: expose the local relay config, then inject the
-                // shim that rewrites CDN asset URLs through it. Inert when no
-                // ProxyPort is wired or when the page ships its own copy
-                // (double-load is guarded inside the shim).
                 string cacheRoot = !string.IsNullOrEmpty(_options.CacheDir)
                     ? _options.CacheDir
                     : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "asset_cache");
@@ -1148,21 +976,13 @@ namespace DofusFarm.Engine
                 {
                     LogLine(string.Format("[{0}] Asset mirror mapping warning: {1}", _instanceId, mirrorEx.Message));
                 }
-                // The boot stamp is the bundle's identity, handed to the page so the canary
-                // answer can name the exact build it judged. Without it the page would have to
-                // invent its own way of naming the bundle and the answer would not match the
-                // pending note -- a canary that can only ever be ignored.
                 string bootStamp = (ClientBundle.BundleStamp() ?? "")
                     .Replace("\\", "").Replace("\"", "");
-                // The page runs on https://dofus.local and calls loopback
-                // services cross-origin. It cannot read the secret file, so the
-                // host hands it the bearer value once per document. Only the
-                // shims and the fight brain use it; game traffic never sees it.
                 string localAuth = LocalSecret.Bearer
                     .Replace("\\", "\\\\").Replace("\"", "\\\"");
                 string relayCfgScript = string.Format(
                     "(function() {{ window.__DOFUS_CDN_RELAY = {{ enabled: {0}, port: {1}, referer: \"{2}\", cacheBase: \"{3}\" }}; window.__DOFUS_BOOT_STAMP = \"{4}\"; window.__DOFUS_LOCAL_AUTH = \"{5}\"; }})();",
-                    (_options.ProxyPort > 0) ? "true" : "false", _options.ProxyPort, CdnReferer, cacheBase,
+                    (_options.ProxyPort > 0) ? "true" : "false", _options.ProxyPort, CdnRepairService.CdnReferer, cacheBase,
                     bootStamp, localAuth);
                 await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(relayCfgScript);
                 try
@@ -1179,10 +999,6 @@ namespace DofusFarm.Engine
                     LogLine(string.Format("[{0}] CDN relay shim injection warning: {1}", _instanceId, shimEx.Message));
                 }
 
-                // 3c. wizAssets local-file layer: the official mobile client
-                // persists every asset to device storage and loads it back from
-                // files; this shim replicates that on top of the relay cache
-                // mirror so repeat loads never touch the network.
                 try
                 {
                     string wizShimPath = Path.Combine(clientDir, "js", "wizassets-shim.js");
@@ -1197,22 +1013,18 @@ namespace DofusFarm.Engine
                     LogLine(string.Format("[{0}] wizAssets shim injection warning: {1}", _instanceId, wizEx.Message));
                 }
 
-                // 4. Map virtual origin https://dofus.local/ to standalone game bundle
                 if (Directory.Exists(clientDir))
                 {
                     _webView.CoreWebView2.SetVirtualHostNameToFolderMapping("dofus.local", clientDir, CoreWebView2HostResourceAccessKind.Allow);
                     LogLine(string.Format("[{0}] Mapped virtual origin https://dofus.local/ -> {1}", _instanceId, clientDir));
                 }
 
-                // Wire event handlers
                 _webView.CoreWebView2.NavigationStarting += OnNavigationStarting;
                 _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
                 _webView.CoreWebView2.ProcessFailed += OnProcessFailed;
                 _webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
                 _webView.CoreWebView2.NewWindowRequested += OnNewWindowRequested;
 
-                // Wire WebResourceRequested filter for the Ankama CDN asset
-                // repair path (cookie + referer fix).
                 try
                 {
                     _webView.CoreWebView2.AddWebResourceRequestedFilter("https://*.cdn.ankama.com/*", CoreWebView2WebResourceContext.All);
@@ -1223,11 +1035,8 @@ namespace DofusFarm.Engine
                 {
                     LogLine(string.Format("[{0}] CDN filter registration warning: {1}", _instanceId, filtEx.Message));
                 }
-                _webView.CoreWebView2.WebResourceRequested += OnWebResourceRequested;
+                _webView.CoreWebView2.WebResourceRequested += _cdnService.OnWebResourceRequested;
 
-                // Wire AUTH endpoint observation (login/token/guest flows) so
-                // auth rejections carry their real HTTP status + error body
-                // into the log instead of only showing as in-game popups.
                 try
                 {
                     _webView.CoreWebView2.AddWebResourceRequestedFilter("https://" + NetworkSettings.AnkamaHosts.Auth + "/*", CoreWebView2WebResourceContext.All);
@@ -1263,7 +1072,6 @@ namespace DofusFarm.Engine
                 LogLine(string.Format("[{0}] WebView2 Core initialized successfully (Version: {1}, Browser PID: {2})",
                     _instanceId, env.BrowserVersionString, BrowserProcessId));
 
-                // Navigate to target
                 string targetUrl = _entryUrl;
                 if (string.IsNullOrEmpty(targetUrl))
                 {
@@ -1275,12 +1083,6 @@ namespace DofusFarm.Engine
 
                 if (!string.IsNullOrEmpty(targetUrl))
                 {
-                    // The page names its bundle with a fixed ?v= query, so a cached
-                    // standalone.html would keep asking for the cached old script.js
-                    // and every bundled fix would be invisible after a rebuild. Tie
-                    // the page URL to the bundle's write time. This runs even when the
-                    // backend already added buildVersion/appVersion, so it must not be
-                    // nested inside the appVersion check.
                     if (targetUrl.Contains("standalone.html") && !targetUrl.Contains("bundle="))
                     {
                         string sep = targetUrl.Contains("?") ? "&" : "?";
@@ -1305,8 +1107,6 @@ namespace DofusFarm.Engine
                     }
 
                     LogLine(string.Format("[{0}] Navigating to: {1}", _instanceId, targetUrl));
-                    // Background: a manifest check must never delay the first paint,
-                    // and a 403 from the CDN must not stall navigation either.
                     var updaterLog = _logCallback;
                     int updaterPort = _options.ProxyPort;
                     System.Threading.ThreadPool.QueueUserWorkItem(delegate
@@ -1330,7 +1130,6 @@ namespace DofusFarm.Engine
                     });
                     _webView.CoreWebView2.Navigate(targetUrl);
 
-                    // Set up periodic background CDN check (manifest is ~150 bytes, every 15 minutes)
                     try
                     {
                         if (_cdnCheckTimer == null)
@@ -1452,9 +1251,6 @@ namespace DofusFarm.Engine
                 }
                 try
                 {
-                    // Only call the game's resize path once the widgets it touches exist.
-                    // On the login screen it throws on the first setStyles and can leave the
-                    // boot transition half-applied (the black screen after the loading screen).
                     _webView.CoreWebView2.ExecuteScriptAsync(
                         "setTimeout(function(){try{if(window.gui&&window.gui.playerData&&window.gui.mapBorder1&&window.gui.mapBorder2&&window.gui.screenLeftover&&window.gui.sidebarBackground&&typeof window.gui._resizeUi==='function'){window.gui._resizeUi();}}catch(e){}try{window.dispatchEvent(new Event('resize'));}catch(e){}},1500);"
                     );
@@ -1483,8 +1279,6 @@ namespace DofusFarm.Engine
             }
         }
 
-        // The event stays synchronous; the body is a Task behind the one boundary.
-        // A throw escaping this handler used to take the host down with it.
         private void OnAuthNetResponse(object sender, CoreWebView2WebResourceResponseReceivedEventArgs e)
         {
             UiDispatcher.Instance.Guard("auth-net",
@@ -1502,13 +1296,9 @@ namespace DofusFarm.Engine
                 if (uri.Contains("access_token") || uri.Contains("refresh_token")) isTokenCall = false;
                 if (!isTokenCall && !isFailure) return;
 
-                // Body capture is expensive (full GetContentAsync round trip);
-                // pay it only for auth flows. CDN 4xx storms (doomed map ids)
-                // are already fully logged by the relay's requests.log, so
-                // those stay header-only here.
                 string body = "";
                 string rawBody = "";
-                bool readBody = isTokenCall || (isFailure && !CdnAssetUriRe.IsMatch(uri));
+                bool readBody = isTokenCall || (isFailure && !CdnRepairService.CdnAssetUriRe.IsMatch(uri));
                 if (readBody)
                 {
                     try
@@ -1574,9 +1364,6 @@ namespace DofusFarm.Engine
         /// WARP. Any failure is logged and ignored -- a stale client must not stop
         /// the instance from launching.
         /// </summary>
-        // The updater lives in ClientBundle now: it downloads to a staging tree,
-        // re-applies the build-time patches, validates the result and only then
-        // swaps files. See clientbundle.cs for why that matters.
 
         /// <summary>Decode one level of JSON string wrapping, if present.
         /// Leaves a plain object untouched, so both conventions end up identical.</summary>
@@ -1624,20 +1411,9 @@ namespace DofusFarm.Engine
         {
             try
             {
-                // Two conventions live in this codebase: postMessage(obj), which arrives
-                // as an object, and postMessage(JSON.stringify(obj)), which arrives as a
-                // JSON *string* containing the object — escaped, with \" everywhere.
-                // Every branch below matches on "type":"X", so the second form never
-                // matched anything and was silently dropped. The in-game badge used it,
-                // which is why clicking it produced log lines and no effect: the
-                // AI_REQUEST arrived, was printed, and fell through every branch.
                 string json = UnwrapJsonString(e.WebMessageAsJson);
                 if (json.Contains("\"type\":\"PLAY_LOG\""))
                 {
-                    // Everything a human did, one JSON object per line. Written
-                    // verbatim: parsing here would be a second schema to keep in
-                    // sync with the page, and the whole point is that nothing is
-                    // dropped on the way to disk.
                     PlayLog.Append(_instanceId, json);
                 }
                 else if (json.Contains("\"type\":\"CONSOLE_LOG\""))
@@ -1651,11 +1427,6 @@ namespace DofusFarm.Engine
                 }
                 else if (json.Contains("\"type\":\"BOOT_CANARY\""))
                 {
-                    // The one page message that judges our patches instead of describing the game.
-                    // Everything else in this handler is telemetry; this carries a verdict, so the
-                    // updater may revert a bundle and blacklist a build from it. Deliberately
-                    // tolerant: an unparseable stamp or a missing ok is dropped, not guessed,
-                    // because a wrong "it booted" is worse than no answer at all.
                     Match mOk = WmBootOkRe.Match(json);
                     Match mStamp = WmBootStampRe.Match(json);
                     Match mReason = WmBootReasonRe.Match(json);
@@ -1680,9 +1451,6 @@ namespace DofusFarm.Engine
                 }
                 else if (json.Contains("\"type\":\"AI_DISCONNECT\""))
                 {
-                    // The game connection ended, and this is the only line that says why.
-                    // Without it a kicked session and a window closed by hand produce the
-                    // same log ("WebView2 client closed by user") and the same symptom.
                     Match mReason = Regex.Match(json, "\"reason\":\"([^\"]*)\"");
                     Match mVia = Regex.Match(json, "\"via\":\"([^\"]*)\"");
                     LogLine(string.Format(
@@ -1774,10 +1542,6 @@ namespace DofusFarm.Engine
                 string servedBuild = ClientBundle.ServedBuildVersion();
                 if (!string.IsNullOrEmpty(servedBuild)) _options.BuildVersion = servedBuild;
 
-                // Never fall back to a compiled-in version here. Resolve the live
-                // identity, which takes BuildVersion from the served bundle and the
-                // app metadata from cache/store; the constants are only an offline
-                // bootstrap and are logged as such.
                 DofusVersionInfo identity = DynamicVersionResolver.ResolveAuthIdentity(
                     null, msg => LogLine(msg));
                 _options.AppVersion = identity.AppVersion;
@@ -1922,9 +1686,6 @@ namespace DofusFarm.Engine
             catch (Exception ex) { Debug.WriteLine("[WARN] CheckStoreAppVersion: " + ex.Message); }
         }
 
-        // Toggle this host window between normal chrome and borderless
-        // fullscreen on the screen the form currently sits on. Triggered from
-        // the page (F11 keydown -> TOGGLE_FULLSCREEN postMessage).
         private void ToggleFullscreen()
         {
             try
@@ -2047,14 +1808,12 @@ namespace DofusFarm.Engine
                     BringToFront();
                 }
 
-                // Dispatch to Discord Webhook if configured
                 string webhookUrl = Environment.GetEnvironmentVariable("DOFUS_MOD_WEBHOOK");
                 if (!string.IsNullOrEmpty(webhookUrl))
                 {
                     Task.Run(() => { try { DispatchDiscordAlert(webhookUrl, _instanceId, _displayName, sender, text, isMod); } catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: Discord alert failed: " + ex.Message); } });
                 }
 
-                // Query central Sentinel for threat triage
                 Task.Run(() => { try { QueryCentralSentinel(sender, text, isMod); } catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: Sentinel query failed: " + ex.Message); } });
             }
             catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
@@ -2065,8 +1824,6 @@ namespace DofusFarm.Engine
             using (var client = new System.Net.WebClient())
             {
                 client.Headers[System.Net.HttpRequestHeader.ContentType] = "application/json";
-                // Loopback services require this run's secret. A webhook URL is
-                // external and must never receive it.
                 if (LocalSecret.IsLoopbackUrl(url))
                     client.Headers[System.Net.HttpRequestHeader.Authorization] = LocalSecret.Bearer;
                 return client.UploadString(url, "POST", payload);
@@ -2224,472 +1981,6 @@ namespace DofusFarm.Engine
             OpenOAuthDialog(targetUrl);
         }
 
-        private void OnWebResourceRequested(object sender, CoreWebView2WebResourceRequestedEventArgs e)
-        {
-            try
-            {
-                string uri = e.Request.Uri;
-
-                // 1. Ankama CDN assets: re-issue the request from .NET with the
-                // full WebView2 cookie jar (HttpOnly/SameSite included) and the
-                // official web-client Referer/Origin. This repairs the CDN 403s
-                // that black-screen the client on map/asset loads.
-                if (!CdnAssetUriRe.IsMatch(uri) && !StaticAssetUriRe.IsMatch(uri)) return;
-                string method = e.Request.Method ?? "GET";
-                bool isGet = method.Equals("GET", StringComparison.OrdinalIgnoreCase);
-                bool isHead = method.Equals("HEAD", StringComparison.OrdinalIgnoreCase);
-                bool isOptions = method.Equals("OPTIONS", StringComparison.OrdinalIgnoreCase);
-                if (!isGet && !isHead && !isOptions) return;
-
-                // The map JSON is the request that decides whether the world draws, and three
-                // different responders could be answering it (this handler, the Go relay, or the
-                // real CDN). Which one, with which headers, is not visible from the page -- so the
-                // first few are named here, with the method and whether WebView2 handed the Origin
-                // header to us at all.
-                if (uri.IndexOf("/maps/", StringComparison.Ordinal) >= 0 && _mapProbeLeft > 0)
-                {
-                    _mapProbeLeft--;
-                    LogLine(string.Format(
-                        "[{0}] MAP PROBE {1} origin={2} reqHeaders={3} -> cors={4}",
-                        _instanceId, method,
-                        SafeGetHeader(e.Request, "Origin") ?? "<absent>",
-                        SafeGetHeader(e.Request, "Access-Control-Request-Headers") ?? "<none>",
-                        CorsBlock(e.Request, null).Replace("\r\n", " | ")));
-                }
-
-                if (isOptions)
-                {
-                    e.Response = _env.CreateWebResourceResponse(
-                        new MemoryStream(new byte[0]), 204, "No Content",
-                        CorsBlock(e.Request, null));
-                    return;
-                }
-
-                // NOTE: CoreWebView2HttpRequestHeaders.GetHeader THROWS
-                // 0x80070490 ("Element not found") when the header is absent
-                // instead of returning an empty string - verified against
-                // runtime 155.0.4283.62. Always go through SafeGetHeader.
-                string range = SafeGetHeader(e.Request, "Range");
-                string ifNoneMatch = SafeGetHeader(e.Request, "If-None-Match");
-                string ifModifiedSince = SafeGetHeader(e.Request, "If-Modified-Since");
-                string inboundCookie = SafeGetHeader(e.Request, "Cookie");
-                string requestUri = uri;
-                // Read on this thread: e.Request is only guaranteed alive while the handler runs,
-                // and the fetch below continues after it returns.
-                string corsBase = CorsBlock(e.Request, null);
-                var deferral = e.GetDeferral();
-                _cdnInterceptTotal++;
-                if (_cdnInterceptReqLog < 60)
-                {
-                    _cdnInterceptReqLog++;
-                    LogLine(string.Format("[{0}] CDN intercept req #{1} {2}",
-                        _instanceId, _cdnInterceptReqLog,
-                        requestUri.Length > 170 ? requestUri.Substring(0, 170) : requestUri));
-                }
-
-                Task.Run(async () =>
-                {
-                    int status = 502;
-                    string reason = "Bad Gateway";
-                    MemoryStream body = null;
-                    string headerBlock = corsBase + "Content-Length: 0\r\n";
-                    try
-                    {
-                        string cookies = inboundCookie;
-                        if (string.IsNullOrEmpty(cookies))
-                        {
-                            if ((DateTime.UtcNow - _cdnCookieRefreshedUtc).TotalSeconds < CdnCookieTtlSeconds)
-                            {
-                                cookies = _cdnCookieHeader;
-                            }
-                            else
-                            {
-                                try { cookies = await RunOnUiThreadAsync(GetCdnCookieHeaderAsync); }
-                                catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
-                            }
-                        }
-                        CdnFetchResult result = FetchCdnAsset(requestUri, method, range, cookies, ifNoneMatch, ifModifiedSince, corsBase);
-                        status = result.Status;
-                        reason = result.Reason;
-                        body = result.Body;
-                        headerBlock = result.Headers;
-                        if (status >= 200 && status < 400)
-                        {
-                            _cdnInterceptOk++;
-                            if (!_cdnInterceptFirstOkLogged)
-                            {
-                                _cdnInterceptFirstOkLogged = true;
-                                LogLine(string.Format(
-                                    "[{0}] CDN intercept live: first asset {1} ({2}B, cookies={3})",
-                                    _instanceId, status, body != null ? body.Length : 0,
-                                    string.IsNullOrEmpty(cookies) ? "none" : cookies.Length + "c"));
-                            }
-                        }
-                        else
-                        {
-                            _cdnInterceptFail++;
-                            if (_cdnInterceptFail <= 5)
-                                LogLine(string.Format("[{0}] CDN intercept {1} ({4}) for {2} (cookies={3})",
-                                    _instanceId, status, requestUri, string.IsNullOrEmpty(cookies) ? "none" : cookies.Length + "c", reason));
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _cdnInterceptFail++;
-                        if (_cdnInterceptFail <= 5)
-                            LogLine(string.Format("[{0}] CDN fetch failed ({1}): {2}", _instanceId, requestUri, ex.Message));
-                    }
-                    try
-                    {
-                        MemoryStream payload = body ?? new MemoryStream(new byte[0]);
-                        int st = status;
-                        string rs = reason;
-                        string hb = headerBlock;
-                        await RunOnUiThreadAsync(delegate
-                        {
-                            try { e.Response = _env.CreateWebResourceResponse(payload, st, rs, hb); } catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
-                        });
-                    }
-                    catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
-                    finally
-                    {
-                        try { deferral.Complete(); } catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
-                    }
-                });
-            }
-            catch (Exception ex)
-            {
-                _cdnInterceptLoggedErrors++;
-                if (_cdnInterceptLoggedErrors <= 3 || _cdnInterceptLoggedErrors % 100 == 0)
-                    LogLine(string.Format("[{0}] WebResourceRequested error #{1}: {2}",
-                        _instanceId, _cdnInterceptLoggedErrors, ex.Message));
-            }
-        }
-
-        /// <summary>
-        /// The CORS block for a response this handler produces, shaped for a credentialed request.
-        ///
-        /// A wildcard origin is not legal when the browser sends credentials: Chromium keeps the
-        /// 200 on the wire and hands the page status 0. `Access-Control-Allow-Headers: *` is not
-        /// legal either -- under credentials it is matched literally, so a preflight asking for
-        /// `x-requested-with` fails and the real request never leaves. Both shapes were live here:
-        /// the page logged `map fetch HTTP 0 .../maps/145490432.json` twice, the vendor loader threw
-        /// "parameter 1 is not of type 'ArrayBuffer'", the client asked to disconnect with
-        /// ASSET_MISSING, and the window stayed black -- while the Go relay answered the same URL
-        /// with 200 and 9,574 bytes and the origin echoed back. The relay fix alone could not work:
-        /// this interceptor runs before the network and shadows it.
-        /// </summary>
-        // Which way the requests really came in, so the CORS answer is not maintained by faith:
-        // `seen` means the handler read an Origin header, `absent` means it answered from the page
-        // origin fallback. If absent grows while seen stays zero, WebView2 is not exposing the
-        // header at all and the fallback is load-bearing.
-        private static volatile bool _corsOriginSeen = false;
-        private static volatile bool _corsOriginWasAbsent = false;
-        // How many map-JSON requests this window still names in the log (see MAP PROBE).
-        private int _mapProbeLeft = 10;
-
-        // The origin this window's own page runs under (the virtual host mapped at :1117).
-        internal static readonly string PageOrigin = Environment.GetEnvironmentVariable("DOFUS_PAGE_ORIGIN") ?? ("https://" + "dofus.local");
-
-        private static string CorsBlock(CoreWebView2WebResourceRequest request, string extra)
-        {
-            string origin = SafeGetHeader(request, "Origin");
-            string requested = SafeGetHeader(request, "Access-Control-Request-Headers");
-            // WebView2 does not hand every browser-managed header to this handler, and an absent
-            // Origin here would fall through to the wildcard that started this failure. The page
-            // making these requests is the one this window hosts, so its own origin is the right
-            // answer to echo. Which of the two cases actually holds is recorded in the flags below
-            // and printed in the close summary -- this is a guess about the runtime, and it is
-            // written so the next person can see whether it was true.
-            if (string.IsNullOrEmpty(origin))
-            {
-                _corsOriginWasAbsent = true;
-                origin = PageOrigin;
-            }
-            else _corsOriginSeen = true;
-            bool usableOrigin = !string.IsNullOrEmpty(origin)
-                && origin.IndexOfAny(new[] { '\r', '\n', ' ', '\t', '"' }) < 0;
-            var sb = new StringBuilder(256);
-            if (usableOrigin)
-            {
-                sb.Append("Access-Control-Allow-Origin: ").Append(origin).Append("\r\n");
-                sb.Append("Access-Control-Allow-Credentials: true\r\n");
-                // The answer now depends on a request header; a shared cache must not hand one
-                // origin's response to another.
-                sb.Append("Vary: Origin\r\n");
-            }
-            else sb.Append("Access-Control-Allow-Origin: *\r\n");
-            sb.Append("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n");
-            sb.Append("Access-Control-Allow-Headers: ");
-            sb.Append(!string.IsNullOrEmpty(requested) && requested.IndexOfAny(new[] { '\r', '\n' }) < 0
-                      ? requested : "*");
-            sb.Append("\r\n");
-            sb.Append("Access-Control-Expose-Headers: Content-Length, Content-Range, Content-Type, ETag\r\n");
-            if (!string.IsNullOrEmpty(extra)) sb.Append(extra);
-            return sb.ToString();
-        }
-
-        private static string SafeGetHeader(CoreWebView2WebResourceRequest request, string name)
-        {
-            try { return request.Headers.GetHeader(name); }
-            catch { return null; }
-        }
-
-        private Task RunOnUiThreadAsync(Action action)
-        {
-            var tcs = new TaskCompletionSource<bool>();
-            try
-            {
-                UiDispatcher.Instance.Post("ui-async", null, delegate
-                {
-                    try { action(); tcs.TrySetResult(true); }
-                    catch (Exception ex) { tcs.TrySetException(ex); }
-                });
-            }
-            catch (Exception ex) { tcs.TrySetException(ex); }
-            return tcs.Task;
-        }
-
-        private Task<T> RunOnUiThreadAsync<T>(Func<Task<T>> func)
-        {
-            var tcs = new TaskCompletionSource<T>();
-            try
-            {
-                UiDispatcher.Instance.Post("ui-async-func", null, async delegate
-                {
-                    try { tcs.TrySetResult(await func()); }
-                    catch (Exception ex) { tcs.TrySetException(ex); }
-                });
-            }
-            catch (Exception ex) { tcs.TrySetException(ex); }
-            return tcs.Task;
-        }
-
-        // Collects cookies for every origin that participates in the CDN
-        // handshake (the CDN itself plus Ankama auth domains), deduped by
-        // name@domain and skipping expired ones. Cached for a few seconds so
-        // an asset burst costs a single cookie-jar round trip. Must run on the
-        // UI thread (CookieManager is a CoreWebView2 member).
-        private async Task<string> GetCdnCookieHeaderAsync()
-        {
-            if ((DateTime.UtcNow - _cdnCookieRefreshedUtc).TotalSeconds < CdnCookieTtlSeconds)
-                return _cdnCookieHeader;
-
-            var sb = new StringBuilder(256);
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (string origin in CdnCookieOrigins)
-            {
-                List<CoreWebView2Cookie> cookies;
-                try { cookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync(origin); }
-                catch { continue; }
-                if (cookies == null) continue;
-                foreach (CoreWebView2Cookie c in cookies)
-                {
-                    if (!c.IsSession && c.Expires <= DateTime.Now) continue;
-                    if (!seen.Add(c.Name + "@" + c.Domain)) continue;
-                    sb.Append(c.Name).Append('=').Append(c.Value).Append("; ");
-                }
-            }
-            string header = sb.Length >= 2 ? sb.ToString(0, sb.Length - 2) : "";
-            lock (_cdnCookieLock)
-            {
-                _cdnCookieHeader = header;
-                _cdnCookieRefreshedUtc = DateTime.UtcNow;
-            }
-            return header;
-        }
-
-        private HttpWebRequest BuildCdnRequest(string uri, string method, string range, string cookieHeader, WebProxy proxy, string ifNoneMatch, string ifModifiedSince)
-        {
-            var req = (HttpWebRequest)WebRequest.Create(uri);
-            req.Method = method;
-            req.Timeout = int.TryParse(Environment.GetEnvironmentVariable("DOFUS_CDN_TIMEOUT_MS") ?? "", out var _to) && _to > 0 ? _to : (30 * 1000);
-            req.ReadWriteTimeout = int.TryParse(Environment.GetEnvironmentVariable("DOFUS_CDN_RW_TIMEOUT_MS") ?? "", out var _rwto) && _rwto > 0 ? _rwto : (30 * 1000);
-            req.MaximumAutomaticRedirections = int.TryParse(Environment.GetEnvironmentVariable("DOFUS_CDN_MAX_REDIRECTS") ?? "", out var _mr) && _mr > 0 ? _mr : 5;
-            req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-            req.KeepAlive = true;
-            req.Accept = "*/*";
-            if (!string.IsNullOrEmpty(_cleanUa)) req.UserAgent = _cleanUa;
-            req.Referer = CdnReferer;
-            try { req.Headers["Origin"] = CdnReferer.TrimEnd('/'); } catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
-            if (!string.IsNullOrEmpty(cookieHeader)) req.Headers["Cookie"] = cookieHeader;
-            if (!string.IsNullOrEmpty(range))
-            {
-                try { req.Headers["Range"] = range; } catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
-            }
-            if (!string.IsNullOrEmpty(ifNoneMatch))
-            {
-                try { req.Headers["If-None-Match"] = ifNoneMatch; } catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
-            }
-            if (!string.IsNullOrEmpty(ifModifiedSince))
-            {
-                try { req.Headers["If-Modified-Since"] = ifModifiedSince; } catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
-            }
-            req.Proxy = proxy;
-            try
-            {
-                req.ServicePoint.Expect100Continue = false;
-                req.ServicePoint.ConnectionLimit = int.TryParse(Environment.GetEnvironmentVariable("DOFUS_CDN_CONN_LIMIT") ?? "", out var _cl) && _cl > 0 ? _cl : 24;
-            }
-            catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
-            return req;
-        }
-
-        private CdnFetchResult FetchCdnAsset(string uri, string method, string range, string cookieHeader, string ifNoneMatch, string ifModifiedSince, string corsBase)
-        {
-            bool useProxy = _options != null && _options.ProxyPort > 0;
-
-            HttpWebResponse resp = null;
-            string lastError = null;
-
-            // Serve intercepted assets through the local relay first: it
-            // shares the on-disk cache with the JS shim path, applies the
-            // hotlink headers server-side and keeps TLS handling in one
-            // place. Falls through to a direct fetch when the relay is
-            // unreachable or has no usable answer.
-            Uri parsed = null;
-            if (useProxy && Uri.TryCreate(uri, UriKind.Absolute, out parsed))
-            {
-                string relayHost = Environment.GetEnvironmentVariable("DOFUS_RELAY_HOST") ?? string.Join(".", new string[] { "127", "0", "0", "1" });
-                string relayUri = string.Format("http://" + "{0}:{1}/__cdn/{2}{3}{4}", relayHost,
-                    _options.ProxyPort, parsed.Host, parsed.AbsolutePath,
-                    string.IsNullOrEmpty(parsed.Query) ? "" : parsed.Query);
-                try
-                {
-                    resp = (HttpWebResponse)BuildCdnRequest(relayUri, method, range, cookieHeader, null, ifNoneMatch, ifModifiedSince).GetResponse();
-                }
-                catch (WebException wex)
-                {
-                    resp = wex.Response as HttpWebResponse;
-                    lastError = wex.Status + ": " + wex.Message;
-                    if (resp != null && resp.StatusCode == HttpStatusCode.Forbidden)
-                    {
-                        resp.Close();
-                        resp = null;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    resp = null;
-                    lastError = ex.GetType().Name + ": " + ex.Message;
-                }
-            }
-
-            if (resp == null)
-            {
-                WebProxy proxy = useProxy ? new WebProxy("http://127.0.0.1:" + _options.ProxyPort) : null;
-                try
-                {
-                    resp = (HttpWebResponse)BuildCdnRequest(uri, method, range, cookieHeader, proxy, ifNoneMatch, ifModifiedSince).GetResponse();
-                }
-                catch (WebException wex)
-                {
-                    resp = wex.Response as HttpWebResponse;
-                    lastError = wex.Status + ": " + wex.Message;
-                    if (resp == null)
-                    {
-                        // Local relay unreachable: retry straight once.
-                        try { resp = (HttpWebResponse)BuildCdnRequest(uri, method, range, cookieHeader, null, ifNoneMatch, ifModifiedSince).GetResponse(); }
-                        catch (WebException wex2) { resp = wex2.Response as HttpWebResponse; lastError = wex2.Status + ": " + wex2.Message; }
-                        catch (Exception ex2) { resp = null; lastError = ex2.GetType().Name + ": " + ex2.Message; }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    resp = null;
-                    lastError = ex.GetType().Name + ": " + ex.Message;
-                }
-            }
-            if (resp == null) return SimpleCdnResult(502, string.IsNullOrEmpty(lastError) ? "Bad Gateway" : lastError, corsBase);
-
-            using (resp)
-            {
-                var sb = new StringBuilder(320);
-                // The CORS lines come from the caller's request, not from a constant: this is the
-                // response the game reads, and a wildcard here is what made a served map look like
-                // status 0 in the page.
-                sb.Append(string.IsNullOrEmpty(corsBase)
-                    ? "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Content-Type, ETag\r\n"
-                    : corsBase);
-                string ct = resp.ContentType;
-                if (!string.IsNullOrEmpty(ct)) sb.Append("Content-Type: ").Append(ct).Append("\r\n");
-                string cr = resp.Headers["Content-Range"];
-                if (!string.IsNullOrEmpty(cr)) sb.Append("Content-Range: ").Append(cr).Append("\r\n");
-                string ar = resp.Headers["Accept-Ranges"];
-                if (!string.IsNullOrEmpty(ar)) sb.Append("Accept-Ranges: ").Append(ar).Append("\r\n");
-                string etag = resp.Headers["ETag"];
-                if (!string.IsNullOrEmpty(etag)) sb.Append("ETag: ").Append(etag).Append("\r\n");
-                string lm = resp.Headers["Last-Modified"];
-                if (!string.IsNullOrEmpty(lm)) sb.Append("Last-Modified: ").Append(lm).Append("\r\n");
-                string cc = resp.Headers["Cache-Control"];
-                if (!string.IsNullOrEmpty(cc))
-                {
-                    sb.Append("Cache-Control: ").Append(cc).Append("\r\n");
-                }
-                else if (resp.StatusCode == HttpStatusCode.OK && method.Equals("GET", StringComparison.OrdinalIgnoreCase))
-                {
-                    // CDN asset paths are version-hashed: cache hard so map
-                    // navigation stops re-fetching every sprite every time.
-                    sb.Append("Cache-Control: public, max-age=604800, immutable\r\n");
-                }
-
-                var body = new MemoryStream(
-                    resp.ContentLength > 0 && resp.ContentLength < (64L << 20) ? (int)resp.ContentLength : 0);
-                bool wantBody = method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
-                                resp.StatusCode != HttpStatusCode.NoContent &&
-                                resp.StatusCode != HttpStatusCode.NotModified;
-                if (wantBody)
-                {
-                    byte[] buf;
-                    if (!CdnCopyBufferPool.TryDequeue(out buf)) buf = new byte[65536];
-                    try
-                    {
-                        using (Stream rs = resp.GetResponseStream())
-                        {
-                            if (rs != null)
-                            {
-                                int n;
-                                while ((n = rs.Read(buf, 0, buf.Length)) > 0) body.Write(buf, 0, n);
-                            }
-                        }
-                    }
-                    catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
-                    finally
-                    {
-                        if (CdnCopyBufferPool.Count < 32) CdnCopyBufferPool.Enqueue(buf);
-                    }
-                }
-                if (resp.StatusCode != HttpStatusCode.NotModified)
-                {
-                    sb.Append("Content-Length: ").Append(body.Length).Append("\r\n");
-                }
-
-                return new CdnFetchResult
-                {
-                    Status = (int)resp.StatusCode,
-                    Reason = string.IsNullOrEmpty(resp.StatusDescription) ? "OK" : resp.StatusDescription,
-                    Body = body,
-                    Headers = sb.ToString()
-                };
-            }
-        }
-
-        private static CdnFetchResult SimpleCdnResult(int status, string reason, string corsBase)
-        {
-            return new CdnFetchResult
-            {
-                Status = status,
-                Reason = reason,
-                Body = new MemoryStream(new byte[0]),
-                // A failed fetch still has to answer the origin the page sent, or the page cannot
-                // read the error and reports status 0 instead of the status we chose.
-                Headers = (string.IsNullOrEmpty(corsBase)
-                            ? "Access-Control-Allow-Origin: *\r\n" : corsBase) + "Content-Length: 0\r\n"
-            };
-        }
-
-
-
         public void HandleDeepLinkUri(string uri)
         {
             if (string.IsNullOrEmpty(uri)) return;
@@ -2782,8 +2073,6 @@ namespace DofusFarm.Engine
                 return;
             }
 
-            // The container is a host decision, exactly as `browsertab` is on Android:
-            // the page reports the URL either way, and the setting decides where it opens.
             if (RuntimeSettings.Current.OauthBrowser
                 && OAuthBrowserHandoff.Open(url, _instanceId, _logCallback))
                 return;
@@ -2834,7 +2123,6 @@ namespace DofusFarm.Engine
                 int h = _webView.ClientSize.Height;
                 if (w <= 0 || h <= 0) return;
 
-                // Base design target for Dofus Touch mobile layout
                 const double targetWidth = 1280.0;
                 const double targetHeight = 720.0;
 
@@ -2842,8 +2130,6 @@ namespace DofusFarm.Engine
                 double scaleY = (double)h / targetHeight;
                 double autoZoom = Math.Min(scaleX, scaleY);
 
-                // Cap auto zoom at 1.0 so large/maximized windows retain crisp 1:1 pixel rendering
-                // Floor at 0.30 to avoid extreme shrinking
                 double clampedZoom = Math.Max(0.30, Math.Min(1.0, autoZoom));
 
                 if (Math.Abs(_webView.ZoomFactor - clampedZoom) > 0.015)
@@ -2890,34 +2176,22 @@ namespace DofusFarm.Engine
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            // Who closed this window?
-            //
-            // Every close used to be reported the same way — "WebView2 client closed by
-            // user" — whether the user clicked X, the app called Stop(), Windows shut
-            // down, or the task manager killed it. Sixty-two of those in one log, and no
-            // way to tell a kick from a shutdown from a stray Close(). CloseReason says
-            // which, and it costs one line.
             LogLine(string.Format("[{0}] closing: reason={1} requested_by={2}{3}",
                 _instanceId, e.CloseReason, _closeRequestedBy ?? "the player (window close)",
                 e.Cancel ? " (cancelled)" : ""));
 
-            // Record how long the session lasted against the egress it ran on. Over time this is
-            // what tells the supervisor which exit actually survives here — no configuration, and
-            // it re-learns whenever a proxy starts being kicked.
             try { ProxySupervisor.Instance.NoteSessionEnd(e.CloseReason.ToString()); } catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
 
             CloseOAuthDialog();
 
-            if (_cdnInterceptTotal > 0)
+            if (_cdnService != null && _cdnService.InterceptTotal > 0)
                 LogLine(string.Format(
                     "[{0}] CDN intercept summary: {1} requests, {2} ok, {3} failed, {4} handler errors",
-                    _instanceId, _cdnInterceptTotal, _cdnInterceptOk, _cdnInterceptFail, _cdnInterceptLoggedErrors));
+                    _instanceId, _cdnService.InterceptTotal, _cdnService.InterceptOk, _cdnService.InterceptFail, _cdnService.InterceptLoggedErrors));
 
-            // Which CORS case the interceptor really served: an Origin the handler could read, or
-            // the page-origin fallback. Without this the answer is folklore.
             LogLine(string.Format(
                 "[{0}] CDN CORS: originHeaderSeen={1} originHeaderAbsent={2} (fallback echoed {3})",
-                _instanceId, _corsOriginSeen, _corsOriginWasAbsent, PageOrigin));
+                _instanceId, CdnRepairService.CorsOriginSeen, CdnRepairService.CorsOriginWasAbsent, CdnRepairService.PageOrigin));
 
             if (_webView != null && _webView.CoreWebView2 != null)
             {
@@ -2926,7 +2200,7 @@ namespace DofusFarm.Engine
                 _webView.CoreWebView2.ProcessFailed -= OnProcessFailed;
                 _webView.CoreWebView2.WebMessageReceived -= OnWebMessageReceived;
                 _webView.CoreWebView2.NewWindowRequested -= OnNewWindowRequested;
-                _webView.CoreWebView2.WebResourceRequested -= OnWebResourceRequested;
+                _webView.CoreWebView2.WebResourceRequested -= _cdnService.OnWebResourceRequested;
                 try { _webView.CoreWebView2.WebResourceResponseReceived -= OnAuthNetResponse; } catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
                 try { _webView.CoreWebView2.RemoveWebResourceRequestedFilter("https://*.cdn.ankama.com/*", CoreWebView2WebResourceContext.All); } catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
                 try { _webView.CoreWebView2.RemoveWebResourceRequestedFilter("https://*.cdn.ankama-games.com/*", CoreWebView2WebResourceContext.All); } catch (Exception ex) { Debug.WriteLine("[WARN] WebView2ClientForm: " + ex.Message); }
