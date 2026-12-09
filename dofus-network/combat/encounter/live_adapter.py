@@ -428,7 +428,10 @@ def _rank_damage(row: dict) -> float:
 _KILL_IDS = {141}
 _PUSH_IDS = {5, 1041}
 _PULL_IDS = {6, 1042}
-_SUMMON_IDS = {181, 1011}
+# 1008 joins 181/1011: its shipped `class_Effects` text is "Summons #1",
+# byte-identical to both (see `mechanics.NAMED_KIND`). 180/405 are not here:
+# different shipped texts, different semantics, and no species payload priced.
+_SUMMON_IDS = {181, 1011, 1008}
 _CONDITION_IDS = _KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS
 # State identity by effect id, not by kind: 950's `value` is the state id it
 # adds and 951's `value` the id it removes. 952 ("#3 state deactivated", a
@@ -552,6 +555,96 @@ def _apply_state_columns(row: dict, mech: dict) -> dict:
     return row
 
 
+def _pick_level(levels: Dict[int, dict], spell_id: int, ref_level: int) -> Optional[dict]:
+    """The level `_rows_for_spell_ids` casts for `spell_id` at `ref_level`.
+
+    Highest `min_player_level` not above `ref_level`; the first candidate when
+    none is eligible, `None` when the spell has no level in the graph. Shared
+    with summon pricing so a summoned species' kit is levelled exactly the
+    way a fielded kit is -- one level-selection rule, not two.
+    """
+    cands = [lv for lv in levels.values() if lv["spell_id"] == spell_id]
+    if not cands:
+        return None
+    elig = [lv for lv in cands if (lv.get("min_player_level") or 0) <= ref_level]
+    return max(elig, key=lambda x: x.get("min_player_level") or 0) if elig else cands[0]
+
+
+def _summon_ids(level_row: dict) -> List[int]:
+    """Species ids a level summons: `dice_num` of every 181/1011/1008 row, in
+    shipped effect order, duplicates kept (one row per body is the touch
+    reading this mirrors -- see `_summon_line`)."""
+    return [int(eff.get("dice_num") or 0)
+            for eff in (level_row.get("effects") or [])
+            if int(eff.get("effect_id") or -1) in _SUMMON_IDS]
+
+
+def _summon_line(level_row: dict, summoner_level: int, monsters: Dict[int, dict],
+                 levels: Dict[int, dict]) -> Tuple[float, float, float]:
+    """`(bodies, hp_each, damage_each)` for one summon cast -- the live-graph
+    mirror of `touch_source.TouchData.summon_line`, which `build_dataset`
+    emits for the Touch corpus. Callers gate this on `mech_tables=True` only,
+    exactly like the TB/TE tick and state keys: off, rows carry no summon keys
+    and the fight is bit-identical to the pre-summon one.
+
+    Bodies: the count of summon rows whose species resolves in `monsters`
+    (touch's `real` filter: id > 0 and a published monster). INHERITED
+    ASSUMPTION, not a shipped fact: `bodies=len(rows)` is not provable from the
+    shipped tables alone. Spell 318 carries five rows of five different
+    species per level and spells 41/218 carry one row whose `dice_side`
+    climbs 1..6 across spell levels, so the same tables equally fit
+    `dice_side` being a grade/variant selector rather than a body count.
+    `dice_side` is ignored here exactly as `touch_source` ignores it, and the
+    homogenisation below is a known residual carried over from that path --
+    do not present either as proven.
+
+    HP/damage are homogenised to the FIRST resolved species (`real[0]`):
+    nearest grade to the summoner's level by absolute level distance
+    (first-minimum tie-break, as `touch_source`'s `min`), that grade's
+    `life_points`, and the strongest plain damage line of that species' kit
+    at that grade's level. Multi-species casts are therefore priced as bodies
+    of the first species -- spell 318's five species all price as 992.
+
+    Recursion guard: damage is priced from PLAIN rows only --
+    `spell_row_from_level` on the `_pick_level` level of each kit spell,
+    never via `_rows_for_spell_ids`. The row builder would re-enter summon
+    pricing for the species' own summon spells (a species summoning a species
+    summoning itself is a shipped shape, not a hypothetical), and its
+    retention sort, TB/TE split and vocabulary reload are all irrelevant to a
+    damage maximum. A kit summon row therefore contributes only its plain
+    damage (usually 0) and its own summons are never priced: depth is 1 by
+    construction, no cap flag needed. A species with no resolvable kit --
+    monster 237 "Living Bag", whose only spell id is the sentinel
+    4294967297 -- prices damage 0 with HP intact, as touch records it.
+    """
+    real = [mid for mid in _summon_ids(level_row) if mid > 0 and mid in monsters]
+    if not real:
+        return 0.0, 0.0, 0.0
+    species = monsters[real[0]] or {}
+    grades = species.get("grades") or []
+    if not grades:
+        return 0.0, 0.0, 0.0
+    nearest = min(grades, key=lambda g: abs(int(g.get("level") or 0) - int(summoner_level)))
+    ref_level = int(nearest.get("level") or summoner_level)
+    damage = 0.0
+    for sid in species.get("spell_ids") or []:
+        lv = _pick_level(levels, int(sid), ref_level)
+        if lv is not None:
+            damage = max(damage, float(spell_row_from_level(lv)["damage"]))
+    return float(len(real)), float(nearest.get("life_points") or 0.0), float(damage)
+
+
+def _apply_summon_columns(row: dict, level_row: dict, summoner_level: int,
+                          monsters: Dict[int, dict], levels: Dict[int, dict]) -> dict:
+    """Copy the summon columns onto a build row, in place (see `_summon_line`
+    for the pricing, the bodies assumption and the recursion guard)."""
+    bodies, hp_each, dmg_each = _summon_line(level_row, summoner_level, monsters, levels)
+    row["summon_bodies"] = bodies
+    row["summon_hp"] = hp_each
+    row["summon_damage"] = dmg_each
+    return row
+
+
 def grade_for_hp(grades: List[dict], hp: int) -> dict:
     if not grades:
         return {}
@@ -614,11 +707,9 @@ class FightAdapter:
         picked = []   # (row, has_condition)
         vocab = _mechanic_vocab()
         for sid in spell_ids:
-            cands = [lv for lv in self.levels.values() if lv["spell_id"] == sid]
-            if not cands:
+            lv = _pick_level(self.levels, sid, ref_level)
+            if lv is None:
                 continue
-            elig = [lv for lv in cands if (lv.get("min_player_level") or 0) <= ref_level]
-            lv = max(elig, key=lambda x: x.get("min_player_level") or 0) if elig else cands[0]
             row = spell_row_from_level(lv)
             mech = mechanic_columns_jsonl(lv, vocab)
             row.update({"kill": mech["kill"], "push": mech["push"],
@@ -629,6 +720,9 @@ class FightAdapter:
                 # mech_tables=False above keeps the lumped row bit-identical.
                 _apply_triggered_split(row, lv)
                 _apply_state_columns(row, mech)
+                # Summoner level on this path is the `ref_level` the caller
+                # passed: for enemies, the selected grade's level.
+                _apply_summon_columns(row, lv, ref_level, self.monsters, self.levels)
             picked.append((row, _spell_conditions(lv)))
         picked.sort(key=lambda rc: (-_rank_damage(rc[0]), -rc[0]["heal"], -rc[1]))
         return [r for r, _cond in picked]
@@ -677,6 +771,16 @@ class FightAdapter:
                             # only under mech_tables -- off keeps the lumped row.
                             _apply_triggered_split(row, lv)
                             _apply_state_columns(row, mech)
+                            # The player path has no grade and no `ref_level`:
+                            # the fighter dict is the level source it actually
+                            # carries (`level`, present on capture/observation
+                            # fighters), defaulting to 1 when absent -- the
+                            # same fallback `monster_mech` uses for a fighter
+                            # level. Enemy rows instead price at their grade
+                            # level via `_rows_for_spell_ids`' `ref_level`.
+                            _apply_summon_columns(
+                                row, lv, int(actor.get("level") or 1),
+                                self.monsters, self.levels)
                         rows.append(row)
                     else:
                         rows.append({"spell_id": sp.get("id"), "ap": float(sp.get("ap_cost") or 0),
@@ -750,6 +854,19 @@ class FightAdapter:
                 "state_remove_id", lambda r: r.get("state_remove_id", 0.0))
             tables["spell_state_duration"] = table(
                 "state_add_duration", lambda r: r.get("state_add_duration", 0.0))
+            # Summon pool columns (`env.SUMMON_TABLES`): bodies / HP each /
+            # damage each, priced in `_summon_line` from the graph grades.
+            # Physics AND input off the same presence gate, like every column
+            # above: with `mech_tables=False` none of the three keys exist and
+            # the env keeps its no-pool fight bit for bit. Zero rows (every
+            # non-summon spell) summon nothing but still create the pool
+            # arrays, exactly as the Touch corpus path emits them.
+            tables["spell_summon_bodies"] = table(
+                "summon_bodies", lambda r: r.get("summon_bodies", 0.0))
+            tables["spell_summon_hp"] = table(
+                "summon_hp", lambda r: r.get("summon_hp", 0.0))
+            tables["spell_summon_damage"] = table(
+                "summon_damage", lambda r: r.get("summon_damage", 0.0))
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
         for _ai, _rows in slots.items():
             for _si, _r in enumerate(_rows):

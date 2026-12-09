@@ -54,8 +54,13 @@ MODELLED = frozenset({"damage", "heal", "kill", "push", "pull", "ap_gain", "ap_l
 # 952 "#3 state deactivated" is the notification printed when a state ends (98
 # shipped rows, 85 on state 56), not an add: the `_STATE` regex below would
 # type it `state_add`, so it is settled here as `other`.
+# 1008's shipped `class_Effects` text is "Summons #1" -- byte-identical to 181
+# and 1011 -- so it is a summon here too (57 shipped spell-level rows in the
+# graph carry it, e.g. spell 2796 "Grenados" diceNum 3113). 180 "Creates a
+# double of the caster" and 405 "Kills and replaces with a summon" are
+# different texts with different semantics and stay untyped by this map.
 NAMED_KIND = {
-    141: "kill", 181: "summon", 1011: "summon", 400: "glyph", 401: "glyph", 1091: "glyph",
+    141: "kill", 181: "summon", 1011: "summon", 1008: "summon", 400: "glyph", 401: "glyph", 1091: "glyph",
     950: "state_add", 951: "cleanse", 952: "other", 132: "cleanse",
     4: "teleport", 5: "push", 1041: "push", 6: "pull", 1042: "pull", 8: "swap",
 }
