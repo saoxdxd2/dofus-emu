@@ -40,7 +40,7 @@ def load_slice(path: Path, start: int, samples: int):
     return tables, spec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_DATA = REPO_ROOT / "kaggle" / "tpu_selfplay" / "dataset" / "encounters.npz"
+DEFAULT_DATA = REPO_ROOT / "data" / "game_graph" / "encounters_gen.npz"
 DEFAULT_INIT = REPO_ROOT / "models" / "encounter_selfplay.pkl"
 
 
@@ -85,6 +85,9 @@ def train_candidate(args: argparse.Namespace, init: Path, out: Path,
 
 
 def run(args: argparse.Namespace) -> int:
+    if not args.out:
+        raise SystemExit("--out is required: pass an explicit output path for "
+                         "the promoted PBT checkpoint")
     started = time.time()
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -160,7 +163,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--data", default=str(DEFAULT_DATA))
     p.add_argument("--init", default=str(DEFAULT_INIT))
     p.add_argument("--out-dir", default=str(REPO_ROOT / "models" / "pbt"))
-    p.add_argument("--out", default=str(REPO_ROOT / "models" / "encounter_pbt.pkl"))
+    p.add_argument("--out", default=None,
+                   help="output path for the promoted checkpoint (required)")
     p.add_argument("--rounds", type=int, default=5)
     p.add_argument("--candidates", type=int, default=2)
     p.add_argument("--iters", type=int, default=120)

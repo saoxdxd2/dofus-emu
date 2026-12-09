@@ -40,7 +40,7 @@ def load_slice(path: Path, start: int, samples: int):
     return tables, spec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_DATA = REPO_ROOT / "kaggle" / "tpu_selfplay" / "dataset" / "encounters.npz"
+DEFAULT_DATA = REPO_ROOT / "data" / "game_graph" / "encounters_gen.npz"
 
 
 def make_rollout(cfg: Config, length: int):
@@ -103,13 +103,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     rollout = jax.jit(make_rollout(cfg, 2 * cfg.max_rounds))
     paths = {
         "ppo": REPO_ROOT / "models" / "encounter_selfplay.pkl",
-        "pbt": REPO_ROOT / "models" / "encounter_pbt.pkl",
         "es": REPO_ROOT / "models" / "encounter_es_long.pkl",
     }
+    missing = [f"{name}={path}" for name, path in paths.items() if not path.is_file()]
+    if missing:
+        raise SystemExit("head_to_head needs every candidate checkpoint on disk; "
+                         "missing: " + ", ".join(missing))
     params = {name: load_params(path) for name, path in paths.items()}
     matchups = [
-        ("pbt", "ppo"), ("ppo", "pbt"),
-        ("pbt", "es"), ("es", "pbt"),
         ("ppo", "es"), ("es", "ppo"),
     ]
     results = {}
