@@ -176,7 +176,7 @@ class TouchData:
                  "duration": 0.0, "summon_ids": [],
                  "max_cast_turn": 0.0, "max_cast_target": 0.0,
                  "max_cast_fight": 0.0, "initial_cooldown": 0.0,
-                 "global_cooldown": 0.0}
+                 "global_cooldown": 0.0, "min_cast_interval": 0.0}
         while len(rows) < slots:
             rows.append(dict(empty))
         return rows[:slots]
@@ -261,12 +261,14 @@ class TouchData:
                 # (`spelllevels_fr` camelCase, the same fields the graph
                 # snake_cases); pricing/selection above is untouched. 0 --
                 # and negative `globalCooldown` -- is unlimited to the env.
-                # No `minCastInterval`: see `env.LIMIT_TABLES`.
+                # `minCastInterval` rides the same counter (see
+                # `env.LIMIT_TABLES` for the client arithmetic).
                 "max_cast_turn": float(level.get("maxCastPerTurn") or 0),
                 "max_cast_target": float(level.get("maxCastPerTarget") or 0),
                 "max_cast_fight": float(level.get("maxCastPerFight") or 0),
                 "initial_cooldown": float(level.get("initialCooldown") or 0),
                 "global_cooldown": float(level.get("globalCooldown") or 0),
+                "min_cast_interval": float(level.get("minCastInterval") or 0),
                 **columns}
 
     def spec(self, monster_id: int, grade_index: int = 0) -> Optional[Dict[str, Any]]:

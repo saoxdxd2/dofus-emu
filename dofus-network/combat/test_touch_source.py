@@ -100,18 +100,19 @@ class LimitCarryTests(unittest.TestCase):
                          (row["max_cast_turn"], row["max_cast_target"],
                           row["max_cast_fight"], row["initial_cooldown"],
                           row["global_cooldown"]))
-        self.assertNotIn("min_cast_interval", row,
-                         "minCastInterval is deliberately not carried (env.LIMIT_TABLES)")
+        self.assertEqual(5.0, row["min_cast_interval"],
+                         "minCastInterval rides the env cooldown counter "
+                         "(env.LIMIT_TABLES client arithmetic)")
 
     def test_slot_without_limit_fields_defaults_zero(self):
         level = {"spellId": 1, "apCost": 2, "minRange": 0, "range": 2,
                  "effects": [{"effectId": 100, "diceNum": 5, "diceSide": 5,
                               "duration": 0, "triggers": "I", "value": 0}]}
         row = self._data().slot(level)
-        self.assertEqual((0.0, 0.0, 0.0, 0.0, 0.0),
+        self.assertEqual((0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
                          (row["max_cast_turn"], row["max_cast_target"],
                           row["max_cast_fight"], row["initial_cooldown"],
-                          row["global_cooldown"]))
+                          row["global_cooldown"], row["min_cast_interval"]))
 
     def test_shipped_poison66_level_carries_per_target_one(self):
         raw = ROOT / "recon" / "static" / "raw" / "class_SpellLevels.json"
@@ -136,7 +137,7 @@ class LimitCarryTests(unittest.TestCase):
                    "heal": 0.0, "element": 0, "ally": False,
                    "max_cast_turn": 1.0, "max_cast_target": 2.0,
                    "max_cast_fight": 7.0, "initial_cooldown": 3.0,
-                   "global_cooldown": 4.0}
+                   "global_cooldown": 4.0, "min_cast_interval": 6.0}
 
         class FakeTouch:
             def monster_rows(self):
@@ -162,9 +163,22 @@ class LimitCarryTests(unittest.TestCase):
                           ("spell_max_cast_target", 2.0),
                           ("spell_max_cast_fight", 7.0),
                           ("spell_initial_cooldown", 3.0),
-                          ("spell_global_cooldown", 4.0)):
+                          ("spell_global_cooldown", 4.0),
+                          ("spell_min_cast_interval", 6.0)):
             self.assertIn(key, data)
             self.assertTrue((data[key][:, 1:, 0] == want).any(), key)
+
+    def test_official_limit_join_has_no_unmatched_spells(self):
+        # The official-row join (`build_dataset._official_level_limits`):
+        # every official spell resolves to a graph level (exact level id
+        # where the encyclopedia carries one, nearest level otherwise), so
+        # a corpus build reports zero unmatched joins.
+        stats = {}
+        build_dataset.build(2, 1, stats=stats)
+        join = stats["official_limit_join"]
+        self.assertEqual(0, join["unmatched"])
+        self.assertGreater(join["exact"], 0)
+        self.assertGreater(join["nearest"], 0)
 
 
 class PositionalRetentionRawTableTests(unittest.TestCase):

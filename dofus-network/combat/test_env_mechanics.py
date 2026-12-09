@@ -1605,7 +1605,7 @@ def _limit_board(cfg, rows, hp, ap_max=None, first_team=0, with_limits=True):
     Spell dict keys are the env table suffixes (`ap`, `rmin`, `rmax`, `dmg`,
     `heal`, `ally`) plus the limit suffixes (`max_cast_turn`,
     `max_cast_target`, `max_cast_fight`, `initial_cooldown`,
-    `global_cooldown`). Limit tables are emitted only when `with_limits`
+    `global_cooldown`, `min_cast_interval`). Limit tables are emitted only when `with_limits`
     and some row carries a limit key, mirroring a corpus that predates them.
     """
     n, s_dim = cfg.n_actors, cfg.spells
@@ -1638,7 +1638,7 @@ def _limit_board(cfg, rows, hp, ap_max=None, first_team=0, with_limits=True):
         "spell_ally": col("ally", False, bool),
     }
     limit_keys = ("max_cast_turn", "max_cast_target", "max_cast_fight",
-                  "initial_cooldown", "global_cooldown")
+                  "initial_cooldown", "global_cooldown", "min_cast_interval")
     if with_limits and any(k in sp for row in rows for sp in row
                            for k in limit_keys):
         for key in limit_keys:
@@ -1934,6 +1934,165 @@ class CastLimitEnvTests(unittest.TestCase):
                         if not seq and allowed:
                             want_drop = 10.0   # cooldown stops team repetitions
                         self.assertEqual(want_drop, before - self._hp(state, 1))
+
+    # -- min-cast interval ---------------------------------------------------
+    # Client arithmetic (`Spell.getCooldown` in client/www/build/script.js):
+    # cooldown = interval + lastCastTurn - relativeTurnCount, blocked while
+    # > 0 -- i.e. a cast at caster turn R0 is recastable again at R0+interval.
+    # The shipped witnesses behind the values: spell 16 level 78 carries raw
+    # minCastInterval 2 (backfill pinned in test_live_adapter_mech), spell
+    # 7163's levels carry the 63 sentinel.
+
+    def _interval_turns(self, cfg, tables, state, turns):
+        """Per caster turn: (mask_open, hp_drop) attempting slot 0 once."""
+        seq = getattr(cfg, "sequential_casts", False)
+        out = []
+        for _turn in range(turns):
+            masks = action_masks(state, tables, cfg)
+            open_ = bool(np.asarray(masks["spell"])[0, 0, 0])
+            before = self._hp(state, 1)
+            if seq:
+                state = self._seq_cast(state, tables, cfg)
+                state = self._seq_pass_actor(state, tables, cfg, actor=0)
+                state = self._seq_pass_actor(state, tables, cfg, actor=1)
+            else:
+                state = step(
+                    state,
+                    _limit_acts(cfg, [(1, 0, 1), (1, cfg.spells, 0)]),
+                    tables, cfg)
+                state = step(state, _limit_pass(cfg), tables, cfg)
+            out.append((open_, before - self._hp(state, 1)))
+        return out, state
+
+    def test_min_cast_interval_elapsed_turns_both_modes(self):
+        # Interval 2: castable turn 0, blocked turns 0 (same turn, below) and
+        # 1, castable again turn 2. Interval 1: blocked only the rest of
+        # turn 0. Identical shape to global cooldown 2/1 -- same counter.
+        for interval, want in ((2, [(True, 10.0), (False, 0.0), (True, 10.0)]),
+                               (1, [(True, 10.0), (True, 10.0)])):
+            for seq in (False, True):
+                with self.subTest(interval=interval, sequential=seq):
+                    cfg = replace(LIMIT_CFG, sequential_casts=seq)
+                    spec, tables = self._player_board(
+                        cfg=cfg, limits={"min_cast_interval": interval})
+                    state = initial_state(spec, tables, cfg)
+                    got, _state = self._interval_turns(cfg, tables, state,
+                                                       len(want))
+                    self.assertEqual(want, got)
+
+    def test_min_cast_interval_blocks_same_turn_recast(self):
+        cfg = replace(LIMIT_CFG, sequential_casts=True)
+        spec, tables = self._player_board(
+            cfg=cfg, limits={"min_cast_interval": 1})
+        state = initial_state(spec, tables, cfg)
+        state = self._seq_cast(state, tables, cfg)
+        self.assertEqual(290.0, self._hp(state, 1))
+        masks = action_masks(state, tables, cfg)
+        self.assertFalse(bool(np.asarray(masks["spell"])[0, 0, 0]),
+                         "interval 1 must close the rest of the casting turn")
+        state = self._seq_cast(state, tables, cfg)
+        self.assertEqual(290.0, self._hp(state, 1))
+
+    def test_min_cast_interval_zero_is_noop(self):
+        cfg = replace(LIMIT_CFG, sequential_casts=True)
+        spec, tables = self._player_board(
+            cfg=cfg, limits={"min_cast_interval": 0})
+        state = initial_state(spec, tables, cfg)
+        state = self._seq_cast(state, tables, cfg)
+        state = self._seq_cast(state, tables, cfg)
+        self.assertEqual(280.0, self._hp(state, 1),
+                         "interval 0 must never block a same-turn recast")
+
+    def test_min_cast_interval_sentinel_63_blocks_across_horizon(self):
+        # Raw 63 is the client's infinite sentinel (259 levels, spell 7163
+        # among them): one cast lands, every later turn in the horizon is
+        # masked off and step-guarded.
+        for seq in (False, True):
+            with self.subTest(sequential=seq):
+                cfg = replace(LIMIT_CFG, sequential_casts=seq)
+                spec, tables = self._player_board(
+                    cfg=cfg, limits={"min_cast_interval": 63})
+                state = initial_state(spec, tables, cfg)
+                got, state = self._interval_turns(cfg, tables, state, 4)
+                self.assertEqual([(True, 10.0)] + [(False, 0.0)] * 3, got)
+                self.assertEqual(59.0,
+                                 float(np.asarray(state["cast_cooldowns"])[0, 0, 0]),
+                                 "63 armed at cast, one decrement per caster turn "
+                                 "(4 driven turns -> 59 left)")
+
+    def test_min_cast_interval_takes_max_with_global_cooldown(self):
+        # global 1 + interval 3 -> interval wins (allowed turn 3). global -1
+        # (133 raw levels) arms nothing alone, but the client falls back to
+        # `minCastInterval` there -- so -1 + interval 2 behaves as interval 2.
+        for limits, want in (
+                ({"global_cooldown": 1, "min_cast_interval": 3},
+                 [(True, 10.0), (False, 0.0), (False, 0.0), (True, 10.0)]),
+                ({"global_cooldown": -1, "min_cast_interval": 2},
+                 [(True, 10.0), (False, 0.0), (True, 10.0)]),
+                ({"global_cooldown": 3, "min_cast_interval": 1},
+                 [(True, 10.0), (False, 0.0), (False, 0.0), (True, 10.0)])):
+            for seq in (False, True):
+                with self.subTest(limits=limits, sequential=seq):
+                    cfg = replace(LIMIT_CFG, sequential_casts=seq)
+                    spec, tables = self._player_board(cfg=cfg, limits=limits)
+                    state = initial_state(spec, tables, cfg)
+                    got, _state = self._interval_turns(cfg, tables, state,
+                                                       len(want))
+                    self.assertEqual(want, got)
+
+    def test_official_class_row_carries_graph_cap_and_env_blocks_recast(self):
+        # Official-row follow-up: spell 3 "Natural Attack" official level
+        # (spell_level_id 11) joins graph level 11, whose shipped
+        # max_cast_per_turn is 2. The generated player row must carry 2 --
+        # pre-fix it registered 0 = unlimited -- and the env must stop the
+        # third same-turn cast.
+        from combat.encounter import build_dataset
+        graph_lv = None
+        for line in (DN / "data/game_graph/spells.jsonl").read_text(
+                encoding="utf-8").splitlines():
+            if '"spell_id": 3' in line:
+                for lv in json.loads(line)["levels"]:
+                    if lv["level_id"] == 11:
+                        graph_lv = lv
+        self.assertIsNotNone(graph_lv)
+        self.assertEqual(2, graph_lv["max_cast_per_turn"])
+        rows = [row for _cls, kit in build_dataset.load_class_loadouts(1)
+                for row in kit if row.get("id") == 3]
+        self.assertTrue(rows, "spell 3 must appear in the level-1 loadouts")
+        row = rows[0]
+        self.assertEqual(2.0, row["max_cast_turn"])
+        cfg = replace(LIMIT_CFG, sequential_casts=True)
+        slot0 = {"ap": row["ap"], "rmin": row["rmin"], "rmax": row["rmax"],
+                 "dmg": row["damage"], "max_cast_turn": row["max_cast_turn"]}
+        board_rows = [[slot0, dict(INERT)], [dict(INERT), dict(INERT)]]
+        spec, tables = _limit_board(cfg, board_rows, hp=[100.0, 300.0])
+        state = initial_state(spec, tables, cfg)
+        state = self._seq_cast(state, tables, cfg)
+        state = self._seq_cast(state, tables, cfg)
+        self.assertEqual(2.0, float(np.asarray(state["cast_turn_counts"])[0, 0, 0]))
+        masks = action_masks(state, tables, cfg)
+        self.assertFalse(bool(np.asarray(masks["spell"])[0, 0, 0]),
+                         "the capped official spell must mask off at 2 casts")
+        hp_before = self._hp(state, 1)
+        state = self._seq_cast(state, tables, cfg)
+        self.assertEqual(hp_before, self._hp(state, 1))
+
+    def test_interval_table_alone_creates_counters(self):
+        # Presence gate is `any(LIMIT_TABLES)`: a pack carrying only the
+        # interval column (no caps, no cooldowns) still gets counters and
+        # still blocks.
+        cfg = replace(LIMIT_CFG, sequential_casts=True)
+        spec, tables = self._player_board(
+            cfg=cfg, limits={"min_cast_interval": 2})
+        tables = {k: v for k, v in tables.items()
+                  if not k.startswith("spell_") or k == "spell_min_cast_interval"
+                  or k in ("spell_ap", "spell_rmin", "spell_rmax",
+                           "spell_damage", "spell_heal", "spell_element",
+                           "spell_ally")}
+        state = initial_state(spec, tables, cfg)
+        self.assertIn("cast_cooldowns", state)
+        got, _state = self._interval_turns(cfg, tables, state, 3)
+        self.assertEqual([(True, 10.0), (False, 0.0), (True, 10.0)], got)
 
     # -- legacy parity -----------------------------------------------------
 

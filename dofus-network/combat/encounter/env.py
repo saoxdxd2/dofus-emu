@@ -95,15 +95,30 @@ STATE_TABLES = ("spell_state_add", "spell_state_remove", "spell_state_duration")
 # already applies (`parsed <= 0 -> None`) and the raw distribution demands:
 # 21,624 of 21,656 levels carry `maxCastPerFight=0`, 15,050 carry
 # `maxCastPerTurn=0`, and `globalCooldown=-1` on 133 levels cannot be a
-# 1-turn block. `minCastInterval` is deliberately NOT here: the graph carries
-# no column for it, `mechanics.encode_level` only folds it into a single
-# feature `cooldown` as a fallback to `globalCooldown`, the raw values include
-# 63/99 sentinels (spell 7163's official "Recast interval inf." is raw 63),
-# and the live planners use it only as "no second cast this turn", so a
-# rounds-decrement reading is not shipped-proven.
+# 1-turn block.
+#
+# `minCastInterval` IS here, sharing the `cast_cooldowns` counter with the
+# global cooldown, because the client arithmetic coincides exactly
+# (`client/www/build/script.js`, minified bundle):
+#   * `Spell.cast(turn, ...)` records `castingData.lastCastTurn = turn`;
+#   * `Spell.getCooldown()`: `i = getModifiedInterval()` (the level's
+#     `minCastInterval` after CAST_INTERVAL modifications, else the value
+#     captured at cast), `t = i + lastCastTurn - getRelativeTurnCount()`,
+#     63 short-circuits to 63, result clamped at 0, 0 before the first cast;
+#   * `FightManager.canCastThisSpell`: `if (O.getCooldown() > 0) return !1`.
+# So a spell cast at caster turn R0 is blocked while
+# `relativeTurnCount - R0 < interval` and allowed again at R0 + interval --
+# interval 1 blocks only the rest of the casting turn, interval 0 never
+# blocks, and the 63 sentinel (259 levels; spell 7163's official "Recast
+# interval inf." is raw 63, the single 99 likewise) is a per-fight lock at
+# any horizon this env plays. Arming the shared counter with
+# `max(global_cooldown, min_cast_interval)` on cast and decrementing it once
+# per caster turn start (`_limits_at_boundary`) reproduces that formula
+# turn for turn, and the client's cooldown-variation handler reads the same
+# way: `T = globalCooldown; T === -1 && (T = minCastInterval)`.
 LIMIT_TABLES = ("spell_max_cast_turn", "spell_max_cast_target",
                 "spell_max_cast_fight", "spell_initial_cooldown",
-                "spell_global_cooldown")
+                "spell_global_cooldown", "spell_min_cast_interval")
 
 # Boss-rule vocabulary, append-only, index == the `rule_kind` column value. `notes/boss_rules_contract.md`
 # is the source of truth; these tuples are the only copy of the codes in code so the corpus compiler
@@ -216,7 +231,10 @@ def initial_state(spec: Dict[str, jax.Array],
         # `cast_turn_seen` tracks whether an actor's first turn has begun
         # (see `_limits_at_boundary`): the opening team's first turn starts
         # here at fight start, so their flag is preset; every other actor's
-        # first turn starts at the first flip into their team.
+        # first turn starts at the first flip into their team. A cast arms
+        # the same counter with `max(global_cooldown, min_cast_interval)`
+        # (see `LIMIT_TABLES`), so the interval decrements once per caster
+        # turn start exactly like a cooldown of the same length.
         s_dim = tables["spell_ap"].shape[2] if "spell_ap" in tables else cfg.spells
         state["cast_turn_counts"] = jnp.zeros((batch, cfg.n_actors, s_dim))
         state["cast_target_counts"] = jnp.zeros(
@@ -283,6 +301,7 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("max_cast_fight", "spell_max_cast_fight", 0.0),
             ("initial_cooldown", "spell_initial_cooldown", 0.0),
             ("global_cooldown", "spell_global_cooldown", 0.0),
+            ("min_cast_interval", "spell_min_cast_interval", 0.0),
             ("kill", "spell_kill", False)):
         if table_key in tables:
             out[out_key] = tables[table_key][b, i, idx]
@@ -316,9 +335,9 @@ def _limits_at_boundary(cast_turn, cast_target, cast_cd, cast_seen, mask):
     cooldown is measured from fight start, not spent by it: an initial
     cooldown of 1 still blocks the actor's first turn (opening-team actors
     have `cast_turn_seen` preset by `initial_state`, everyone else's first
-    boundary only sets it). A cast's global cooldown is set during the turn,
-    so it first decrements at the caster's next turn-start boundary (global
-    1 blocks only the rest of the casting turn).
+    boundary only sets it). A cast's global cooldown / min-cast interval is
+    set during the turn, so it first decrements at the caster's next
+    turn-start boundary (1 blocks only the rest of the casting turn).
     """
     cast_turn = jnp.where(mask[:, :, None], 0.0, cast_turn)
     cast_target = jnp.where(mask[:, :, None, None], 0.0, cast_target)
@@ -331,13 +350,24 @@ def _limits_at_boundary(cast_turn, cast_target, cast_cd, cast_seen, mask):
 
 def _limits_apply_cast(f, legal, cast_turn, cast_target, cast_fight, cast_cd,
                        rows, i, idx, tgt):
-    """Count one legal cast against every limit and arm its global cooldown."""
+    """Count one legal cast against every limit and arm its cooldown.
+
+    The armed value is `max(global_cooldown, min_cast_interval)`: the
+    client's `getCooldown` formula blocks until `interval` caster turns
+    have elapsed since the cast, which is the same counter a global
+    cooldown of that length arms (see `LIMIT_TABLES`). A negative global
+    cooldown (`-1` on 133 levels) arms nothing on its own -- the client
+    falls back to `minCastInterval` there, and so does the max.
+    """
     one = jnp.where(legal, 1.0, 0.0)
     cast_turn = at(cast_turn)[rows, i, idx].add(one)
     cast_target = at(cast_target)[rows, i, idx, tgt].add(one)
     cast_fight = at(cast_fight)[rows, i, idx].add(one)
+    trigger = jnp.maximum(
+        jnp.where(f["global_cooldown"] > 0.0, f["global_cooldown"], 0.0),
+        jnp.where(f["min_cast_interval"] > 0.0, f["min_cast_interval"], 0.0))
     cast_cd = at(cast_cd)[rows, i, idx].set(
-        jnp.where(legal & (f["global_cooldown"] > 0.0), f["global_cooldown"],
+        jnp.where(legal & (trigger > 0.0), trigger,
                   cast_cd[rows, i, idx]))
     return cast_turn, cast_target, cast_fight, cast_cd
 
