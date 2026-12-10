@@ -1822,6 +1822,313 @@ def _actor_spell_ids(actor: dict) -> List[int]:
     return ids
 
 
+# --- matcher damage profile: observed-damage threading + two-phase pricing --
+# `monster_match.resolve` damage semantics (landed): casts may carry observed
+# damage (`damage`/`dealt`/`observed_damage`/`loss`/`mean`), grouped per spell
+# to a median; a profile `expected_damage` map (per candidate
+# `{monster_id: {spell_id: expected}}`) keeps only candidates whose expected
+# value lies within +/-40% of the median, failing open to the pre-damage set.
+# The caller (here) prices expectations; `monster_match` never prices itself.
+# Observed shapes threaded in: per-cast `dealt` rows from
+# `combat.live_data._fight_actions` attribution, and the aggregated
+# `observed_damage` slots `live_data.build_from_boards` publishes
+# (`{spell_id, hits, total, mean, ...}`, keyed `name|level|spell_id` in the
+# dict form). Damage-free sources return damage-free casts byte-identically.
+_DAMAGE_CAST_KEYS = ("damage", "dealt", "observed_damage", "loss", "mean")
+
+#: Serving-path enemy power constant (`FightAdapter.build` and
+#: `plan_value._fill_encounter` both write 10 into the enemy power slot:
+#: harvested `permanent_damage_percent` on every live_fights2 fighter).
+#: Used only when neither the actor nor the profile publishes a power.
+_DEFAULT_ENEMY_POWER = 10.0
+
+
+def _damage_value_of_row(row: dict) -> Optional[float]:
+    """Positive observed damage off one cast/slot dict, else None.
+
+    Precedence mirrors `monster_match._item_damage` (the cast keys), with
+    the aggregated-slot fallback `total / hits` when no mean-like key is
+    present. Non-positive values carry no constraint (a shielded/zero hit
+    publishes no attribution), matching `monster_match`.
+    """
+    for key in _DAMAGE_CAST_KEYS:
+        if key in row:
+            number = _matcher_float(row.get(key))
+            if number is not None and number > 0:
+                return number
+    total = _matcher_float(row.get("total"))
+    hits = _matcher_float(row.get("hits"))
+    if total is not None and hits is not None and total > 0 and hits > 0:
+        return total / hits
+    return None
+
+
+def _row_spell_id(row: dict) -> Optional[int]:
+    for key in ("spell_id", "spellId", "spell", "id"):
+        if key in row:
+            number = _matcher_float(row.get(key))
+            return int(number) if number is not None else None
+    return None
+
+
+def _damage_lists_from_source(source) -> Dict[int, List[float]]:
+    """`{spell_id: [observed damages]}` from any published damage shape.
+
+    Absorbs single cast/slot dicts, lists of casts or aggregated slots,
+    and `{spell_id: damage | [damages] | slot-dict}` maps (including
+    `live_data`'s `name|level|spell_id` slot keys). Junk and
+    non-positive values are skipped; an unrecognized shape yields `{}`.
+    """
+    out: Dict[int, List[float]] = {}
+
+    def add(sid, value) -> None:
+        if sid is None or value is None or isinstance(value, bool):
+            return
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return
+        if number > 0:
+            out.setdefault(int(sid), []).append(number)
+
+    def add_row(row) -> None:
+        if not isinstance(row, dict):
+            return
+        add(_row_spell_id(row), _damage_value_of_row(row))
+
+    def add_value(sid, value) -> None:
+        if isinstance(value, dict):
+            number = _damage_value_of_row(value)
+            add(sid if number is not None else _row_spell_id(value), number)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                add_value(sid, item)
+        else:
+            add(sid, value)
+
+    try:
+        if isinstance(source, dict):
+            if _row_spell_id(source) is not None and (
+                    any(key in source for key in _DAMAGE_CAST_KEYS)
+                    or "total" in source):
+                add_row(source)
+            else:
+                for key, value in source.items():
+                    sid = _matcher_float(key)
+                    if sid is None and isinstance(key, str) and "|" in key:
+                        sid = _matcher_float(key.rsplit("|", 1)[-1])
+                    add_value(int(sid) if sid is not None else None, value)
+        elif isinstance(source, (list, tuple, set)):
+            for row in source:
+                add_row(row)
+    except Exception:  # noqa: BLE001 - junk damage sources constrain nothing
+        return out
+    return out
+
+
+def _damage_lists_from_sources(sources) -> Dict[int, List[float]]:
+    """Merge `_damage_lists_from_source` over several sources, in order."""
+    merged: Dict[int, List[float]] = {}
+    for source in sources or ():
+        if source is None:
+            continue
+        for sid, values in _damage_lists_from_source(source).items():
+            merged.setdefault(sid, []).extend(values)
+    return merged
+
+
+def _casts_with_observed_damage(spell_ids, damage_lists) -> List[dict]:
+    """Casts for `monster_match`: `dealt` folded in when damage is known.
+
+    With no usable damage the output is exactly the historical
+    damage-free `[{"spell_id": sid}, ...]`. With damage, each observed
+    value becomes its own cast (so `monster_match` medians real per-cast
+    rolls), and damage-only spells (attributed casts the published kit
+    list never carried) append after the kit ids.
+    """
+    ids = list(spell_ids or ())
+    if not damage_lists:
+        return [{"spell_id": sid} for sid in ids]
+    casts: List[dict] = []
+    seen = set()
+    for sid in ids:
+        if sid is None or isinstance(sid, bool):
+            continue
+        try:
+            sid = int(sid)
+        except (TypeError, ValueError):
+            continue
+        seen.add(sid)
+        values = damage_lists.get(sid)
+        if values:
+            casts.extend({"spell_id": sid, "dealt": float(value)}
+                         for value in values)
+        else:
+            casts.append({"spell_id": sid})
+    for sid, values in damage_lists.items():
+        if sid not in seen and values:
+            casts.extend({"spell_id": sid, "dealt": float(value)}
+                         for value in values)
+    return casts
+
+
+def _casts_damage_spells(casts) -> List[int]:
+    """Spell ids carrying positive observed damage, in first-seen order."""
+    out: List[int] = []
+    seen = set()
+    try:
+        items = list(casts) if casts is not None else []
+    except TypeError:
+        return out
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        sid = _row_spell_id(item)
+        if sid is None or sid in seen:
+            continue
+        if _damage_value_of_row(item) is not None:
+            seen.add(sid)
+            out.append(sid)
+    return out
+
+
+def _pricing_grade(grades, profile: dict) -> dict:
+    """The candidate grade `monster_match` phase 1 matched, for pricing.
+
+    First grade (shipped order) satisfying every present profile field
+    (`life_points` vs `max_hp`/`spawn_hp`, level, AP/MP maxima, resists),
+    else the closest-HP grade (`grade_for_hp`). `{}` when no grades ship.
+    """
+    grades = [g for g in (grades or []) if isinstance(g, dict)]
+    if not grades:
+        return {}
+    profile = profile or {}
+    max_hp = _matcher_positive(profile.get("max_hp")
+                               or profile.get("life_points"))
+    spawn_hp = _matcher_positive(profile.get("spawn_hp"))
+    level_want = _matcher_positive(profile.get("level"))
+    ap_want = _matcher_positive(profile.get("ap_max")
+                                or profile.get("max_ap")
+                                or profile.get("action_points"))
+    mp_want = _matcher_positive(profile.get("mp_max")
+                                or profile.get("max_mp")
+                                or profile.get("movement_points"))
+    res_want = profile.get("res")
+    res_vec: List[Optional[float]] = [None] * len(ELEMENTS)
+    if isinstance(res_want, (list, tuple)) and len(res_want) == len(ELEMENTS):
+        res_vec = [_matcher_float(value) for value in res_want]
+    for grade in grades:
+        life = _matcher_float(grade.get("life_points"))
+        if max_hp is not None and life != max_hp:
+            continue
+        if max_hp is None and spawn_hp is not None and (
+                life is None or life < spawn_hp):
+            continue
+        if level_want is not None and _matcher_float(
+                grade.get("level")) != level_want:
+            continue
+        if ap_want is not None and _matcher_float(
+                grade.get("action_points")) != ap_want:
+            continue
+        if mp_want is not None and _matcher_float(
+                grade.get("movement_points")) != mp_want:
+            continue
+        matched = True
+        for idx, name in enumerate(ELEMENTS):
+            if res_vec[idx] is not None and _matcher_float(
+                    grade.get(f"{name}_res")) != res_vec[idx]:
+                matched = False
+                break
+        if matched:
+            return grade
+    return grade_for_hp(grades, int(max_hp or spawn_hp or 0))
+
+
+def _expected_damage_map(candidates, damage_spells, profile, monsters,
+                         levels, target_resists,
+                         caster_power) -> Dict[int, Dict[int, float]]:
+    """`{monster_id: {spell_id: expected post-resist damage}}` by pricing.
+
+    The dice/crit EV comes from the existing row pricers -- the same
+    `_expanded_level_row` + per-element EV `_rows_for_spell_ids` uses
+    (`expected_damage_by_elem`, the multi-element twin of
+    `spell_row_from_level`'s dominant-only price: a real multi-element
+    cast pays every element, so the dominant pick underprices it by the
+    summed elements). The post-resist application mirrors the env's
+    per-element formula (`floor(dmg * (100+power)/100 * (100-res)/100)`):
+    caster power is the candidate's published context (default the
+    serving paths' enemy-power constant), resists are the TARGET's
+    (the player the monster hits), never the candidate's own defensive
+    resists. Levels pick per candidate grade (`_pick_level` at the
+    matched grade's level / crit ctx from that grade), exactly like the
+    rows `FightAdapter.build` fields for that monster. Fail-open per
+    spell and per candidate: any pricing failure omits that entry.
+    """
+    out: Dict[int, Dict[int, float]] = {}
+    if not candidates or not damage_spells or not levels:
+        return out
+    profile = profile or {}
+    power = _matcher_float(caster_power)
+    if power is None:
+        power = _DEFAULT_ENEMY_POWER
+    res_vec = _raw_resist_vector(target_resists)
+    res_eff = [float(res_vec[idx]) if res_vec is not None
+               and res_vec[idx] is not None else 0.0
+               for idx in range(len(ELEMENTS))]
+    level_resolver = _level_resolver_for(levels)
+    for mid in candidates:
+        try:
+            row = (monsters or {}).get(mid) or {}
+            grade = _pricing_grade(row.get("grades") or [], profile)
+        except Exception:  # noqa: BLE001 - unpriceable candidate: omit it
+            continue
+        ref_level = int(_matcher_positive(grade.get("level"))
+                        or _matcher_positive(profile.get("level")) or 1)
+        caster_ctx = _crit_ctx_from_grade(grade)
+        per: Dict[int, float] = {}
+        for sid in damage_spells:
+            try:
+                lv = _pick_level(levels, int(sid), ref_level)
+                if lv is None:
+                    continue
+                lvx = _expanded_level_row(lv, level_resolver)
+                vec, _heal, _dmin, _dmax = expected_damage_by_elem(
+                    lvx, caster_ctx)
+                total = 0.0
+                for elem, base in enumerate(vec):
+                    if not base or base <= 0:
+                        continue
+                    factor = ((100.0 + power) / 100.0
+                              * (100.0 - res_eff[elem]) / 100.0)
+                    if factor > 0:
+                        total += float(int(float(base) * factor))
+                if total > 0:
+                    per[int(sid)] = float(total)
+            except Exception:  # noqa: BLE001 - unpriceable spell: omit it
+                continue
+        if per:
+            out[int(mid)] = per
+    return out
+
+
+#: Lazily loaded `(levels, monsters)` for damage pricing when the caller
+#: supplies neither (the `plan_value` path passes `monsters=None`). The
+#: adapter primes it from its own graph in `__init__` so the build path
+#: never reloads the shipped tables just to price a candidate.
+_DAMAGE_GRAPH_CACHE = None
+
+
+def _damage_pricing_graph():
+    global _DAMAGE_GRAPH_CACHE
+    if _DAMAGE_GRAPH_CACHE is None:
+        try:
+            levels, monsters, _names, _multi = load_graph()
+            _DAMAGE_GRAPH_CACHE = (levels, monsters)
+        except Exception:  # noqa: BLE001 - no graph: pricing is a no-op
+            _DAMAGE_GRAPH_CACHE = (None, None)
+    return _DAMAGE_GRAPH_CACHE
+
+
 def _identity_profile(actor: dict,
                       grade: Optional[dict],
                       spawn_hp_by_id: Optional[Dict[object, float]] = None
@@ -1903,13 +2210,25 @@ def _identity_profile(actor: dict,
                 break
     if actor.get("name"):
         profile["name"] = actor.get("name")
+    # Damage-pricing context only (unknown to `monster_match` phase 1,
+    # which ignores it): a published caster power prices phase-2
+    # expectations; absent/powerless actors send no key, preserving the
+    # historical profile byte for byte.
+    for key in ("caster_power", "power", "permanent_damage_percent"):
+        if actor.get(key) is not None:
+            number = _matcher_float(actor.get(key))
+            if number is not None:
+                profile["caster_power"] = number
+            break
     return profile
 
 
 def boss_spec_columns(casts_by_slot: Dict[int, object],
                       profiles_by_slot: Dict[int, dict],
                       n_actors: int,
-                      monsters: Optional[Dict[int, dict]] = None
+                      monsters: Optional[Dict[int, dict]] = None,
+                      levels: Optional[Dict[int, dict]] = None,
+                      target_resists=None
                       ) -> Dict[str, np.ndarray]:
     """Boss identity columns for one board, or `{}` when unresolved.
 
@@ -1920,6 +2239,21 @@ def boss_spec_columns(casts_by_slot: Dict[int, object],
     file lands in a parallel worktree) or a raising resolver means
     "unresolved", never a crashed build/allocation -- the caller then
     keeps its legacy spec bit for bit.
+
+    Two-phase damage disambiguation (the shared serving path: both
+    `plan_value._boss_columns` and `FightAdapter.build` resolve through
+    here, with their historical four-argument call unchanged): phase 1
+    is the resolve above on the casts+profile exactly as before. Only
+    when phase 1 leaves several candidates AND the casts carry observed
+    damage (`dealt`/`mean`/...) does phase 2 price each candidate's
+    damaging spells (`_expected_damage_map`, post-resist vs the target
+    resist context -- profile `target_res`, else the `target_resists`
+    argument, else zeros -- at the candidate's caster-power context)
+    and re-resolve with `expected_damage` added to a profile copy.
+    Pricing is fail-open everywhere: an exception, an empty candidate
+    set, missing grade/level data, or an empty priced map leaves the
+    phase-1 result standing. With damage-free casts this function makes
+    exactly the one historical resolve call per slot.
 
     On a resolution the fragment carries batched `[1, n_actors]` spec
     arrays: `monster_id` (0 = unresolved slot) and `boss`, plus the
@@ -1948,16 +2282,73 @@ def boss_spec_columns(casts_by_slot: Dict[int, object],
             return as_int(result)
         return as_int(getattr(result, "monster_id", None))
 
+    def candidate_ids(result) -> List[int]:
+        def as_int(value) -> Optional[int]:
+            if isinstance(value, bool) or value is None:
+                return None
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+        if isinstance(result, dict):
+            raw = result.get("candidates")
+            if isinstance(raw, (list, tuple)):
+                out = [mid for mid in (as_int(v) for v in raw)
+                       if mid is not None]
+                if out:
+                    return out
+            single = resolved_id(result)
+            return [single] if single else []
+        single = resolved_id(result)
+        return [single] if single else []
+
     ids = [0] * int(n_actors)
     any_resolved = False
     for slot, profile in (profiles_by_slot or {}).items():
         slot = int(slot)
         if not 0 <= slot < len(ids):
             continue
+        slot_casts = casts_by_slot.get(slot, ())
         try:
-            mid = resolved_id(resolve(casts_by_slot.get(slot, ()), profile or {}))
+            result = resolve(slot_casts, profile or {})
         except Exception:  # noqa: BLE001 - a raising resolver resolves nothing
-            mid = None
+            result = None
+        mid = resolved_id(result)
+        if mid is None:
+            # Phase 2 (damage): only a multi-candidate phase 1 with
+            # observed damage on the casts can narrow further. Every
+            # failure below leaves phase 1 standing (still unresolved).
+            candidates = candidate_ids(result)
+            damage_spells = _casts_damage_spells(slot_casts)
+            if len(candidates) > 1 and damage_spells:
+                prof = profile if isinstance(profile, dict) else {}
+                expected: Dict[int, Dict[int, float]] = {}
+                try:
+                    price_levels = levels
+                    price_monsters = monsters
+                    if price_levels is None or price_monsters is None:
+                        cached_levels, cached_monsters = \
+                            _damage_pricing_graph()
+                        if price_levels is None:
+                            price_levels = cached_levels
+                        if price_monsters is None:
+                            price_monsters = cached_monsters
+                    tgt_res = prof.get("target_res", target_resists)
+                    caster_power = prof.get("caster_power")
+                    expected = _expected_damage_map(
+                        candidates, damage_spells, prof, price_monsters,
+                        price_levels, tgt_res, caster_power)
+                except Exception:  # noqa: BLE001 - pricing fault: phase 1 stands
+                    expected = {}
+                if expected:
+                    try:
+                        result2 = resolve(
+                            slot_casts,
+                            {**prof, "expected_damage": expected})
+                    except Exception:  # noqa: BLE001 - phase-1 result stands
+                        result2 = None
+                    if candidate_ids(result2):
+                        mid = resolved_id(result2)
         if mid:
             ids[slot] = mid
             any_resolved = True
@@ -2019,6 +2410,13 @@ class FightAdapter:
                 if line.strip():
                     r = json.loads(line)
                     self.learned_kits[r["name"]] = r.get("union_spell_ids") or []
+        # Prime the damage-pricing graph cache with this adapter's own
+        # graph (same dict objects row-building prices from, synthetic
+        # level insertions included) so `boss_spec_columns` phase-2
+        # pricing on the build path never reloads the shipped tables.
+        global _DAMAGE_GRAPH_CACHE
+        if _DAMAGE_GRAPH_CACHE is None:
+            _DAMAGE_GRAPH_CACHE = (self.levels, self.monsters)
 
     def reset_spawn_hp_tracking(self) -> None:
         """Clear this adapter's first-seen-hp dict (new fight)."""
@@ -2537,9 +2935,28 @@ class FightAdapter:
             # max_hp, current-or-6 ap_max, zero resists), which under
             # the matcher's tolerance-0 constraints resolved nothing.
             _profiles[idx] = _identity_profile(actor, _grade, spawn_tracker)
+            # Phase-2 pricing context (matcher phase 1 ignores the key):
+            # the player's published resists are the target resists the
+            # enemy's observed `dealt` was actually taken against.
+            _tgt_vec = _actor_resist_vector(player)
+            if _tgt_vec is not None:
+                _profiles[idx]["target_res"] = _tgt_vec
             _raw_ids = _actor_spell_ids(actor)
+            # Observed damage threaded into the casts: per-cast `dealt`
+            # rows or aggregated `observed_damage` slots the actor dict
+            # carries (live_data shapes). Absent damage sources leave
+            # the casts exactly as the historical damage-free build.
+            _damage_lists = _damage_lists_from_sources(
+                [actor.get(key) for key in
+                 ("observed_damage", "dealt", "damage", "observed_casts",
+                  "casts")])
             if _raw_ids:
-                _casts[idx] = [{"spell_id": sid} for sid in _raw_ids]
+                _casts[idx] = _casts_with_observed_damage(
+                    _raw_ids, _damage_lists)
+            elif _damage_lists:
+                _casts[idx] = _casts_with_observed_damage(
+                    [r.get("spell_id") for r in _casts.get(idx, ())],
+                    _damage_lists)
         spec.update(boss_spec_columns(_casts, _profiles, n, self.monsters))
         # Grid mode (opt-in by presence): emit per-actor cell + arena_id only
         # when every slotted actor carries a recorded cell and an arena can be

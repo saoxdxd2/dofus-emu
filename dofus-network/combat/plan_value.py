@@ -339,6 +339,48 @@ def _published_resists(fighter: Fighter) -> Optional[List[Optional[float]]]:
     return vec if published else None
 
 
+def _board_attributed_damage(board: Board) -> Dict[Any, Dict[Any, List[float]]]:
+    """`{source_id: {spell_id: [dealt, ...]}}` from the board's live_data ring.
+
+    Runs `combat.live_data._fight_actions` attribution over the board's
+    `source_payload` (the `battle_log`/`last_actions` shapes it selects
+    between), so each enemy cast carries the damage it actually dealt.
+    Any failure -- no payload, no live_data, junk rows -- yields `{}`,
+    which leaves every cast damage-free exactly as before.
+    """
+    payload = getattr(board, "source_payload", None)
+    if not isinstance(payload, dict):
+        return {}
+    try:
+        from combat.live_data import _fight_actions
+        rows = _fight_actions(payload)
+    except Exception:  # noqa: BLE001 - no attribution: damage-free casts
+        return {}
+    out: Dict[Any, Dict[Any, List[float]]] = {}
+    try:
+        for row in rows or ():
+            if not isinstance(row, dict):
+                continue
+            source = row.get("source_id", row.get("source"))
+            spell = row.get("spell_id", row.get("spell"))
+            dealt = row.get("dealt")
+            if source is None or spell is None or dealt is None:
+                continue
+            if isinstance(dealt, bool):
+                continue
+            try:
+                spell_id = int(spell)
+                value = float(dealt)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                out.setdefault(source, {}).setdefault(
+                    spell_id, []).append(value)
+    except Exception:  # noqa: BLE001 - junk attribution constrains nothing
+        return {}
+    return out
+
+
 def _spawn_tracker_for(board: Board,
                        spawn_hp_by_id: Optional[Dict[Any, float]]
                        ) -> Dict[Any, float]:
@@ -583,6 +625,14 @@ def _boss_columns(board: Board, cfg: Config, layout,
     value as `spawn_hp` only when no max_hp publishes. A published
     max_hp therefore suppresses the key byte-for-byte, while a later
     poll that drops max_hp still sends the true first-seen hp.
+
+    Two-phase damage: casts carry observed damage when the board's
+    live_data attribution (or fighter-attached shapes) provides it --
+    `dealt` per cast off the payload ring -- and the profile carries
+    the player's published resists (`target_res`) as pricing context.
+    The two-phase re-resolve itself lives in
+    `live_adapter.boss_spec_columns` (shared with `FightAdapter.build`);
+    damage-free boards send damage-free casts and no context keys.
     """
     n = cfg.n_actors
     ids = np.zeros(n, dtype=np.int32)
@@ -602,6 +652,26 @@ def _boss_columns(board: Board, cfg: Config, layout,
             from combat.encounter.live_adapter import boss_spec_columns
         except Exception:  # noqa: BLE001 - unresolved, never a crash
             boss_spec_columns = None
+        # Shared damage-casts helpers (same lazy-home pattern): a failed
+        # import degrades to damage-free casts, the historical build.
+        _casts_with_damage = None
+        _damage_lists_from_sources = None
+        if boss_spec_columns is not None:
+            try:
+                from combat.encounter.live_adapter import (
+                    _casts_with_observed_damage, _damage_lists_from_sources)
+                _casts_with_damage = _casts_with_observed_damage
+            except Exception:  # noqa: BLE001 - damage-free casts stand
+                _casts_with_damage = None
+                _damage_lists_from_sources = None
+        # live_data attribution over this board's payload ring, keyed by
+        # source fighter id; `{}` when the board carries no payload.
+        board_damage = _board_attributed_damage(board)
+        # Phase-2 target resists: the player's published resists (the
+        # target the enemy casts were actually priced against). None
+        # when unpublished -- pricing then applies the zero default.
+        target_res = _published_resists(board.me) if board.me is not None \
+            else None
         if boss_spec_columns is not None:
             casts: Dict[int, Any] = {}
             profiles: Dict[int, Any] = {}
@@ -620,12 +690,40 @@ def _boss_columns(board: Board, cfg: Config, layout,
                         spell_ids.append(int(value))
                     except (TypeError, ValueError):
                         continue
-                if spell_ids:
-                    casts[slot] = [{"spell_id": sid} for sid in spell_ids]
+                if not spell_ids:
+                    spell_ids = [int(s.id)
+                                 for s in getattr(fighter, "spells", ())
+                                 or ()]
+                # Observed damage threaded into the casts (phase 2 in
+                # `boss_spec_columns` prices against it): live_data
+                # attribution off this board's payload ring first, the
+                # fighter's own attached attribution shapes next, and
+                # board `last_actions` only when neither produced any.
+                # No damage anywhere -> the shared helper returns the
+                # exact damage-free cast list built above, byte for byte.
+                damage_lists: Dict[Any, Any] = {}
+                if _damage_lists_from_sources is not None:
+                    sources = [board_damage.get(fighter.id)]
+                    for attr in ("observed_damage", "dealt",
+                                 "observed_casts", "casts"):
+                        sources.append(getattr(fighter, attr, None))
+                    damage_lists = _damage_lists_from_sources(sources)
+                    if not damage_lists:
+                        last_rows = []
+                        for row in getattr(board, "last_actions", ()) or ():
+                            if not isinstance(row, dict):
+                                continue
+                            source = row.get("source_id", row.get("source"))
+                            if source == fighter.id:
+                                last_rows.append(row)
+                        if last_rows:
+                            damage_lists = _damage_lists_from_sources(
+                                [last_rows])
+                if _casts_with_damage is not None:
+                    casts[slot] = _casts_with_damage(spell_ids,
+                                                     damage_lists)
                 else:
-                    casts[slot] = [{"spell_id": int(s.id)}
-                                   for s in getattr(fighter, "spells", ())
-                                   or ()]
+                    casts[slot] = [{"spell_id": sid} for sid in spell_ids]
                 # Omit absent fields entirely: `monster_match` treats
                 # every present field as an exact (tolerance-0) grade
                 # constraint, so sentinels (max_hp=0 for a payload that
@@ -664,6 +762,18 @@ def _boss_columns(board: Board, cfg: Config, layout,
                     profile["mp_dodge"] = fighter.mp_dodge
                 if getattr(fighter, "name", None):
                     profile["name"] = fighter.name
+                # Phase-2 pricing context (ignored by matcher phase 1):
+                # published player resists as the damage target, and a
+                # published enemy power when the fighter carries one.
+                # Absent context sends no keys -- byte-identical profile.
+                if target_res is not None:
+                    profile["target_res"] = target_res
+                caster_power = _matcher_positive(
+                    getattr(fighter, "caster_power", None)
+                    or getattr(fighter, "power", None)
+                    or getattr(fighter, "permanent_damage_percent", None))
+                if caster_power is not None:
+                    profile["caster_power"] = caster_power
                 profiles[slot] = profile
             try:
                 frag = boss_spec_columns(casts, profiles, n, None)
