@@ -555,3 +555,82 @@ def test_missing_expected_spell_unconstrained_and_flat_shape():
     flat_miss = {"spawn_hp": 220,
                  "expected_damage": {7653: _dice_ev(7653) * 3}}
     assert resolve(casts, flat_miss)["candidates"] == [492, 2790]
+
+
+# --- w48-matchfix2: non-finite damage values + one-shot casts iterator ----
+#
+# float() parses nan/inf (and their string forms), and those used to flow
+# through _num into the damage band, where every comparison against nan
+# is False and inf fails the upper edge -- so a NaN/inf expected value
+# excluded its own candidate instead of constraining nothing (the pair
+# only survived via the damage filter's fail-open). Non-finite parses
+# are now malformed/absent at _num, the single parse point (legit
+# shipped grade/profile values are finite, so exact grade matching is
+# unchanged). A generator `casts` was likewise consumed by the spell-id
+# pass, leaving the damage grouping an exhausted iterator; casts are
+# materialized to a list once at resolve entry.
+
+def test_nonfinite_expected_damage_is_unconstrained_for_that_spell():
+    casts = _pink_damage_casts([_dice_ev(7653)])
+    unique_truth = {"monster_id": 492, "candidates": [492], "margin": 1.0}
+    for junk in (float("nan"), float("inf"), float("-inf"), "nan", "inf"):
+        expected = _piwi_pair_expected()
+        expected[492]["7653"] = junk
+        profile = {"spawn_hp": 220, "expected_damage": expected}
+        # The truth's 7653 entry vanishes (unconstrained for that spell)
+        # while its fitting 7669 pricing still counts and the rival's 3x
+        # pricing on both spells still fails -> resolves uniquely. A
+        # band-failing NaN/inf would exclude the truth as well and the
+        # fail-open would hand back the unresolved pair instead.
+        assert resolve(casts, profile) == unique_truth, junk
+    # Flat shape: a non-finite flat entry drops for every candidate,
+    # leaving the fitting 7669 pricing to keep the pair unresolved.
+    flat = {"spawn_hp": 220,
+            "expected_damage": {7653: float("nan"), 7669: _dice_ev(7669)}}
+    flat_result = resolve(casts, flat)
+    assert flat_result["candidates"] == [492, 2790]
+    assert flat_result["monster_id"] is None
+
+
+def test_nonfinite_observed_damage_is_treated_as_missing():
+    profile = {"spawn_hp": 220,
+               "expected_damage": _piwi_pair_expected()}
+    unique_truth = {"monster_id": 492, "candidates": [492], "margin": 1.0}
+    # 7653 observed at inf is missing, so only the finite 7669 median
+    # constrains: the truth fits it, the rival's 3x pricing fails it.
+    # (An inf median would fail every candidate's band -> fail-open pair.)
+    assert resolve(_pink_damage_casts([float("inf")]), profile) == unique_truth
+    # A non-finite value falls through to the next damage alias, like a
+    # non-numeric one: `dealt` still supplies the finite observation.
+    alias_casts = [
+        {"spell_id": 7653, "damage": float("inf"), "dealt": _dice_ev(7653)},
+        {"spell_id": 7669, "damage": _dice_ev(7669)},
+        {"spell_id": 7655},
+        {"spell_id": 7671},
+    ]
+    assert resolve(alias_casts, profile) == unique_truth
+    # No finite observed damage anywhere: byte-identical to no damage.
+    baseline = resolve(_casts(_PINK_CASTS), {"spawn_hp": 220})
+    no_finite = [
+        {"spell_id": 7653, "damage": float("inf")},
+        {"spell_id": 7669, "damage": float("nan")},
+        {"spell_id": 7655},
+        {"spell_id": 7671},
+    ]
+    assert resolve(no_finite, profile) == baseline
+
+
+def test_generator_casts_input_still_narrows_by_damage():
+    # A one-shot iterator must survive both passes: spell-id filtering
+    # consumes it first, damage grouping second. Materialized once at
+    # entry, the damage pass still narrows the spawn_hp pair to 492.
+    damaging = _pink_damage_casts([_dice_ev(7653)])
+    profile = {"spawn_hp": 220,
+               "expected_damage": _piwi_pair_expected()}
+    unique_truth = {"monster_id": 492, "candidates": [492], "margin": 1.0}
+
+    def cast_gen():
+        yield from damaging
+
+    assert resolve(cast_gen(), profile) == unique_truth
+    assert resolve(iter(list(damaging)), profile) == unique_truth
