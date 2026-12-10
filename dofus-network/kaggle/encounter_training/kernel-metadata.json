@@ -7,8 +7,8 @@
   "is_private": true,
   "enable_gpu": false,
   "enable_tpu": true,
-  "enable_internet": true,
-  "machine_shape": "tpuV5e8",
+  "enable_internet": false,
+  "machine_shape": "TpuV5E8",
   "dataset_sources": [
     "tajdinenizar/dofusfarm-encounters-gen"
   ],
