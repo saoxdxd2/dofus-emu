@@ -251,7 +251,9 @@ def wide_table_keys(layout) -> Tuple[str, ...]:
              "spell_range_lock_spell", "spell_range_can_boost",
              "spell_teleport_kind", "spell_teleport_ref", "spell_swap",
              "spell_carry", "spell_throw", "spell_zone_kind",
-             "spell_zone_radius", "spell_zone_damage", "spell_zone_spell"]
+             "spell_zone_radius", "spell_zone_damage", "spell_zone_spell",
+             "spell_zone_endturn", "spell_zone_duration",
+             "spell_zone_elem"]
     keys += list(GRID_ALIGN_TABLES)
     if summons:
         keys += list(SUMMON_TABLES)

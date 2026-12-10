@@ -967,6 +967,23 @@ def range_columns_for_effects(effects,
 #             must never feed the min/max port -- touch rows price kind/
 #             radius/ref only) and for bomb/trigger/dissipate kinds,
 #             which carry no dice of their own this wave.
+#   `zone_endturn` 1.0 iff the winning (last) zone row is effect 402
+#             (`ACTION_FIGHT_ADD_GLYPH_CASTING_SPELL_ENDTURN`, client
+#             script.js:49079); 401 and the 1091 glyph-aura spawn carry
+#             no ENDTURN name and price 0.0. The client lumps
+#             401/402/1091 (`GLYPH_TRIGGERING_SPELLS`), so this split
+#             exists only here: env ticks 402-kind glyphs at the
+#             occupant's turn end and 401/1091 at their turn start.
+#   `zone_duration` the winning zone row's own `duration` field
+#             VERBATIM (-1 = permanent included), never the
+#             mechanic-max `spell_duration` (0-floored, rider-inflated:
+#             `mechanic_columns` below). Last zone row wins, like
+#             kind/radius/spell.
+#   `zone_elem`   payload dominant element index (`ELEMENTS` order:
+#             neutral 0, earth 1, fire 2, water 3, air 4) from the
+#             same `_price_damage_rows` pick that prices
+#             `zone_damage`; over summed spawn rows the element of
+#             the largest-damage row (0 when none prices damage).
 #   `aura`        1.0 when any aura id rides the cast. Row carriage
 #             only: no emission table this wave. Aura does not fit the
 #             zone shape -- a spawn is a multi-effect rider (3055/3057
@@ -1058,19 +1075,21 @@ def _teleport_ref_of(effect: Dict[str, Any], eid: int) -> float:
     return float(_int_field(effect, "diceNum", "dice_num"))
 
 
-def _zone_payload_damage(ref_spell: int, grade: int, level_resolver: Any) -> float:
-    """Dominant-element EV of one trap/glyph payload: the referenced
-    spell's level at 1-based grade rank `grade` (clamped into the
-    list, `diceSide` 0 reads rank 1), tier-selected by the client rule,
-    exec-inline expanded, then priced by the shared damage port.
-    No resolver (or an unknown ref) prices 0 -- never a guessed die:
-    the Touch NdS rows must not feed the min/max port (see the port
-    header below)."""
+def _zone_payload_damage_elem(ref_spell: int, grade: int,
+                                level_resolver: Any) -> Tuple[float, int]:
+    """`(dominant-element EV, element index)` of one trap/glyph
+    payload: the referenced spell's level at 1-based grade rank
+    `grade` (clamped into the list, `diceSide` 0 reads rank 1),
+    tier-selected by the client rule, exec-inline expanded, then
+    priced by the shared damage port (the element is that pick's
+    dominant element, `ELEMENTS` order). No resolver (or an unknown
+    ref) prices (0, 0) -- never a guessed die: the Touch NdS rows
+    must not feed the min/max port (see the port header below)."""
     if level_resolver is None or not ref_spell:
-        return 0.0
+        return 0.0, 0
     levels = _resolver_levels(level_resolver, int(ref_spell))
     if not levels:
-        return 0.0
+        return 0.0, 0
     rank = min(max(int(grade or 1), 1), len(levels))
     selected, _flag = _select_tier_effects(levels[rank - 1], False)
     expanded, _skipped = resolve_executed_effects(
@@ -1078,7 +1097,14 @@ def _zone_payload_damage(ref_spell: int, grade: int, level_resolver: Any) -> flo
         parent_level_id=levels[rank - 1].get("level_id")
         if levels[rank - 1].get("level_id") is not None
         else levels[rank - 1].get("id"))
-    return _price_damage_rows(_damage_rows({"effects": expanded}))[0]
+    priced = _price_damage_rows(_damage_rows({"effects": expanded}))
+    return priced[0], int(priced[1])
+
+
+def _zone_payload_damage(ref_spell: int, grade: int, level_resolver: Any) -> float:
+    """Dominant-element EV of one trap/glyph payload (see
+    `_zone_payload_damage_elem`, which also carries its element)."""
+    return _zone_payload_damage_elem(ref_spell, grade, level_resolver)[0]
 
 
 def telezone_columns_for_effects(effects,
@@ -1092,7 +1118,9 @@ def telezone_columns_for_effects(effects,
         "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
         "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
         "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
-        "aura": 0.0}
+        "aura": 0.0, "zone_endturn": 0.0, "zone_duration": 0.0,
+        "zone_elem": 0.0}
+    _zone_elem_best = -1.0
     for effect in effects or []:
         if not isinstance(effect, dict):
             continue
@@ -1109,13 +1137,26 @@ def telezone_columns_for_effects(effects,
         elif eid in ZONE_KIND_BY_EFFECT:
             out["zone_kind"] = ZONE_KIND_BY_EFFECT[eid]
             out["zone_radius"] = zone_radius_of(effect)
+            # Winning-row timing columns: 402 alone is the ENDTURN
+            # family (401/1091 price 0.0), and duration is this row's
+            # own `duration` verbatim -- -1 permanent survives, unlike
+            # the mechanic-max `duration` in `mechanic_columns`.
+            out["zone_endturn"] = 1.0 if eid == 402 else 0.0
+            out["zone_duration"] = float(_int_field(effect, "duration"))
             ref = _int_field(effect, "diceNum", "dice_num")
             out["zone_spell"] = float(ref) if eid in ZONE_SPAWN_EFFECTS \
                 else 0.0
             if eid in ZONE_SPAWN_EFFECTS:
                 grade = _int_field(effect, "diceSide", "dice_side")
-                out["zone_damage"] += _zone_payload_damage(
+                _row_dmg, _row_elem = _zone_payload_damage_elem(
                     ref, grade, level_resolver)
+                out["zone_damage"] += _row_dmg
+                if _row_dmg >= _zone_elem_best:
+                    _zone_elem_best = _row_dmg
+                    out["zone_elem"] = float(_row_elem)
+            else:
+                _zone_elem_best = -1.0
+                out["zone_elem"] = 0.0
             if eid in (BOMB_ADD_EFFECT, BOMB_REMOVE_EFFECT):
                 amount = _shield_base_roll(effect)
                 out["bomb_count"] += amount if eid == BOMB_ADD_EFFECT \
@@ -1628,7 +1669,8 @@ def mechanic_columns(level: Dict[str, Any],
            "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
            "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
            "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
-           "aura": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
+           "aura": 0.0, "zone_endturn": 0.0, "zone_duration": 0.0,
+           "zone_elem": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
            "cast_in_diagonal": 0.0}
     expanded = _expanded_effects(level, level_resolver)
     # Range-modifier family (see `range_columns_for_effects`): caster delta
@@ -1800,6 +1842,12 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         "zone_spell": float(rec.get("zone_spell") or 0.0),
         "bomb_count": float(rec.get("bomb_count") or 0.0),
         "aura": float(rec.get("aura") or 0.0),
+        # Zone timing columns off the record verbatim (`zone_duration`
+        # -1 permanent included; `-1.0 or 0.0` keeps -1.0, only an
+        # absent/0.0 value reads the 0 default).
+        "zone_endturn": float(rec.get("zone_endturn") or 0.0),
+        "zone_duration": float(rec.get("zone_duration") or 0.0),
+        "zone_elem": float(rec.get("zone_elem") or 0.0),
         # Grid-alignment carriage off the record: explicit row keys win,
         # then the typed record's los/line/diagonal (encode_level /
         # encode_official), then a level-shaped record's raw/graph

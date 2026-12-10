@@ -1524,6 +1524,7 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
            "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
            "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
+           "zone_endturn": 0.0, "zone_duration": 0.0, "zone_elem": 0.0,
            "aura": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
            "cast_in_diagonal": 0.0}
     expanded = _expand_effects(level_row, level_row.get("effects") or [],
@@ -1792,6 +1793,11 @@ def _apply_telezone_columns(row: dict, mech: dict) -> dict:
     row["zone_radius"] = float(mech.get("zone_radius", 0.0) or 0.0)
     row["zone_damage"] = float(mech.get("zone_damage", 0.0) or 0.0)
     row["zone_spell"] = float(mech.get("zone_spell", 0.0) or 0.0)
+    # Zone timing columns verbatim (`zone_duration` -1 permanent is
+    # truthy, so the `or 0.0` keeps it; absent/0.0 reads 0).
+    row["zone_endturn"] = float(mech.get("zone_endturn", 0.0) or 0.0)
+    row["zone_duration"] = float(mech.get("zone_duration", 0.0) or 0.0)
+    row["zone_elem"] = float(mech.get("zone_elem", 0.0) or 0.0)
     row["bomb_count"] = float(mech.get("bomb_count", 0.0) or 0.0)
     row["aura"] = float(mech.get("aura", 0.0) or 0.0)
     return row
@@ -1989,6 +1995,9 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_zone_radius", "zone_radius"),
     ("spell_zone_damage", "zone_damage"),
     ("spell_zone_spell", "zone_spell"),
+    ("spell_zone_endturn", "zone_endturn"),
+    ("spell_zone_duration", "zone_duration"),
+    ("spell_zone_elem", "zone_elem"),
     ("spell_test_los", "test_los"),
     ("spell_cast_in_line", "cast_in_line"),
     ("spell_cast_in_diagonal", "cast_in_diagonal"),
@@ -3150,7 +3159,7 @@ class FightAdapter:
             # the columns above: the env position/zone application
             # consuming them is follow-up work, so `observe` never emits
             # them and width is unchanged). Presence-gated on this same
-            # flag: with `mech_tables=False` none of the nine keys exist
+            # flag: with `mech_tables=False` none of the twelve keys exist
             # and the fight is bit-identical. Shapes follow the
             # spell-keyed conventions: `spell_teleport_kind` is the
             # variant code (1 dest-cell 4, 2 symmetric 1106, 3
@@ -3169,7 +3178,12 @@ class FightAdapter:
             # `spell_zone_damage` (trap/glyph payload EV resolved at
             # row-build through the levels resolver, rows sum), and
             # `spell_zone_spell` (the payload spell id, 0 = none, the
-            # range_spell shape). `bomb_count`/`aura` carriage stays on
+            # range_spell shape), plus the zone timing triple:
+            # `spell_zone_endturn` (1.0 iff the winning zone row is
+            # effect 402), `spell_zone_duration` (that row's own
+            # duration verbatim, -1 permanent preserved), and
+            # `spell_zone_elem` (payload dominant element index,
+            # ELEMENTS order). `bomb_count`/`aura` carriage stays on
             # the row only -- no tables this wave (aura emission was
             # assessed and deferred: see `mechanics` TELEZONE block).
             tables["spell_teleport_kind"] = table(
@@ -3190,6 +3204,12 @@ class FightAdapter:
                 "zone_damage", lambda r: r.get("zone_damage", 0.0))
             tables["spell_zone_spell"] = table(
                 "zone_spell", lambda r: r.get("zone_spell", 0.0))
+            tables["spell_zone_endturn"] = table(
+                "zone_endturn", lambda r: r.get("zone_endturn", 0.0))
+            tables["spell_zone_duration"] = table(
+                "zone_duration", lambda r: r.get("zone_duration", 0.0))
+            tables["spell_zone_elem"] = table(
+                "zone_elem", lambda r: r.get("zone_elem", 0.0))
             # Grid-alignment carriage (physics-only, `env.GRID_ALIGN_TABLES`:
             # env enforces in grid mode, `observe` never emits them, so
             # width is unchanged). Presence-gated on this same flag: with

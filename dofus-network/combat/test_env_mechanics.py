@@ -5374,5 +5374,389 @@ class TeleportCarryEnvTests(unittest.TestCase):
         self.assertEqual(walk_land, self._slot(state, "prev_cell", 0))
 
 
+class ZoneEnvTests(unittest.TestCase):
+    """Glyph/trap zone entities (SPECADD zonetick s4): spawn scatter
+    (diamond radius, landed casts), trap fire on walk/slide/teleport
+    landings + spawn-onto-enemy, glyph ticks at the OCCUPANT's turn
+    boundary (401/1091 kind at turn start, 402 kind at turn end),
+    finite/permanent rounds, dissipate by kind+owner-team, and the
+    pairwise/no-zone identity. Boards are synthetic grid specs on
+    open-field arenas (TeleportCarryEnvTests pattern); slot0 is the
+    team-0 zone caster, slot1 the enemy."""
+
+    def _install(self, mid, flags=None):
+        from combat.encounter import grid_arenas as ga
+        if flags is None:
+            flags = np.full(ga.NB_CELLS, 3, np.int32)
+        arena = ga.build_arena(mid, flags=np.asarray(flags, dtype=np.int32),
+                               with_los=True)
+        ga._CACHE[(arena.map_id, True)] = arena
+        ga._CACHE[(arena.map_id, False)] = arena
+        return arena, mid
+
+    @staticmethod
+    def _pt(base, dx, dy):
+        from combat.encounter import grid_arenas as ga
+        ox, oy = ga.cell_point(base)
+        return ga.POINT_OF[(ox + dx, oy + dy)]
+
+    def _board(self, cells, aid, *, allies=1, sequential=False,
+               first_team=0):
+        n = len(cells)
+        cfg = Config(allies=allies, enemies=n - allies, spells=3,
+                     max_rounds=8, max_dist=12, casts_per_turn=4,
+                     sequential_casts=sequential)
+
+        def col(values=(), dtype=np.float32, default=0.0):
+            arr = np.full((1, n, 3), default, dtype)
+            for (a, s), v in values:
+                arr[0, a, s] = v
+            return XP.asarray(arr)
+
+        all_slots = [(a, s) for a in range(n) for s in (0, 1, 2)]
+        tables = {
+            "spell_ap": col([(k, 12.0) for k in all_slots]),
+            "spell_rmin": col([(k, 1.0) for k in all_slots]),
+            "spell_rmax": col([(k, 10.0) for k in all_slots]),
+            "spell_damage": col(()), "spell_heal": col(()),
+            "spell_element": col((), np.int32),
+            "spell_ally": col((), bool),
+            "spell_push": col(()), "spell_swap": col(()),
+            "spell_zone_kind": col(()), "spell_zone_radius": col(()),
+            "spell_zone_damage": col(()), "spell_zone_spell": col(()),
+            "spell_zone_endturn": col(()), "spell_zone_duration": col(()),
+            "spell_zone_elem": col(()),
+        }
+        spec = {
+            "hp": XP.asarray([[200.0] * n]),
+            "max_hp": XP.asarray([[200.0] * n]),
+            "ap_max": XP.asarray([[12.0] * n], dtype=np.float32),
+            "mp_max": XP.asarray([[3.0] * n], dtype=np.float32),
+            "power": XP.zeros((1, n)),
+            "res": XP.zeros((1, n, 5)),
+            "dist": XP.asarray([[3.0] * n]),
+            "initiative": XP.zeros((1, n)),
+            "alive": XP.asarray([[True] * n]),
+            "first_team": XP.asarray([first_team], dtype=np.int32),
+            "cell": XP.asarray([cells], dtype=np.int32),
+            "arena_id": XP.asarray([aid], dtype=np.int32),
+        }
+        return spec, tables, cfg
+
+    def _pair(self, mid, a_off=(0, 0), b_off=(2, 0)):
+        arena, aid = self._install(mid)
+        base = 210
+        cells = [self._pt(base, *a_off), self._pt(base, *b_off)]
+        spec, tables, cfg = self._board(cells, aid)
+        return arena, aid, base, cells, spec, tables, cfg
+
+    @staticmethod
+    def _set(tables, key, actor, slot, value):
+        arr = np.asarray(tables[key]).copy()
+        arr[0, actor, slot] = value
+        tables[key] = XP.asarray(arr)
+
+    def _zone_spell(self, tables, actor=0, slot=0, *, kind, radius=0.0,
+                    dmg=0.0, spell=0.0, endturn=0.0, dur=0.0, elem=0.0):
+        for key, val in (("spell_zone_kind", kind),
+                         ("spell_zone_radius", radius),
+                         ("spell_zone_damage", dmg),
+                         ("spell_zone_spell", spell),
+                         ("spell_zone_endturn", endturn),
+                         ("spell_zone_duration", dur),
+                         ("spell_zone_elem", elem)):
+            self._set(tables, key, actor, slot, val)
+
+    @staticmethod
+    def _acts(moves, spells, targets):
+        return {"move": XP.asarray([moves], dtype=np.int32),
+                "spell": XP.asarray([spells], dtype=np.int32),
+                "target": XP.asarray([targets], dtype=np.int32)}
+
+    @staticmethod
+    def _seed_zone(state, cell, *, kind, owner, dmg=0.0, elem=0, spell=0,
+                   endturn=0, rounds=-1):
+        st = dict(state)
+        for key, val in (("zone_kind_cell", kind), ("zone_owner", owner),
+                         ("zone_dmg", dmg), ("zone_elem", elem),
+                         ("zone_spell", spell),
+                         ("zone_endturn_cell", endturn),
+                         ("zone_rounds", rounds)):
+            arr = np.asarray(st[key]).copy()
+            arr[0, cell] = val
+            st[key] = XP.asarray(arr)
+        return st
+
+    @staticmethod
+    def _zone_at(state, key, cell):
+        return np.asarray(state[key])[0, cell]
+
+    @staticmethod
+    def _hp(state, a):
+        return float(np.asarray(state["hp"])[0, a])
+
+    @staticmethod
+    def _cell(state, a):
+        return int(np.asarray(state["cell"])[0, a])
+
+    # -- spawn ---------------------------------------------------------------
+
+    def test_trap_spawn_onto_enemy_fires_immediately_and_consumes(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(999902)
+        self._zone_spell(tables, kind=1.0, dmg=25.0, spell=555.0, dur=0.0)
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertAlmostEqual(175.0, self._hp(state, 1))
+        self.assertEqual(0, self._zone_at(state, "zone_kind_cell", cells[1]),
+                         "spawn-fired trap cell must be consumed")
+
+    def test_glyph_spawn_no_immediate_fire_diamond_shape(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(999903)
+        self._zone_spell(tables, kind=2.0, radius=1.0, dmg=20.0, spell=444.0,
+                         endturn=1.0, dur=2.0)
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        # 402-kind: no tick at this step's boundary either (the enemy
+        # is incoming, not ending) -- glyphs never fire at spawn.
+        self.assertAlmostEqual(200.0, self._hp(state, 1))
+        self.assertEqual(2, self._zone_at(state, "zone_kind_cell", cells[1]))
+        self.assertEqual(2, self._zone_at(state, "zone_kind_cell",
+                                          self._pt(base, 3, 0)),
+                         "radius-1 diamond covers the (3,0) neighbour")
+        self.assertEqual(0, self._zone_at(state, "zone_kind_cell",
+                                          self._pt(base, 4, 0)),
+                         "radius-1 diamond stops before (4,0)")
+        self.assertEqual(0, self._zone_at(state, "zone_owner", cells[1]))
+        self.assertEqual(2, self._zone_at(state, "zone_rounds", cells[1]))
+        self.assertEqual(1, self._zone_at(state, "zone_endturn_cell",
+                                          cells[1]))
+
+    # -- trap landings ---------------------------------------------------------
+
+    def test_trap_armed_walk_in_pays_once_and_consumes(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(999904)
+        land = self._pt(base, 1, 0)
+        state = initial_state(spec, tables, cfg)
+        state = self._seed_zone(state, land, kind=1, owner=0, dmg=30.0)
+        # Team-0 pass: the trap sits empty, nothing fires.
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        self.assertAlmostEqual(200.0, self._hp(state, 1))
+        # Enemy approach-walk lands on (1,0): pays once, consumed.
+        state = step(state, self._acts([1, 0], [3, 3], [0, 0]), tables, cfg)
+        self.assertEqual(land, self._cell(state, 1))
+        self.assertAlmostEqual(170.0, self._hp(state, 1))
+        self.assertEqual(0, self._zone_at(state, "zone_kind_cell", land))
+        # A full round later (enemy still standing there at its own
+        # turn start): no re-pay -- traps never fire on standing.
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        self.assertAlmostEqual(170.0, self._hp(state, 1))
+
+    def test_slide_in_trap_pays_before_collision(self):
+        from combat.encounter import grid_arenas as ga
+        base = 210
+        flags = np.full(ga.NB_CELLS, 3, np.int32)
+        flags[self._pt(base, 3, 0)] = 0
+        arena, aid = self._install(999905, flags)
+        cells = [self._pt(base, 0, 0), self._pt(base, 1, 0)]
+        spec, tables, cfg = self._board(cells, aid)
+        self._set(tables, "spell_push", 0, 0, 5.0)
+        land = self._pt(base, 2, 0)
+        state = dict(initial_state(spec, tables, cfg))
+        res = np.asarray(state["res"]).copy()
+        res[0, 1, 2] = 50.0  # fire resist halves the trap (elem 2)
+        state["res"] = XP.asarray(res)
+        state = self._seed_zone(state, land, kind=1, owner=0, dmg=30.0,
+                                 elem=2)
+        state = step(state, self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertEqual(land, self._cell(state, 1),
+                         "unwalkable (3,0) stops the slide on (2,0)")
+        # Trap first: floor(30 * 0.5) = 15; collision: flat 50 neutral.
+        self.assertAlmostEqual(200.0 - 15.0 - 50.0, self._hp(state, 1))
+        self.assertEqual(0, self._zone_at(state, "zone_kind_cell", land))
+
+    def test_swap_landing_on_trap_fires(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(999906)
+        self._set(tables, "spell_swap", 0, 0, 1.0)
+        state = initial_state(spec, tables, cfg)
+        # Trap owned by slot0 sitting on slot0's cell: the swap puts
+        # the enemy there, and the positional landing fires it.
+        state = self._seed_zone(state, cells[0], kind=1, owner=0, dmg=33.0)
+        state = step(state, self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertEqual(cells[1], self._cell(state, 0))
+        self.assertEqual(cells[0], self._cell(state, 1))
+        self.assertAlmostEqual(200.0 - 33.0, self._hp(state, 1))
+        self.assertEqual(0, self._zone_at(state, "zone_kind_cell", cells[0]))
+
+    # -- glyph ticks -----------------------------------------------------------
+
+    def test_401_glyph_ticks_only_at_occupant_turn_start(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(999907)
+        state = initial_state(spec, tables, cfg)
+        state = self._seed_zone(state, cells[1], kind=2, owner=0, dmg=20.0,
+                                 rounds=5)
+        # Owner standing in its own glyph never ticks (team filter).
+        state = self._seed_zone(state, cells[0], kind=2, owner=0, dmg=20.0,
+                                 rounds=5)
+        # Team-0 step ends into the enemy's turn start: one tick.
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        self.assertAlmostEqual(180.0, self._hp(state, 1))
+        self.assertEqual(4, self._zone_at(state, "zone_rounds", cells[1]))
+        # Enemy's own step: no tick at its end, none at team-0's start
+        # for the enemy (incoming team is slot0's).
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        self.assertAlmostEqual(180.0, self._hp(state, 1))
+        self.assertAlmostEqual(200.0, self._hp(state, 0))
+        # Next flip into the enemy turn: second tick, rounds spend.
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        self.assertAlmostEqual(160.0, self._hp(state, 1))
+        self.assertEqual(3, self._zone_at(state, "zone_rounds", cells[1]))
+
+    def test_401_glyph_does_not_fire_on_entry(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(999908)
+        land = self._pt(base, 1, 0)
+        state = initial_state(spec, tables, cfg)
+        state = self._seed_zone(state, land, kind=2, owner=0, dmg=20.0,
+                                 rounds=5)
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        state = step(state, self._acts([1, 0], [3, 3], [0, 0]), tables, cfg)
+        self.assertEqual(land, self._cell(state, 1))
+        self.assertAlmostEqual(200.0, self._hp(state, 1),
+                               "walking into a glyph is not a trigger")
+        self.assertEqual(5, self._zone_at(state, "zone_rounds", land))
+        # The next flip into the enemy's turn ticks it standing there.
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        self.assertAlmostEqual(180.0, self._hp(state, 1))
+
+    def test_402_glyph_ticks_only_at_occupant_turn_end(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(999909)
+        state = initial_state(spec, tables, cfg)
+        state = self._seed_zone(state, cells[1], kind=2, owner=0, dmg=20.0,
+                                 endturn=1, rounds=5)
+        # Team-0 step + flip into enemy turn: 402 does not tick.
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        self.assertAlmostEqual(200.0, self._hp(state, 1))
+        # Enemy step ends: the occupant's turn-end tick lands.
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        self.assertAlmostEqual(180.0, self._hp(state, 1))
+        self.assertEqual(4, self._zone_at(state, "zone_rounds", cells[1]))
+        # Team-0 step: no further tick.
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        self.assertAlmostEqual(180.0, self._hp(state, 1))
+
+    def test_finite_glyph_expires_and_permanent_persists(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(999910)
+        # Finite: one tick spends the only round and clears the cell.
+        state = initial_state(spec, tables, cfg)
+        state = self._seed_zone(state, cells[1], kind=2, owner=0, dmg=20.0,
+                                 rounds=1)
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        self.assertAlmostEqual(180.0, self._hp(state, 1))
+        self.assertEqual(0, self._zone_at(state, "zone_kind_cell", cells[1]))
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        self.assertAlmostEqual(180.0, self._hp(state, 1),
+                               "expired glyph must not tick again")
+        # Permanent (-1): ticks every occupant turn-start, never
+        # decrements; an empty glyph cell keeps its rounds (rounds
+        # spend only on a ticking boundary).
+        arena, aid, base, cells, spec, tables, cfg = self._pair(999911)
+        empty = self._pt(base, 0, 3)
+        state = initial_state(spec, tables, cfg)
+        state = self._seed_zone(state, cells[1], kind=2, owner=0, dmg=20.0,
+                                 rounds=-1)
+        state = self._seed_zone(state, empty, kind=2, owner=0, dmg=20.0,
+                                 rounds=1)
+        for _ in range(3):
+            state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        self.assertAlmostEqual(160.0, self._hp(state, 1))
+        self.assertEqual(-1, self._zone_at(state, "zone_rounds", cells[1]))
+        self.assertEqual(2, self._zone_at(state, "zone_kind_cell", empty))
+        self.assertEqual(1, self._zone_at(state, "zone_rounds", empty))
+
+    # -- dissipate -------------------------------------------------------------
+
+    def test_dissipate_clears_kind_and_owner_team_only(self):
+        for mid, diss_kind, gone_kind in ((999912, 6.0, 2), (999913, 7.0, 1)):
+            with self.subTest(dissipate_kind=diss_kind):
+                arena, aid, base, cells, spec, tables, cfg = self._pair(mid)
+                self._zone_spell(tables, slot=1, kind=diss_kind)
+                state = initial_state(spec, tables, cfg)
+                other_kind = 1 if gone_kind == 2 else 2
+                c_enemy = self._pt(base, 0, 3)
+                c_own = self._pt(base, 0, 4)
+                c_other = self._pt(base, 0, 5)
+                state = self._seed_zone(state, c_enemy, kind=gone_kind,
+                                         owner=1, dmg=10.0)
+                state = self._seed_zone(state, c_own, kind=gone_kind,
+                                         owner=0, dmg=10.0)
+                state = self._seed_zone(state, c_other, kind=other_kind,
+                                         owner=1, dmg=10.0)
+                state = step(state, self._acts([1, 1], [1, 3], [1, 0]),
+                             tables, cfg)
+                self.assertEqual(0, self._zone_at(state, "zone_kind_cell",
+                                                  c_enemy),
+                                 "target team's zones of the kind clear")
+                self.assertEqual(gone_kind,
+                                 self._zone_at(state, "zone_kind_cell", c_own),
+                                 "caster team's zones survive")
+                self.assertEqual(other_kind,
+                                 self._zone_at(state, "zone_kind_cell",
+                                               c_other),
+                                 "the other kind survives")
+
+    # -- sequential twin ---------------------------------------------------------
+
+    def test_sequential_401_glyph_ticks_at_flip(self):
+        arena, aid = self._install(999914)
+        base = 210
+        cells = [self._pt(base, 0, 0), self._pt(base, 2, 0)]
+        spec, tables, cfg = self._board(cells, aid, sequential=True)
+        state = initial_state(spec, tables, cfg)
+        state = self._seed_zone(state, cells[1], kind=2, owner=0, dmg=20.0,
+                                 rounds=5)
+        # Slot0 passes (hold): its micro-step flips to the enemy team,
+        # and the 401 glyph ticks at that flip.
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        self.assertEqual(1, int(np.asarray(state["acting_team"])[0]))
+        self.assertAlmostEqual(180.0, self._hp(state, 1))
+        self.assertEqual(4, self._zone_at(state, "zone_rounds", cells[1]))
+
+    # -- presence gates ----------------------------------------------------------
+
+    def test_pairwise_zone_tables_are_pure_noop(self):
+        spec_a, tables_a = board(player_dist=3.0, enemy_dist=3.0)
+        spec_b, tables_b = board(player_dist=3.0, enemy_dist=3.0,
+                                 zone_kind=2.0, zone_radius=1.0,
+                                 zone_damage=50.0, zone_spell=444.0,
+                                 zone_endturn=1.0, zone_duration=2.0,
+                                 zone_elem=2.0)
+        plain = initial_state(spec_a, tables_a, CFG)
+        laden = initial_state(spec_b, tables_b, CFG)
+        for st in (plain, laden):
+            self.assertNotIn("cell", st)
+            self.assertNotIn("zone_kind_cell", st)
+        for _ in range(2):
+            plain = step(plain, act(spell=0, target=1), tables_a, CFG)
+            laden = step(laden, act(spell=0, target=1), tables_b, CFG)
+            for key in ("hp", "ap", "mp", "dist", "alive"):
+                np.testing.assert_array_equal(np.asarray(plain[key]),
+                                              np.asarray(laden[key]),
+                                              err_msg=key)
+            self.assertNotIn("zone_kind_cell", laden)
+
+    def test_grid_without_zone_tables_has_no_zone_state(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(999915)
+        for key in ("spell_zone_kind", "spell_zone_radius",
+                    "spell_zone_damage", "spell_zone_spell",
+                    "spell_zone_endturn", "spell_zone_duration",
+                    "spell_zone_elem"):
+            tables.pop(key)
+        state = initial_state(spec, tables, cfg)
+        self.assertNotIn("zone_kind_cell", state)
+        state = step(state, self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertNotIn("zone_kind_cell", state)
+
+
 if __name__ == "__main__":
     unittest.main()

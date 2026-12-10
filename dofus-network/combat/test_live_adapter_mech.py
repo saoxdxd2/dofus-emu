@@ -148,7 +148,8 @@ class MechanicColumnsJsonlTests(unittest.TestCase):
                           "swap": 0.0, "carry": 0.0, "throw": 0.0,
                           "zone_kind": 0.0, "zone_radius": 0.0,
                           "zone_damage": 0.0, "zone_spell": 0.0,
-                          "bomb_count": 0.0, "aura": 0.0,
+                          "zone_endturn": 0.0, "zone_duration": 0.0,
+                          "zone_elem": 0.0, "bomb_count": 0.0, "aura": 0.0,
                           "test_los": 0.0, "cast_in_line": 0.0,
                           "cast_in_diagonal": 0.0,
                           "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0,
@@ -955,7 +956,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
               "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
               "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
-              "bomb_count": 0.0, "aura": 0.0,
+              "zone_endturn": 0.0, "zone_duration": 0.0,
+              "zone_elem": 0.0, "bomb_count": 0.0, "aura": 0.0,
               "test_los": 0.0, "cast_in_line": 1.0,
               "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
@@ -997,7 +999,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
               "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
               "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
-              "bomb_count": 0.0, "aura": 0.0,
+              "zone_endturn": 0.0, "zone_duration": 0.0,
+              "zone_elem": 0.0, "bomb_count": 0.0, "aura": 0.0,
               "test_los": 1.0, "cast_in_line": 0.0,
               "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
@@ -1040,7 +1043,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
               "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
               "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
-              "bomb_count": 0.0, "aura": 0.0,
+              "zone_endturn": 0.0, "zone_duration": 0.0,
+              "zone_elem": 0.0, "bomb_count": 0.0, "aura": 0.0,
               "test_los": 0.0, "cast_in_line": 0.0,
               "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
@@ -1084,7 +1088,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
               "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
               "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
-              "bomb_count": 0.0, "aura": 0.0,
+              "zone_endturn": 0.0, "zone_duration": 0.0,
+              "zone_elem": 0.0, "bomb_count": 0.0, "aura": 0.0,
               "test_los": 1.0, "cast_in_line": 0.0,
               "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
@@ -1127,7 +1132,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
               "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
               "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
-              "bomb_count": 0.0, "aura": 0.0,
+              "zone_endturn": 0.0, "zone_duration": 0.0,
+              "zone_elem": 0.0, "bomb_count": 0.0, "aura": 0.0,
               "test_los": 0.0, "cast_in_line": 0.0,
               "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
@@ -1941,7 +1947,8 @@ class PositionalConditionRetentionTests(unittest.TestCase):
                  "range_can_boost",
                  "teleport_kind", "teleport_ref", "swap", "carry",
                  "throw", "zone_kind", "zone_radius", "zone_damage",
-                 "zone_spell", "bomb_count", "aura",
+                 "zone_spell", "zone_endturn", "zone_duration",
+                 "zone_elem", "bomb_count", "aura",
                  "test_los", "cast_in_line", "cast_in_diagonal",
                  "self_damage", "self_damage_elem", "self_heal",
                  "state_add_self_id", "state_add_self_duration",
@@ -2174,7 +2181,8 @@ class SummonEmissionTests(unittest.TestCase):
                  "range_can_boost",
                  "teleport_kind", "teleport_ref", "swap", "carry",
                  "throw", "zone_kind", "zone_radius", "zone_damage",
-                 "zone_spell", "bomb_count", "aura",
+                 "zone_spell", "zone_endturn", "zone_duration",
+                 "zone_elem", "bomb_count", "aura",
                  "test_los", "cast_in_line", "cast_in_diagonal",
                          "self_damage", "self_damage_elem", "self_heal",
                          "state_add_self_id", "state_add_self_duration",
@@ -4018,7 +4026,9 @@ class RangeModifierTests(unittest.TestCase):
 TELEZONE_TABLES = ("spell_teleport_kind", "spell_teleport_ref",
                    "spell_swap", "spell_carry", "spell_throw",
                    "spell_zone_kind", "spell_zone_radius",
-                   "spell_zone_damage", "spell_zone_spell")
+                   "spell_zone_damage", "spell_zone_spell",
+                   "spell_zone_endturn", "spell_zone_duration",
+                   "spell_zone_elem")
 
 
 class TelezoneTests(unittest.TestCase):
@@ -4162,6 +4172,11 @@ class TelezoneTests(unittest.TestCase):
         self.assertEqual(1.0, got["zone_radius"])
         self.assertEqual(4156.0, got["zone_spell"])
         self.assertEqual(16.0, got["zone_damage"])
+        # Trap timing columns: not an ENDTURN row, placement duration
+        # 0 verbatim, payload 4156 dominant element fire (2).
+        self.assertEqual((0.0, 0.0, 2.0),
+                         (got["zone_endturn"], got["zone_duration"],
+                          got["zone_elem"]))
         # Without a resolver the spawn still prices kind/radius/ref,
         # damage 0 (the no-guessed-die rule).
         _lv, got = self.cols(65, 321)
@@ -4174,12 +4189,22 @@ class TelezoneTests(unittest.TestCase):
         self.assertEqual((2.0, 3.0, 294.0, 38.0),
                          (got["zone_kind"], got["zone_radius"],
                           got["zone_spell"], got["zone_damage"]))
+        # 401: not ENDTURN, placement duration 3 verbatim, payload
+        # 294 dominant element neutral (0).
+        self.assertEqual((0.0, 3.0, 0.0),
+                         (got["zone_endturn"], got["zone_duration"],
+                          got["zone_elem"]))
         # 402 spell 476 lv2378 -> 349 grade 4 (dice_side 4): rank-4
         # payload level prices 15.5 dominant EV.
         _lv, got = self.cols(476, 2378, resolver=True)
         self.assertEqual((2.0, 349.0, 15.5),
                          (got["zone_kind"], got["zone_spell"],
                           got["zone_damage"]))
+        # 402 is the ENDTURN family: placement duration 2 verbatim,
+        # payload 349 grade-4 dominant element air (4: effect 98).
+        self.assertEqual((1.0, 2.0, 4.0),
+                         (got["zone_endturn"], got["zone_duration"],
+                          got["zone_elem"]))
         # 1091 spell 13 lv61 places three glyphs: kind/ref/radius are
         # the last row's slot (8259, zone `P`), damage sums the three
         # payloads (non-damage 1172/753 lines price 0).
@@ -4187,6 +4212,18 @@ class TelezoneTests(unittest.TestCase):
         self.assertEqual((2.0, 0.0, 8259.0, 0.0),
                          (got["zone_kind"], got["zone_radius"],
                           got["zone_spell"], got["zone_damage"]))
+        # 1091 is not in the 402 ENDTURN family; the winning (last)
+        # row's duration is 1 and its payload prices no damage.
+        self.assertEqual((0.0, 1.0, 0.0),
+                         (got["zone_endturn"], got["zone_duration"],
+                          got["zone_elem"]))
+        # Permanent placement rows keep -1 verbatim (the lossy
+        # mechanic-max `duration` would floor it to 0): shipped 402
+        # spell 947 lv5201 carries duration -1.
+        _lv, got = self.cols(947, 5201)
+        self.assertEqual((2.0, 1.0, -1.0),
+                         (got["zone_kind"], got["zone_endturn"],
+                          got["zone_duration"]))
 
     def test_zone_emission_tables(self):
         _adapter, tables, _lv = self.single_tables(65)
@@ -4194,11 +4231,25 @@ class TelezoneTests(unittest.TestCase):
         self.assertEqual(1.0, float(tables["spell_zone_radius"][0, 0, 0]))
         self.assertEqual(16.0, float(tables["spell_zone_damage"][0, 0, 0]))
         self.assertEqual(4156.0, float(tables["spell_zone_spell"][0, 0, 0]))
+        self.assertEqual((0.0, 0.0, 2.0),
+                         (float(tables["spell_zone_endturn"][0, 0, 0]),
+                          float(tables["spell_zone_duration"][0, 0, 0]),
+                          float(tables["spell_zone_elem"][0, 0, 0])))
         _adapter, tables, _lv = self.single_tables(298)
         self.assertEqual(2.0, float(tables["spell_zone_kind"][0, 0, 0]))
         self.assertEqual(3.0, float(tables["spell_zone_radius"][0, 0, 0]))
         self.assertEqual(38.0, float(tables["spell_zone_damage"][0, 0, 0]))
         self.assertEqual(294.0, float(tables["spell_zone_spell"][0, 0, 0]))
+        self.assertEqual((0.0, 3.0, 0.0),
+                         (float(tables["spell_zone_endturn"][0, 0, 0]),
+                          float(tables["spell_zone_duration"][0, 0, 0]),
+                          float(tables["spell_zone_elem"][0, 0, 0])))
+        # 402 emission: ENDTURN flag set, duration 2, payload air (4).
+        _adapter, tables, _lv = self.single_tables(476)
+        self.assertEqual((1.0, 2.0, 4.0),
+                         (float(tables["spell_zone_endturn"][0, 0, 0]),
+                          float(tables["spell_zone_duration"][0, 0, 0]),
+                          float(tables["spell_zone_elem"][0, 0, 0])))
 
     def test_zone_radius_first_token_rule(self):
         # Labelled synthetic zone strings (mechanics.zone_radius_of):
@@ -4334,7 +4385,8 @@ class TelezoneTests(unittest.TestCase):
                for r in off._rows_for_spell_ids([65, 3160, 3149], 1)}[65]
         for key in ("teleport_kind", "teleport_ref", "swap", "carry",
                     "throw", "zone_kind", "zone_radius", "zone_damage",
-                    "zone_spell", "bomb_count", "aura"):
+                    "zone_spell", "zone_endturn", "zone_duration",
+                 "zone_elem", "bomb_count", "aura"):
             self.assertNotIn(key, row)
 
 
@@ -4505,10 +4557,14 @@ class GridAlignEmissionTests(unittest.TestCase):
                 "spell_teleport_kind", "spell_teleport_ref", "spell_swap",
                 "spell_carry", "spell_throw", "spell_zone_kind",
                 "spell_zone_radius", "spell_zone_damage",
-                "spell_zone_spell", "spell_buff_ap"):
+                "spell_zone_spell", "spell_zone_endturn",
+                "spell_zone_duration", "spell_zone_elem",
+                "spell_buff_ap"):
             self.assertIn(key, wide, key)
         legacy = table_keys_for_layout(LEGACY_LAYOUT)
-        for key in GRID_ALIGN_TABLES_NEW:
+        for key in GRID_ALIGN_TABLES_NEW + (
+                "spell_zone_endturn", "spell_zone_duration",
+                "spell_zone_elem"):
             self.assertNotIn(key, legacy, key)
 
     def test_build_dataset_registers_wave2_keys(self):
@@ -4516,7 +4572,9 @@ class GridAlignEmissionTests(unittest.TestCase):
         data = build_dataset.build(2, 5)
         for key in GRID_ALIGN_TABLES_NEW + (
                 "spell_range_delta", "spell_teleport_kind",
-                "spell_zone_kind", "spell_buff_ap", "spell_buff_shield"):
+                "spell_zone_kind", "spell_zone_endturn",
+                "spell_zone_duration", "spell_zone_elem",
+                "spell_buff_ap", "spell_buff_shield"):
             self.assertIn(key, data, key)
             self.assertEqual((2, 5, 4), data[key].shape, key)
         self.assertEqual((2, 5, 4, 5), data["spell_buff_resist"].shape)

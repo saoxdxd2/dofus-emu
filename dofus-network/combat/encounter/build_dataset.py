@@ -138,7 +138,8 @@ WAVE2_PHYSICS_KEYS = ("buff_ap", "buff_mp", "buff_power", "buff_range",
                       "range_lock_spell", "range_can_boost",
                       "teleport_kind", "teleport_ref", "swap", "carry",
                       "throw", "zone_kind", "zone_radius", "zone_damage",
-                      "zone_spell", "test_los", "cast_in_line",
+                      "zone_spell", "zone_endturn", "zone_duration",
+                      "zone_elem", "test_los", "cast_in_line",
                       "cast_in_diagonal")
 WAVE2_PHYSICS_DEFAULTS = {"range_can_boost": 1.0}
 

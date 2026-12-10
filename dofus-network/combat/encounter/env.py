@@ -262,6 +262,24 @@ COOLDOWN_MOD_TABLES = ("spell_cooldown_mod_spell", "spell_cooldown_mod",
 # lands on the caster. Physics-only, not observed.
 SELF_TABLES = ("spell_self_damage", "spell_self_damage_elem", "spell_self_heal")
 
+# Glyph/trap zone entities (grid path only): per-cell state
+# (`zone_kind_cell`/`zone_owner`/`zone_dmg`/`zone_elem`/`zone_spell`/
+# `zone_endturn_cell`/`zone_rounds`, all [B, 560]) created in
+# `initial_state` iff the spec carries `cell` AND these tables are
+# present -- absent tables (or a pairwise board) create no arrays
+# and play bit-for-bit as before. Physics-only like the shield
+# tables: NOT in MECH_TABLES, `observe` never emits them, widths
+# unchanged. Spawn shape v1 is a diamond (arena BFS distance from
+# the center cell <= `spell_zone_radius`) -- the shipped zone-string
+# shape decode (`C3,0,0` ring vs disc, `X` cross, ...) is deferred;
+# radius is the first zone-string integer verbatim
+# (`mechanics.zone_radius_of`), sentinels included. Bomb kinds
+# (3/4/5: activate/count/force-trigger) are a no-op in v1; the
+# dissipate kinds (6/7) clear stored cells on a landed cast.
+ZONE_TABLES = ("spell_zone_kind", "spell_zone_radius", "spell_zone_damage",
+               "spell_zone_spell", "spell_zone_endturn",
+               "spell_zone_duration", "spell_zone_elem")
+
 # Boss-rule vocabulary, append-only, index == the `rule_kind` column value. `notes/boss_rules_contract.md`
 # is the source of truth; these tuples are the only copy of the codes in code so the corpus compiler
 # and the environment cannot disagree about what rule 6 means.
@@ -916,6 +934,264 @@ def _grid_teleport_apply(ctx, cell, prev_cell, turn_start_cell, carried_by,
     return cell, prev_cell, turn_start_cell, carried_by, moved
 
 
+_ZONE_CELLS = 560
+
+# Zone entity state `[B, 560]` per cell (kind/owner/dmg/elem/spell/
+# endturn/rounds; see initial_state). The helpers below thread the
+# seven arrays as one tuple in exactly that order.
+#   kind     0 none, 1 trap, 2 glyph (only spawnable kinds are stored;
+#            bomb/trigger/dissipate kinds never occupy a cell)
+#   owner    caster actor slot (-1 on an empty cell); zones persist
+#            after the owner's death -- pricing reads the owner's
+#            (still-carried) power row, nothing clears a cell then.
+#   dmg      raw payload EV (`spell_zone_damage`), priced AT TRIGGER
+#   elem     payload dominant element (`spell_zone_elem`, 0..4)
+#   spell    payload spell id (`spell_zone_spell`)
+#   endturn  1 iff the spawn row was effect 402 (`spell_zone_endturn`)
+#   rounds   glyphs: placement `spell_zone_duration` verbatim (-1 =
+#            permanent, never decrements; 0 floors to 1), spent one
+#            per boundary at which the cell actually ticks; traps:
+#            -1 sentinel (armed until triggered, never round-expires)
+
+
+def _zone_power(power, owner, elem):
+    """Owner power (%) for `elem`, owner/elem broadcastable integer
+    arrays ([B] or [B, N]); scalar power broadcasts, per-element
+    reads the element slot with neutral (0) on the earth slot -- the
+    `_power_for` rule for a variable owner slot."""
+    owner = owner.astype(jnp.int32)
+    b = jnp.arange(power.shape[0])
+    bidx = b if owner.ndim == 1 else b[:, None]
+    row = power[bidx, jnp.clip(owner, 0, power.shape[1] - 1)]
+    if power.ndim == 2:
+        return row
+    idx = jnp.clip(elem.astype(jnp.int32), 0, row.shape[-1] - 1)
+    idx = jnp.where(idx == 0, 1, idx)
+    return jnp.take_along_axis(row, idx[..., None], axis=-1)[..., 0]
+
+
+def _zone_resist(res, occ, elem):
+    """Occupant resistance (%) for `elem` at actor slots `occ`
+    (same broadcast contract as `_zone_power`)."""
+    occ = occ.astype(jnp.int32)
+    b = jnp.arange(res.shape[0])
+    bidx = b if occ.ndim == 1 else b[:, None]
+    row = res[bidx, jnp.clip(occ, 0, res.shape[1] - 1)]
+    idx = jnp.clip(elem.astype(jnp.int32), 0, row.shape[-1] - 1)
+    return jnp.take_along_axis(row, idx[..., None], axis=-1)[..., 0]
+
+
+def _zone_rounds_store(kind_f, duration_f):
+    """Stored rounds for one spawn: traps park on the -1 sentinel
+    (persistent-until-triggered); glyphs keep the placement duration
+    verbatim with any negative reading permanent (-1) and 0 floored
+    to a single tick (the one shipped duration-0 401 row)."""
+    dur = duration_f.astype(jnp.int32)
+    glyph = jnp.where(dur < 0, -1, jnp.maximum(dur, 1))
+    trap = jnp.full_like(dur, -1)
+    return jnp.where(kind_f == 1.0, trap, glyph).astype(jnp.int32)
+
+
+def _zone_clear_cells(zones, rows, cells_idx, mask):
+    """Zero the seven zone arrays at `cells_idx` [B] where `mask`."""
+    kind_c, owner_c, dmg_c, elem_c, spell_c, endturn_c, rounds_c = zones
+    kind_c = at(kind_c)[rows, cells_idx].set(
+        jnp.where(mask, 0, kind_c[rows, cells_idx]))
+    owner_c = at(owner_c)[rows, cells_idx].set(
+        jnp.where(mask, -1, owner_c[rows, cells_idx]))
+    dmg_c = at(dmg_c)[rows, cells_idx].set(
+        jnp.where(mask, 0.0, dmg_c[rows, cells_idx]))
+    elem_c = at(elem_c)[rows, cells_idx].set(
+        jnp.where(mask, 0, elem_c[rows, cells_idx]))
+    spell_c = at(spell_c)[rows, cells_idx].set(
+        jnp.where(mask, 0, spell_c[rows, cells_idx]))
+    endturn_c = at(endturn_c)[rows, cells_idx].set(
+        jnp.where(mask, 0, endturn_c[rows, cells_idx]))
+    rounds_c = at(rounds_c)[rows, cells_idx].set(
+        jnp.where(mask, 0, rounds_c[rows, cells_idx]))
+    return (kind_c, owner_c, dmg_c, elem_c, spell_c, endturn_c, rounds_c)
+
+
+def _zone_trap_fire(hp, shield, zones, occ, occ_cell, extra, team,
+                    power_eff, res_eff):
+    """One trap landing/spawn check for actor slot `occ` standing at
+    `occ_cell` [B]: fires iff `extra` holds, the cell carries a trap,
+    and the occupant is not on the owner's team. Pays the stored raw
+    EV priced owner-power vs occupant-resist for the stored element
+    (floor, shield-absorbed once) and consumes the cell. `shield`
+    None (no shield table) pays HP in full."""
+    kind_c, owner_c, dmg_c, elem_c = zones[0], zones[1], zones[2], zones[3]
+    batch = hp.shape[0]
+    rows = jnp.arange(batch)
+    occ_arr = jnp.asarray(occ)
+    occ_idx = (jnp.full((batch,), occ, dtype=jnp.int32) if occ_arr.ndim == 0
+               else occ_arr.astype(jnp.int32))
+    cellsafe = jnp.clip(occ_cell, 0, _ZONE_CELLS - 1)
+    kind_at = kind_c[rows, cellsafe]
+    owner_at = owner_c[rows, cellsafe]
+    owner_team = team[rows, jnp.clip(owner_at, 0, team.shape[1] - 1)]
+    elem = elem_c[rows, cellsafe].astype(jnp.int32)
+    fire = (extra & (occ_cell >= 0) & (occ_cell < _ZONE_CELLS)
+            & (kind_at == 1) & (team[rows, occ_idx] != owner_team))
+    dmg_raw = dmg_c[rows, cellsafe] * 1.0
+    pwr = _zone_power(power_eff, owner_at, elem)
+    res = _zone_resist(res_eff, occ_idx, elem)
+    pay = jnp.where(fire, jnp.maximum(
+        jnp.floor(dmg_raw * (100.0 + pwr) / 100.0 * (100.0 - res) / 100.0),
+        0.0), 0.0)
+    if shield is not None:
+        s_stand = shield[rows, occ_idx]
+        s_abs = jnp.minimum(pay, s_stand)
+        shield = at(shield)[rows, occ_idx].set(s_stand - s_abs)
+        pay = pay - s_abs
+    hp = at(hp)[rows, occ_idx].add(-pay)
+    zones = _zone_clear_cells(zones, rows, cellsafe, fire)
+    return hp, shield, zones
+
+
+def _zone_glyph_tick(hp, shield, zones, cell, boundary, want_endturn,
+                     team, power_eff, res_eff):
+    """One glyph boundary tick over every occupant: `boundary` [B, N]
+    is the caller's occupant mask (team + liveness + running/flip);
+    pays each occupant standing on a glyph of the wanted phase
+    (`want_endturn` 0 = effect 401/1091 at the occupant's turn
+    start, 1 = effect 402 at their turn end) whose team differs from
+    the zone owner's, shield-absorbed once per occupant. Afterwards
+    each TICKED cell (one with a paying occupant) spends one round --
+    not one per occupant -- and clears at 0; -1 never decrements;
+    an unticked cell keeps its rounds."""
+    kind_c, owner_c, dmg_c, elem_c, spell_c, endturn_c, rounds_c = zones
+    batch, n = cell.shape
+    rows_b = jnp.arange(batch)
+    rows_bn = rows_b[:, None]
+    cellsafe = jnp.clip(cell, 0, _ZONE_CELLS - 1)
+    kind_at = kind_c[rows_bn, cellsafe]
+    owner_at = owner_c[rows_bn, cellsafe]
+    owner_team = team[rows_bn, jnp.clip(owner_at, 0, n - 1)]
+    elem_at = elem_c[rows_bn, cellsafe].astype(jnp.int32)
+    tick = (boundary & (cell >= 0) & (cell < _ZONE_CELLS)
+            & (kind_at == 2) & (endturn_c[rows_bn, cellsafe] == want_endturn)
+            & (team != owner_team))
+    dmg_raw = dmg_c[rows_bn, cellsafe] * 1.0
+    pwr = _zone_power(power_eff, owner_at, elem_at)
+    occ_idx = jnp.broadcast_to(jnp.arange(n)[None, :], (batch, n))
+    res = _zone_resist(res_eff, occ_idx, elem_at)
+    pay = jnp.where(tick, jnp.maximum(
+        jnp.floor(dmg_raw * (100.0 + pwr) / 100.0 * (100.0 - res) / 100.0),
+        0.0), 0.0)
+    if shield is not None:
+        s_abs = jnp.minimum(pay, shield)
+        shield = shield - s_abs
+        pay = pay - s_abs
+    hp = hp - pay
+    ticked = jnp.zeros((batch, _ZONE_CELLS), dtype=bool)
+    for j in range(n):
+        ticked = at(ticked)[rows_b, cellsafe[:, j]].set(
+            ticked[rows_b, cellsafe[:, j]] | tick[:, j])
+    dec = ticked & (rounds_c > 0)
+    rounds_c = jnp.where(dec, rounds_c - 1, rounds_c)
+    clear = dec & (rounds_c == 0)
+    kind_c = jnp.where(clear, 0, kind_c)
+    owner_c = jnp.where(clear, -1, owner_c)
+    dmg_c = jnp.where(clear, 0.0, dmg_c)
+    elem_c = jnp.where(clear, 0, elem_c)
+    spell_c = jnp.where(clear, 0, spell_c)
+    endturn_c = jnp.where(clear, 0, endturn_c)
+    zones = (kind_c, owner_c, dmg_c, elem_c, spell_c, endturn_c, rounds_c)
+    return hp, shield, zones
+
+
+def _zone_trap_landings(hp, shield, zones, cell, landing_mask, team,
+                        power_eff, res_eff):
+    """Trap-check every actor slot whose `landing_mask` [B, N] entry
+    holds (a teleport/swap/carry/throw landing set), in slot order;
+    each landing onto a trap cell pays and consumes it."""
+    for j in range(cell.shape[1]):
+        hp, shield, zones = _zone_trap_fire(
+            hp, shield, zones, j, cell[:, j], landing_mask[:, j], team,
+            power_eff, res_eff)
+    return hp, shield, zones
+
+
+def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
+                     res_eff, rows, i, tgt, f, landed):
+    """One landed cast's zone arms, after push/teleport positional
+    application: spawn (kinds 1/2), dissipate (kinds 6/7); bomb
+    kinds 3/4/5 are a documented no-op in v1 (their rows carry
+    spell 0 / damage 0 -- no entity to place or trigger).
+
+    Spawn: center is the target actor's cell as it stands now;
+    shape is the diamond of arena-BFS distance <= zone radius
+    (approximation of the shipped zone-string shapes, which stay
+    undecoded), last-wins over any occupant zone. A trap (kind 1)
+    whose shape covers a living enemy-of-owner actor fires on that
+    occupant immediately and consumes the cell; a glyph (kind 2)
+    never fires at spawn. Dissipate: effect 2018 (kind 6) clears
+    stored glyph cells, 2019 (kind 7) trap cells, whose owner sits
+    on the TARGET's team (the `target's glyphs/traps` reading)."""
+    kind_c, owner_c, dmg_c, elem_c, spell_c, endturn_c, rounds_c = zones
+    kind_f = f["zone_kind"]
+    center = cell[rows, tgt]
+    spawn_on = (landed & grid["row_valid"] & (center >= 0)
+                & ((kind_f == 1.0) | (kind_f == 2.0)))
+    cand = jnp.arange(_ZONE_CELLS)[None, :]
+    _shape = (center.shape[0], _ZONE_CELLS)
+    dists = _grid_pair(grid,
+                       jnp.broadcast_to(grid["arena"][:, None], _shape),
+                       jnp.broadcast_to(center[:, None], _shape),
+                       jnp.broadcast_to(cand, _shape))
+    radius = jnp.maximum(f["zone_radius"], 0.0)
+    in_shape = (spawn_on[:, None] & (dists <= radius[:, None])
+                & (dists < 999))
+    kind_c = jnp.where(in_shape, kind_f.astype(jnp.int32)[:, None], kind_c)
+    owner_c = jnp.where(in_shape, jnp.full_like(owner_c, i), owner_c)
+    dmg_c = jnp.where(in_shape, f["zone_damage"][:, None], dmg_c)
+    elem_c = jnp.where(in_shape,
+                       jnp.clip(f["zone_elem"].astype(jnp.int32), 0, 4)[:, None],
+                       elem_c)
+    spell_c = jnp.where(in_shape,
+                        f["zone_spell"].astype(jnp.int32)[:, None], spell_c)
+    endturn_c = jnp.where(in_shape,
+                          (f["zone_endturn"] > 0.0).astype(jnp.int32)[:, None],
+                          endturn_c)
+    rounds_c = jnp.where(in_shape,
+                         _zone_rounds_store(kind_f, f["zone_duration"])[:, None],
+                         rounds_c)
+    zones = (kind_c, owner_c, dmg_c, elem_c, spell_c, endturn_c, rounds_c)
+    # Trap spawn fork (solver `2988-3008` parity): occupants already
+    # standing in the fresh shape are living enemies only; the
+    # per-cell re-read inside `_zone_trap_fire` makes a shared cell
+    # fire once.
+    for j in range(cell.shape[1]):
+        occ_cell = cell[:, j]
+        at_shape = jnp.take_along_axis(
+            in_shape, jnp.clip(occ_cell, 0, _ZONE_CELLS - 1)[:, None],
+            axis=1)[:, 0]
+        extra = at_shape & (hp[:, j] > 0.0)
+        hp, shield, zones = _zone_trap_fire(
+            hp, shield, zones, j, occ_cell, extra, team, power_eff, res_eff)
+    # Dissipate (kinds 6/7): clear stored cells of the dissipated
+    # kind whose owner is on the target's team.
+    kind_c, owner_c, dmg_c, elem_c, spell_c, endturn_c, rounds_c = zones
+    tgt_team = team[rows, tgt]
+    owner_team = team[rows[:, None],
+                      jnp.clip(owner_c, 0, team.shape[1] - 1)]
+    diss_glyph = landed & grid["row_valid"] & (kind_f == 6.0)
+    diss_trap = landed & grid["row_valid"] & (kind_f == 7.0)
+    clear = (((diss_glyph[:, None] & (kind_c == 2))
+              | (diss_trap[:, None] & (kind_c == 1)))
+             & (owner_team == tgt_team[:, None]))
+    kind_c = jnp.where(clear, 0, kind_c)
+    owner_c = jnp.where(clear, -1, owner_c)
+    dmg_c = jnp.where(clear, 0.0, dmg_c)
+    elem_c = jnp.where(clear, 0, elem_c)
+    spell_c = jnp.where(clear, 0, spell_c)
+    endturn_c = jnp.where(clear, 0, endturn_c)
+    rounds_c = jnp.where(clear, 0, rounds_c)
+    zones = (kind_c, owner_c, dmg_c, elem_c, spell_c, endturn_c, rounds_c)
+    return hp, shield, zones
+
+
 def _apply_push(pair, caster, tgt, push, landed, legacy, cfg):
     """Push/pull [B]: vector mode moves only the caster-victim pair (both
     entries, symmetrically); legacy mode moves the victim's whole row, which
@@ -1121,6 +1397,25 @@ def initial_state(spec: Dict[str, jax.Array],
         state["prev_cell"] = jnp.full(cell_np.shape, -1, dtype=jnp.int32)
         state["turn_start_cell"] = jnp.asarray(cell_np, dtype=jnp.int32)
         state["carried_by"] = jnp.full(cell_np.shape, -1, dtype=jnp.int32)
+        if "spell_zone_kind" in tables:
+            # Zone entities, created iff the spec carries `cell` AND
+            # the zone tables are present (see ZONE_TABLES): per-cell
+            # kind/owner/dmg/elem/spell/endturn/rounds, empty cells
+            # reading kind 0 / owner -1.
+            state["zone_kind_cell"] = jnp.zeros((batch, _ZONE_CELLS),
+                                                dtype=jnp.int32)
+            state["zone_owner"] = jnp.full((batch, _ZONE_CELLS), -1,
+                                           dtype=jnp.int32)
+            state["zone_dmg"] = jnp.zeros((batch, _ZONE_CELLS),
+                                          dtype=jnp.float32)
+            state["zone_elem"] = jnp.zeros((batch, _ZONE_CELLS),
+                                           dtype=jnp.int32)
+            state["zone_spell"] = jnp.zeros((batch, _ZONE_CELLS),
+                                            dtype=jnp.int32)
+            state["zone_endturn_cell"] = jnp.zeros((batch, _ZONE_CELLS),
+                                                   dtype=jnp.int32)
+            state["zone_rounds"] = jnp.zeros((batch, _ZONE_CELLS),
+                                             dtype=jnp.int32)
         state["arena_id"] = jnp.asarray(arena_local)
         state["arena_dist_stack"] = jnp.asarray(dstack)
         state["arena_los_stack"] = jnp.asarray(lstack)
@@ -1278,7 +1573,14 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("teleport_ref", "spell_teleport_ref", 0.0),
             ("swap", "spell_swap", 0.0),
             ("carry", "spell_carry", 0.0),
-            ("throw", "spell_throw", 0.0)):
+            ("throw", "spell_throw", 0.0),
+            ("zone_kind", "spell_zone_kind", 0.0),
+            ("zone_radius", "spell_zone_radius", 0.0),
+            ("zone_damage", "spell_zone_damage", 0.0),
+            ("zone_spell", "spell_zone_spell", 0.0),
+            ("zone_endturn", "spell_zone_endturn", 0.0),
+            ("zone_duration", "spell_zone_duration", 0.0),
+            ("zone_elem", "spell_zone_elem", 0.0)):
         if table_key in tables:
             out[out_key] = tables[table_key][b, i, idx]
         else:
@@ -1947,6 +2249,7 @@ def step(state: Dict[str, jax.Array],
         shield = state.get("shield", jnp.zeros((batch, cfg.n_actors)))
     has_teleport = ("spell_teleport_kind" in tables or "spell_swap" in tables
                     or "spell_carry" in tables or "spell_throw" in tables)
+    has_zone = "spell_zone_kind" in tables
     has_pools = (any(key in tables for key in BUFF_POOL_TABLES)
                  or any(key in state for key in BUFF_POOL_STATE_KEYS))
     if has_pools:
@@ -2060,6 +2363,34 @@ def step(state: Dict[str, jax.Array],
             "turn_start_cell", cell).astype(jnp.int32)
         carried_by = state.get("carried_by", jnp.full(
             (batch, cfg.n_actors), -1, dtype=jnp.int32)).astype(jnp.int32)
+        if has_zone:
+            # Zone cells (created in initial_state iff spec carried
+            # `cell` AND zone tables present); a resumed grid state
+            # without them default-fills empty here.
+            _zshape = (batch, _ZONE_CELLS)
+            zone_kind_cell = state.get(
+                "zone_kind_cell",
+                jnp.zeros(_zshape, dtype=jnp.int32)).astype(jnp.int32)
+            zone_owner = state.get(
+                "zone_owner",
+                jnp.full(_zshape, -1, dtype=jnp.int32)).astype(jnp.int32)
+            zone_dmg = state.get(
+                "zone_dmg",
+                jnp.zeros(_zshape, dtype=jnp.float32)).astype(jnp.float32)
+            zone_elem = state.get(
+                "zone_elem",
+                jnp.zeros(_zshape, dtype=jnp.int32)).astype(jnp.int32)
+            zone_spell = state.get(
+                "zone_spell",
+                jnp.zeros(_zshape, dtype=jnp.int32)).astype(jnp.int32)
+            zone_endturn_cell = state.get(
+                "zone_endturn_cell",
+                jnp.zeros(_zshape, dtype=jnp.int32)).astype(jnp.int32)
+            zone_rounds = state.get(
+                "zone_rounds",
+                jnp.zeros(_zshape, dtype=jnp.int32)).astype(jnp.int32)
+            zones = (zone_kind_cell, zone_owner, zone_dmg, zone_elem,
+                     zone_spell, zone_endturn_cell, zone_rounds)
 
     move = actions["move"].astype(jnp.int32)
     spell = actions["spell"].astype(jnp.int32)
@@ -2171,6 +2502,19 @@ def step(state: Dict[str, jax.Array],
             prev_cell = at(prev_cell)[rows, i].set(
                 jnp.where(_walked, _old_i_cell, prev_cell[rows, i]))
             cell = _grid_sync_carried(cell, carried_by)
+            if has_zone:
+                # Trap on walk LANDING only (the mover's final cell;
+                # pass-through cells are unrecoverable from
+                # `_grid_move` -- solver parity, client-preview
+                # divergence U2). A hold / no-cell-change walk and
+                # standing on a trap at turn start never fire.
+                hp, _zone_shield, zones = _zone_trap_fire(
+                    hp, shield if has_shield else None, zones, i,
+                    cell[:, i], _walked, team, power_eff, res_eff)
+                if has_shield:
+                    shield = _zone_shield
+                alive = hp > 0.0
+                act = act & (hp[:, i] > 0.0)
             dist = jnp.where(grid["row_valid"][:, None, None],
                              _grid_recompute_dist(grid, cell, dist, cfg), dist)
             dist = _apply_move_delta(dist, i, jnp.where(grid["row_valid"], 0.0, delta),
@@ -2748,6 +3092,17 @@ def step(state: Dict[str, jax.Array],
                         jnp.where(_slid, _old_tgt_cell, prev_cell[rows, tgt]))
                     cell = _grid_sync_carried(cell, carried_by)
                     dist = _grid_recompute_dist(grid, cell, dist, cfg)
+                    if has_zone:
+                        # Trap on slide LANDING, paid BEFORE collision
+                        # damage (pinned order; the victim's final
+                        # cell only, intermediate slide cells pass
+                        # through untrapped in v1).
+                        hp, _zone_shield, zones = _zone_trap_fire(
+                            hp, shield if has_shield else None, zones,
+                            tgt, cell[rows, tgt], _slid, team,
+                            power_eff, res_eff)
+                        if has_shield:
+                            shield = _zone_shield
                     hp, _coll_shield = _apply_grid_collision(
                         hp, shield if has_shield else None, res_eff, rows, tgt, collided)
                     if has_shield:
@@ -2776,6 +3131,7 @@ def step(state: Dict[str, jax.Array],
                 # the ap-delta anchor; gate is `legal`, not `landed`.
                 _dest_row = (dest_row_all[rows, i]
                              if dest_row_all is not None else None)
+                _cell_pre_pos = cell
                 (cell, prev_cell, turn_start_cell,
                  carried_by, _pos_moved) = _grid_teleport_apply(
                     grid, cell, prev_cell, turn_start_cell, carried_by, i,
@@ -2783,6 +3139,26 @@ def step(state: Dict[str, jax.Array],
                 dist = jnp.where(
                     _pos_moved[:, None, None],
                     _grid_recompute_dist(grid, cell, dist, cfg), dist)
+                if has_zone:
+                    # Traps fire on teleport/swap/carry/throw
+                    # landings too (every actor whose cell the
+                    # positional block actually changed).
+                    _landed_pos = (cell != _cell_pre_pos) & grid["row_valid"][:, None]
+                    hp, _zone_shield, zones = _zone_trap_landings(
+                        hp, shield if has_shield else None, zones, cell,
+                        _landed_pos, team, power_eff, res_eff)
+                    if has_shield:
+                        shield = _zone_shield
+            if has_zone and grid is not None:
+                # Zone spawn / dissipate on a landed cast (after the
+                # positional blocks, so the center reads the target's
+                # post-push/teleport cell).
+                hp, _zone_shield, zones = _zone_cast_apply(
+                    grid, zones, cell, hp,
+                    shield if has_shield else None, team, power_eff,
+                    res_eff, rows, i, tgt, f, landed)
+                if has_shield:
+                    shield = _zone_shield
             if ("spell_ap_delta" in tables or "spell_mp_delta" in tables
                     or "spell_buff_ap" in tables or "spell_buff_mp" in tables):
                 # A reduction in AP or MP is a timed modifier in these tables -- the client writes
@@ -2907,6 +3283,18 @@ def step(state: Dict[str, jax.Array],
             hot_eot_rounds = jnp.where(hot_now & (hot_eot_rounds > 0.0), hot_eot_rounds - 1.0, hot_eot_rounds)
             hot_eot_heal = jnp.where(hot_eot_rounds != 0.0, hot_eot_heal, 0.0)
             hot_eot_source = jnp.where(hot_eot_rounds != 0.0, hot_eot_source, 0.0)
+    if has_zone and grid is not None:
+        # 402-kind glyphs (endturn flag) tick at the OCCUPANT's turn
+        # end: the ending team's mask, inside the TE boundary (after
+        # the TE poison block above, still pre-flip). Caster-end
+        # anchoring stays the documented U1 alternative -- the
+        # in-cell endturn flag makes it a one-mask swap.
+        _ending_zone = (team == acting[:, None]) & alive & still_running[:, None]
+        hp, _zone_shield, zones = _zone_glyph_tick(
+            hp, shield if has_shield else None, zones, cell, _ending_zone,
+            1, team, power_eff, res_eff)
+        if has_shield:
+            shield = _zone_shield
 
     if has_dot:
         # The incoming team's turn start: a poisoned actor takes its tick exactly
@@ -2937,6 +3325,19 @@ def step(state: Dict[str, jax.Array],
                                         dot_damage_elem, 0.0)
         if has_timer_family:
             dot_source = jnp.where(dot_rounds > 0.0, dot_source, 0.0)
+    if has_zone and grid is not None:
+        # 401/1091-kind glyphs tick at the OCCUPANT's turn start:
+        # after the TB poison block, before HoT/state countdowns and
+        # the HP clip. Liveness is re-read from post-poison hp, so an
+        # actor killed by this boundary's TB tick does not also take
+        # the glyph tick (deaths prune later ticks).
+        _incoming_zone = ((team == (1 - acting)[:, None]) & (hp > 0.0)
+                          & still_running[:, None])
+        hp, _zone_shield, zones = _zone_glyph_tick(
+            hp, shield if has_shield else None, zones, cell,
+            _incoming_zone, 0, team, power_eff, res_eff)
+        if has_shield:
+            shield = _zone_shield
     if has_timer_family:
         incoming = (team == (1 - acting)[:, None]) & alive & still_running[:, None]
         # HoT TB ticks at holder start (mirror of dot), capped at max_hp.
@@ -3155,6 +3556,10 @@ def step(state: Dict[str, jax.Array],
         out["prev_cell"] = prev_cell
         out["turn_start_cell"] = turn_start_cell
         out["carried_by"] = carried_by
+        if has_zone:
+            (out["zone_kind_cell"], out["zone_owner"], out["zone_dmg"],
+             out["zone_elem"], out["zone_spell"], out["zone_endturn_cell"],
+             out["zone_rounds"]) = zones
     return out
 
 
@@ -3249,6 +3654,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         shield = state.get("shield", jnp.zeros((batch, n)))
     has_teleport = ("spell_teleport_kind" in tables or "spell_swap" in tables
                     or "spell_carry" in tables or "spell_throw" in tables)
+    has_zone = "spell_zone_kind" in tables
     has_pools = (any(key in tables for key in BUFF_POOL_TABLES)
                  or any(key in state for key in BUFF_POOL_STATE_KEYS))
     if has_pools:
@@ -3305,6 +3711,33 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             "turn_start_cell", cell).astype(jnp.int32)
         carried_by = state.get("carried_by", jnp.full(
             (batch, cfg.n_actors), -1, dtype=jnp.int32)).astype(jnp.int32)
+        if has_zone:
+            # Zone cells (seq twin of the team default-fill above):
+            # created in initial_state iff spec `cell` + zone tables.
+            _zshape = (batch, _ZONE_CELLS)
+            zone_kind_cell = state.get(
+                "zone_kind_cell",
+                jnp.zeros(_zshape, dtype=jnp.int32)).astype(jnp.int32)
+            zone_owner = state.get(
+                "zone_owner",
+                jnp.full(_zshape, -1, dtype=jnp.int32)).astype(jnp.int32)
+            zone_dmg = state.get(
+                "zone_dmg",
+                jnp.zeros(_zshape, dtype=jnp.float32)).astype(jnp.float32)
+            zone_elem = state.get(
+                "zone_elem",
+                jnp.zeros(_zshape, dtype=jnp.int32)).astype(jnp.int32)
+            zone_spell = state.get(
+                "zone_spell",
+                jnp.zeros(_zshape, dtype=jnp.int32)).astype(jnp.int32)
+            zone_endturn_cell = state.get(
+                "zone_endturn_cell",
+                jnp.zeros(_zshape, dtype=jnp.int32)).astype(jnp.int32)
+            zone_rounds = state.get(
+                "zone_rounds",
+                jnp.zeros(_zshape, dtype=jnp.int32)).astype(jnp.int32)
+            zones = (zone_kind_cell, zone_owner, zone_dmg, zone_elem,
+                     zone_spell, zone_endturn_cell, zone_rounds)
     has_self = any(key in tables for key in SELF_TABLES)
     move_a = actions["move"].astype(jnp.int32)
     spell_a = actions["spell"].astype(jnp.int32)
@@ -3373,6 +3806,16 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             prev_cell = at(prev_cell)[rows, i].set(
                 jnp.where(_walked, _old_i_cell, prev_cell[rows, i]))
             cell = _grid_sync_carried(cell, carried_by)
+            if has_zone:
+                # Trap on walk landing only (seq twin of the team
+                # hook): final cell, cell-changed walks only.
+                hp, _zone_shield, zones = _zone_trap_fire(
+                    hp, shield if has_shield else None, zones, i,
+                    cell[:, i], _walked, team, power_eff, res_eff)
+                if has_shield:
+                    shield = _zone_shield
+                alive = hp > 0.0
+                act = act & (hp[:, i] > 0.0)
             dist = jnp.where(grid["row_valid"][:, None, None],
                              _grid_recompute_dist(grid, cell, dist, cfg), dist)
             dist = _apply_move_delta(
@@ -3854,6 +4297,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     jnp.where(_slid, _old_tgt_cell, prev_cell[rows, tgt]))
                 cell = _grid_sync_carried(cell, carried_by)
                 dist = _grid_recompute_dist(grid, cell, dist, cfg)
+                if has_zone:
+                    # Trap on slide landing BEFORE collision (seq twin).
+                    hp, _zone_shield, zones = _zone_trap_fire(
+                        hp, shield if has_shield else None, zones, tgt,
+                        cell[rows, tgt], _slid, team, power_eff, res_eff)
+                    if has_shield:
+                        shield = _zone_shield
                 hp, _coll_shield = _apply_grid_collision(
                     hp, shield if has_shield else None, res_eff, rows, tgt, collided)
                 if has_shield:
@@ -3881,6 +4331,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             # before the ap-delta anchor; gate is `legal`, not `landed`.
             _dest_row = (dest_row_all[rows, i]
                          if dest_row_all is not None else None)
+            _cell_pre_pos = cell
             (cell, prev_cell, turn_start_cell,
              carried_by, _pos_moved) = _grid_teleport_apply(
                 grid, cell, prev_cell, turn_start_cell, carried_by, i,
@@ -3888,6 +4339,19 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             dist = jnp.where(
                 _pos_moved[:, None, None],
                 _grid_recompute_dist(grid, cell, dist, cfg), dist)
+            if has_zone:
+                _landed_pos = (cell != _cell_pre_pos) & grid["row_valid"][:, None]
+                hp, _zone_shield, zones = _zone_trap_landings(
+                    hp, shield if has_shield else None, zones, cell,
+                    _landed_pos, team, power_eff, res_eff)
+                if has_shield:
+                    shield = _zone_shield
+        if has_zone and grid is not None:
+            hp, _zone_shield, zones = _zone_cast_apply(
+                grid, zones, cell, hp, shield if has_shield else None,
+                team, power_eff, res_eff, rows, i, tgt, f, landed)
+            if has_shield:
+                shield = _zone_shield
         if ("spell_ap_delta" in tables or "spell_mp_delta" in tables
                 or "spell_buff_ap" in tables or "spell_buff_mp" in tables):
             # Ally ap/mp gains arm on `legal` (landed is hostile-only), the
@@ -4021,6 +4485,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             hot_eot_rounds = jnp.where(hot_now & (hot_eot_rounds > 0.0), hot_eot_rounds - 1.0, hot_eot_rounds)
             hot_eot_heal = jnp.where(hot_eot_rounds != 0.0, hot_eot_heal, 0.0)
             hot_eot_source = jnp.where(hot_eot_rounds != 0.0, hot_eot_source, 0.0)
+    if has_zone and grid is not None:
+        # 402-kind glyphs at the occupant's turn end (seq twin): the
+        # flip is the ending team's close, gated on `flip` exactly
+        # like the TE block above -- per-actor advance never ticks.
+        _ending_zone = ((team == acting[:, None]) & alive
+                        & (flip & still_running)[:, None])
+        hp, _zone_shield, zones = _zone_glyph_tick(
+            hp, shield if has_shield else None, zones, cell, _ending_zone,
+            1, team, power_eff, res_eff)
+        if has_shield:
+            shield = _zone_shield
 
     if has_dot:
         # A team flip is the incoming team's turn start, exactly like the legacy
@@ -4047,6 +4522,18 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                                         dot_damage_elem, 0.0)
         if has_timer_family:
             dot_source = jnp.where(dot_rounds > 0.0, dot_source, 0.0)
+    if has_zone and grid is not None:
+        # 401/1091-kind glyphs at the occupant's turn start (seq
+        # twin): after the seq TB block, gated on the flip, liveness
+        # re-read from post-poison hp. Per-actor advance does NOT
+        # tick glyphs -- flip-only, matching seq TB semantics.
+        _incoming_zone = ((team == (1 - acting)[:, None]) & (hp > 0.0)
+                          & (flip & still_running)[:, None])
+        hp, _zone_shield, zones = _zone_glyph_tick(
+            hp, shield if has_shield else None, zones, cell,
+            _incoming_zone, 0, team, power_eff, res_eff)
+        if has_shield:
+            shield = _zone_shield
 
     if has_state:
         # A flip is the incoming team's turn start, exactly like the legacy
@@ -4259,6 +4746,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["prev_cell"] = prev_cell
         out["turn_start_cell"] = turn_start_cell
         out["carried_by"] = carried_by
+        if has_zone:
+            (out["zone_kind_cell"], out["zone_owner"], out["zone_dmg"],
+             out["zone_elem"], out["zone_spell"], out["zone_endturn_cell"],
+             out["zone_rounds"]) = zones
     return out
 
 
