@@ -811,7 +811,6 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("state_remove", "spell_state_remove", 0.0),
             ("state_duration", "spell_state_duration", 0.0),
             ("self_damage", "spell_self_damage", 0.0),
-            ("self_damage_elem", "spell_self_damage_elem", 0),
             ("self_heal", "spell_self_heal", 0.0),
             ("bodies", "spell_summon_bodies", 0.0), ("summon_hp", "spell_summon_hp", 0.0),
             ("summon_damage", "spell_summon_damage", 0.0),
@@ -852,8 +851,25 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
     for out_key, table_key in (
             ("damage_elem", "spell_damage_elem"),
             ("triggered_start_of_turn_elem", "spell_triggered_start_of_turn_elem"),
-            ("triggered_end_of_turn_elem", "spell_triggered_end_of_turn_elem")):
+            ("triggered_end_of_turn_elem", "spell_triggered_end_of_turn_elem"),
+            ("self_damage_elem", "spell_self_damage_elem")):
         out[out_key] = tables[table_key][b, i, idx] if table_key in tables else None
+    if ("spell_self_damage_elem" in tables
+            and tables["spell_self_damage_elem"].ndim == 3):
+        # Legacy live_adapter emission: a scalar dominant-element index per
+        # spell ([B, N, S]), not amounts. Expand at ingestion to the
+        # canonical per-element amounts [B, 5] -- one-hot at the index,
+        # weighted by the paired `spell_self_damage` amount (zero when that
+        # table is absent) -- so the vector sums to the scalar column
+        # exactly like `damage_elem` sums to `damage`.
+        elem_idx = jnp.clip(
+            tables["spell_self_damage_elem"][b, i, idx].astype(jnp.int32), 0, 4)
+        if "spell_self_damage" in tables:
+            amt = tables["spell_self_damage"][b, i, idx]
+        else:
+            amt = jnp.zeros((b.shape[0],), dtype=jnp.float32)
+        out["self_damage_elem"] = (jnp.arange(5) == elem_idx[:, None]
+                                   ).astype(amt.dtype) * amt[:, None]
     return out
 
 
@@ -929,7 +945,7 @@ def _element_resist(res: jax.Array, target: jax.Array,
                     element: jax.Array) -> jax.Array:
     """Per-row resistance for the target and element (percent, may be negative)."""
     row = _gather_target(res, target)                 # [B, E]
-    safe = jnp.clip(element, 0, row.shape[1] - 1)
+    safe = jnp.clip(element.astype(jnp.int32), 0, row.shape[1] - 1)
     picked = jnp.take_along_axis(row, safe[:, None], axis=1)
     return picked[:, 0]
 
@@ -1594,15 +1610,6 @@ def step(state: Dict[str, jax.Array],
         # board both pickers return the legacy scalar, unchanged.
         spell_power = _power_for(power, i, f["element"])
         heal_power = _heal_power(power, i)
-        if f["damage_elem"] is not None:
-            # Per-element pricing (see DAMAGE_ELEM_TABLES): each nonzero
-            # element floors against its own resistance and power slot,
-            # then the cast pays the sum. A mono-element vector takes
-            # exactly the scalar line's arithmetic on its one element.
-            damage = _elem_total(f["damage_elem"], _power_for_elems(power, i),
-                                 _gather_target(res, tgt))
-        else:
-            damage = scalar_damage
         base_dmg = f["damage"]
         if has_timer_family:
             # 781/782 roll clamp (client :86617 caster's 781 minimizes outgoing
@@ -1615,8 +1622,20 @@ def step(state: Dict[str, jax.Array],
             target_max = clamp_max_rounds[rows, tgt] > 0.0
             base_dmg = jnp.where(caster_min, dmin, base_dmg)
             base_dmg = jnp.where(target_max, dmax, base_dmg)
-        damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
-                           * (100.0 - resist) / 100.0)
+        scalar_damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
+                                  * (100.0 - resist) / 100.0)
+        if f["damage_elem"] is not None:
+            # Per-element pricing (see DAMAGE_ELEM_TABLES): each nonzero
+            # element floors against its own resistance and power slot,
+            # then the cast pays the sum. A mono-element vector takes
+            # exactly the scalar line's arithmetic on its one element. A
+            # zero raw vector pays `scalar_damage` instead (per-row fallback).
+            damage = _vec_or_scalar(
+                _elem_total(f["damage_elem"], _power_for_elems(power, i),
+                            _gather_target(res, tgt)),
+                scalar_damage, f["damage_elem"])
+        else:
+            damage = scalar_damage
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
         # Steal heal-back (82/91-95/1207): 50% of the steal component's
         # post-resist damage, capped at missing HP, paid to the caster. The
@@ -1629,11 +1648,26 @@ def step(state: Dict[str, jax.Array],
         if has_self:
             # 1017 inverted: exec caster = parent target, victim = parent caster.
             # Scale by target's power (exec caster), resist by caster's own.
-            self_resist = _element_resist(res, jnp.full((batch,), i, dtype=jnp.int32), f["self_damage_elem"])
             tgt_power = _gather_target(power, tgt)
-            self_damage = jnp.floor(f["self_damage"] * (100.0 + tgt_power) / 100.0
-                                    * (100.0 - self_resist) / 100.0)
-            self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_power) / 100.0)
+            if f["self_damage_elem"] is not None:
+                # Canonical amounts [B, 5] (sum == spell_self_damage): floor
+                # each element against the exec caster's own power slot and
+                # the caster's own per-element resistance, then sum -- the
+                # damage_elem path, with power read from the target row.
+                self_damage = _elem_total(f["self_damage_elem"],
+                                          _power_row_elems(tgt_power),
+                                          res[:, i])
+            else:
+                self_resist = _element_resist(
+                    res, jnp.full((batch,), i, dtype=jnp.int32),
+                    jnp.zeros((batch,), dtype=jnp.int32))
+                tgt_elem0_power = _power_row_pick(
+                    tgt_power, jnp.zeros((batch,), dtype=jnp.int32))
+                self_damage = jnp.floor(f["self_damage"] * (100.0 + tgt_elem0_power) / 100.0
+                                        * (100.0 - self_resist) / 100.0)
+            tgt_heal_power = _power_row_pick(
+                tgt_power, jnp.full((batch,), _HEAL_POWER_INDEX, dtype=jnp.int32))
+            self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_heal_power) / 100.0)
 
         for _ in range(cfg.casts_per_turn):
             tgt_alive = _gather_target(alive, tgt)
@@ -2324,6 +2358,24 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_state:
         state_id = state.get("state_id", jnp.zeros((batch, n)))
         state_rounds = state.get("state_rounds", jnp.zeros((batch, n)))
+    has_timer_family = any(key in tables for key in (
+        *DURATION_CUT_TABLES, *DISPEL_TABLES, *ROLL_CLAMP_TABLES, *STEAL_TABLES,
+        *HOT_TABLES, *IMMUNITY_TABLES, *COOLDOWN_MOD_TABLES))
+    if has_timer_family:
+        state_source = state.get("state_source", jnp.zeros((batch, n)))
+        dot_source = state.get("dot_source", jnp.zeros((batch, n)))
+        dot_eot_source = state.get("dot_eot_source", jnp.zeros((batch, n)))
+        hot_rounds = state.get("hot_rounds", jnp.zeros((batch, n)))
+        hot_heal = state.get("hot_heal", jnp.zeros((batch, n)))
+        hot_source = state.get("hot_source", jnp.zeros((batch, n)))
+        hot_eot_rounds = state.get("hot_eot_rounds", jnp.zeros((batch, n)))
+        hot_eot_heal = state.get("hot_eot_heal", jnp.zeros((batch, n)))
+        hot_eot_source = state.get("hot_eot_source", jnp.zeros((batch, n)))
+        clamp_min_rounds = state.get("clamp_min_rounds", jnp.zeros((batch, n)))
+        clamp_max_rounds = state.get("clamp_max_rounds", jnp.zeros((batch, n)))
+        immunity_spell_id = state.get("immunity_spell_id", jnp.zeros((batch, n)))
+        immunity_rounds = state.get("immunity_rounds", jnp.zeros((batch, n)))
+        cast_cooldowns = state.get("cast_cooldowns", jnp.zeros((batch, n, cfg.n_spells)))
     has_shield = "spell_shield" in tables
     if has_shield:
         shield = state.get("shield", jnp.zeros((batch, n)))
@@ -2445,13 +2497,25 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             damage = jnp.floor(f["damage"] * (100.0 + spell_power) / 100.0
                                * (100.0 - resist) / 100.0)
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
-        heal = jnp.floor(f["heal"] * (100.0 + power[:, i]) / 100.0)
         if has_self:
-            self_resist = _element_resist(res, jnp.full((batch,), i, dtype=jnp.int32), f["self_damage_elem"])
+            # Same inverted-exec pricing as the team body: power from the
+            # target (exec caster) row, resistance from the caster's own.
             tgt_power = _gather_target(power, tgt)
-            self_damage = jnp.floor(f["self_damage"] * (100.0 + tgt_power) / 100.0
-                                    * (100.0 - self_resist) / 100.0)
-            self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_power) / 100.0)
+            if f["self_damage_elem"] is not None:
+                self_damage = _elem_total(f["self_damage_elem"],
+                                          _power_row_elems(tgt_power),
+                                          res[:, i])
+            else:
+                self_resist = _element_resist(
+                    res, jnp.full((batch,), i, dtype=jnp.int32),
+                    jnp.zeros((batch,), dtype=jnp.int32))
+                tgt_elem0_power = _power_row_pick(
+                    tgt_power, jnp.zeros((batch,), dtype=jnp.int32))
+                self_damage = jnp.floor(f["self_damage"] * (100.0 + tgt_elem0_power) / 100.0
+                                        * (100.0 - self_resist) / 100.0)
+            tgt_heal_power = _power_row_pick(
+                tgt_power, jnp.full((batch,), _HEAL_POWER_INDEX, dtype=jnp.int32))
+            self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_heal_power) / 100.0)
         tgt_alive = _gather_target(alive, tgt)
         legal = act & ~is_pass & (ap[:, i] >= f["ap"]) & tgt_alive & team_ok & range_ok
         if has_limits:
