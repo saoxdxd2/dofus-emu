@@ -205,8 +205,14 @@ def main() -> int:
     only = os.environ.get("DOFUS_CLASS")
     if only:
         classes = [c for c in classes if c == only.lower()]
-    iters = 2 if smoke else int(os.environ.get("DOFUS_TIER_ITERS", "12"))
-    attempts_max = 1 if smoke else int(os.environ.get("DOFUS_TIER_ATTEMPTS", "2"))
+    # Ladder semantics (w46): STAY on a tier and retry, warm-starting each
+    # attempt from that tier's best checkpoint, until `all_mobs_beaten`;
+    # only then advance to the harder tier. 48 iters/attempt amortizes the
+    # ~140s baseline/eval overhead (eval-every stays 10). 30 attempts is a
+    # safety cap only: on exhaustion the tier logs STUCK-CAP and advances
+    # (explicit deviation below) instead of abandoning the ladder.
+    iters = 2 if smoke else int(os.environ.get("DOFUS_TIER_ITERS", "48"))
+    attempts_max = 1 if smoke else int(os.environ.get("DOFUS_TIER_ATTEMPTS", "30"))
     summary = {"jobs": [], "smoke": smoke, "mode": "ladder" if ladder else "flat"}
     resources = []
     for cls in classes:
@@ -216,9 +222,19 @@ def main() -> int:
             tiers = [("flat", class_sets.get(cls) or _find_npz())]
         current_init = _init
         last_ckpt = None
+        # Boss gate (w46): the boss stage runs LAST, only after the gate tier
+        # -- "real" when present, else the final tier present -- was beaten
+        # (`all_mobs_beaten`) or exhausted its attempts safety cap
+        # (STUCK-CAP). Flat mode has no ladder gate, so it stays ready.
+        final_tier = tiers[-1][0] if tiers else None
+        gate_tier = "real" if any(t == "real" for t, _d in tiers) else final_tier
+        gate_beaten = not ladder
+        gate_capped = False
+        cap_exhausted_tiers = []
         for tier, data in tiers:
             gated = bool(ladder)
             beaten = not gated
+            capped = False
             for attempt in range(1, attempts_max + 1):
                 out_path = out_dir / f"encounter_policy_{cls}_{tier}.pkl"
                 report_path = out_dir / f"report_{cls}_{tier}.json"
@@ -277,32 +293,56 @@ def main() -> int:
                 summary["jobs"].append(row)
                 print(json.dumps(row), flush=True)
                 if out_path.is_file():
+                    # Warm-start chain: train.py writes its best-iter payload
+                    # to out_path, so the next attempt (same tier) retrains
+                    # from the best checkpoint, not the last iter.
                     current_init = out_path
                     last_ckpt = out_path
                 beaten = bool(report.get("all_mobs_beaten"))
                 if beaten or not gated:
                     break
                 print(f"[ladder] {cls} tier {tier}: {row['mobs_beaten']}/{row['mobs_total']} mobs beaten; "
-                      + ("retrying same tier" if attempt < attempts_max else "attempts exhausted"), flush=True)
+                      + ("retrying same tier from best checkpoint" if attempt < attempts_max else "attempts cap reached"), flush=True)
             if gated and not beaten:
-                print(f"[ladder] {cls}: STUCK at tier {tier} after {attempts_max} attempts; not advancing", flush=True)
-                break
-        # Boss stage: the papycha rule table, at each boss's real grade. This runs
-        # whether or not the trash ladder cleared -- a stuck tier says the class
-        # cannot beat a level-35 HP wall at level-20 stats, which is a different
-        # question from whether it can learn an invulnerability window. Warm start
-        # is the class's own ladder checkpoint (49/9); the boss corpus is 67/13 and
+                # DEVIATION (explicit): the 30-attempt safety cap is not
+                # "beaten" -- the tier advances anyway so one impossible
+                # tier cannot starve every harder tier and the boss stage.
+                # Logged as STUCK-CAP (never as beaten) and recorded in
+                # cap_exhausted_tiers for the summary/log reader.
+                capped = True
+                cap_exhausted_tiers.append(tier)
+                print(f"[ladder] {cls}: STUCK-CAP at tier {tier} after {attempts_max} attempts; "
+                      f"DEVIATION: advancing to next tier (safety cap, all_mobs_beaten=False)", flush=True)
+            if tier == gate_tier:
+                gate_beaten = beaten or not gated
+                gate_capped = bool(gated and not beaten)
+            # No break on STUCK-CAP: advancing is the point. The tier loop
+            # only ends after every tier was beaten or cap-exhausted.
+        if cap_exhausted_tiers:
+            summary.setdefault("tier_caps", {})[cls] = list(cap_exhausted_tiers)
+        # Boss stage LAST (w46): the papycha rule table, at each boss's real
+        # grade, runs only after the ladder's gate tier ("real" if present,
+        # else the final tier) was beaten or STUCK-CAP exhausted -- never
+        # mid-ladder, never via the old STUCK -> fall-through-to-boss path
+        # that left tiers past default untrained. A cap-exhausted gate tier
+        # still admits the boss (the safety cap is the explicit DEVIATION
+        # logged above, not a pass). Warm start unchanged: the class's final
+        # ladder checkpoint (`last_ckpt`, 49/9); the boss corpus is 67/13 and
         # the trainer zero-pads enc1/glob, so the ladder's skill is not thrown away.
         # The boss checkpoint is written to its own file and never becomes the live
         # model: the live binding is still 49/9 and refuses it.
         boss_data = boss_packs.get(cls)
-        if boss_data is not None and os.environ.get("DOFUS_BOSS", "on") != "off":
+        boss_ready = gate_beaten or gate_capped
+        if boss_data is not None and not boss_ready:
+            print(f"[ladder] {cls}: boss SKIPPED: gate tier {gate_tier} neither beaten nor cap-exhausted"
+                  f" (beaten={gate_beaten} capped={gate_capped} cap_exhausted={cap_exhausted_tiers})", flush=True)
+        if boss_data is not None and boss_ready and os.environ.get("DOFUS_BOSS", "on") != "off":
             out_path = out_dir / f"encounter_policy_{cls}_boss.pkl"
             report_path = out_dir / f"report_{cls}_boss.json"
             boss_init = last_ckpt or _init
             argv = ["--data", str(boss_data), "--out", str(out_path),
                     "--samples", "64" if smoke else "512",
-                    "--iters", "2" if smoke else os.environ.get("DOFUS_BOSS_ITERS", "12"),
+                    "--iters", "2" if smoke else os.environ.get("DOFUS_BOSS_ITERS", "48"),
                     "--epochs", "2", "--ent-coef", "0.02",
                     "--minibatch", "8192", "--eval-every", "10",
                     "--save-every", "20", "--opponent", "heuristic",
