@@ -33,6 +33,20 @@ DEFAULT_OUT = None
 
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 
+# w35/w36 physics columns (env table families DURATION_CUT / DISPEL /
+# ROLL_CLAMP / STEAL / IMMUNITY / COOLDOWN_MOD / SELF): row keys as typed
+# by `mechanics` (`columns_from_record` / `mechanic_columns`) and
+# `touch_source.slot` for steal. Registered in `build` and written per
+# row in both write loops like `spell_shield`: keys always present,
+# values real where the row source types them, env defaults
+# (`cooldown_set` -1.0 = unset, rest 0.0) otherwise. `self_damage_elem`
+# is the [B,N,S,5] vector sibling, handled by `_self_damage_elem_vec`.
+PHYSICS_KEYS = ("duration_cut", "dispel_spell", "dispel_all", "roll_clamp",
+                "roll_clamp_duration", "steal_damage", "steal_element",
+                "immunity_spell", "immunity_duration", "cooldown_mod_spell",
+                "cooldown_mod", "cooldown_set", "self_damage", "self_heal")
+PHYSICS_DEFAULTS = {"cooldown_set": -1.0}
+
 
 def _avg(roll: Dict[str, Any]) -> float:
     return (float(roll.get("min_roll") or 0) + float(roll.get("max_roll") or 0)) / 2.0
@@ -340,6 +354,31 @@ def player_stats(level: int) -> Dict[str, Any]:
     }
 
 
+def _self_damage_elem_vec(row: Dict[str, Any]) -> Optional[np.ndarray]:
+    """Row `self_damage_elem` as a length-5 vector, or None to leave zeros.
+
+    No current corpus row source types it (official rows price none;
+    Touch slots drop the 1017 exec subtree `live_adapter` prices as a
+    scalar element index), so this is the future-priced path: a
+    length-5 row vector copies verbatim in env element order (like
+    `damage_elem`); a scalar rides the live-adapter convention and
+    one-hots at its element index.
+    """
+    vec = row.get("self_damage_elem")
+    if vec is None:
+        return None
+    arr = np.asarray(vec, dtype=np.float32)
+    if arr.ndim == 0:
+        out = np.zeros((5,), dtype=np.float32)
+        if 0 <= int(arr) < 5:
+            out[int(arr)] = 1.0
+        return out
+    if arr.size != 5:
+        raise ValueError(f"self_damage_elem must be scalar or length 5, "
+                         f"got shape {arr.shape}")
+    return arr.reshape(5)
+
+
 def _fill_ally(b: int, a: int, level: int,
                by_level: Dict[int, List[Tuple[str, List[Dict[str, Any]]]]],
                slots: int, rng: np.random.Generator,
@@ -386,6 +425,15 @@ def _fill_ally(b: int, a: int, level: int,
                     "initial_cooldown", "global_cooldown",
                     "min_cast_interval"):
             tables["spell_" + key][b, a, s] = float(row.get(key, 0.0))
+        # w35/w36 physics columns, priced off the row when its source
+        # types them (official rows: zeros and `cooldown_set` -1.0 from
+        # `columns_from_record`), env defaults otherwise.
+        for key in PHYSICS_KEYS:
+            tables["spell_" + key][b, a, s] = float(
+                row.get(key, PHYSICS_DEFAULTS.get(key, 0.0)))
+        vec = _self_damage_elem_vec(row)
+        if vec is not None:
+            tables["spell_self_damage_elem"][b, a, s] = vec
 
     # `pstats`, not `stats`: this name shadowed the counters dict the caller passes in, so
     # the first truncated kit in the run raised KeyError and the meta's `source_stats`
@@ -521,6 +569,18 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 "spell_max_cast_fight", "spell_initial_cooldown",
                 "spell_global_cooldown", "spell_min_cast_interval"):
         tables[key] = np.zeros((samples, n, slots), dtype=np.float32)
+    # w35/w36 physics columns, registered like `spell_shield` above:
+    # additive keys only (no RNG draws, no legacy array touched -- the
+    # mech-emission precedent in this builder is already unconditional,
+    # and `live_adapter`'s `mech_tables` gate has no counterpart here),
+    # written per row in both loops below at env defaults
+    # (`cooldown_set` -1.0 = unset) where the source types nothing.
+    for key in PHYSICS_KEYS:
+        tables["spell_" + key] = np.full(
+            (samples, n, slots), PHYSICS_DEFAULTS.get(key, 0.0),
+            dtype=np.float32)
+    tables["spell_self_damage_elem"] = np.zeros(
+        (samples, n, slots, 5), dtype=np.float32)
 
     spec = {
         "hp": np.zeros((samples, n), dtype=np.float32),
@@ -698,6 +758,16 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                             "initial_cooldown", "global_cooldown",
                             "min_cast_interval"):
                     tables["spell_" + key][b, slot, s] = float(row.get(key, 0.0))
+                # w35/w36 physics columns off the Touch row when there
+                # is one (`mechanic_columns` / steal pricing in
+                # `touch_source.slot`); invented enemy lines type none
+                # and read the env defaults registered above.
+                for key in PHYSICS_KEYS:
+                    tables["spell_" + key][b, slot, s] = float(
+                        row.get(key, PHYSICS_DEFAULTS.get(key, 0.0)))
+                vec = _self_damage_elem_vec(row)
+                if vec is not None:
+                    tables["spell_self_damage_elem"][b, slot, s] = vec
                 # Bodies, per body's HP, per body's best damage line -- resolved here rather than in
                 # `slot()` because the grade that decides them is the *summoner's*, which this loop
                 # knows and the row builder does not.
