@@ -1698,6 +1698,166 @@ MECH_ELEM_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
 MECH_TABLE_DEFAULTS: Dict[str, float] = {"spell_cooldown_set": -1.0}
 
 
+def _matcher_float(value: object) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _matcher_positive(value: object) -> Optional[float]:
+    number = _matcher_float(value)
+    return number if number is not None and number > 0 else None
+
+
+def _raw_resist_vector(raw: object) -> Optional[List[Optional[float]]]:
+    """Published resist vector (None elements unconstrained), or None.
+
+    Publication is presence of a value, never its magnitude: all-zero
+    grades are real in `monsters.jsonl` (3009 of 14203), so an explicit
+    all-zero dict/list sends zeros while an absent/empty one sends
+    nothing.
+    """
+    vec: List[Optional[float]] = [None] * len(ELEMENTS)
+    published = False
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            name = str(key).strip().lower()
+            for suffix in ("_percent", "_res", "_resistance"):
+                if name.endswith(suffix):
+                    name = name[: -len(suffix)]
+                    break
+            if name not in ELEMENTS:
+                continue
+            number = _matcher_float(value)
+            if number is not None:
+                vec[ELEMENTS.index(name)] = number
+                published = True
+    elif isinstance(raw, (list, tuple)):
+        for idx, value in enumerate(raw[: len(ELEMENTS)]):
+            number = _matcher_float(value)
+            if number is not None:
+                vec[idx] = number
+                published = True
+    return vec if published else None
+
+
+def _actor_resist_vector(actor: dict) -> Optional[List[Optional[float]]]:
+    for key in ("resist_percent", "res", "resists", "resist"):
+        if actor.get(key) is not None:
+            return _raw_resist_vector(actor.get(key))
+    return None
+
+
+def _actor_spell_ids(actor: dict) -> List[int]:
+    """Published spell ids on a raw actor dict: its `spell_ids` list when
+    non-empty, else ids off any `spells` descriptors it carries."""
+    ids: List[int] = []
+
+    def add(value: object) -> None:
+        if value is None or isinstance(value, bool):
+            return
+        try:
+            ids.append(int(value))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            pass
+
+    raw = actor.get("spell_ids")
+    if isinstance(raw, (list, tuple, set)):
+        for value in raw:
+            add(value)
+    if ids:
+        return ids
+    spells = actor.get("spells")
+    if isinstance(spells, (list, tuple)):
+        for spell in spells:
+            if isinstance(spell, dict):
+                for key in ("spell_id", "spellId", "spell", "id"):
+                    if key in spell:
+                        add(spell.get(key))
+                        break
+            elif isinstance(spell, (int, float)) and not isinstance(
+                    spell, bool):
+                add(spell)
+            else:
+                for attr in ("spell_id", "spellId", "spell", "id"):
+                    if hasattr(spell, attr):
+                        add(getattr(spell, attr))
+                        break
+    return ids
+
+
+def _identity_profile(actor: dict,
+                      grade: Optional[dict]) -> Dict[str, object]:
+    """`monster_match` profile for one enemy actor: published fields only.
+
+    Raw actor/payload maxima win (`max_hp`/`life_points`, `max_ap`/
+    `ap_max`/`action_points`, `level`, published resists/dodges); the
+    graph grade supplies a field only when the actor publishes none.
+    A missing grade therefore yields a raw-only profile. Never sources
+    the observation spec arrays built in `FightAdapter.build` (their
+    documented fills -- actor hp as max_hp, current-or-6 ap, zero
+    resists -- are sentinels under the matcher's tolerance-0 exact
+    grade constraints) and never falls back to current `ap`/`mp`/`hp`.
+    """
+    grade = grade or {}
+    profile: Dict[str, object] = {}
+    max_hp = (_matcher_positive(actor.get("max_hp"))
+              or _matcher_positive(actor.get("life_points"))
+              or _matcher_positive(grade.get("life_points")))
+    if max_hp is not None:
+        profile["max_hp"] = max_hp
+    level = (_matcher_positive(actor.get("level"))
+             or _matcher_positive(grade.get("level")))
+    if level is not None:
+        profile["level"] = level
+    vec: List[Optional[float]] = [None] * len(ELEMENTS)
+    for idx, name in enumerate(ELEMENTS):
+        number = _matcher_float(grade.get(f"{name}_res"))
+        if number is not None:
+            vec[idx] = number
+    raw_vec = _actor_resist_vector(actor)
+    if raw_vec is not None:
+        for idx, value in enumerate(raw_vec):
+            if value is not None:
+                vec[idx] = value
+    if any(value is not None for value in vec):
+        profile["res"] = vec
+    ap_max = (_matcher_positive(actor.get("max_ap"))
+              or _matcher_positive(actor.get("ap_max"))
+              or _matcher_positive(actor.get("action_points"))
+              or _matcher_positive(grade.get("action_points"))
+              or _matcher_positive(grade.get("ap_max"))
+              or _matcher_positive(grade.get("max_ap")))
+    if ap_max is not None:
+        profile["ap_max"] = ap_max
+    mp_max = (_matcher_positive(actor.get("max_mp"))
+              or _matcher_positive(actor.get("mp_max"))
+              or _matcher_positive(actor.get("movement_points"))
+              or _matcher_positive(grade.get("movement_points"))
+              or _matcher_positive(grade.get("mp_max"))
+              or _matcher_positive(grade.get("max_mp")))
+    if mp_max is not None:
+        profile["mp_max"] = mp_max
+    for profile_key, keys, grade_key in (
+            ("ap_dodge", ("ap_dodge", "pa_dodge", "apDodge"), "pa_dodge"),
+            ("mp_dodge", ("mp_dodge", "pm_dodge", "mpDodge"), "pm_dodge")):
+        for source, source_keys in ((actor, keys), (grade, (grade_key,))):
+            number = None
+            for key in source_keys:
+                if source.get(key) is not None:
+                    number = _matcher_float(source.get(key))
+                    break
+            if number is not None:
+                profile[profile_key] = int(number)
+                break
+    if actor.get("name"):
+        profile["name"] = actor.get("name")
+    return profile
+
+
 def boss_spec_columns(casts_by_slot: Dict[int, object],
                       profiles_by_slot: Dict[int, dict],
                       n_actors: int,
@@ -2295,14 +2455,15 @@ class FightAdapter:
             _mon = self.monsters.get(_mid) if _mid is not None else None
             _grade = grade_for_hp((_mon or {}).get("grades") or [],
                                   actor.get("hp") or 0)
-            _profiles[idx] = {
-                "max_hp": float(max_hp[0, idx] or actor.get("hp") or 0),
-                "level": float(_grade.get("level") or actor.get("level") or 0),
-                "res": [float(v) for v in res[0, idx]],
-                "ap_max": float(ap_max[0, idx] or 0),
-                "mp_max": float(mp_max[0, idx] or 0),
-                "name": actor.get("name"),
-            }
+            # Published-fields-only profile (`_identity_profile`): with
+            # no grade it is built from raw actor presence alone, never
+            # from the sentinel-filled spec arrays above (actor hp as
+            # max_hp, current-or-6 ap_max, zero resists), which under
+            # the matcher's tolerance-0 constraints resolved nothing.
+            _profiles[idx] = _identity_profile(actor, _grade)
+            _raw_ids = _actor_spell_ids(actor)
+            if _raw_ids:
+                _casts[idx] = [{"spell_id": sid} for sid in _raw_ids]
         spec.update(boss_spec_columns(_casts, _profiles, n, self.monsters))
         # Grid mode (opt-in by presence): emit per-actor cell + arena_id only
         # when every slotted actor carries a recorded cell and an arena can be

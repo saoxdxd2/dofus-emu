@@ -309,5 +309,141 @@ class MissingMonsterMatchTests(unittest.TestCase):
         self.assertEqual(1, int(frag["rule_kind"][0, 1]))
 
 
+class SentinelOmissionTests(unittest.TestCase):
+    """w43: absent matcher profile fields are omitted, never sentinelled.
+
+    `monster_match` treats every present field as an exact grade
+    constraint, so `max_hp=0`, unpublished all-zero resists and current
+    ap/mp used to zero the candidate set. Pins: (a) a fighter with
+    `max_hp=0` + unpublished resists still resolves by casts + level +
+    ap/mp maxima; (b) current ap is never sent as `ap_max`, and
+    `max_ap=0` sends no `ap_max` key at all; (c) the live-adapter
+    grade-missing path omits the same way. Blue Larva (31, grade 1:
+    level 29, AP 8, MP 3, spells 5160/5162/5164) is the real-table
+    fixture throughout.
+    """
+
+    def _foe_board(self, **overrides):
+        fields = {"hp": 240, "max_hp": 0, "ap": 2, "mp": 1, "level": 29,
+                  "max_ap": 8, "max_mp": 3, "spells": (),
+                  "spell_ids": (5160, 5162, 5164), "resist_percent": ()}
+        fields.update(overrides)
+        foe = fighter(2, "Blue Larva", cell(22, 20), "enemy", **fields)
+        board = board_with(cell(20, 20), cell(22, 20))
+        board.fighters = [board.fighters[0], foe]
+        return board
+
+    def _captured_profile(self, **overrides):
+        from combat.encounter import live_adapter
+        captured = {}
+
+        def fake(casts, profiles, _n, _monsters=None):
+            captured["casts"] = casts
+            captured["profiles"] = profiles
+            return {}
+
+        cfg = Config()
+        board = self._foe_board(**overrides)
+        with mock.patch.object(live_adapter, "boss_spec_columns", fake):
+            plan_value.board_encounter(
+                board, _plan(board), cfg, as_jax=False, obs_width=87)
+        return captured["casts"][1], captured["profiles"][1]
+
+    def test_a_unpublished_max_hp_and_resists_still_resolve(self):
+        cfg = Config()
+        board = self._foe_board()
+        _tables, spec = plan_value.board_encounter(
+            board, _plan(board), cfg, as_jax=False, obs_width=87)
+        self.assertEqual(31, int(spec["monster_id"][0, 1]))
+        self.assertFalse(bool(spec["boss"][0, 1]))
+
+    def test_b_current_ap_mp_never_sent_and_absent_maxima_omitted(self):
+        casts, profile = self._captured_profile(ap_dodge=2)
+        self.assertEqual([{"spell_id": sid}
+                          for sid in (5160, 5162, 5164)], casts)
+        self.assertEqual(8.0, profile["ap_max"])  # max_ap, never ap=2
+        self.assertEqual(3.0, profile["mp_max"])  # max_mp, never mp=1
+        self.assertEqual(29.0, profile["level"])
+        self.assertEqual(2, profile["ap_dodge"])
+        self.assertNotIn("mp_dodge", profile)  # unpublished stays absent
+        self.assertNotIn("max_hp", profile)  # max_hp=0 publishes nothing
+        self.assertNotIn("res", profile)  # resist_percent=() unpublished
+
+        _casts, profile = self._captured_profile(max_ap=0, max_mp=0)
+        self.assertNotIn("ap_max", profile)
+        self.assertNotIn("mp_max", profile)
+
+    def test_published_all_zero_resists_send_by_presence_not_value(self):
+        # All-zero grades are real (3009 in monsters.jsonl): a published
+        # all-zero tuple must constrain, an unpublished element must not.
+        all_zero = tuple((name, 0) for name in plan_value.ELEMENTS)
+        _casts, profile = self._captured_profile(resist_percent=all_zero)
+        self.assertEqual([0.0] * 5, profile["res"])
+        _casts, profile = self._captured_profile(
+            resist_percent=(("fire", 10),))
+        self.assertEqual([None, None, 10.0, None, None], profile["res"])
+
+    def test_c_live_adapter_grade_missing_omits_sentinels(self):
+        from combat.encounter.live_adapter import FightAdapter
+        seen = {}
+
+        def resolve(casts, profile):
+            seen["casts"] = casts
+            seen["profile"] = profile
+            return {"monster_id": 31, "candidates": [31], "margin": 1.0}
+
+        fake = types.ModuleType("combat.encounter.monster_match")
+        fake.resolve = resolve
+        adapter = FightAdapter(Config(spells=4, enemies=1))
+        player = {"id": 1, "is_me": True, "name": "me", "hp": 200,
+                  "ap": 6, "mp": 3, "cell": cell(20, 20)}
+        enemy = {"id": 2, "is_me": False,
+                 "name": "Monster That Does Not Exist", "hp": 100,
+                 "ap": 2, "mp": 1, "cell": cell(22, 20), "level": 29,
+                 "spell_ids": [5160, 5162]}
+        with mock.patch.dict(sys.modules,
+                             {"combat.encounter.monster_match": fake}):
+            spec, _t, _s, _g = adapter.build([player, enemy], [])
+        # Grade missing (name unresolved): raw presence only -- hp/ap/mp
+        # currents and the spec-array defaults (hp-as-max_hp, 6/3, zero
+        # resists) never reach the matcher.
+        self.assertEqual([{"spell_id": 5160}, {"spell_id": 5162}],
+                         seen["casts"])
+        profile = seen["profile"]
+        for key in ("max_hp", "res", "ap_max", "mp_max"):
+            self.assertNotIn(key, profile, key)
+        self.assertEqual(29.0, profile["level"])
+        self.assertEqual(31, int(spec["monster_id"][0, 1]))
+
+        # Raw maxima actually published on the actor do send, as maxima.
+        seen.clear()
+        enemy.update({"max_hp": 240, "max_ap": 8, "max_mp": 3,
+                      "resist_percent": {"neutral": 1, "earth": 6,
+                                         "fire": 6, "water": -9,
+                                         "air": -9}})
+        with mock.patch.dict(sys.modules,
+                             {"combat.encounter.monster_match": fake}):
+            adapter.build([player, enemy], [])
+        profile = seen["profile"]
+        self.assertEqual(240.0, profile["max_hp"])
+        self.assertEqual(8.0, profile["ap_max"])
+        self.assertEqual(3.0, profile["mp_max"])
+        self.assertEqual([1.0, 6.0, 6.0, -9.0, -9.0], profile["res"])
+
+    def test_c_live_adapter_grade_missing_resolves_end_to_end(self):
+        from combat.encounter.live_adapter import FightAdapter
+        adapter = FightAdapter(Config(spells=4, enemies=1))
+        adapter.monsters = {}  # graph grade absent: raw-only profile
+        fighters = [
+            {"id": 1, "is_me": True, "name": "me", "hp": 200, "ap": 6,
+             "mp": 3, "cell": cell(20, 20)},
+            {"id": 2, "is_me": False, "name": "Blue Larva", "hp": 240,
+             "ap": 2, "mp": 1, "cell": cell(22, 20), "level": 29,
+             "spell_ids": [5160, 5162, 5164]},
+        ]
+        spec, _t, _s, _g = adapter.build(fighters, [])
+        self.assertEqual(31, int(spec["monster_id"][0, 1]))
+
+
 if __name__ == "__main__":
     unittest.main()
