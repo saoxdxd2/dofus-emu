@@ -119,13 +119,27 @@ class MechanicColumnsJsonlTests(unittest.TestCase):
         self.assertEqual(2.0, got["push"])
 
     def test_unknown_effect_id_is_inert(self):
+        # w42-testdicts: the inert dict also carries the family-default keys
+        # seeded in mechanic_columns_jsonl (live_adapter.py:1343-1346; the
+        # cooldown_set -1.0 is the "unset" sentinel _apply_family_columns
+        # defaults to at :1465) and the buff family merged at :1353-1358
+        # (mechanics.buff_columns_for_effects). Every value stays inert.
         got = mechanic_columns_jsonl({"effects": [
             {"effect_id": 999999, "dice_num": 5, "dice_side": 5, "value": 5}]},
             self.adapter_levels_vocab())
         self.assertEqual({"kill": 0.0, "push": 0.0, "ap_delta": 0.0,
                           "mp_delta": 0.0, "duration": 0.0, "state_add_id": 0.0,
                           "state_add_duration": 0.0, "state_remove_id": 0.0,
-                          "shield_points": 0.0}, got)
+                          "shield_points": 0.0,
+                          "duration_cut": 0.0, "dispel_spell": 0.0,
+                          "dispel_all": 0.0, "roll_clamp": 0.0,
+                          "roll_clamp_duration": 0.0,
+                          "immunity_spell": 0.0, "immunity_duration": 0.0,
+                          "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
+                          "cooldown_set": -1.0,
+                          "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0,
+                          "buff_range": 0.0, "buff_resist": [0.0] * 5,
+                          "buff_shield": 0.0}, got)
 
 
 class FightAdapterMechEmissionTests(unittest.TestCase):
@@ -591,9 +605,20 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
                          [r["spell_id"] for r in off._rows_for_spell_ids(KLIME_KIT, 1)])
         self.assertEqual([3491, 3490, 3489],
                          [r["spell_id"] for r in on._rows_for_spell_ids(KLIME_KIT, 1)])
-        self.assertEqual(
-            [r["spell_id"] for r in off._rows_for_spell_ids([282, 283, 213], 1)],
-            [r["spell_id"] for r in on._rows_for_spell_ids([282, 283, 213], 1)])
+        # w42-testdicts (was: on order == off order for the 282 kit): spell
+        # 283 is a TE heal (effect 108 dice 11-40, duration 3, level 1411).
+        # _apply_triggered_split moves its heal off the instant `heal`
+        # column into `triggered_end_of_turn_heal` (live_adapter.py:1136-
+        # 1144) and `_rank_damage` adds heal ticks at the FIRST ranking
+        # tier (:1199-1200, commit 19dc410), so on-mode ranks 283 (25.5)
+        # above 213's 9.1 instant earth. Off-mode keeps heal as the second
+        # sort key (-damage, -heal), so 283 stays last there. The Klime
+        # parity above is unchanged: damage ticks already reproduced
+        # instant+tick (and 3491 summed beats 3490's tick, w27 pin kept).
+        self.assertEqual([213, 282, 283],
+                         [r["spell_id"] for r in off._rows_for_spell_ids([282, 283, 213], 1)])
+        self.assertEqual([283, 213, 282],
+                         [r["spell_id"] for r in on._rows_for_spell_ids([282, 283, 213], 1)])
 
     def test_mech_tables_false_keeps_the_pre_patch_instant_damage(self):
         tables, _lv = self.build_tables(TE_SPELL, TE_LEVEL, mech_tables=False)
@@ -778,6 +803,14 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         te = self._old_pure_tick(lv, "TE")
         row["triggered_start_of_turn"] = tb[0] if tb else 0.0
         row["triggered_end_of_turn"] = te[0] if te else 0.0
+        # w42-testdicts: _apply_triggered_split always emits both heal-tick
+        # keys (live_adapter.py:1136-1137), zero when no heal partition
+        # survives the _triggered_heal guard (:1035-1039). Levels where a
+        # heal partition DOES survive are transformed (heal/duration) and
+        # asserted separately in the sweep loop, so the zeros here are the
+        # correct pre-split expectation everywhere else.
+        row["triggered_start_of_turn_heal"] = 0.0
+        row["triggered_end_of_turn_heal"] = 0.0
         tick = tb or te
         if tick:
             row["damage"] = 0.0
@@ -844,6 +877,16 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         return sorted(ids)
 
     def test_pure_rows_are_byte_identical_to_pre_split_rows(self):
+        # w42-testdicts: rows also gain the always-present mech-gated keys
+        # emitted on every on-mode row -- triggered_*_heal
+        # (_apply_triggered_split live_adapter.py:1136-1137), buff_*
+        # (_apply_buff_columns :1514-1520), duration_cut/dispel/roll_clamp/
+        # immunity/cooldown_*/steal_* (_apply_family_columns :1453-1465),
+        # self_* + state_*_self (_apply_self_columns :747-750). All zero
+        # for these witnesses (cooldown_set -1.0 sentinel); every
+        # pre-existing VALUE below was verified unchanged at staging
+        # 74f4925 by direct probe -- pure rows 66/282/202 and mixed
+        # 469/1014 carry no TB/TE heal and no buff/family/self effect.
         # Named witnesses: spell 66 / level 326 / effect 98 (pure TB),
         # spell 282 / level 1406 (pure TE), spell 202 / level 1006 (pure I).
         adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
@@ -868,7 +911,23 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 1.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
-             "global_cooldown": 0.0, "min_cast_interval": 0.0},
+             "global_cooldown": 0.0, "min_cast_interval": 0.0,
+              "triggered_start_of_turn_heal": 0.0,
+              "triggered_end_of_turn_heal": 0.0,
+              "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0,
+              "buff_range": 0.0, "buff_resist": [0.0] * 5,
+              "buff_shield": 0.0,
+              "duration_cut": 0.0, "dispel_spell": 0.0,
+              "dispel_all": 0.0, "roll_clamp": 0.0,
+              "roll_clamp_duration": 0.0,
+              "immunity_spell": 0.0, "immunity_duration": 0.0,
+              "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
+              "cooldown_set": -1.0,
+              "steal_damage": 0.0, "steal_element": 0.0,
+              "self_damage": 0.0, "self_damage_elem": 0,
+              "self_heal": 0.0,
+              "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
+              "state_remove_self_id": 0.0},
             adapter._rows_for_spell_ids([66], 1)[0])
         self.assertEqual(
             {"spell_id": 282, "ap": 6.0, "rmin": 1.0, "rmax": 7.0,
@@ -884,7 +943,23 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 0.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
-             "global_cooldown": 0.0, "min_cast_interval": 0.0},
+             "global_cooldown": 0.0, "min_cast_interval": 0.0,
+              "triggered_start_of_turn_heal": 0.0,
+              "triggered_end_of_turn_heal": 0.0,
+              "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0,
+              "buff_range": 0.0, "buff_resist": [0.0] * 5,
+              "buff_shield": 0.0,
+              "duration_cut": 0.0, "dispel_spell": 0.0,
+              "dispel_all": 0.0, "roll_clamp": 0.0,
+              "roll_clamp_duration": 0.0,
+              "immunity_spell": 0.0, "immunity_duration": 0.0,
+              "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
+              "cooldown_set": -1.0,
+              "steal_damage": 0.0, "steal_element": 0.0,
+              "self_damage": 0.0, "self_damage_elem": 0,
+              "self_heal": 0.0,
+              "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
+              "state_remove_self_id": 0.0},
             adapter._rows_for_spell_ids([282], 1)[0])
         self.assertEqual(
             {"spell_id": 202, "ap": 4.0, "rmin": 1.0, "rmax": 1.0,
@@ -901,7 +976,23 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 1.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
-             "global_cooldown": 0.0, "min_cast_interval": 0.0},
+             "global_cooldown": 0.0, "min_cast_interval": 0.0,
+              "triggered_start_of_turn_heal": 0.0,
+              "triggered_end_of_turn_heal": 0.0,
+              "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0,
+              "buff_range": 0.0, "buff_resist": [0.0] * 5,
+              "buff_shield": 0.0,
+              "duration_cut": 0.0, "dispel_spell": 0.0,
+              "dispel_all": 0.0, "roll_clamp": 0.0,
+              "roll_clamp_duration": 0.0,
+              "immunity_spell": 0.0, "immunity_duration": 0.0,
+              "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
+              "cooldown_set": -1.0,
+              "steal_damage": 0.0, "steal_element": 0.0,
+              "self_damage": 0.0, "self_damage_elem": 0,
+              "self_heal": 0.0,
+              "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
+              "state_remove_self_id": 0.0},
             adapter._rows_for_spell_ids([202], 1)[0])
         # Mixed picked rows (ref_level 1 picks levels 2343 / 5536).
         self.assertEqual(
@@ -919,7 +1010,23 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 1.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
-             "global_cooldown": 0.0, "min_cast_interval": 0.0},
+             "global_cooldown": 0.0, "min_cast_interval": 0.0,
+              "triggered_start_of_turn_heal": 0.0,
+              "triggered_end_of_turn_heal": 0.0,
+              "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0,
+              "buff_range": 0.0, "buff_resist": [0.0] * 5,
+              "buff_shield": 0.0,
+              "duration_cut": 0.0, "dispel_spell": 0.0,
+              "dispel_all": 0.0, "roll_clamp": 0.0,
+              "roll_clamp_duration": 0.0,
+              "immunity_spell": 0.0, "immunity_duration": 0.0,
+              "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
+              "cooldown_set": -1.0,
+              "steal_damage": 0.0, "steal_element": 0.0,
+              "self_damage": 0.0, "self_damage_elem": 0,
+              "self_heal": 0.0,
+              "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
+              "state_remove_self_id": 0.0},
             adapter._rows_for_spell_ids([469], 1)[0])
         self.assertEqual(
             {"spell_id": 1014, "ap": 5.0, "rmin": 1.0, "rmax": 1.0,
@@ -936,7 +1043,23 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 0.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
-             "global_cooldown": 0.0, "min_cast_interval": 0.0},
+             "global_cooldown": 0.0, "min_cast_interval": 0.0,
+              "triggered_start_of_turn_heal": 0.0,
+              "triggered_end_of_turn_heal": 0.0,
+              "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0,
+              "buff_range": 0.0, "buff_resist": [0.0] * 5,
+              "buff_shield": 0.0,
+              "duration_cut": 0.0, "dispel_spell": 0.0,
+              "dispel_all": 0.0, "roll_clamp": 0.0,
+              "roll_clamp_duration": 0.0,
+              "immunity_spell": 0.0, "immunity_duration": 0.0,
+              "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
+              "cooldown_set": -1.0,
+              "steal_damage": 0.0, "steal_element": 0.0,
+              "self_damage": 0.0, "self_damage_elem": 0,
+              "self_heal": 0.0,
+              "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
+              "state_remove_self_id": 0.0},
             adapter._rows_for_spell_ids([1014], 1)[0])
 
     def test_mech_tables_false_mixed_rows_are_identical_to_pre_split(self):
@@ -1104,8 +1227,11 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         # Pure-python sweep over every shipped normal level (no env stepping):
         # eligible partitions are disjoint, union to the damage set, and price
         # by the within-partition tier rule; fallback and pure levels keep the
-        # pre-split mech row byte for byte. Shipped TB/TE partitions are
-        # duration-uniform and never co-occur, pinned here as counted.
+        # pre-split mech row byte for byte -- except levels carrying a
+        # guard-surviving TB/TE heal partition (93 shipped), whose heal moves
+        # to the tick columns and duration re-arms at the heal partition
+        # (w42-testdicts, asserted inline below). Shipped TB/TE damage
+        # partitions are duration-uniform and never co-occur, counted here.
         adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
         vocab = _mechanic_vocab()
         nonuniform = 0
@@ -1131,9 +1257,68 @@ class MixedTriggeredSplitTests(unittest.TestCase):
             _crit_de = self._damage_effects({"effects": lv.get("critical_effects") or []})
             _crit_unmatched = bool(_crit_de) and float(lv.get("crit_probability") or 0) > 0 \
                 and not {str(e.get("triggers") or "") for _i, e in _crit_de} <= set(trigs)
+            # Heal-over-time partitions surviving the _triggered_heal guard
+            # (live_adapter.py:1035-1039: uniform duration, 0 refused, -1 =
+            # permanent kept). _apply_triggered_split (:1134-1144) reprices
+            # the instant `heal` from the non-TB/TE heal lines only and puts
+            # the partition EV on triggered_*_heal; duration re-arms at the
+            # heal partition when no damage tick exists (:1151-1152,
+            # :1173-1178), else stays the damage tick's. Tick/instant heals
+            # recomputed here from the raw partition dice via
+            # spell_row_from_level on partition-only rows (heal-only rows
+            # price dmg 0, so their `heal` is the partition EV).
+            _hot = {}
+            for _trig in ("TB", "TE"):
+                _part = [e for e in (lv.get("effects") or [])
+                         if e["effect_id"] in HEAL_EFFECTS
+                         and str(e.get("triggers") or "") == _trig]
+                if _part:
+                    _ds = {int(e.get("duration") or 0) for e in _part}
+                    if len(_ds) == 1 and next(iter(_ds)) != 0:
+                        _hot[_trig] = (
+                            spell_row_from_level(
+                                {"spell_id": 1, "effects": _part})["heal"],
+                            next(iter(_ds)))
             if (split is None or is_pure) and not _crit_unmatched:
-                self.assertEqual(self._pre_split_mech_row(lv, vocab), new_row,
-                                 "level %d moved" % level_id)
+                pre_row = self._pre_split_mech_row(lv, vocab)
+                if _hot:
+                    _diff_keys = {"heal", "duration",
+                                  "triggered_start_of_turn_heal",
+                                  "triggered_end_of_turn_heal"}
+                    self.assertEqual(
+                        {k: v for k, v in pre_row.items()
+                         if k not in _diff_keys},
+                        {k: v for k, v in new_row.items()
+                         if k not in _diff_keys},
+                        "level %d moved outside heal/duration" % level_id)
+                    self.assertEqual(_hot.get("TB", (0.0,))[0],
+                                     new_row["triggered_start_of_turn_heal"],
+                                     "level %d TB heal tick" % level_id)
+                    self.assertEqual(_hot.get("TE", (0.0,))[0],
+                                     new_row["triggered_end_of_turn_heal"],
+                                     "level %d TE heal tick" % level_id)
+                    _inst_heal = [e for e in (lv.get("effects") or [])
+                                  if e["effect_id"] in HEAL_EFFECTS
+                                  and str(e.get("triggers") or "")
+                                  not in ("TB", "TE")]
+                    self.assertEqual(
+                        spell_row_from_level(
+                            {"spell_id": 1, "effects": _inst_heal})["heal"],
+                        new_row["heal"],
+                        "level %d instant heal" % level_id)
+                    _tick = (split[1] or split[2]) if split else None
+                    if _tick:
+                        self.assertEqual(float(_tick[2]),
+                                         new_row["duration"],
+                                         "level %d duration" % level_id)
+                    else:
+                        self.assertEqual(
+                            float((_hot.get("TB") or _hot.get("TE"))[1]),
+                            new_row["duration"],
+                            "level %d duration" % level_id)
+                else:
+                    self.assertEqual(pre_row, new_row,
+                                     "level %d moved" % level_id)
             if split is None:
                 continue
             groups = {}
@@ -1439,7 +1624,14 @@ GLYPH401_SPELL, GLYPH401_LEVEL = 2968, 19163        # effect 401 only ("Flaque")
 GLYPH1091_SPELL, GLYPH1091_LEVEL = 13, 61           # effect 1091 x3 only
 TELEPORT_SPELL, TELEPORT_LEVEL = 1016, 5546         # effect 4 only ("Raccourci")
 SWAP_SPELL, SWAP_LEVEL = 1060, 5766                 # effect 8 only ("Forque")
-PLAIN_ZERO_SPELL = 42   # picked level 206: effects 752/138 (stat only), 0 dmg/heal
+PLAIN_ZERO_SPELL = 67   # picked level 331: effect 783 dice 0/0 only, 0 dmg/heal
+# (was spell 42 / level 206, effects 752/138: 138 is a BUFF_EFFECT_IDS power
+# grant -- buff_power 200.0 via mechanics.buff_columns_for_effects, condition
+# retention via _CONDITION_IDS incl. BUFF_EFFECT_IDS (live_adapter.py:1245-
+# 1247; commit 15c092b "buff ids compete for retention"), and the pure-buff
+# ally flip in _apply_buff_columns (:1521-1525). Spell 42 is a priced buff
+# spell now, not a plain zero -- before: cond False, buff_power 0 (absent),
+# ally False; after: cond True, buff_power 200.0, ally True on-mode.)
 
 
 class PositionalConditionRetentionTests(unittest.TestCase):
@@ -1517,10 +1709,12 @@ class PositionalConditionRetentionTests(unittest.TestCase):
                 self.assertEqual(duration, row["duration"])
 
     def test_positional_spell_wins_the_zero_damage_tiebreak(self):
-        # Plain opponent: shipped spell 42 (level 206, stat-only effects) --
-        # zero damage/heal and no condition under either rule.
+        # Plain opponent: shipped spell 67 (level 331, effect 783 dice 0/0)
+        # -- zero damage/heal and no condition under either rule. (Spell 42
+        # retired as this witness when 138 became a priced buff grant; see
+        # PLAIN_ZERO_SPELL note above.)
         plain_lv = level_for(self.adapter, PLAIN_ZERO_SPELL, 1)
-        self.assertEqual([752, 138], [e["effect_id"] for e in plain_lv["effects"]])
+        self.assertEqual([783], [e["effect_id"] for e in plain_lv["effects"]])
         self.assertFalse(_spell_conditions(plain_lv, self.vocab))
         plain_row = self.adapter._rows_for_spell_ids([PLAIN_ZERO_SPELL], 1)[0]
         self.assertEqual((0.0, 0.0), (plain_row["damage"], plain_row["heal"]))
@@ -1555,9 +1749,27 @@ class PositionalConditionRetentionTests(unittest.TestCase):
         off_rows = off._rows_for_spell_ids(spell_ids, 1)
         self.assertEqual([r["spell_id"] for r in off_rows],
                          [r["spell_id"] for r in on_rows])
+        # w42-testdicts: extra also lists the always-present mech-gated keys
+        # added since -- triggered_*_heal (_apply_triggered_split
+        # live_adapter.py:1136-1137), buff_* (_apply_buff_columns
+        # :1514-1520), family/steal (_apply_family_columns :1453-1465) and
+        # self_* (_apply_self_columns :747-750). All zero for every witness
+        # here and for plain spell 67 (probed at staging 74f4925: on/off
+        # shared-key values identical, ally included).
         extra = {"triggered_start_of_turn", "triggered_end_of_turn",
+                 "triggered_start_of_turn_heal", "triggered_end_of_turn_heal",
                  "state_add_id", "state_add_duration", "state_remove_id",
                  "shield_points",
+                 "buff_ap", "buff_mp", "buff_power", "buff_range",
+                 "buff_resist", "buff_shield",
+                 "duration_cut", "dispel_spell", "dispel_all",
+                 "roll_clamp", "roll_clamp_duration",
+                 "immunity_spell", "immunity_duration",
+                 "cooldown_mod_spell", "cooldown_mod", "cooldown_set",
+                 "steal_damage", "steal_element",
+                 "self_damage", "self_damage_elem", "self_heal",
+                 "state_add_self_id", "state_add_self_duration",
+                 "state_remove_self_id",
                  "summon_bodies", "summon_hp", "summon_damage",
                  "damage_elem", "triggered_start_of_turn_elem",
                  "triggered_end_of_turn_elem",
@@ -1762,9 +1974,28 @@ class SummonEmissionTests(unittest.TestCase):
                 # and off rows are the on rows minus the mech-only keys.
                 self.assertEqual([r["spell_id"] for r in off_rows],
                                  [r["spell_id"] for r in on_rows])
+                # w42-testdicts: extra also lists the always-present
+                # mech-gated keys added since -- triggered_*_heal
+                # (_apply_triggered_split live_adapter.py:1136-1137),
+                # buff_* (_apply_buff_columns :1514-1520), family/steal
+                # (_apply_family_columns :1453-1465), self_*
+                # (_apply_self_columns :747-750). Kit orders above are
+                # unchanged (probed: on == off for all three kits).
                 extra = {"triggered_start_of_turn", "triggered_end_of_turn",
+                         "triggered_start_of_turn_heal",
+                         "triggered_end_of_turn_heal",
                          "state_add_id", "state_add_duration", "state_remove_id",
                          "shield_points",
+                         "buff_ap", "buff_mp", "buff_power", "buff_range",
+                         "buff_resist", "buff_shield",
+                         "duration_cut", "dispel_spell", "dispel_all",
+                         "roll_clamp", "roll_clamp_duration",
+                         "immunity_spell", "immunity_duration",
+                         "cooldown_mod_spell", "cooldown_mod", "cooldown_set",
+                         "steal_damage", "steal_element",
+                         "self_damage", "self_damage_elem", "self_heal",
+                         "state_add_self_id", "state_add_self_duration",
+                         "state_remove_self_id",
                          "summon_bodies", "summon_hp", "summon_damage",
                          "damage_elem", "triggered_start_of_turn_elem",
                          "triggered_end_of_turn_elem",
@@ -1772,9 +2003,25 @@ class SummonEmissionTests(unittest.TestCase):
                          "initial_cooldown", "global_cooldown",
                          "min_cast_interval"}
                 for on_row, off_row in zip(on_rows, off_rows):
-                    self.assertEqual(
-                        off_row,
-                        {k: v for k, v in on_row.items() if k not in extra})
+                    stripped = {k: v for k, v in on_row.items()
+                                if k not in extra}
+                    if stripped.get("ally") != off_row.get("ally"):
+                        # Spell 261 is a pure buff row (buff_ap 1.0):
+                        # _apply_buff_columns (live_adapter.py:1521-1525,
+                        # commit 15c092b) flips ally False->True on-mode for
+                        # a buff row with damage == heal == 0. Assert the
+                        # flip is exactly that case, then compare the rest.
+                        self.assertTrue(
+                            any(float(on_row.get(k, 0.0) or 0.0) > 0 for k in
+                                ("buff_ap", "buff_mp", "buff_power",
+                                 "buff_range", "buff_shield"))
+                            or any(v > 0 for v in
+                                   on_row.get("buff_resist") or []),
+                            on_row["spell_id"])
+                        self.assertEqual((0.0, 0.0),
+                                         (on_row["damage"], on_row["heal"]))
+                        stripped["ally"] = off_row["ally"]
+                    self.assertEqual(off_row, stripped)
                     self.assertNotIn("summon_bodies", off_row)
 
     def test_summon_pricing_does_not_recurse_into_the_species_kit(self):
@@ -2061,8 +2308,18 @@ class ExecuteSpellTests(unittest.TestCase):
         self.assertEqual((15.5, 4, 0.0, 13.0, 18.0),
                          expected_damage(lv, level_resolver=self.resolver))
         row = self.adapter._rows_for_spell_ids([1741], 1)[0]
-        self.assertEqual(15.5, row["damage"])
-        self.assertEqual(4, row["element"])          # Air: first 15.5 tier
+        # w42-testdicts: the dominant partition price above is unchanged
+        # (15.5, Air=4 -- _partition_maps dominant pick, live_adapter.py:
+        # 855-860, rewritten by 74a8341 over the same maps). The mech ROW
+        # scalars are the summed per-element partition vector
+        # (_apply_triggered_split sums ivec/dmin/dmax at :1154-1163): four
+        # steal elements at 15.5 (13-18) sum to 62.0 / 52.0 / 72.0, with
+        # `element` still the dominant Air. (Was: damage 15.5 dominant-only.)
+        self.assertEqual(62.0, row["damage"])
+        self.assertEqual((0.0, 15.5, 15.5, 15.5, 15.5), row["damage_elem"])
+        self.assertEqual(52.0, row["dmg_min"])
+        self.assertEqual(72.0, row["dmg_max"])
+        self.assertEqual(4, row["element"])          # Air: dominant tier
         self.assertEqual(6.0, row["ap"])             # parent AP, unchanged
         self.assertFalse(row["ally"])
 

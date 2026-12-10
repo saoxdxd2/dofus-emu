@@ -801,8 +801,13 @@ class DamageReductionShippedWitnessTests(unittest.TestCase):
         self.assertIn(1163, [int(e["effectId"]) for e in lv["effects"]])
         rec = encode_level(lv, self.vocab)
         self.assertEqual(0.0, rec["damage"])          # pre-fix: 3040.0
-        # Both effects are `other` now: 1163 (reduction) and 406.
-        self.assertEqual(2.0, rec["kinds"][KIND_INDEX["other"]])
+        # 1163 (reduction) is `other`; 406 is `cleanse`:
+        # mechanics.NAMED_KIND maps 406: "cleanse" (mechanics.py:64) and
+        # classify_effect returns it (:183-184) ahead of any wording rule --
+        # 406's shipped template "Removes the effects of #3" is the
+        # spell-scoped dispel (mechanics.py:101-104, DISPEL_SPELL_EFFECT).
+        self.assertEqual(1.0, rec["kinds"][KIND_INDEX["other"]])
+        self.assertEqual(1.0, rec["kinds"][KIND_INDEX["cleanse"]])
         self.assertEqual(0.0, rec["kinds"][KIND_INDEX["damage"]])
 
     def test_spell216_level1076_reduction_is_other(self):
