@@ -1840,11 +1840,17 @@ def step(state: Dict[str, jax.Array],
         # Steal heal-back (82/91-95/1207): 50% of the steal component's
         # post-resist damage, capped at missing HP, paid to the caster. The
         # steal component is priced apart (spell_steal_damage) so it does not
-        # double-count as `spell_heal`. Shield interaction unknown -- env has
-        # no shield pool, so this is the full post-resist steal amount.
+        # double-count as `spell_heal`. Priced on the steal channel's own
+        # element (spell_steal_element, the component's dominant element),
+        # NOT the spell's damage element: power and resist both pick
+        # steal_element. Shield interaction unknown -- env has no shield
+        # pool, so this is the full post-resist steal amount; the heal-back
+        # is caster-side and is not shield-absorbed.
         steal_comp = f.get("steal_damage", jnp.zeros_like(damage)) if has_timer_family else jnp.zeros_like(damage)
-        steal_heal = jnp.floor(steal_comp * (100.0 + spell_power) / 100.0
-                               * (100.0 - resist) / 100.0 * 0.5)
+        steal_power = _power_for(power, i, f["steal_element"])
+        steal_resist = _element_resist(res, tgt, f["steal_element"])
+        steal_heal = jnp.floor(steal_comp * (100.0 + steal_power) / 100.0
+                               * (100.0 - steal_resist) / 100.0 * 0.5)
         if has_self:
             # 1017 inverted: exec caster = parent target, victim = parent caster.
             # Scale by target's power (exec caster), resist by caster's own.
@@ -1923,11 +1929,6 @@ def step(state: Dict[str, jax.Array],
                 hit = jnp.where(legal & ~f["ally"],
                                 jnp.maximum(damage, 0.0), 0.0)
                 mend = jnp.where(legal & f["ally"], heal, 0.0)
-                # Steal heal-back goes to the CASTER (half of post-resist steal
-                # component, capped at caster missing HP). Paid once per landed
-                # hostile cast regardless of summon absorb (absorb is pool HP,
-                # not a resist/shield reduction in this env).
-                steal_mend = jnp.where(landed & ~f["ally"], steal_heal, 0.0) if has_timer_family else 0.0
                 # A single scatter per cast: valid hits can overkill; healing caps
                 # below. The next repetition sees the target's updated life.
                 pool_absorb = jnp.zeros_like(hit)
@@ -1941,10 +1942,6 @@ def step(state: Dict[str, jax.Array],
                     absorb = jnp.minimum(hit, standing)
                     pool_absorb = absorb
                     hp = at(hp)[rows, tgt].add(mend - (hit - absorb))
-                    if has_timer_family:
-                        caster_hp = hp[rows, i]
-                        caster_max = max_hp[rows, i]
-                        hp = at(hp)[rows, i].set(jnp.minimum(caster_max, caster_hp + steal_mend))
                     pool_hp = at(pool_hp)[rows, tgt_pool].add(-absorb)
                     # Half a swarm hits for half: output travels with surviving bodies instead of
                     # sitting on the board as a free attack after the bodies are gone.
@@ -1960,10 +1957,15 @@ def step(state: Dict[str, jax.Array],
                     s_abs = jnp.minimum(jnp.maximum(hit - pool_absorb, 0.0), s_stand)
                     hp = at(hp)[rows, tgt].add(s_abs)
                     shield = at(shield)[rows, tgt].set(s_stand - s_abs)
-                    if has_timer_family:
-                        caster_hp = hp[rows, i]
-                        caster_max = max_hp[rows, i]
-                        hp = at(hp)[rows, i].set(jnp.minimum(caster_max, caster_hp + steal_mend))
+            if has_timer_family:
+                # Steal heal-back, paid exactly ONCE per landed hostile cast,
+                # here after the rules/no-rules damage branches merge (and
+                # outside the summons/shield blocks, which used to pay it
+                # 0x plain / 2x with both present). Capped at the caster's
+                # missing HP; pool/shield absorb does not reduce it.
+                steal_mend = jnp.where(landed, steal_heal, 0.0)
+                hp = at(hp)[rows, i].set(
+                    jnp.minimum(max_hp[rows, i], hp[rows, i] + steal_mend))
             if has_self:
                 # 1017 inverted subtree: hits/heals the caster (actor i).
                 # Applied once per legal cast repetition, regardless of
@@ -2756,6 +2758,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         else:
             damage = scalar_damage
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
+        # Steal heal-back channel, mirroring the team body: priced on
+        # spell_steal_element (power and resist), paid once below.
+        steal_comp = f.get("steal_damage", jnp.zeros_like(damage)) if has_timer_family else jnp.zeros_like(damage)
+        steal_power = _power_for(power, i, f["steal_element"])
+        steal_resist = _element_resist(res, tgt, f["steal_element"])
+        steal_heal = jnp.floor(steal_comp * (100.0 + steal_power) / 100.0
+                               * (100.0 - steal_resist) / 100.0 * 0.5)
         if has_self:
             # Same inverted-exec pricing as the team body: power from the
             # target (exec caster) row, resistance from the caster's own.
@@ -2824,6 +2833,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 s_abs = jnp.minimum(jnp.maximum(hit - pool_absorb, 0.0), s_stand)
                 hp = at(hp)[rows, tgt].add(s_abs)
                 shield = at(shield)[rows, tgt].set(s_stand - s_abs)
+        if has_timer_family:
+            # Steal heal-back, paid exactly ONCE per landed hostile cast,
+            # after the rules/no-rules damage branches merge (mirrors team).
+            steal_mend = jnp.where(landed, steal_heal, 0.0)
+            hp = at(hp)[rows, i].set(
+                jnp.minimum(max_hp[rows, i], hp[rows, i] + steal_mend))
         if has_self:
             self_hit = jnp.where(legal, jnp.maximum(self_damage, 0.0), 0.0)
             self_mend = jnp.where(legal, jnp.maximum(self_heal, 0.0), 0.0)
