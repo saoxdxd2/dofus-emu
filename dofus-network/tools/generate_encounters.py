@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT))
 
 from combat.encounter.env import Config  # noqa: E402
 from combat.encounter.live_adapter import FightAdapter, manhattan  # noqa: E402
+from combat.encounter.build_dataset import CARRIED_SPEC_KEYS, DEFAULT_REGIME  # noqa: E402
 
 GG = ROOT / "data/game_graph"
 OUT = GG / "encounters_gen.npz"
@@ -100,6 +101,69 @@ BUFF_COLUMNS = (
 HOT_COLUMNS = (
     "spell_triggered_start_of_turn_heal", "spell_triggered_end_of_turn_heal",
 )
+
+# w42 player-stat ladder, slow-reduce order: the user-declared default
+# sheet STARTS the ladder, then the pre-existing tiers run untouched
+# (max -> high -> mid -> low -> real); train.py's win gate advances a
+# tier only after every mob is beaten at the current one. The enemy
+# side takes no tier: it stays grade-real in every pack.
+STATS_PRESET_LADDER = ("default", "max", "high", "mid", "low", "real")
+
+# Pre-existing (power, res, hp_mult) tiers, verbatim.
+STATS_PRESETS = {
+    "max": (150, 30.0, 1.5),
+    "high": (60, 20.0, 1.2),
+    "mid": (20, 10.0, 1.0),
+    "low": (0, 5.0, 1.0),
+    "real": (20, 0.0, 1.0),
+}
+
+# Carried spec keys a `default` pack registers (BD's carried schema
+# plus the BD primary-fold value itself: in BD element1500 is consumed
+# by the pick_loadout fold, while GE packs are priced row-by-row by
+# the adapter, which has no fold -- so here `element` is carried only,
+# and the consumed damage column is the tier-channel power150).
+DEFAULT_REGIME_SPEC_KEYS = CARRIED_SPEC_KEYS + ("element",)
+
+
+def stats_preset_tier(name: str, base_hp: float = 0.0):
+    """`(power, res, hp_mult)` for a `--stats-preset` tier.
+
+    `default` reads power150/res35 from build_dataset.DEFAULT_REGIME
+    and derives its hp multiplier from the encounter's own base player
+    HP, so hp_mult x base lands on the declared vitality4500 in both
+    the normal and the boss-curve paths (`_write_default_regime` then
+    pins the exact 4500). Every other tier is the pre-existing tuple.
+    """
+    if name == "default":
+        mult = (float(DEFAULT_REGIME["hp"]) / float(base_hp)
+                if base_hp else 1.0)
+        return (float(DEFAULT_REGIME["power"]),
+                float(DEFAULT_REGIME["res"]), mult)
+    return STATS_PRESETS[name]
+
+
+def _write_default_regime(spec) -> None:
+    """Pin the player slot to the w42 declared sheet on an adapter spec.
+
+    Consumed channels: hp/max_hp 4500, ap_max 12, mp_max 6, res 35 on
+    every element (power150 is the caller's tier-channel write).
+    Carried only: every DEFAULT_REGIME_SPEC_KEYS entry on the player
+    slot. Enemy slots keep whatever the adapter wrote (zeros on the
+    new keys -- grade-real elsewhere); this helper never touches them.
+    """
+    spec["hp"][0, 0] = float(DEFAULT_REGIME["hp"])
+    spec["max_hp"][0, 0] = float(DEFAULT_REGIME["hp"])
+    spec["ap_max"][0, 0] = float(DEFAULT_REGIME["ap_max"])
+    spec["mp_max"][0, 0] = float(DEFAULT_REGIME["mp_max"])
+    spec["res"][0, 0, :] = float(DEFAULT_REGIME["res"])
+    n = int(np.asarray(spec["hp"]).shape[1])
+    for key in DEFAULT_REGIME_SPEC_KEYS:
+        arr = spec.get(key)
+        if arr is None:
+            arr = np.zeros((1, n), dtype=np.float32)
+            spec[key] = arr
+        arr[0, 0] = float(DEFAULT_REGIME[key])
 
 
 def _class_elements(class_name: str):
@@ -233,7 +297,15 @@ def _pack_row_source(k, spec, tables, cfg):
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(
+        epilog="Player-stat ladder (--stats-preset), slow-reduce order: "
+               "default -> max -> high -> mid -> low -> real. `default` is "
+               "the w42 declared sheet (hp4500, AP12/MP6, power150, res35, "
+               "element1500 carried, plus the carried parry/reduction/"
+               "wisdom/crit/lock/dodge/heals/collision/fixed-damage/"
+               "max_summons/range fields); the win-gated advance between "
+               "tiers lives in combat/encounter/train.py. The enemy side "
+               "stays grade-real under every tier.")
     ap.add_argument("--samples", type=int, default=4096)
     ap.add_argument("--out", default=str(OUT))
     ap.add_argument("--seed", type=int, default=11)
@@ -260,9 +332,11 @@ def main() -> int:
                          "real-map arenas from grid_arenas.pool); default off = "
                          "legacy pairwise packs, byte-identical to before.")
     ap.add_argument("--stats-preset", default="",
-                    choices=["", "max", "high", "mid", "low", "real"],
+                    choices=["", "default", "max", "high", "mid", "low", "real"],
                     help="fixed player-stat tier for the win-gated curriculum "
-                         "(max->high->mid->low->real). Empty = random per-encounter sampling.")
+                         "(default->max->high->mid->low->real; `default` = the "
+                         "w42 declared sheet, see --help epilog). "
+                         "Empty = random per-encounter sampling.")
     ap.add_argument("--mech-tables", action="store_true",
                     help="emit spell_kill/push/ap_delta/mp_delta/duration so observe() "
                          "widens, plus the physics-only triggered/state columns, the "
@@ -452,6 +526,13 @@ def main() -> int:
                     "spell_min_cast_interval") + PHYSICS_COLUMNS \
                 + BUFF_COLUMNS + HOT_COLUMNS:
             rows[_mk] = []
+    if args.stats_preset == "default":
+        # Carried regime columns ([B, N] scalars off the spec): registered
+        # only under the default tier, so every other pack keeps its exact
+        # legacy key set. `_write_default_regime` fills the player slot;
+        # `_pack_row_source` reads them off the spec like hp/power.
+        for _ck in DEFAULT_REGIME_SPEC_KEYS:
+            rows[_ck] = []
     meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [], "first_team": []}
     band_lo, band_hi = args.player_level - 5, args.player_level + 15
 
@@ -562,22 +643,20 @@ def main() -> int:
                 bosses.append(bool(mate.get("is_boss") or mate.get("is_mini_boss")))
             spec, tables, _slots, _grades = adapter.build(
                 fighters, player_spells, pins={}, map_id=_grid_map)
-            if args.stats_preset and args.stats_preset != "real":
-                _pw, _rs, _hp_mult = {
-                    "max": (150, 30.0, 1.5), "high": (60, 20.0, 1.2),
-                    "mid": (20, 10.0, 1.0), "low": (0, 5.0, 1.0),
-                }[args.stats_preset]
-            elif args.stats_preset == "real":
-                # Harvested player resist_percent is 0 in every element on
-                # every live_fights2 poll (160 polls); the tier resist above
-                # stays a curriculum knob, only `real` pins the harvest.
-                _pw, _rs, _hp_mult = (20, 0.0, 1.0)
+            if args.stats_preset:
+                # `real` pins the harvest (resist_percent 0 on every
+                # live_fights2 poll); `default` derives its hp_mult from
+                # this boss-curve base HP. Other tiers verbatim.
+                _pw, _rs, _hp_mult = stats_preset_tier(
+                    args.stats_preset, float(spec["hp"][0, 0]))
             else:
                 _pw, _rs, _hp_mult = (20, 10.0, 1.0)
             _write_player_power(spec, _pw, build_shares_arr)
             spec["res"][0, 0, :] = _rs
             spec["hp"][0, 0] *= _hp_mult
             spec["max_hp"][0, 0] *= _hp_mult
+            if args.stats_preset == "default":
+                _write_default_regime(spec)
             for k in rows:
                 if k in boss_rules.RULE_COLUMNS:
                     continue
@@ -669,14 +748,11 @@ def main() -> int:
             spec["res"][0, 0, :] = 0.0
             _hp_mult = 1.0
         elif args.stats_preset:
-            # Fixed tiers of the win-gated ladder: start at max stats, nerf
-            # only after the policy beats every mob at the current tier.
-            _pw, _rs, _hp_mult = {
-                "max": (150, 30.0, 1.5),
-                "high": (60, 20.0, 1.2),
-                "mid": (20, 10.0, 1.0),
-                "low": (0, 5.0, 1.0),
-            }[args.stats_preset]
+            # Fixed tiers of the win-gated ladder: start at the default
+            # declared sheet, then max stats, nerf only after the policy
+            # beats every mob at the current tier.
+            _pw, _rs, _hp_mult = stats_preset_tier(
+                args.stats_preset, float(spec["hp"][0, 0]))
             _write_player_power(spec, _pw, build_shares_arr)
             spec["res"][0, 0, :] = _rs
         else:
@@ -686,6 +762,11 @@ def main() -> int:
             _hp_mult = rng.choices([1.0, 1.2, 1.5], weights=[4, 3, 2])[0]
         spec["hp"][0, 0] *= _hp_mult
         spec["max_hp"][0, 0] *= _hp_mult
+        if args.stats_preset == "default":
+            # Exact declared sheet on top of the tier channel (the
+            # mult above lands on 4500 within float rounding; this pin
+            # is exact, and adds the AP/MP caps + carried keys).
+            _write_default_regime(spec)
         for k in rows:
             rows[k].append(_pack_row_source(k, spec, tables, cfg))
         levels += [0] * (cfg.n_actors - len(levels))
@@ -721,6 +802,10 @@ def main() -> int:
     if build_shares_arr is not None:
         out["power_build"] = np.asarray(args.build)
         out["power_build_elements"] = np.asarray(",".join(build_chosen))
+    # Provenance for the default tier only: written solely under
+    # --stats-preset default, so other packs keep their exact key set.
+    if args.stats_preset == "default":
+        out["stats_preset"] = np.asarray("default")
     np.savez(args.out, **out)
     print(f"wrote {args.out}: {len(meta['group'])} encounters, group sizes {Counter(meta['group'])}")
     return 0

@@ -1,0 +1,243 @@
+"""w42 default-stat regime: legacy bit-identity + the declared sheet.
+
+Pins, in order:
+* legacy `build(8, 5)` is bit-identical to the pre-w42 capture (SHA256
+  over every array's key/dtype/shape/bytes, captured before any w42
+  edit; the legacy key set carries no regime fields);
+* `DEFAULT_REGIME` is the user-declared sheet verbatim and
+  `player_stats(level)` legacy output is unchanged, while
+  `player_stats(level, regime="default")` returns it exactly;
+* the regime primary fold is the fixed element1500 (no level draw);
+* a regime build writes the player sheet (hp4500/AP12/MP6/power150/
+  res35 fixed) and every carried field, and enemy slots keep their
+  grade's real wisdom/pa_dodge/pm_dodge (never regime values);
+* tools/generate_encounters: ladder order default->max->high->mid->
+  low->real, pre-existing tiers untouched, `default` resolves through
+  the (power, res, hp_mult) tier channel to (150, 35, 4500/base_hp)
+  and writes the declared sheet + carried keys onto a spec.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+DN = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(DN))
+
+from combat.encounter import build_dataset  # noqa: E402
+
+GENERATOR = DN / "tools" / "generate_encounters.py"
+
+# Canonical probe: same construction as the pre-edit capture snippet.
+LEGACY_SHA256 = "040fce0e6e6451de00afa7618043895c5b70bf8d828747e979d87dd63270f7df"
+
+EXPECTED_REGIME = {
+    "ap_max": 12.0,
+    "mp_max": 6.0,
+    "range_bonus": 6.0,
+    "max_summons": 6.0,
+    "res": 35.0,
+    "element": 1500.0,
+    "power": 150.0,
+    "ap_parry": 30.0,
+    "mp_parry": 30.0,
+    "ap_reduction": 30.0,
+    "mp_reduction": 30.0,
+    "wisdom": 150.0,
+    "crit_chance": 50.0,
+    "crit_damage": 100.0,
+    "hp": 4500.0,
+    "fixed_damage": 150.0,
+    "collision": 50.0,
+    "heals": 50.0,
+    "lock": 50.0,
+    "dodge": 50.0,
+    "pa_dodge": 50.0,
+    "pm_dodge": 50.0,
+}
+
+
+def _legacy_hash(data) -> str:
+    h = hashlib.sha256()
+    for k in sorted(data):
+        a = data[k]
+        h.update(k.encode())
+        h.update(str(a.dtype).encode())
+        h.update(str(a.shape).encode())
+        h.update(a.tobytes())
+    return h.hexdigest()
+
+
+class _StubTouch:
+    """One-species fake Touch source (the emission40 stub pattern) whose
+    single grade ships real wisdom/pa_dodge/pm_dodge, so the enemy-side
+    carry can be pinned without the fetched client tables."""
+
+    def monster_rows(self):
+        return [{"id": 7, "name_en": "Stub", "is_boss": False,
+                 "spells": [1], "grades": [
+                     {"grade": 1, "level": 10, "life_points": 100,
+                      "action_points": 6, "movement_points": 3,
+                      "neutral_res": 0, "earth_res": 0, "fire_res": 0,
+                      "water_res": 0, "air_res": 0, "fixed_res": 0,
+                      "wisdom": 33, "pa_dodge": 7, "pm_dodge": 9}]}]
+
+    def kit(self, monster_id, slots, grade=1):
+        return [{"ap": 3.0, "rmin": 1.0, "rmax": 1.0, "damage": 10.0,
+                 "heal": 0.0, "element": 0, "ally": False}
+                for _ in range(slots)]
+
+    def summon_line(self, ids, level):
+        return (0, 0.0, 0.0)
+
+    def boss_levels(self):
+        return {}
+
+
+class LegacyBitIdenticalTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.data = build_dataset.build(8, 5)
+
+    def test_legacy_hash_unchanged(self):
+        self.assertEqual(_legacy_hash(self.data), LEGACY_SHA256)
+
+    def test_legacy_carries_no_regime_fields(self):
+        for key in build_dataset.CARRIED_SPEC_KEYS:
+            self.assertNotIn(key, self.data)
+        self.assertNotIn("element", self.data)
+
+
+class RegimeUnitTests(unittest.TestCase):
+    def test_default_regime_exact(self):
+        self.assertEqual(build_dataset.DEFAULT_REGIME, EXPECTED_REGIME)
+        # No push-damage stat exists to remove; collision is carried.
+        self.assertNotIn("push_damage", build_dataset.DEFAULT_REGIME)
+        self.assertEqual(build_dataset.DEFAULT_REGIME["collision"], 50.0)
+
+    def test_player_stats_legacy_unchanged(self):
+        self.assertEqual(build_dataset.player_stats(20), {
+            "hp": 300.0, "ap_max": 8.0, "mp_max": 4.0,
+            "power": 30.0, "level": 20.0,
+        })
+
+    def test_player_stats_regime_exact(self):
+        got = build_dataset.player_stats(20, regime="default")
+        self.assertEqual(got["hp"], 4500.0)
+        self.assertEqual(got["ap_max"], 12.0)
+        self.assertEqual(got["mp_max"], 6.0)
+        self.assertEqual(got["power"], 150.0)
+        self.assertEqual(got["res"], 35.0)
+        self.assertEqual(got["element"], 1500.0)
+        self.assertEqual(got["level"], 20.0)
+        for key in build_dataset.CARRIED_SPEC_KEYS:
+            self.assertEqual(got[key], EXPECTED_REGIME[key], key)
+
+    def test_pick_loadout_regime_primary_fold_fixed(self):
+        rows = [
+            {"id": 1, "ap": 3.0, "rmin": 0.0, "rmax": 3.0, "damage": 100.0,
+             "heal": 0.0, "element": 1, "ally": False},
+            {"id": 2, "ap": 3.0, "rmin": 0.0, "rmax": 3.0, "damage": 50.0,
+             "heal": 0.0, "element": 1, "ally": False},
+        ]
+        picked = build_dataset.pick_loadout(
+            rows, slots=2, rng=np.random.default_rng(0), level=10,
+            regime="default")
+        # element1500 -> damage * (100 + 1500) / 100 on the primary.
+        self.assertEqual([r["damage"] for r in picked], [1600.0, 800.0])
+
+
+class RegimeBuildTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.data = build_dataset.build(2, 5, touch=_StubTouch(),
+                                       regime="default")
+
+    def test_player_sheet_exact(self):
+        d = self.data
+        np.testing.assert_array_equal(d["hp"][:, 0], [4500.0, 4500.0])
+        np.testing.assert_array_equal(d["max_hp"][:, 0], [4500.0, 4500.0])
+        np.testing.assert_array_equal(d["ap_max"][:, 0], [12.0, 12.0])
+        np.testing.assert_array_equal(d["mp_max"][:, 0], [6.0, 6.0])
+        np.testing.assert_array_equal(d["power"][:, 0], [150.0, 150.0])
+        np.testing.assert_array_equal(
+            d["res"][:, 0], np.full((2, 5), 35.0, dtype=np.float32))
+
+    def test_carried_fields_present_on_player(self):
+        for key in build_dataset.CARRIED_SPEC_KEYS:
+            self.assertIn(key, self.data)
+            np.testing.assert_array_equal(
+                self.data[key][:, 0],
+                np.full(2, EXPECTED_REGIME[key], dtype=np.float32),
+                err_msg=key)
+
+    def test_enemy_grade_fields_survive_not_regime(self):
+        d = self.data
+        # Slot 1 is an enemy on every board (group >= 1): it keeps the
+        # stub grade's real fields, never the player regime values.
+        np.testing.assert_array_equal(d["wisdom"][:, 1], [33.0, 33.0])
+        np.testing.assert_array_equal(d["pa_dodge"][:, 1], [7.0, 7.0])
+        np.testing.assert_array_equal(d["pm_dodge"][:, 1], [9.0, 9.0])
+        # Player-only carried fields stay 0.0 on the enemy side.
+        np.testing.assert_array_equal(d["ap_parry"][:, 1], [0.0, 0.0])
+        np.testing.assert_array_equal(d["max_summons"][:, 1], [0.0, 0.0])
+        np.testing.assert_array_equal(d["crit_chance"][:, 1], [0.0, 0.0])
+
+
+def _load_generator():
+    spec = importlib.util.spec_from_file_location(
+        "w42_generate_encounters", GENERATOR)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class GeneratePresetTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.gen = _load_generator()
+
+    def test_ladder_order(self):
+        self.assertEqual(self.gen.STATS_PRESET_LADDER,
+                         ("default", "max", "high", "mid", "low", "real"))
+
+    def test_existing_tiers_untouched(self):
+        self.assertEqual(self.gen.stats_preset_tier("max"), (150, 30.0, 1.5))
+        self.assertEqual(self.gen.stats_preset_tier("high"), (60, 20.0, 1.2))
+        self.assertEqual(self.gen.stats_preset_tier("mid"), (20, 10.0, 1.0))
+        self.assertEqual(self.gen.stats_preset_tier("low"), (0, 5.0, 1.0))
+        self.assertEqual(self.gen.stats_preset_tier("real"), (20, 0.0, 1.0))
+
+    def test_default_tier_resolves_to_spec(self):
+        self.assertEqual(self.gen.stats_preset_tier("default", 300.0),
+                         (150.0, 35.0, 15.0))
+        self.assertEqual(self.gen.DEFAULT_REGIME,
+                         build_dataset.DEFAULT_REGIME)
+        self.assertEqual(self.gen.DEFAULT_REGIME_SPEC_KEYS,
+                         build_dataset.CARRIED_SPEC_KEYS + ("element",))
+
+    def test_write_default_regime_on_spec(self):
+        spec = {
+            "hp": np.zeros((1, 3), dtype=np.float32),
+            "max_hp": np.zeros((1, 3), dtype=np.float32),
+            "ap_max": np.full((1, 3), 6.0, dtype=np.float32),
+            "mp_max": np.full((1, 3), 3.0, dtype=np.float32),
+            "power": np.zeros((1, 3), dtype=np.float32),
+            "res": np.zeros((1, 3, 5), dtype=np.float32),
+        }
+        self.gen._write_default_regime(spec)
+        self.assertEqual(float(spec["hp"][0, 0]), 4500.0)
+        self.assertEqual(float(spec["max_hp"][0, 0]), 4500.0)
+        self.assertEqual(float(spec["ap_max"][0, 0]), 12.0)
+        self.assertEqual(float(spec["mp_max"][0, 0]), 6.0)
+        np.testing.assert_array_equal(
+            spec["res"][0, 0], np.full(5, 35.0, dtype=np.float32))
+        for key in self.gen.DEFAULT_REGIME_SPEC_KEYS:
+            self.assertEqual(float(spec[key][0, 0]),
+                             EXPECTED_REGIME[key], key)
+            self.assertEqual(float(spec[key][0, 1]), 0.0, key)
