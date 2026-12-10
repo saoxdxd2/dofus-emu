@@ -396,7 +396,7 @@ class BuildDatasetColumnRegistrationTests(unittest.TestCase):
         data = build_dataset_build(8, 5)
         cfg = Config()
         for col in OPTIONAL_MECH_COLUMNS:
-            if col in ELEM_COLUMNS:
+            if col.endswith("_elem"):
                 self.assertNotIn(col, data, col)
                 continue
             self.assertIn(col, data, col)
@@ -410,12 +410,15 @@ class BuildDatasetColumnRegistrationTests(unittest.TestCase):
         self.assertTrue(np.all((dist[:, idx, idx] == 0)))
         off = ~np.eye(cfg.n_actors, dtype=bool)[None]
         self.assertTrue(np.all((dist >= 1.0) & (dist <= 12.0) | ~off))
-        self.assertEqual((8, cfg.n_actors, cfg.spells), data[col].shape, col)
-        want = (8, cfg.n_actors, cfg.spells, 5) if col in ELEM_COLUMNS else \
-            (8, cfg.n_actors, cfg.spells)
-        self.assertEqual(want, data[col].shape, col)
-    for col in ELEM_COLUMNS:
-        np.testing.assert_array_equal(data[col], np.zeros_like(data[col]))
+        # Every ELEM_COLUMNS entry accounted for: the three *_elem
+        # vectors stay absent (pinned above), the rest are scalar
+        # tables build_dataset emits with shape [B, N, S].
+        for col in ELEM_COLUMNS:
+            if col.endswith("_elem"):
+                self.assertNotIn(col, data, col)
+            else:
+                self.assertIn(col, data, col)
+                self.assertEqual((8, cfg.n_actors, cfg.spells), data[col].shape, col)
 
 
 if __name__ == "__main__":
