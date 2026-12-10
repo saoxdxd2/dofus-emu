@@ -872,6 +872,15 @@ class Fighter:
     summoner_id: Optional[int] = None
     creature_generic_id: Optional[int] = None
     spells: Tuple[LiveSpell, ...] = ()
+    # Observables the live payload may carry beside the parsed spellbook:
+    # the published spell-id list and the AP/MP dodge pools. `spell_ids`
+    # falls back to the parsed spell descriptors' ids when the payload
+    # publishes no list of its own, so an identity resolver downstream
+    # (`combat.encounter.monster_match`) can read one field either way.
+    # Both dodges stay None when unpublished -- unknown is not 0.
+    spell_ids: Tuple[int, ...] = ()
+    ap_dodge: Optional[int] = None
+    mp_dodge: Optional[int] = None
 
     @cached_property
     def _percent_map(self) -> Dict[str, int]:
@@ -1253,6 +1262,32 @@ class Board:
         if cell is None:
             return None
         team = str(raw.get("team") or "enemy")
+        spells = tuple(Board._spell(spell) for spell in raw.get("spells") or []
+                       if isinstance(spell, dict))
+        # The payload's own spell-id list when it publishes one; otherwise
+        # the ids of the spell descriptors it did publish.
+        spell_ids: Tuple[int, ...] = ()
+        raw_spell_ids = raw.get("spell_ids")
+        if isinstance(raw_spell_ids, (list, tuple, set)):
+            parsed = [_int(value) for value in raw_spell_ids]
+            spell_ids = tuple(dict.fromkeys(
+                value for value in parsed if value is not None))
+        if not spell_ids:
+            spell_ids = tuple(dict.fromkeys(
+                spell.id for spell in spells if spell.id is not None and spell.id >= 0))
+        # AP/MP dodge under either naming the producers use: the live
+        # payload's `ap_dodge`/`mp_dodge`, the static tables' `pa_dodge`/
+        # `pm_dodge`. Unpublished stays None, never a fabricated 0.
+        ap_dodge = _int(raw.get("ap_dodge"))
+        if ap_dodge is None:
+            ap_dodge = _int(raw.get("pa_dodge"))
+        if ap_dodge is None:
+            ap_dodge = _int(raw.get("apDodge"))
+        mp_dodge = _int(raw.get("mp_dodge"))
+        if mp_dodge is None:
+            mp_dodge = _int(raw.get("pm_dodge"))
+        if mp_dodge is None:
+            mp_dodge = _int(raw.get("mpDodge"))
         return Fighter(
             id=_int(raw.get("id"), -1),
             name=str(raw.get("name") or ""),
@@ -1280,8 +1315,10 @@ class Board:
             is_companion=bool(raw.get("is_companion")),
             summoner_id=_int(raw.get("summoner_id")),
             creature_generic_id=_int(raw.get("creature_generic_id")),
-            spells=tuple(Board._spell(spell) for spell in raw.get("spells") or []
-                         if isinstance(spell, dict)),
+            spells=spells,
+            spell_ids=spell_ids,
+            ap_dodge=ap_dodge,
+            mp_dodge=mp_dodge,
         )
 
     @staticmethod
@@ -1429,6 +1466,9 @@ class Board:
                 "summoner_id": fighter.summoner_id,
                 "creature_generic_id": fighter.creature_generic_id,
                 "spells": [spell_row(s) for s in fighter.spells],
+                "spell_ids": list(fighter.spell_ids),
+                "ap_dodge": fighter.ap_dodge,
+                "mp_dodge": fighter.mp_dodge,
             }
 
         return {

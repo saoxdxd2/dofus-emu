@@ -178,6 +178,93 @@ def _fight_actions(board: Dict[str, Any]) -> List[Dict[str, Any]]:
                                       board.get("round"))
 
 
+def observed_casts_by_actor(payload_or_log: Any) -> Dict[Any, List[int]]:
+    """Per-source spell-id lists from ``GameActionFightSpellCastMessage`` events.
+
+    The cast-stream accumulator an identity resolver consumes: feed it one
+    enemy actor's list -- ``{"spell_id": sid}`` dicts are what
+    ``combat.encounter.monster_match.resolve`` takes, and it also reads
+    bare ints -- and it answers which monster that actor can be.
+
+    Accepted shapes, all read through the producers above rather than a
+    second parser: a board payload dict (``battle_log`` when filled, else
+    ``last_actions``, exactly as ``_fight_actions`` selects), a raw
+    ``battle_log`` list (the client's ``type``/``source``/``spell`` keys),
+    a ``last_actions``/``parse_play_log`` list (``source_id``/``spell_id``
+    keys), a list of board dicts, a single cast row, or a Board-like
+    object carrying ``source_payload``/``last_actions``. Damage attribution
+    is not duplicated here: ``_actions_from_log``/``_actions_from_last_actions``
+    already attach each cast's ``dealt`` damage (the rows ``build_from_boards``
+    prices into ``observed_damage``); this API only keeps the casts.
+
+    Order is the log's order and repeated casts repeat -- one actor casting
+    the same spell twice is two observations. The cumulative ring is read
+    once per payload, so re-feeding successive boards of one fight would
+    recount its earlier casts; callers that accumulate across boards dedup
+    on the rows' ``log_index`` upstream. Unknown shapes return ``{}``.
+    """
+    out: Dict[Any, List[int]] = {}
+
+    def _add(source: Any, spell: Any) -> None:
+        if source is None or spell is None or isinstance(spell, bool):
+            return
+        try:
+            out.setdefault(source, []).append(int(spell))
+        except (TypeError, ValueError):
+            return
+
+    def _add_rows(rows: List[Any]) -> None:
+        for row in rows:
+            if isinstance(row, dict):
+                kind = str(row.get("type") or "")
+                if kind and "SpellCast" not in kind:
+                    continue
+                _add(row.get("source_id", row.get("source")),
+                     row.get("spell_id", row.get("spell")))
+            else:
+                _add(getattr(row, "source_id", getattr(row, "source", None)),
+                     getattr(row, "spell_id", getattr(row, "spell", None)))
+
+    def _add_board(board: Dict[str, Any]) -> None:
+        for row in _fight_actions(board):
+            # The older producer's rows include the loss row carrying the
+            # same spell id; only a cast row is a cast.
+            kind = str(row.get("type") or "")
+            if kind and "SpellCast" not in kind:
+                continue
+            _add(row.get("source_id"), row.get("spell_id"))
+
+    payload = payload_or_log
+    source_payload = getattr(payload, "source_payload", None)
+    if isinstance(source_payload, dict):
+        payload = source_payload
+    if isinstance(payload, dict):
+        if any(key in payload for key in ("battle_log", "last_actions", "fighters")):
+            _add_board(payload)
+        else:
+            _add_rows([payload])
+    elif isinstance(payload, (list, tuple)):
+        items = list(payload)
+        if items and all(isinstance(row, dict) and
+                         any(key in row for key in ("battle_log", "last_actions", "fighters"))
+                         for row in items):
+            for board in items:
+                _add_board(board)
+        elif any(isinstance(row, dict) and ("spell" in row or "source" in row)
+                 for row in items):
+            # Raw battle_log rows: `_actions_from_log` normalises them (and
+            # owns the damage attribution) instead of a second hand parser.
+            for row in _actions_from_log(items):
+                _add(row.get("source_id"), row.get("spell_id"))
+        else:
+            _add_rows(items)
+    else:
+        last_actions = getattr(payload, "last_actions", None)
+        if last_actions:
+            _add_rows(list(last_actions))
+    return out
+
+
 def parse_play_log(path: Path, max_lines: Optional[int] = None
                    ) -> List[Dict[str, Any]]:
     """Extract received spell casts from a play-log JSONL."""
