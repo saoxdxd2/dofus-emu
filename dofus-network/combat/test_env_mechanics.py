@@ -4875,5 +4875,504 @@ class BuffPoolEnvTests(unittest.TestCase):
 
 
 
+class TeleportCarryEnvTests(unittest.TestCase):
+    """Positional env-apply (SPECADD s3): teleport kinds 1-6, swap, and
+    carry/throw on grid rows only, gated on `legal` (ally-masked rows fire).
+    Boards are synthetic grid specs on open-field arenas; slot0/slot1 are
+    positional carriers (damage 0), slot2 is the filler before pass (3)."""
+
+    def _install(self, mid, flags=None):
+        from combat.encounter import grid_arenas as ga
+        if flags is None:
+            flags = np.full(ga.NB_CELLS, 3, np.int32)
+        arena = ga.build_arena(mid, flags=np.asarray(flags, dtype=np.int32),
+                               with_los=True)
+        ga._CACHE[(arena.map_id, True)] = arena
+        ga._CACHE[(arena.map_id, False)] = arena
+        return arena, mid
+
+    @staticmethod
+    def _pt(base, dx, dy):
+        from combat.encounter import grid_arenas as ga
+        ox, oy = ga.cell_point(base)
+        return ga.POINT_OF[(ox + dx, oy + dy)]
+
+    def _board(self, cells, aid, *, allies=1, sequential=False, mp=None,
+               first_team=0):
+        n = len(cells)
+        cfg = Config(allies=allies, enemies=n - allies, spells=3,
+                     max_rounds=8, max_dist=12, casts_per_turn=4,
+                     sequential_casts=sequential)
+        if mp is None:
+            mp = [3.0] * n
+
+        def col(values=(), dtype=np.float32, default=0.0):
+            arr = np.full((1, n, 3), default, dtype)
+            for (a, s), v in values:
+                arr[0, a, s] = v
+            return XP.asarray(arr)
+
+        both_slots = [(a, s) for a in range(n) for s in (0, 1)]
+        tables = {
+            "spell_ap": col([(k, 12.0) for k in both_slots]),
+            "spell_rmin": col([(k, 1.0) for k in both_slots]),
+            "spell_rmax": col([(k, 10.0) for k in both_slots]),
+            "spell_damage": col(()), "spell_heal": col(()),
+            "spell_element": col((), np.int32),
+            "spell_ally": col((), bool),
+            "spell_push": col(()),
+            "spell_teleport_kind": col(()), "spell_teleport_ref": col(()),
+            "spell_swap": col(()), "spell_carry": col(()),
+            "spell_throw": col(()),
+        }
+        spec = {
+            "hp": XP.asarray([[200.0] * n]),
+            "max_hp": XP.asarray([[200.0] * n]),
+            "ap_max": XP.asarray([[12.0] * n], dtype=np.float32),
+            "mp_max": XP.asarray([mp], dtype=np.float32),
+            "power": XP.zeros((1, n)),
+            "res": XP.zeros((1, n, 5)),
+            "dist": XP.asarray([[3.0] * n]),
+            "initiative": XP.zeros((1, n)),
+            "alive": XP.asarray([[True] * n]),
+            "first_team": XP.asarray([first_team], dtype=np.int32),
+            "cell": XP.asarray([cells], dtype=np.int32),
+            "arena_id": XP.asarray([aid], dtype=np.int32),
+        }
+        return spec, tables, cfg
+
+    @staticmethod
+    def _set(tables, key, actor, slot, value):
+        arr = np.asarray(tables[key]).copy()
+        arr[0, actor, slot] = value
+        tables[key] = XP.asarray(arr)
+
+    @staticmethod
+    def _acts(moves, spells, targets):
+        return {"move": XP.asarray([moves], dtype=np.int32),
+                "spell": XP.asarray([spells], dtype=np.int32),
+                "target": XP.asarray([targets], dtype=np.int32)}
+
+    @staticmethod
+    def _cell(state, a):
+        return int(np.asarray(state["cell"])[0, a])
+
+    @staticmethod
+    def _slot(state, key, a):
+        return int(np.asarray(state[key])[0, a])
+
+    def _pair(self, mid, a_off, b_off):
+        arena, aid = self._install(mid)
+        base = 210
+        cells = [self._pt(base, *a_off), self._pt(base, *b_off)]
+        spec, tables, cfg = self._board(cells, aid)
+        return arena, aid, base, cells, spec, tables, cfg
+
+    # -- mirror kinds -------------------------------------------------------
+
+    def test_k2_mirror_lands_beyond_target(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(
+            999861, (0, 0), (2, 0))
+        self._set(tables, "spell_teleport_kind", 0, 0, 2.0)
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertEqual(self._pt(base, 4, 0), self._cell(state, 0))
+        self.assertEqual(cells[1], self._cell(state, 1))
+        self.assertEqual(cells[0], self._slot(state, "prev_cell", 0))
+        want = float(np.clip(arena.dist[self._pt(base, 4, 0), cells[1]],
+                             0, cfg.max_dist))
+        self.assertAlmostEqual(want, float(np.asarray(state["dist"])[0, 0, 1]))
+
+    def test_k3_mirror_moves_target_across_caster(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(
+            999862, (2, 0), (4, 0))
+        self._set(tables, "spell_teleport_kind", 0, 0, 3.0)
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        # Mover is the TARGET: far side of the caster, distance preserved.
+        self.assertEqual(self._pt(base, 0, 0), self._cell(state, 1))
+        self.assertEqual(cells[0], self._cell(state, 0))
+        self.assertEqual(cells[1], self._slot(state, "prev_cell", 1))
+
+    def test_k2_mirror_off_lattice_no_move(self):
+        from combat.encounter import grid_arenas as ga
+        arena, aid = self._install(999863)
+        pts = [ga.cell_point(c) for c in range(ga.NB_CELLS)]
+        found = None
+        for c in range(ga.NB_CELLS):
+            cx, cy = pts[c]
+            for dx, dy in ((-1, 0), (0, -1), (1, 0), (0, 1), (-2, 0), (0, -2)):
+                t = ga.POINT_OF.get((cx + dx, cy + dy))
+                if t is None or (cx + 2 * dx, cy + 2 * dy) in ga.POINT_OF:
+                    continue
+                if 1 <= int(arena.dist[c, t]) <= 10:
+                    found = (c, t)
+                    break
+            if found:
+                break
+        self.assertIsNotNone(found, "no off-lattice mirror pair in arena")
+        c_edge, tgt = found
+        spec, tables, cfg = self._board([c_edge, tgt], aid)
+        self._set(tables, "spell_teleport_kind", 0, 0, 2.0)
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertEqual(c_edge, self._cell(state, 0))
+        self.assertEqual(-1, self._slot(state, "prev_cell", 0))
+
+    def test_k2_mirror_unwalkable_dest_no_move(self):
+        from combat.encounter import grid_arenas as ga
+        base = 210
+        flags = np.full(ga.NB_CELLS, 3, np.int32)
+        dest = self._pt(base, 4, 0)
+        flags[dest] = 0
+        arena, aid = self._install(999864, flags)
+        cells = [self._pt(base, 0, 0), self._pt(base, 2, 0)]
+        spec, tables, cfg = self._board(cells, aid)
+        self._set(tables, "spell_teleport_kind", 0, 0, 2.0)
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertEqual(cells[0], self._cell(state, 0))
+        self.assertEqual(-1, self._slot(state, "prev_cell", 0))
+
+    def test_k2_occupied_teleportable_swaps_occupant_to_origin(self):
+        arena, aid = self._install(999865)
+        base = 210
+        cells = [self._pt(base, 0, 0), self._pt(base, 2, 0),
+                 self._pt(base, 4, 0)]
+        spec, tables, cfg = self._board(cells, aid)
+        self._set(tables, "spell_teleport_kind", 0, 0, 2.0)
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([1, 1, 1], [0, 3, 3], [1, 0, 0]), tables, cfg)
+        self.assertEqual(cells[2], self._cell(state, 0))
+        self.assertEqual(cells[0], self._cell(state, 2))
+        self.assertEqual(cells[1], self._cell(state, 1))
+        self.assertEqual(cells[2], self._slot(state, "prev_cell", 2))
+
+    def test_k3_occupied_teleportable_swaps_occupant_to_target_origin(self):
+        arena, aid = self._install(999866)
+        base = 210
+        cells = [self._pt(base, 2, 0), self._pt(base, 4, 0),
+                 self._pt(base, 0, 0)]
+        spec, tables, cfg = self._board(cells, aid)
+        self._set(tables, "spell_teleport_kind", 0, 0, 3.0)
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([1, 1, 1], [0, 3, 3], [1, 0, 0]), tables, cfg)
+        self.assertEqual(cells[2], self._cell(state, 1))
+        self.assertEqual(cells[1], self._cell(state, 2))
+        self.assertEqual(cells[0], self._cell(state, 0))
+
+    # -- history kinds ------------------------------------------------------
+
+    def test_k4_after_walk_returns_to_walk_origin(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(
+            999867, (0, 0), (2, 0))
+        self._set(tables, "spell_teleport_kind", 0, 0, 4.0)
+        state = initial_state(spec, tables, cfg)
+        # Enemy turn: slot1 walks toward slot0 and passes (spell=pass 3).
+        state = step(state, self._acts([1, 0], [3, 3], [0, 0]), tables, cfg)
+        state = step(state, self._acts([1, 0], [3, 3], [0, 0]), tables, cfg)
+        walk_land = self._cell(state, 1)
+        self.assertNotEqual(cells[1], walk_land)
+        self.assertEqual(cells[1], self._slot(state, "prev_cell", 1),
+                         "walk must stamp prev with the pre-walk cell")
+        # Team 0 turn: kind4 rolls slot1 back to its walk origin; prev
+        # becomes the pre-teleport cell (scalar pop approximation).
+        state = step(state, self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertEqual(cells[1], self._cell(state, 1))
+        self.assertEqual(walk_land, self._slot(state, "prev_cell", 1))
+
+    def test_k4_after_push_returns_to_slide_origin(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(
+            999868, (0, 0), (1, 0))
+        self._set(tables, "spell_push", 0, 0, 2.0)
+        self._set(tables, "spell_teleport_kind", 0, 1, 4.0)
+        state = initial_state(spec, tables, cfg)
+        state = step(state, self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertEqual(self._pt(base, 3, 0), self._cell(state, 1))
+        self.assertEqual(cells[1], self._slot(state, "prev_cell", 1),
+                         "slide must stamp prev with the slide origin")
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        state = step(state, self._acts([1, 1], [1, 3], [1, 0]), tables, cfg)
+        self.assertEqual(cells[1], self._cell(state, 1))
+
+    def test_k5_turn_start_stamp_and_reset_after_landing(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(
+            999869, (0, 0), (1, 0))
+        self._set(tables, "spell_push", 0, 0, 2.0)
+        self._set(tables, "spell_teleport_kind", 0, 1, 5.0)
+        self._set(tables, "spell_ap", 0, 1, 6.0)  # two reps in one turn
+        state = initial_state(spec, tables, cfg)
+        # Push slot1 to (3,0); the flip stamps its turn-start there.
+        state = step(state, self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        stamped = self._cell(state, 1)
+        self.assertEqual(self._pt(base, 3, 0), stamped)
+        self.assertEqual(stamped, self._slot(state, "turn_start_cell", 1))
+        # Slot1 walks away on its own turn (team-1 step, flips back to 0).
+        state = step(state, self._acts([1, 0], [3, 3], [0, 0]), tables, cfg)
+        self.assertNotEqual(stamped, self._cell(state, 1))
+        # Kind5 (two AP-6 reps): lands on the stamp, then resets -- the
+        # second rep is a no-op, so prev stays at the reset value -1.
+        state = step(state, self._acts([1, 1], [1, 3], [1, 0]), tables, cfg)
+        self.assertEqual(stamped, self._cell(state, 1))
+        self.assertEqual(-1, self._slot(state, "prev_cell", 1))
+
+    # -- specific / dest-cell kinds -----------------------------------------
+
+    def test_k6_specific_cell_lands_and_fizzles(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(
+            999870, (0, 0), (2, 0))
+        self._set(tables, "spell_teleport_kind", 0, 0, 6.0)
+        ref = self._pt(base, 0, 3)
+        self.assertGreater(ref, 0)
+        self._set(tables, "spell_teleport_ref", 0, 0, float(ref))
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertEqual(ref, self._cell(state, 0))
+        self.assertEqual(cells[0], self._slot(state, "prev_cell", 0))
+        # ref <= 0: no-op. Occupied ref: clean no-move (kind1 analogy).
+        for i, bad_ref in enumerate((0.0, float(cells[1]))):
+            with self.subTest(bad_ref=bad_ref):
+                self._set(tables, "spell_teleport_ref", 0, 0, bad_ref)
+                state = step(initial_state(spec, tables, cfg),
+                             self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+                self.assertEqual(cells[0], self._cell(state, 0))
+                self.assertEqual(-1, self._slot(state, "prev_cell", 0))
+
+    def test_k1_no_dest_action_noops_in_step(self):
+        # Pre-S5 pin: no `dest` action exists yet, so kind1 cannot move.
+        arena, aid, base, cells, spec, tables, cfg = self._pair(
+            999871, (0, 0), (2, 0))
+        self._set(tables, "spell_teleport_kind", 0, 0, 1.0)
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertEqual(cells[0], self._cell(state, 0))
+        self.assertEqual(-1, self._slot(state, "prev_cell", 0))
+
+    def _helper(self, cells, aid, *, slot=0, dest=None, carried=(-1, -1, -1)):
+        from combat.encounter.env import _grid_ctx, _grid_teleport_apply, \
+            _take_actor_spell
+        spec, tables, cfg = self._board(cells, aid, allies=1)
+        state = initial_state(spec, tables, cfg)
+        ctx = _grid_ctx(state)
+        f = _take_actor_spell(tables, 0, XP.asarray([slot]))
+        return (ctx, state, tables, cfg, f, _grid_teleport_apply,
+                XP.asarray([list(cells)], dtype=np.int32),
+                XP.asarray([list(carried)], dtype=np.int32),
+                (XP.asarray([dest], dtype=np.int32) if dest is not None
+                 else None))
+
+    def test_kind1_helper_dest_empty_lands_occupied_noops(self):
+        arena, aid = self._install(999872)
+        base = 210
+        cells = [self._pt(base, 0, 0), self._pt(base, 2, 0),
+                 self._pt(base, 4, 0)]
+        empty = self._pt(base, 0, 3)
+        for dest, want_a in ((empty, empty), (cells[1], cells[0])):
+            with self.subTest(dest=dest):
+                (ctx, state, tables, cfg, f, apply_fn, cell, carried,
+                 dest_row) = self._helper(cells, aid, dest=dest)
+                self._set(tables, "spell_teleport_kind", 0, 0, 1.0)
+                from combat.encounter.env import _take_actor_spell
+                f = _take_actor_spell(tables, 0, XP.asarray([0]))
+                out = apply_fn(ctx, cell, state["prev_cell"],
+                               state["turn_start_cell"], carried, 0,
+                               XP.asarray([1]), f, XP.asarray([True]),
+                               state["alive"], dest_row)
+                self.assertEqual(want_a, int(np.asarray(out[0])[0, 0]))
+
+    # -- swap -----------------------------------------------------------------
+
+    def test_swap_exchanges_both_cells_and_prevs(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(
+            999873, (0, 0), (2, 0))
+        self._set(tables, "spell_swap", 0, 0, 1.0)
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertEqual(cells[1], self._cell(state, 0))
+        self.assertEqual(cells[0], self._cell(state, 1))
+        self.assertEqual(cells[0], self._slot(state, "prev_cell", 0))
+        self.assertEqual(cells[1], self._slot(state, "prev_cell", 1))
+
+    def test_swap_ally_masked_fires_on_legal_not_landed(self):
+        arena, aid = self._install(999874)
+        base = 210
+        cells = [self._pt(base, 0, 0), self._pt(base, 2, 0),
+                 self._pt(base, 5, 0)]
+        spec, tables, cfg = self._board(cells, aid, allies=2)
+        self._set(tables, "spell_swap", 0, 0, 1.0)
+        self._set(tables, "spell_ally", 0, 0, True)
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([1, 1, 1], [0, 3, 3], [1, 0, 0]), tables, cfg)
+        self.assertEqual(cells[1], self._cell(state, 0))
+        self.assertEqual(cells[0], self._cell(state, 1))
+
+    # -- carry / throw --------------------------------------------------------
+
+    def _carried_pair(self, mid):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(
+            mid, (0, 0), (1, 0))
+        self._set(tables, "spell_carry", 0, 0, 1.0)
+        state = initial_state(spec, tables, cfg)
+        state = step(state, self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertEqual(0, self._slot(state, "carried_by", 1))
+        self.assertEqual(self._cell(state, 0), self._cell(state, 1),
+                         "carried actor rides the carrier's cell")
+        return arena, aid, base, cells, tables, cfg, state
+
+    def test_carry_then_carrier_walk_carried_follows(self):
+        arena, aid, base, cells, tables, cfg, state = self._carried_pair(999875)
+        origin = self._cell(state, 0)
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        state = step(state, self._acts([2, 1], [3, 3], [1, 0]), tables, cfg)
+        self.assertNotEqual(origin, self._cell(state, 0))
+        self.assertEqual(self._cell(state, 0), self._cell(state, 1))
+        self.assertAlmostEqual(0.0, float(np.asarray(state["dist"])[0, 0, 1]))
+        self.assertEqual(origin, self._slot(state, "prev_cell", 0))
+        self.assertEqual(-1, self._slot(state, "prev_cell", 1),
+                         "following the carrier must not stamp carried prev")
+
+    def test_carried_holder_walk_is_suppressed(self):
+        arena, aid, base, cells, tables, cfg, state = self._carried_pair(999876)
+        at = self._cell(state, 1)
+        # Slot1's own (enemy) turn: approach-walk command, still no walk.
+        state = step(state, self._acts([1, 0], [3, 3], [0, 0]), tables, cfg)
+        self.assertEqual(at, self._cell(state, 1))
+        self.assertEqual(-1, self._slot(state, "prev_cell", 1))
+
+    def test_throw_drop_in_place_clears_and_not_carrying_noops(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(
+            999877, (0, 0), (1, 0))
+        self._set(tables, "spell_throw", 0, 1, 1.0)
+        self._set(tables, "spell_rmin", 0, 1, 0.0)
+        # Not carrying yet: throw is a positional no-op.
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([1, 1], [1, 3], [1, 0]), tables, cfg)
+        self.assertEqual(cells, [self._cell(state, 0), self._cell(state, 1)])
+        self.assertEqual(-1, self._slot(state, "carried_by", 1))
+        # Carry, ride through a full round, then throw with no dest:
+        # drop-in-place on the carrier cell, carried state cleared.
+        arena, aid, base, cells, tables, cfg, state = self._carried_pair(999878)
+        self._set(tables, "spell_throw", 0, 1, 1.0)
+        self._set(tables, "spell_rmin", 0, 1, 0.0)
+        state = step(state, self._acts([1, 1], [3, 3], [0, 0]), tables, cfg)
+        carrier_cell = self._cell(state, 0)
+        state = step(state, self._acts([1, 1], [1, 3], [1, 0]), tables, cfg)
+        self.assertEqual(-1, self._slot(state, "carried_by", 1))
+        self.assertEqual(carrier_cell, self._cell(state, 1))
+        self.assertEqual(carrier_cell, self._slot(state, "prev_cell", 1))
+
+    def test_throw_helper_dest_landing_and_fizzle_keeps_carried(self):
+        from combat.encounter.env import _take_actor_spell
+        base = 210
+        arena, aid = self._install(999879)
+        cells = [self._pt(base, 2, 0), self._pt(base, 2, 0),
+                 self._pt(base, 4, 0)]
+        empty = self._pt(base, 5, 0)
+        for dest, want_b in ((empty, empty), (cells[2], cells[1])):
+            with self.subTest(dest=dest):
+                (ctx, state, tables, cfg, f, apply_fn, cell, carried,
+                 dest_row) = self._helper(cells, aid, dest=dest,
+                                          carried=(-1, 0, -1))
+                self._set(tables, "spell_throw", 0, 0, 1.0)
+                f = _take_actor_spell(tables, 0, XP.asarray([0]))
+                out = apply_fn(ctx, cell, state["prev_cell"],
+                               state["turn_start_cell"], carried, 0,
+                               XP.asarray([1]), f, XP.asarray([True]),
+                               state["alive"], dest_row)
+                self.assertEqual(want_b, int(np.asarray(out[0])[0, 1]))
+                want_carried = -1 if dest == empty else 0
+                self.assertEqual(want_carried,
+                                 int(np.asarray(out[3])[0, 1]))
+
+    def test_carrier_death_clears_carried_by_and_dead_prev(self):
+        arena, aid = self._install(999880)
+        base = 210
+        cells = [self._pt(base, 0, 0), self._pt(base, 1, 0)]
+        spec, tables, cfg = self._board(cells, aid, first_team=1)
+        self._set(tables, "spell_damage", 1, 0, 100.0)
+        self._set(tables, "spell_rmin", 1, 0, 0.0)  # sync snaps slot1 onto slot0
+        state = dict(initial_state(spec, tables, cfg))
+        hp = np.asarray(state["hp"]).copy(); hp[0, 0] = 10.0
+        state["hp"] = XP.asarray(hp)
+        prev = np.asarray(state["prev_cell"]).copy()
+        keep = self._pt(base, 0, 2)
+        prev[0, :] = keep
+        state["prev_cell"] = XP.asarray(prev)
+        carried = np.asarray(state["carried_by"]).copy(); carried[0, 1] = 0
+        state["carried_by"] = XP.asarray(carried)
+        state = step(state, self._acts([1, 1], [3, 0], [0, 0]), tables, cfg)
+        self.assertFalse(bool(np.asarray(state["alive"])[0, 0]))
+        self.assertEqual(-1, self._slot(state, "carried_by", 1),
+                         "carrier death must drop the carried actor")
+        self.assertEqual(-1, self._slot(state, "prev_cell", 0),
+                         "dead slot history must clear beside shield")
+        self.assertEqual(keep, self._slot(state, "prev_cell", 1))
+
+    # -- presence gates -------------------------------------------------------
+
+    def test_pairwise_pack_tele_tables_are_pure_noop(self):
+        spec_a, tables_a = board(player_dist=3.0, enemy_dist=3.0)
+        spec_b, tables_b = board(player_dist=3.0, enemy_dist=3.0)
+        sim = tables_b["spell_ap"]
+        for key in ("spell_teleport_kind", "spell_swap", "spell_carry",
+                    "spell_throw"):
+            arr = np.zeros(np.asarray(sim).shape, np.float32)
+            arr[0, :, 0] = 2.0
+            tables_b[key] = XP.asarray(arr)
+        plain = initial_state(spec_a, tables_a, CFG)
+        laden = initial_state(spec_b, tables_b, CFG)
+        for st in (plain, laden):
+            self.assertNotIn("cell", st)
+            self.assertNotIn("prev_cell", st)
+            self.assertNotIn("carried_by", st)
+        for _ in range(2):
+            plain = step(plain, act(spell=0, target=1), tables_a, CFG)
+            laden = step(laden, act(spell=0, target=1), tables_b, CFG)
+            for key in ("hp", "ap", "mp", "dist", "alive"):
+                np.testing.assert_array_equal(np.asarray(plain[key]),
+                                              np.asarray(laden[key]),
+                                              err_msg=key)
+            self.assertNotIn("prev_cell", laden)
+
+    def test_grid_state_arrays_and_no_tele_tables_inert(self):
+        arena, aid, base, cells, spec, tables, cfg = self._pair(
+            999881, (0, 0), (2, 0))
+        for key in ("spell_teleport_kind", "spell_teleport_ref",
+                    "spell_swap", "spell_carry", "spell_throw"):
+            tables.pop(key)
+        state = initial_state(spec, tables, cfg)
+        self.assertEqual((1, 2), np.asarray(state["prev_cell"]).shape)
+        np.testing.assert_array_equal(np.asarray(state["turn_start_cell"]),
+                                      np.asarray(state["cell"]))
+        self.assertTrue(np.all(np.asarray(state["prev_cell"]) == -1))
+        self.assertTrue(np.all(np.asarray(state["carried_by"]) == -1))
+        state = step(state, self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertTrue(np.all(np.asarray(state["carried_by"]) == -1))
+        self.assertTrue(np.all(np.asarray(state["prev_cell"]) == -1))
+
+    def test_sequential_walk_prev_then_k2_mirror(self):
+        arena, aid = self._install(999882)
+        base = 210
+        from combat.encounter import grid_arenas as ga
+        cells = [self._pt(base, 0, 0), self._pt(base, 4, 0)]
+        spec, tables, cfg = self._board(cells, aid, sequential=True)
+        self._set(tables, "spell_teleport_kind", 0, 0, 2.0)
+        state = initial_state(spec, tables, cfg)
+        # Micro-step 1: approach-walk only (pass spell), prev := origin.
+        state = step(state, self._acts([0, 1], [3, 3], [1, 0]), tables, cfg)
+        self.assertEqual(cells[0], self._slot(state, "prev_cell", 0))
+        walk_land = self._cell(state, 0)
+        self.assertNotEqual(cells[0], walk_land)
+        # Micro-step 2: hold + kind2: mirror of the post-walk caster cell
+        # across the target, prev := post-walk cell.
+        ax, ay = ga.cell_point(walk_land)
+        bx, by = ga.cell_point(cells[1])
+        want = ga.POINT_OF.get((2 * bx - ax, 2 * by - ay))
+        self.assertIsNotNone(want)
+        state = step(state, self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
+        self.assertEqual(want, self._cell(state, 0))
+        self.assertEqual(walk_land, self._slot(state, "prev_cell", 0))
+
+
 if __name__ == "__main__":
     unittest.main()

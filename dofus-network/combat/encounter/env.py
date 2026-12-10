@@ -558,7 +558,7 @@ def _grid_legality(ctx, arena, ca, cb, rmin, rmax, f, cell=None, alive=None,
 
 
 def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
-                     budget_steps, snap, f, rmin, rmax):
+                     budget_steps, snap, f, rmin, rmax, carried_by=None):
     """Exact reachable-cell search for actor slot i (replaces the greedy
     descent + freeze). BFS over walkable unoccupied cells (living actors
     other than the mover block cells, as in battle_solver.reachable) gives
@@ -587,6 +587,10 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
     start = cell[:, i]
     start_clip = jnp.clip(start, 0, 559)
     other = alive & (jnp.arange(n)[None, :] != i) & (cell >= 0)
+    if carried_by is not None:
+        # Carried actors share the carrier's cell and are invisible to
+        # occupancy (client getFighterByCellId skips carried fighters).
+        other = other & (carried_by < 0)
     occ = jnp.any(other[:, None, :]
                   & (cand[:, :, None] == jnp.clip(cell, 0, 559)[:, None, :]),
                   axis=2)
@@ -634,7 +638,7 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
 
 
 def _grid_move(ctx, cell, dist, i, tgt, alive, team, direction, budget,
-               act, real, use_ref, f, cfg):
+               act, real, use_ref, f, cfg, carried_by=None):
     """One grid walk (wave-1 movement rule): cells move on the arena graph,
     then every grid row's pairwise matrix is re-gathered from cells -- no
     delta maintenance in grid mode. Destination-cell move actions are
@@ -656,7 +660,7 @@ def _grid_move(ctx, cell, dist, i, tgt, alive, team, direction, budget,
     snap_legal = applies & real & ~use_ref & approach
     moved = _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies,
                              approach, steps, snap_legal, f,
-                             f["rmin"], f["rmax"])
+                             f["rmin"], f["rmax"], carried_by=carried_by)
     moved = jnp.where(applies[:, None], moved, cell)
     dist = _grid_recompute_dist(ctx, moved, dist, cfg)
     return moved, dist
@@ -729,6 +733,187 @@ def _grid_slide(ctx, cell, i, tgt, push, landed, alive):
         cury = jnp.where(valid, ny, cury)
     return (at(cell)[rows, tgt].set(jnp.where(applies, cur, victim_cell)),
             collided)
+
+
+def _grid_walkable_dest(ctx, dest):
+    """Lattice+walkable validity for a [B] destination cell (the _grid_slide
+    walk-gather pattern, plus the dest range guard history/ref cells need)."""
+    p = ctx["wstack"].shape[0]
+    walk = jnp.take(ctx["wstack"].reshape(-1),
+                    jnp.clip(ctx["arena"], 0, p - 1) * 560
+                    + jnp.clip(dest, 0, 559))
+    return (ctx["row_valid"] & (dest >= 0) & (dest < 560)
+            & walk.astype(bool))
+
+
+def _grid_mirror_cell(ctx, mover_cell, center_cell):
+    """Cell at 2*center_pt - mover_pt (client getCellBySymmetry) and its
+    validity: in-bounds, on the 560-cell lattice, and walkable. Off-lattice
+    reads -1 (the client's undefined lookup feeding a false walk gate)."""
+    mx = _POINTS_XP[jnp.clip(mover_cell, 0, 559), 0]
+    my = _POINTS_XP[jnp.clip(mover_cell, 0, 559), 1]
+    cx = _POINTS_XP[jnp.clip(center_cell, 0, 559), 0]
+    cy = _POINTS_XP[jnp.clip(center_cell, 0, 559), 1]
+    ix, iy = (2 * cx - mx) - _POINT_MIN_XY[0], (2 * cy - my) - _POINT_MIN_XY[1]
+    inb = ((ix >= 0) & (ix < _grid_arenas.POINT_W)
+           & (iy >= 0) & (iy < _grid_arenas.POINT_H))
+    look_flat = _POINT_LOOKUP_XP.reshape(-1)
+    dest = jnp.take(look_flat, jnp.clip(ix * _grid_arenas.POINT_H + iy,
+                                        0, look_flat.shape[0] - 1))
+    valid = (inb & (dest >= 0) & (mover_cell >= 0) & (center_cell >= 0)
+             & _grid_walkable_dest(ctx, dest))
+    return dest, valid
+
+
+def _grid_occupant(cell, alive, carried_by, dest, *exclude):
+    """First living, non-carried actor standing on `dest` [B], as (slot,
+    found): argmax over the masked occupancy row (slide precedent), with
+    per-row excluded slots (scalar int or [B] array). Carried actors are
+    invisible -- the carrier is the occupant of the shared cell."""
+    batch, n = cell.shape
+    idx = jnp.arange(n)[None, :]
+    mask = (alive & (carried_by < 0) & (cell == dest[:, None])
+            & (cell >= 0) & (dest[:, None] >= 0))
+    for ex in exclude:
+        ex_arr = jnp.asarray(ex)
+        if ex_arr.ndim == 0:
+            mask = mask & (idx != ex_arr)
+        else:
+            mask = mask & (idx != ex_arr[:, None])
+    found = jnp.any(mask, axis=1)
+    occ = jnp.argmax(mask.astype(jnp.int32), axis=1).astype(jnp.int32)
+    return occ, found
+
+
+def _grid_sync_carried(cell, carried_by):
+    """Carried actors follow their carrier's cell (client setCellPosition
+    propagation): every slot with carried_by >= 0 takes its carrier's cell."""
+    rows = jnp.arange(cell.shape[0])
+    carrier_cell = cell[rows, jnp.clip(carried_by, 0, cell.shape[1] - 1)]
+    return jnp.where(carried_by >= 0, carrier_cell, cell)
+
+
+def _grid_teleport_apply(ctx, cell, prev_cell, turn_start_cell, carried_by,
+                         i, tgt, f, legal, alive, dest_row):
+    """One cast's positional arms (swap -> teleport kind -> carry -> throw),
+    threaded over the four grid arrays. Gate is `legal` (not `landed`):
+    ally-masked teleport/swap rows must fire. `dest_row` is the S5 dest
+    action for caster i ([B] cell or None pre-S5); `moved` [B] reports any
+    cell write so callers re-gather dist. No dist writes here.
+
+    Occupied rules (client preview, SPECADD s3): kind1/kind6 occupied dest
+    is a clean no-move (no swap, no push); kinds 2/3/4/5 displace a
+    teleportable occupant to the mover's origin, and env v1 treats every
+    living actor as teleportable (no NOTELEPORT state priced yet).
+    """
+    rows = jnp.arange(cell.shape[0])
+    base = (ctx["row_valid"] & legal & (cell[:, i] >= 0)
+            & (cell[rows, tgt] >= 0))
+    moved = jnp.zeros((cell.shape[0],), dtype=bool)
+
+    # Swap (effect 8): exchange caster/target cells, both prevs stamped.
+    swap_on = base & (f["swap"] > 0.0)
+    oi0, ot0 = cell[:, i], cell[rows, tgt]
+    cell = at(cell)[rows, i].set(jnp.where(swap_on, ot0, oi0))
+    cell = at(cell)[rows, tgt].set(jnp.where(swap_on, oi0, ot0))
+    prev_cell = at(prev_cell)[rows, i].set(
+        jnp.where(swap_on, oi0, prev_cell[rows, i]))
+    prev_cell = at(prev_cell)[rows, tgt].set(
+        jnp.where(swap_on, ot0, prev_cell[rows, tgt]))
+    moved = moved | swap_on
+
+    # Teleport kinds 1-6 (mechanics TELEPORT_KIND_BY_EFFECT).
+    kf = f["teleport_kind"]
+    is_k1, is_k2, is_k3 = kf == 1.0, kf == 2.0, kf == 3.0
+    is_k4, is_k5, is_k6 = kf == 4.0, kf == 5.0, kf == 6.0
+    ci, ct = cell[:, i], cell[rows, tgt]
+    dest_k2, valid_k2 = _grid_mirror_cell(ctx, ci, ct)
+    dest_k3, valid_k3 = _grid_mirror_cell(ctx, ct, ci)
+    dest_k4 = prev_cell[rows, tgt]
+    valid_k4 = (dest_k4 >= 0) & (dest_k4 < 560)
+    dest_k5 = turn_start_cell[rows, tgt]
+    valid_k5 = (dest_k5 >= 0) & (dest_k5 < 560)
+    ref_i = f["teleport_ref"].astype(jnp.int32)
+    dest_k6 = ref_i
+    # unverified: effect 2949 (kind6) has no client-bundle branch; the
+    # kind1 analogy below (mover = caster, empty+walkable) is a guess --
+    # resolve via a recorded 2949 cast decode (SPECADD s9.1).
+    valid_k6 = ((ref_i > 0) & _grid_walkable_dest(ctx, ref_i))
+    dest_k1 = (dest_row.astype(jnp.int32) if dest_row is not None
+               else jnp.full_like(ci, -1))
+    valid_k1 = _grid_walkable_dest(ctx, dest_k1)
+    dest = dest_k6
+    dest = jnp.where(is_k5, dest_k5, dest)
+    dest = jnp.where(is_k4, dest_k4, dest)
+    dest = jnp.where(is_k3, dest_k3, dest)
+    dest = jnp.where(is_k2, dest_k2, dest)
+    dest = jnp.where(is_k1, dest_k1, dest)
+    valid = valid_k6
+    valid = jnp.where(is_k5, valid_k5, valid)
+    valid = jnp.where(is_k4, valid_k4, valid)
+    valid = jnp.where(is_k3, valid_k3, valid)
+    valid = jnp.where(is_k2, valid_k2, valid)
+    valid = jnp.where(is_k1, valid_k1, valid)
+    mover_is_tgt = is_k3 | is_k4 | is_k5
+    mover = jnp.where(mover_is_tgt, tgt, jnp.full_like(tgt, i))
+    origin = jnp.where(mover_is_tgt, ct, ci)
+    swap_occ = is_k2 | is_k3 | is_k4 | is_k5
+    any_kind = is_k1 | is_k2 | is_k3 | is_k4 | is_k5 | is_k6
+    occ, occ_found = _grid_occupant(cell, alive, carried_by, dest, mover)
+    applied = base & any_kind & valid & (swap_occ | ~occ_found)
+    cell = at(cell)[rows, mover].set(jnp.where(applied, dest, origin))
+    # Read after the mover write: when no occupant was found the slot
+    # defaults to 0, which may BE the mover -- its cell is then dest, and
+    # the guarded displacement write below correctly leaves it there.
+    occ_cell = cell[rows, occ]
+    displace = applied & occ_found & swap_occ
+    cell = at(cell)[rows, occ].set(jnp.where(displace, origin, occ_cell))
+    prev_cell = at(prev_cell)[rows, mover].set(
+        jnp.where(applied, origin, prev_cell[rows, mover]))
+    prev_cell = at(prev_cell)[rows, occ].set(
+        jnp.where(displace, occ_cell, prev_cell[rows, occ]))
+    # Kind4 land keeps prev := origin (pop approximation); kind5 land resets
+    # history exactly like the client's resetCellHistory quirk.
+    k5_land = applied & is_k5
+    prev_cell = at(prev_cell)[rows, tgt].set(
+        jnp.where(k5_land, -1, prev_cell[rows, tgt]))
+    turn_start_cell = at(turn_start_cell)[rows, tgt].set(
+        jnp.where(k5_land, -1, turn_start_cell[rows, tgt]))
+    moved = moved | applied
+
+    # Carry (50): the target rides the caster from this cast on.
+    carry_on = base & (f["carry"] > 0.0) & (tgt != i)
+    carried_by = at(carried_by)[rows, tgt].set(
+        jnp.where(carry_on, i, carried_by[rows, tgt]))
+    moved = moved | carry_on
+
+    # Throw (51): place the caster's carried actor at the dest action when
+    # present, else drop it in place on the carrier's cell. An occupied or
+    # unwalkable landing fizzles with carried state unchanged (v1;
+    # server-side unverified, SPECADD s9.2). No slide, no collision damage.
+    match = (carried_by == i) & alive & (cell >= 0)
+    throw_found = jnp.any(match, axis=1)
+    j0 = jnp.argmax(match.astype(jnp.int32), axis=1).astype(jnp.int32)
+    j0_cell = cell[rows, j0]
+    if dest_row is None:
+        landing = j0_cell
+    else:
+        landing = jnp.where(dest_row >= 0, dest_row.astype(jnp.int32), j0_cell)
+    _occ_t, occ_found_t = _grid_occupant(cell, alive, carried_by, landing,
+                                         j0, i)
+    throw_ok = (base & (f["throw"] > 0.0) & throw_found
+                & (landing >= 0)
+                & ((landing == j0_cell) | _grid_walkable_dest(ctx, landing))
+                & ~occ_found_t)
+    prev_cell = at(prev_cell)[rows, j0].set(
+        jnp.where(throw_ok, j0_cell, prev_cell[rows, j0]))
+    cell = at(cell)[rows, j0].set(jnp.where(throw_ok, landing, j0_cell))
+    carried_by = at(carried_by)[rows, j0].set(
+        jnp.where(throw_ok, -1, carried_by[rows, j0]))
+    moved = moved | throw_ok
+
+    cell = _grid_sync_carried(cell, carried_by)
+    return cell, prev_cell, turn_start_cell, carried_by, moved
 
 
 def _apply_push(pair, caster, tgt, push, landed, legacy, cfg):
@@ -929,6 +1114,13 @@ def initial_state(spec: Dict[str, jax.Array],
             arena_local = _np.full((batch,), -1, dtype=_np.int32)
             uniq = []
         state["cell"] = jnp.asarray(cell_np)
+        # Teleport/swap/carry state, created iff the spec carries `cell`
+        # (never table-gated): history-stack top scalarized to prev_cell
+        # (-1 = empty), the turn-start snapshot seeded at the spawn cell,
+        # and carried_by (-1 = not carried, else the carrier's slot).
+        state["prev_cell"] = jnp.full(cell_np.shape, -1, dtype=jnp.int32)
+        state["turn_start_cell"] = jnp.asarray(cell_np, dtype=jnp.int32)
+        state["carried_by"] = jnp.full(cell_np.shape, -1, dtype=jnp.int32)
         state["arena_id"] = jnp.asarray(arena_local)
         state["arena_dist_stack"] = jnp.asarray(dstack)
         state["arena_los_stack"] = jnp.asarray(lstack)
@@ -1081,7 +1273,12 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             # Absent table reads boostable (1.0): explicit-False rows were
             # already priced 0 at emission, so an absent gate applies the
             # emitted delta exactly as today.
-            ("range_can_boost", "spell_range_can_boost", 1.0)):
+            ("range_can_boost", "spell_range_can_boost", 1.0),
+            ("teleport_kind", "spell_teleport_kind", 0.0),
+            ("teleport_ref", "spell_teleport_ref", 0.0),
+            ("swap", "spell_swap", 0.0),
+            ("carry", "spell_carry", 0.0),
+            ("throw", "spell_throw", 0.0)):
         if table_key in tables:
             out[out_key] = tables[table_key][b, i, idx]
         else:
@@ -1748,6 +1945,8 @@ def step(state: Dict[str, jax.Array],
     has_shield = "spell_shield" in tables
     if has_shield:
         shield = state.get("shield", jnp.zeros((batch, cfg.n_actors)))
+    has_teleport = ("spell_teleport_kind" in tables or "spell_swap" in tables
+                    or "spell_carry" in tables or "spell_throw" in tables)
     has_pools = (any(key in tables for key in BUFF_POOL_TABLES)
                  or any(key in state for key in BUFF_POOL_STATE_KEYS))
     if has_pools:
@@ -1852,10 +2051,22 @@ def step(state: Dict[str, jax.Array],
 
     grid = _grid_ctx(state)
     cell = grid["cell"] if grid is not None else None
+    if grid is not None:
+        # Positional state (created iff the spec carried `cell`, never
+        # table-gated); a resumed pre-S3 grid state default-fills here.
+        prev_cell = state.get("prev_cell", jnp.full(
+            (batch, cfg.n_actors), -1, dtype=jnp.int32)).astype(jnp.int32)
+        turn_start_cell = state.get(
+            "turn_start_cell", cell).astype(jnp.int32)
+        carried_by = state.get("carried_by", jnp.full(
+            (batch, cfg.n_actors), -1, dtype=jnp.int32)).astype(jnp.int32)
 
     move = actions["move"].astype(jnp.int32)
     spell = actions["spell"].astype(jnp.int32)
     target = actions["target"].astype(jnp.int32)
+    # S5 dest head, read defensively: absent today, so kind1 no-ops and
+    # throw drops in place until the dual-decode lands.
+    dest_row_all = actions.get("dest")
 
     # Slot order is the initiative order after sorting in the dataset builder.
     # A simple sequential loop is enough: each actor reads the state left by
@@ -1946,11 +2157,22 @@ def step(state: Dict[str, jax.Array],
         if grid is not None:
             # Grid rows walk cells on the arena graph and re-gather dist;
             # fallback rows keep the pairwise delta path (delta above).
+            # A carried holder's walk is suppressed (it rides its carrier);
+            # a landed walk stamps prev_cell with the pre-walk cell and the
+            # carried actor follows the carrier's new cell.
+            _old_i_cell = cell[:, i]
+            _walk_act = act & (carried_by[:, i] < 0)
             new_cell, grid_dist = _grid_move(
                 grid, cell, dist, i, tgt, alive, team, direction, budget,
-                act, real, use_ref, f, cfg)
+                _walk_act, real, use_ref, f, cfg, carried_by=carried_by)
             cell = jnp.where(grid["row_valid"][:, None], new_cell, cell)
-            dist = jnp.where(grid["row_valid"][:, None, None], grid_dist, dist)
+            _walked = (grid["row_valid"] & _walk_act
+                       & (cell[rows, i] != _old_i_cell))
+            prev_cell = at(prev_cell)[rows, i].set(
+                jnp.where(_walked, _old_i_cell, prev_cell[rows, i]))
+            cell = _grid_sync_carried(cell, carried_by)
+            dist = jnp.where(grid["row_valid"][:, None, None],
+                             _grid_recompute_dist(grid, cell, dist, cfg), dist)
             dist = _apply_move_delta(dist, i, jnp.where(grid["row_valid"], 0.0, delta),
                                      act, dist_legacy, cfg)
         else:
@@ -2518,7 +2740,13 @@ def step(state: Dict[str, jax.Array],
                 # Pushback and attraction move the target, which is what makes a spell's range
                 # window and the walk that reaches it one coupled problem instead of two.
                 if grid is not None:
+                    _old_tgt_cell = cell[rows, tgt]
                     cell, collided = _grid_slide(grid, cell, i, tgt, f["push"], landed, alive)
+                    _slid = (grid["row_valid"] & landed
+                             & (cell[rows, tgt] != _old_tgt_cell))
+                    prev_cell = at(prev_cell)[rows, tgt].set(
+                        jnp.where(_slid, _old_tgt_cell, prev_cell[rows, tgt]))
+                    cell = _grid_sync_carried(cell, carried_by)
                     dist = _grid_recompute_dist(grid, cell, dist, cfg)
                     hp, _coll_shield = _apply_grid_collision(
                         hp, shield if has_shield else None, res_eff, rows, tgt, collided)
@@ -2543,6 +2771,18 @@ def step(state: Dict[str, jax.Array],
                     rule_window = at(rule_window)[rows, tgt].set(
                         jnp.maximum(rule_window[rows, tgt],
                                     jnp.where(push_open, pp2, 0.0)))
+            if has_teleport and grid is not None:
+                # Positional block (team): after push application, before
+                # the ap-delta anchor; gate is `legal`, not `landed`.
+                _dest_row = (dest_row_all[rows, i]
+                             if dest_row_all is not None else None)
+                (cell, prev_cell, turn_start_cell,
+                 carried_by, _pos_moved) = _grid_teleport_apply(
+                    grid, cell, prev_cell, turn_start_cell, carried_by, i,
+                    tgt, f, legal, alive, _dest_row)
+                dist = jnp.where(
+                    _pos_moved[:, None, None],
+                    _grid_recompute_dist(grid, cell, dist, cfg), dist)
             if ("spell_ap_delta" in tables or "spell_mp_delta" in tables
                     or "spell_buff_ap" in tables or "spell_buff_mp" in tables):
                 # A reduction in AP or MP is a timed modifier in these tables -- the client writes
@@ -2738,6 +2978,14 @@ def step(state: Dict[str, jax.Array],
     alive = hp > 0.0
     if has_shield:
         shield = jnp.where(alive, shield, 0.0)
+    if grid is not None:
+        # Positional death-clear beside shield: a dead slot keeps no
+        # history, and a carried actor whose carrier died is dropped.
+        _carrier_alive = jnp.take_along_axis(
+            alive, jnp.clip(carried_by, 0, cell.shape[1] - 1), axis=1)
+        carried_by = jnp.where((carried_by >= 0) & alive & _carrier_alive,
+                               carried_by, -1)
+        prev_cell = jnp.where(alive, prev_cell, -1)
     if has_pools:
         # Death clears every buff/range pool beside shield: revive rules
         # must not resurrect buffs.
@@ -2774,6 +3022,10 @@ def step(state: Dict[str, jax.Array],
     # frozen, so the caller can read the final HP for calibration features.
     next_acting = jnp.where(done, acting, 1 - acting)
     next_team_acts = (team == next_acting[:, None]) & alive
+    if grid is not None:
+        # Turn-start snapshot for the incoming team (kind5 rolls back here).
+        turn_start_cell = jnp.where(
+            next_team_acts & ~done[:, None], cell, turn_start_cell)
     # A timed reduction is felt on the victim's own turns, which is where the client's
     # "-#1 AP (2 turns)" actually bites, and the counter runs down across those turns. A state
     # without the columns has zero rounds everywhere, so both branches below leave the refill at
@@ -2900,6 +3152,9 @@ def step(state: Dict[str, jax.Array],
             out["pool_bodies"] = pool_bodies
     if grid is not None:
         out["cell"] = cell
+        out["prev_cell"] = prev_cell
+        out["turn_start_cell"] = turn_start_cell
+        out["carried_by"] = carried_by
     return out
 
 
@@ -2992,6 +3247,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     has_shield = "spell_shield" in tables
     if has_shield:
         shield = state.get("shield", jnp.zeros((batch, n)))
+    has_teleport = ("spell_teleport_kind" in tables or "spell_swap" in tables
+                    or "spell_carry" in tables or "spell_throw" in tables)
     has_pools = (any(key in tables for key in BUFF_POOL_TABLES)
                  or any(key in state for key in BUFF_POOL_STATE_KEYS))
     if has_pools:
@@ -3039,10 +3296,20 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             "cast_turn_seen", jnp.zeros((batch, n), dtype=bool))
     grid = _grid_ctx(state)
     cell = grid["cell"] if grid is not None else None
+    if grid is not None:
+        # Positional state (created iff the spec carried `cell`, never
+        # table-gated); a resumed pre-S3 grid state default-fills here.
+        prev_cell = state.get("prev_cell", jnp.full(
+            (batch, cfg.n_actors), -1, dtype=jnp.int32)).astype(jnp.int32)
+        turn_start_cell = state.get(
+            "turn_start_cell", cell).astype(jnp.int32)
+        carried_by = state.get("carried_by", jnp.full(
+            (batch, cfg.n_actors), -1, dtype=jnp.int32)).astype(jnp.int32)
     has_self = any(key in tables for key in SELF_TABLES)
     move_a = actions["move"].astype(jnp.int32)
     spell_a = actions["spell"].astype(jnp.int32)
     target_a = actions["target"].astype(jnp.int32)
+    dest_row_all = actions.get("dest")  # S5 head; absent -> kind1/throw v1
     still_running = ~state["done"]
 
     for i in range(n):
@@ -3092,12 +3359,22 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                           jnp.where(use_ref, walked_ref - ref_dist,
                                     landed_tgt - pair_tgt), 0.0)
         if grid is not None:
+            # Carried holders do not walk (team twin); a landed walk stamps
+            # prev_cell with the pre-walk cell, carried actors follow.
+            _old_i_cell = cell[:, i]
+            _walk_act = act & do_walk & (carried_by[:, i] < 0)
             new_cell, grid_dist = _grid_move(
                 grid, cell, dist, i, tgt, alive, team, direction, budget,
-                act & do_walk, act & do_walk & ~is_pass,
-                use_ref, f, cfg)
+                _walk_act, _walk_act & ~is_pass,
+                use_ref, f, cfg, carried_by=carried_by)
             cell = jnp.where(grid["row_valid"][:, None], new_cell, cell)
-            dist = jnp.where(grid["row_valid"][:, None, None], grid_dist, dist)
+            _walked = (grid["row_valid"] & _walk_act
+                       & (cell[rows, i] != _old_i_cell))
+            prev_cell = at(prev_cell)[rows, i].set(
+                jnp.where(_walked, _old_i_cell, prev_cell[rows, i]))
+            cell = _grid_sync_carried(cell, carried_by)
+            dist = jnp.where(grid["row_valid"][:, None, None],
+                             _grid_recompute_dist(grid, cell, dist, cfg), dist)
             dist = _apply_move_delta(
                 dist, i, jnp.where(grid["row_valid"], 0.0, delta),
                 act & do_walk, dist_legacy, cfg)
@@ -3569,7 +3846,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.where(landed & (f["kill"] > 0), 0.0, hp_after))
         if "spell_push" in tables:
             if grid is not None:
+                _old_tgt_cell = cell[rows, tgt]
                 cell, collided = _grid_slide(grid, cell, i, tgt, f["push"], landed, alive)
+                _slid = (grid["row_valid"] & landed
+                         & (cell[rows, tgt] != _old_tgt_cell))
+                prev_cell = at(prev_cell)[rows, tgt].set(
+                    jnp.where(_slid, _old_tgt_cell, prev_cell[rows, tgt]))
+                cell = _grid_sync_carried(cell, carried_by)
                 dist = _grid_recompute_dist(grid, cell, dist, cfg)
                 hp, _coll_shield = _apply_grid_collision(
                     hp, shield if has_shield else None, res_eff, rows, tgt, collided)
@@ -3593,6 +3876,18 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 rule_window = at(rule_window)[rows, tgt].set(
                     jnp.maximum(rule_window[rows, tgt],
                                 jnp.where(push_open, pp2, 0.0)))
+        if has_teleport and grid is not None:
+            # Positional block (sequential twin): after push application,
+            # before the ap-delta anchor; gate is `legal`, not `landed`.
+            _dest_row = (dest_row_all[rows, i]
+                         if dest_row_all is not None else None)
+            (cell, prev_cell, turn_start_cell,
+             carried_by, _pos_moved) = _grid_teleport_apply(
+                grid, cell, prev_cell, turn_start_cell, carried_by, i,
+                tgt, f, legal, alive, _dest_row)
+            dist = jnp.where(
+                _pos_moved[:, None, None],
+                _grid_recompute_dist(grid, cell, dist, cfg), dist)
         if ("spell_ap_delta" in tables or "spell_mp_delta" in tables
                 or "spell_buff_ap" in tables or "spell_buff_mp" in tables):
             # Ally ap/mp gains arm on `legal` (landed is hostile-only), the
@@ -3790,6 +4085,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     alive = hp > 0.0
     if has_shield:
         shield = jnp.where(alive, shield, 0.0)
+    if grid is not None:
+        # Positional death-clear beside shield: a dead slot keeps no
+        # history, and a carried actor whose carrier died is dropped.
+        _carrier_alive = jnp.take_along_axis(
+            alive, jnp.clip(carried_by, 0, cell.shape[1] - 1), axis=1)
+        carried_by = jnp.where((carried_by >= 0) & alive & _carrier_alive,
+                               carried_by, -1)
+        prev_cell = jnp.where(alive, prev_cell, -1)
     if has_pools:
         # Death clears every buff/range pool beside shield: revive rules
         # must not resurrect buffs.
@@ -3843,6 +4146,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         rule_window = jnp.where((flip & ~state["done"])[:, None], triggered, rule_window)
     actor_done = jnp.where(flip[:, None] & next_team_acts, False, actor_done)
     moved = jnp.where(flip[:, None] & next_team_acts, False, moved)
+    if grid is not None:
+        # Flip-stamp for the whole incoming team (seq twin of the team
+        # next_team_acts stamp; per-holder stamping is a known v1 residual).
+        turn_start_cell = jnp.where(
+            flip[:, None] & next_team_acts, cell, turn_start_cell)
     if has_limits:
         # The flip is the incoming team's turn start, on the same boundary
         # as the refill above (see `_limits_at_boundary`): every incoming
@@ -3948,6 +4256,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             out["pool_bodies"] = pool_bodies
     if grid is not None:
         out["cell"] = cell
+        out["prev_cell"] = prev_cell
+        out["turn_start_cell"] = turn_start_cell
+        out["carried_by"] = carried_by
     return out
 
 
