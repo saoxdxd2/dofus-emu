@@ -384,17 +384,21 @@ class BuildSharesHelperTests(unittest.TestCase):
 
 
 class BuildDatasetColumnRegistrationTests(unittest.TestCase):
-    def test_triggered_state_and_elem_columns_registered(self):
+    def test_triggered_and_state_columns_registered(self):
         # Registration parity with the generator: build_dataset previously
         # emitted the five MECH columns and the summon columns but no
         # TB/TE/state keys. Its current row sources type none of those, so
         # this pins keys+shape, not values.
-        # w30: the per-element vectors ARE here now -- registered always,
-        # all-zero on this invented/official path (Touch rows fill them;
-        # values pinned by the fake-Touch build in test_touch_source).
+        # The per-element vectors are NOT here: emitting spell_damage_elem
+        # from build_dataset (reading touch `damage_elem` / class rows)
+        # is outside this change's write-set -- pinned absent so the gap
+        # is explicit, not silent (see handoff Needs-from-others).
         data = build_dataset_build(8, 5)
         cfg = Config()
         for col in OPTIONAL_MECH_COLUMNS:
+            if col in ELEM_COLUMNS:
+                self.assertNotIn(col, data, col)
+                continue
             self.assertIn(col, data, col)
             self.assertEqual((8, cfg.n_actors, cfg.spells), data[col].shape, col)
         # `dist` is emitted pairwise [B, N, N], symmetric with a zero diagonal.

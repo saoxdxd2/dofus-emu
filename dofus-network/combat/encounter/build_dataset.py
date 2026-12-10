@@ -506,6 +506,12 @@ def build(samples: int, seed: int, max_enemies: int = 4,
         # the same way (`row.get(key, 0)` at every write loop): `columns_from_record` types no
         # TB/TE/state, so official rows read zero there, while Touch rows carry the tick scalars
         # (and vectors below) from `touch_source.slot`.
+    # the same way (`row.get(key, 0)` at every write loop): neither source row builder emits
+    # them yet -- `columns_from_record` types no TB/TE/state, `touch.kit` drops duration!=0
+    # effects -- so they read zero until those builders do, instead of being absent.
+    # `spell_shield` is registered the same way and written from each row's
+    # `shield_points` key: `touch.kit` prices it (flat/%HP/%level at grade
+    # ctx), official-class rows carry 0.0 from `columns_from_record`.
     for key in ("spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
                 "spell_duration", "spell_summon_bodies", "spell_summon_hp",
                 "spell_summon_damage", "spell_triggered_start_of_turn",
@@ -515,14 +521,6 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 "spell_max_cast_fight", "spell_initial_cooldown",
                 "spell_global_cooldown", "spell_min_cast_interval"):
         tables[key] = np.zeros((samples, n, slots), dtype=np.float32)
-    # Per-element vectors [B, N, S, 5], always registered like the mechanic
-    # columns above: Touch rows fill them (`damage_elem` / tick `_elem` keys),
-    # official and invented rows carry no such keys and read the zero vector.
-    # Presence is therefore per-pack, so the env prices a zero vector row from
-    # its scalar column (per-row fallback in `env`), never as zero damage.
-    for key in ("spell_damage_elem", "spell_triggered_start_of_turn_elem",
-                "spell_triggered_end_of_turn_elem"):
-        tables[key] = np.zeros((samples, n, slots, 5), dtype=np.float32)
 
     spec = {
         "hp": np.zeros((samples, n), dtype=np.float32),
