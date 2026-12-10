@@ -4163,5 +4163,184 @@ class IllegalCastTurnFailsafeTests(unittest.TestCase):
         self.assertTrue(bool(np.asarray(legal)[0, 0, 0, 1]))
 
 
+class GridDynLosExactCollisionTests(unittest.TestCase):
+    """Grid geometry gaps closed in w48: dynamic actor LoS in the legality
+    path, exact reachable-cell descent (fixed-range landings around a
+    blocker), and flat slide-collision damage. Boards are synthetic grid
+    specs (one ally + enemies, open-field arenas) in the shape the other
+    grid classes use."""
+
+    def _install(self, flags, mid):
+        from combat.encounter import grid_arenas as ga
+        arena = ga.build_arena(mid, flags=np.asarray(flags, dtype=np.int32),
+                               with_los=True)
+        ga._CACHE[(arena.map_id, True)] = arena
+        ga._CACHE[(arena.map_id, False)] = arena
+        return arena, mid
+
+    @staticmethod
+    def _pt(base, dx, dy):
+        from combat.encounter import grid_arenas as ga
+        ox, oy = ga.cell_point(base)
+        return ga.POINT_OF[(ox + dx, oy + dy)]
+
+    @staticmethod
+    def _tables(n, *, rmin=1.0, rmax=10.0, dmg=10.0, ap=6.0, test_los=True,
+                push=None):
+        def row(value, dtype=np.float32):
+            arr = np.full((1, n, 2), value, dtype)
+            arr[0, :, 1] = 0
+            return XP.asarray(arr)
+        tables = {
+            "spell_ap": row(ap), "spell_rmin": row(rmin),
+            "spell_rmax": row(rmax), "spell_damage": row(dmg),
+            "spell_heal": row(0.0), "spell_element": row(0, np.int32),
+            "spell_ally": row(False, bool),
+            "spell_test_los": XP.asarray(
+                np.stack([np.full((1, n), bool(test_los)),
+                          np.zeros((1, n), bool)], axis=-1)),
+        }
+        if push is not None:
+            tables["spell_push"] = row(push)
+        return tables
+
+    @staticmethod
+    def _spec(cells, aid, apmax, mpmax, res=None):
+        n = len(cells)
+        return {
+            "hp": XP.asarray([[200.0] * n]),
+            "max_hp": XP.asarray([[200.0] * n]),
+            "ap_max": XP.asarray([apmax], dtype=np.float32),
+            "mp_max": XP.asarray([mpmax], dtype=np.float32),
+            "power": XP.zeros((1, n)),
+            "res": XP.asarray(np.zeros((1, n, 5), dtype=np.float32)
+                              if res is None else res),
+            "dist": XP.asarray([[3.0] * n]),
+            "initiative": XP.asarray([[0.0] * n]),
+            "alive": XP.asarray([[True] * n]),
+            "first_team": XP.asarray([0], dtype=np.int32),
+            "cell": XP.asarray([cells], dtype=np.int32),
+            "arena_id": XP.asarray([aid], dtype=np.int32),
+        }
+
+    @staticmethod
+    def _acts(moves, spells, targets):
+        return {"move": XP.asarray([moves], dtype=np.int32),
+                "spell": XP.asarray([spells], dtype=np.int32),
+                "target": XP.asarray([targets], dtype=np.int32)}
+
+    def test_ally_on_segment_blocks_los_until_it_moves_off(self):
+        from combat.encounter import grid_arenas as ga
+        base = 210
+        arena, aid = self._install(np.full(ga.NB_CELLS, 3, np.int32), 999781)
+        a, b, c, d = (self._pt(base, 0, 0), self._pt(base, 3, 0),
+                      self._pt(base, 6, 0), self._pt(base, 3, 2))
+        self.assertIn(b, ga.line_cells(a, c))
+        cfg = Config(allies=2, enemies=2, spells=2, max_rounds=8,
+                     max_dist=12, casts_per_turn=4)
+        spec = self._spec([a, b, c, d], aid, [12, 6, 6, 6], [3, 3, 3, 3])
+        tables = self._tables(4)
+        state = initial_state(spec, tables, cfg)
+        # Caster holds and casts through the ally blocker at +3: illegal.
+        # The blocker then acts in the same team turn: a pass walked
+        # toward its nearest foe (d at +3,+2) steps it off the row.
+        state = step(state, self._acts([1, 0, 1, 1], [0, 2, 2, 2],
+                                       [2, 1, 0, 0]), tables, cfg)
+        self.assertEqual(200.0, float(np.asarray(state["hp"])[0, 2]),
+                         "cast landed through the ally standing on the line")
+        self.assertEqual(self._pt(base, 3, 1), int(state["cell"][0, 1]))
+        self.assertNotIn(int(state["cell"][0, 1]),
+                         ga.line_cells(a, int(state["cell"][0, 2])))
+        # Enemy team passes; the same cast is legal with the line clear.
+        state = step(state, self._acts([1, 1, 1, 1], [2, 2, 2, 2],
+                                       [0, 0, 0, 0]), tables, cfg)
+        state = step(state, self._acts([1, 1, 1, 1], [0, 2, 2, 2],
+                                       [2, 1, 0, 0]), tables, cfg)
+        self.assertEqual(180.0, float(np.asarray(state["hp"])[0, 2]))
+
+    def test_enemy_on_segment_blocks_los(self):
+        from combat.encounter import grid_arenas as ga
+        base = 210
+        arena, aid = self._install(np.full(ga.NB_CELLS, 3, np.int32), 999782)
+        a, b, c = (self._pt(base, 0, 0), self._pt(base, 2, 0),
+                   self._pt(base, 4, 0))
+        self.assertIn(b, ga.line_cells(a, c))
+        cfg = Config(allies=1, enemies=2, spells=2, max_rounds=8,
+                     max_dist=12, casts_per_turn=4)
+        spec = self._spec([a, b, c], aid, [12, 6, 6], [3, 3, 3])
+        tables = self._tables(3)
+        state = initial_state(spec, tables, cfg)
+        state = step(state, self._acts([1, 1, 1], [0, 2, 2], [2, 0, 0]),
+                     tables, cfg)
+        self.assertEqual(200.0, float(np.asarray(state["hp"])[0, 2]),
+                         "cast landed through the enemy standing on the line")
+
+    def test_fixed_range_lands_exactly_around_blocker(self):
+        # rmin == rmax == 3, blocker ally on the direct row at +3 (itself a
+        # range-3 cell, but unreachable): greedy descent freezes against
+        # the blocker at distance 4; the exact search detours and lands on
+        # a different cell at distance exactly 3, cast legal there.
+        from combat.encounter import grid_arenas as ga
+        base = 210
+        arena, aid = self._install(np.full(ga.NB_CELLS, 3, np.int32), 999783)
+        a, b, t = (self._pt(base, 0, 0), self._pt(base, 3, 0),
+                   self._pt(base, 6, 0))
+        cfg = Config(allies=2, enemies=1, spells=2, max_rounds=8,
+                     max_dist=12, casts_per_turn=4)
+        spec = self._spec([a, b, t], aid, [12, 6, 6], [9, 3, 3])
+        tables = self._tables(3, rmin=3.0, rmax=3.0)
+        state = initial_state(spec, tables, cfg)
+        state = step(state, self._acts([0, 1, 1], [0, 2, 2], [2, 1, 0]),
+                     tables, cfg)
+        caster = int(state["cell"][0, 0])
+        target = int(state["cell"][0, 2])
+        self.assertNotEqual(a, caster)
+        self.assertEqual(3, int(arena.dist[caster, target]))
+        self.assertNotIn(b, ga.line_cells(caster, target))
+        self.assertLess(float(np.asarray(state["hp"])[0, 2]), 200.0,
+                        "exact-range landing never became castable")
+
+    def test_slide_into_wall_pays_collision_through_resist_and_shield(self):
+        # Push 3 into a wall cell at +3: the victim slides one cell to +2
+        # and stops; the collision pays flat 50 neutral -> 40 through the
+        # victim's 20% neutral resist, 15 of it absorbed by its shield.
+        from combat.encounter import grid_arenas as ga
+        base = 210
+        flags = np.full(ga.NB_CELLS, 3, np.int32)
+        flags[self._pt(base, 3, 0)] = 0
+        arena, aid = self._install(flags, 999784)
+        cfg = Config(allies=1, enemies=1, spells=2, max_rounds=8,
+                     max_dist=12, casts_per_turn=4)
+        res = np.zeros((1, 2, 5), dtype=np.float32)
+        res[0, 1, 0] = 20.0
+        spec = self._spec([self._pt(base, 0, 0), self._pt(base, 1, 0)], aid,
+                          [12, 6], [3, 3], res=res)
+        tables = self._tables(2, dmg=0.0, ap=12.0, push=3.0)
+        tables["spell_shield"] = XP.zeros((1, 2, 2), dtype=np.float32)
+        state = initial_state(spec, tables, cfg)
+        shield = np.array(state["shield"], copy=True)
+        shield[0, 1] = 15.0
+        state["shield"] = XP.asarray(shield)
+        state = step(state, self._acts([1, 1], [0, 2], [1, 0]), tables, cfg)
+        self.assertEqual(self._pt(base, 2, 0), int(state["cell"][0, 1]))
+        self.assertEqual(175.0, float(np.asarray(state["hp"])[0, 1]))
+        self.assertEqual(0.0, float(np.asarray(state["shield"])[0, 1]))
+
+    def test_slide_spending_its_distance_pays_no_collision(self):
+        from combat.encounter import grid_arenas as ga
+        base = 210
+        arena, aid = self._install(np.full(ga.NB_CELLS, 3, np.int32), 999785)
+        cfg = Config(allies=1, enemies=1, spells=2, max_rounds=8,
+                     max_dist=12, casts_per_turn=4)
+        spec = self._spec([self._pt(base, 0, 0), self._pt(base, 1, 0)], aid,
+                          [12, 6], [3, 3])
+        tables = self._tables(2, dmg=0.0, ap=12.0, push=2.0)
+        state = initial_state(spec, tables, cfg)
+        state = step(state, self._acts([1, 1], [0, 2], [1, 0]), tables, cfg)
+        self.assertEqual(self._pt(base, 3, 0), int(state["cell"][0, 1]))
+        self.assertEqual(200.0, float(np.asarray(state["hp"])[0, 1]),
+                         "a slide that spent its push distance collided")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,8 +15,10 @@ enough to carry exactly:
 * BFS distance over cardinal walkable neighbours (``map_field`` precedent:
   int16 matrix, 999 unreachable);
 * directed LoS: origin-exclusive, target-inclusive ``getLine`` points must
-  all see through (``CellMap.has_los`` with no actors -- static terrain
-  only; dynamic actor blocking is deferred, see env docs).
+  all see through (``CellMap.has_los``). The precomputed matrix carries the
+  static terrain half; ``line_cells`` below names the segment cells the
+  env's dynamic actor check walks (every alive actor on a segment cell
+  blocks, except the target itself).
 
 Arena pool: 32 maps. The 4 capture maps named by the grid scout
 (150341634 lives only in the asset cache in this checkout; the loader
@@ -81,6 +83,9 @@ def point_lookup() -> np.ndarray:
 
 POINT_LOOKUP: np.ndarray = point_lookup()
 POINT_MIN = (_MIN_X, _MIN_Y)
+# Longest possible getLine walk (steps along the major point axis); the env's
+# batched dynamic-LoS simulation unrolls exactly this many steps.
+LINE_MAX_STEPS = int(max(POINT_W, POINT_H) - 1)
 
 _CARDINAL = ((0, 1), (-1, 0), (0, -1), (1, 0))
 
@@ -339,6 +344,84 @@ def _los_matrix(sees: np.ndarray) -> np.ndarray:
         out[rest] = vis
     np.fill_diagonal(out, True)
     return out
+
+
+def line_cells(a: int, b: int) -> Tuple[int, ...]:
+    """Segment cells of the client's ``getLine`` from ``a`` to ``b``:
+    origin-exclusive, target-inclusive, one entry per appended point
+    (a crossed second cell appends a second entry), -1 for an off-lattice
+    point. Scalar port of the same walk ``_los_matrix`` vectorizes and of
+    battle_solver's ``line_points``; the env's batched dynamic-LoS check
+    mirrors it step for step. ``a == b`` has an empty segment."""
+    if a == b:
+        return ()
+    ax, ay = cell_point(int(a))
+    bx, by = cell_point(int(b))
+    sx, sy = ax + 0.5, ay + 0.5
+    cx, cy = bx + 0.5, by + 0.5
+    dx_total, dy_total = cx - sx, cy - sy
+    pts: List[Tuple[int, int]] = []
+    if abs(dx_total) == abs(dy_total):
+        steps = int(abs(dx_total))
+        stepx = 1.0 if cx > sx else -1.0
+        stepy = 1.0 if cy > sy else -1.0
+        ox, oy = sx, sy
+        for _ in range(steps):
+            pts.append((int(math.floor(ox + stepx)), int(math.floor(oy + stepy))))
+            ox += stepx
+            oy += stepy
+        return tuple(POINT_OF.get(p, -1) for p in pts)
+    along_x = abs(dx_total) > abs(dy_total)
+    pos_x, pos_y = sx, sy
+    if along_x:
+        steps = int(abs(cx - pos_x))
+        step_x = 1.0 if cx >= pos_x else -1.0
+        step_y = (abs(pos_y - cy) / steps if cy > pos_y
+                  else -abs(pos_y - cy) / steps)
+    else:
+        steps = int(abs(cy - pos_y))
+        step_y = 1.0 if cy >= pos_y else -1.0
+        step_x = (abs(pos_x - cx) / steps if cx > pos_x
+                  else -abs(pos_x - cx) / steps)
+    for _ in range(steps):
+        pos_across = pos_y if along_x else pos_x
+        step_across = step_y if along_x else step_x
+        low = math.floor(1e4 * pos_across + 5e3 * step_across + 0.5) / 1e4
+        high = math.floor(1e4 * pos_across + 1.5e4 * step_across + 0.5) / 1e4
+        crossed = int(math.floor(pos_across + step_across))
+        crossed_up = int(math.ceil(pos_across + step_across))
+        cell1 = 0
+        cell2 = 0
+        count = 1
+        if math.floor(low) == math.floor(high):
+            cell1 = crossed
+            if low == cell1 and high < cell1:
+                cell1 = crossed_up
+            if high == cell1 and low < cell1:
+                cell1 = crossed_up
+        elif math.ceil(low) == math.ceil(high):
+            cell1 = crossed_up
+            if low == cell1 and high < cell1:
+                cell1 = crossed
+            if high == cell1 and low < cell1:
+                cell1 = crossed
+        else:
+            cell1 = int(math.floor(low))
+            cell2 = int(math.floor(high))
+            count = 2
+        x_next = int(math.floor(pos_x + step_x))
+        y_next = int(math.floor(pos_y + step_y))
+        if along_x:
+            pts.append((x_next, cell1))
+            if count == 2:
+                pts.append((x_next, cell2))
+        else:
+            pts.append((cell1, y_next))
+            if count == 2:
+                pts.append((cell2, y_next))
+        pos_x += step_x
+        pos_y += step_y
+    return tuple(POINT_OF.get(p, -1) for p in pts)
 
 
 @dataclass(frozen=True)
