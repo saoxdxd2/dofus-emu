@@ -206,3 +206,232 @@ def test_observed_casts_by_actor_from_last_actions_and_empty_shapes():
     assert observed_casts_by_actor({}) == {}
     assert observed_casts_by_actor(None) == {}
     assert observed_casts_by_actor("junk") == {}
+
+
+# --- w43 matcher v2: old-format payloads (spawn_hp + casts only) ----------
+#
+# The parity corpus' `live_fights` rows publish no maxima at all: the
+# profile is `{}` and the only observables are the cast set and the
+# first-seen hp (`spawn_hp`). `resolve` must use `spawn_hp` as a
+# necessary condition (`life_points >= spawn_hp` on one grade) only
+# when `max_hp` is absent, never guess when several candidates remain,
+# and treat malformed `res` as unconstrained instead of zeroing the
+# candidate set. Expected candidate sets below are recomputed by an
+# independent scan of the shipped tables (static `spell_ids` union the
+# empirical kits, one grade satisfying every present constraint), so a
+# unique answer is justified by the tables, not by the resolver itself.
+
+EMPIRICAL = REPO_ROOT / "data" / "game_graph" / "enemy_kits_empirical.json"
+_RES_KEYS = ("neutral_res", "earth_res", "fire_res", "water_res", "air_res")
+
+# Parity row (live_fights fight_3175): Pink Piwi, truth 492.
+_PINK_CASTS = (7653, 7655, 7669, 7671)
+_PINK_CASTS_ONLY = [236, 489, 490, 491, 492, 493, 2790]
+
+
+def _expected_candidates(cast_ids, spawn_hp=None, max_hp=None, res=None):
+    """Candidates by scanning monsters.jsonl (+ empirical kits) directly.
+
+    Mirrors the documented spec: casts must be a subset of the static
+    spells union the empirical kit, and ONE grade must satisfy every
+    present constraint simultaneously -- ``life_points == max_hp`` when
+    ``max_hp`` is present (``spawn_hp`` then ignored), else
+    ``life_points >= spawn_hp``; per-slot resists with ``None`` slots
+    unconstrained.
+    """
+    empirical = {}
+    try:
+        empirical = json.loads(EMPIRICAL.read_text(encoding="utf-8"))
+    except Exception:
+        empirical = {}
+    cast_set = set(cast_ids)
+    expected = []
+    for row in _rows():
+        mid = int(row["monster_id"])
+        allowed = {int(s) for s in row.get("spell_ids") or []}
+        kit = empirical.get(str(mid)) or {}
+        if isinstance(kit, dict):
+            allowed |= {int(s) for s in kit}
+        if cast_set and not cast_set <= allowed:
+            continue
+        if max_hp is None and spawn_hp is None and res is None:
+            expected.append(mid)
+            continue
+        for grade in row.get("grades") or []:
+            if max_hp is not None:
+                if float(grade["life_points"]) != float(max_hp):
+                    continue
+            elif spawn_hp is not None:
+                if float(grade["life_points"]) < float(spawn_hp):
+                    continue
+            if res is not None and any(
+                    value is not None
+                    and float(grade[key]) != float(value)
+                    for key, value in zip(_RES_KEYS, res)):
+                continue
+            expected.append(mid)
+            break
+    return sorted(expected)
+
+
+def _casts(spell_ids):
+    return [{"spell_id": int(s)} for s in spell_ids]
+
+
+def test_old_format_pink_piwi_spawn_hp_200_parity_case():
+    # Reproduces the parity live_fights Pink Piwi row exactly: profile
+    # {} plus spawn_hp 200, truth 492 always inside the candidates.
+    casts_only = resolve(_casts(_PINK_CASTS), {})
+    assert casts_only["candidates"] == _PINK_CASTS_ONLY
+    result = resolve(_casts(_PINK_CASTS), {"spawn_hp": 200})
+    expected = _expected_candidates(_PINK_CASTS, spawn_hp=200)
+    assert expected == _PINK_CASTS_ONLY
+    assert result["candidates"] == expected
+    assert 492 in result["candidates"]
+    # The scan justifies non-uniqueness here: every casts-only candidate
+    # owns a grade at >= 200 HP (the Piwis top out at 210-220, Dusty Piwi
+    # at 780), so the >= filter removes nobody and the matcher must stay
+    # unresolved rather than guess between the seven.
+    assert result["monster_id"] is None
+    assert result["margin"] == pytest.approx(1.0 / len(expected))
+
+
+def test_spawn_hp_narrows_strictly_pink_casts_at_top_grade():
+    # Same old-format casts at spawn_hp 220 (Pink Piwi grade-5 life):
+    # every other Piwi tops out at 210 HP, so the >= filter strictly
+    # narrows 7 -> 2. Dusty Piwi (max 780, empirical kit covering these
+    # casts) survives, so the result is still unresolved -- no guessing.
+    result = resolve(_casts(_PINK_CASTS), {"spawn_hp": 220})
+    expected = _expected_candidates(_PINK_CASTS, spawn_hp=220)
+    assert expected == [492, 2790]
+    assert result["candidates"] == expected
+    assert len(result["candidates"]) < len(_PINK_CASTS_ONLY)
+    assert 492 in result["candidates"]
+    assert result["monster_id"] is None
+    assert result["margin"] == pytest.approx(0.5)
+
+
+def test_spawn_hp_unique_only_where_the_scan_proves_it_prespic():
+    # Prespic (41) grade 6 has 110 HP; the only other spell-2001 owners
+    # top out at 89 (2767, also named Prespic) and 79 (3316). Casts alone
+    # leave all three; spawn_hp 110 is therefore the observable that
+    # truly determines 41 -- verified here by the independent scan.
+    casts_only = _expected_candidates({2001})
+    assert casts_only == [41, 2767, 3316]
+    assert resolve([2001], {})["candidates"] == casts_only
+    expected = _expected_candidates({2001}, spawn_hp=110)
+    assert expected == [41]
+    result = resolve([2001], {"spawn_hp": 110})
+    assert result == {"monster_id": 41, "candidates": [41], "margin": 1.0}
+
+
+def test_max_hp_present_wins_over_spawn_hp():
+    # Rich profiles are unchanged: with max_hp present (tolerance 0),
+    # spawn_hp is ignored however contradictory it is.
+    at_200 = resolve(_casts(_PINK_CASTS), {"max_hp": 200})
+    assert at_200["candidates"] == _expected_candidates(
+        _PINK_CASTS, max_hp=200)
+    assert 492 in at_200["candidates"]
+    assert resolve(_casts(_PINK_CASTS),
+                   {"max_hp": 200, "spawn_hp": 999999}) == at_200
+    # A spawn_hp above the max_hp grade must not zero the set either:
+    # max_hp 180 wins, and 492 (grade 3, 180 HP) stays a candidate.
+    at_180 = resolve(_casts(_PINK_CASTS), {"max_hp": 180})
+    assert at_180["candidates"] == _expected_candidates(
+        _PINK_CASTS, max_hp=180)
+    assert 492 in at_180["candidates"]
+    assert resolve(_casts(_PINK_CASTS),
+                   {"max_hp": 180, "spawn_hp": 200}) == at_180
+
+
+def test_spawn_hp_applies_when_max_hp_is_absent_after_parsing():
+    # A non-numeric max_hp is absent for matching purposes, so the
+    # spawn_hp necessary condition takes over instead of being blocked.
+    result = resolve(_casts(_PINK_CASTS),
+                     {"max_hp": "xx", "spawn_hp": 220})
+    assert result["candidates"] == _expected_candidates(
+        _PINK_CASTS, spawn_hp=220)
+    assert 492 in result["candidates"]
+
+
+def test_malformed_spawn_hp_is_unconstrained_never_zero():
+    casts_only = resolve(_casts(_PINK_CASTS), {})
+    assert casts_only["candidates"] == _PINK_CASTS_ONLY
+    for junk in (None, "xx", True, [], {}, object()):
+        result = resolve(_casts(_PINK_CASTS), {"spawn_hp": junk})
+        assert result == casts_only, junk
+    assert 492 in casts_only["candidates"]
+
+
+def test_malformed_res_is_unconstrained_never_zero_candidates():
+    # Absent/malformed res (None, [], len != 5, scalar/string, wholly
+    # non-numeric) is unconstrained per element-slot semantics: the
+    # result is exactly the casts-only result, truth included.
+    casts_only = resolve(_casts(_PINK_CASTS), {})
+    assert casts_only["candidates"] == _PINK_CASTS_ONLY
+    junk_resists = [
+        None,
+        [],
+        [0, 0],
+        [0, 0, 0, 0, 0, 0],
+        "bad",
+        123,
+        ["x", "y", "z", "w", "v"],
+        [None, None, None, None, None],
+        [None, "x", True, None, [1]],
+        object(),
+    ]
+    for junk in junk_resists:
+        result = resolve(_casts(_PINK_CASTS), {"res": junk})
+        assert result == casts_only, junk
+        assert 492 in result["candidates"]
+
+
+def test_res_junk_slots_unconstrained_while_numeric_slots_constrain():
+    # Per element slot: the earth slot is junk (unconstrained) while the
+    # other four numeric slots still pin Pink Piwi grade 3 (all-2 res).
+    result = resolve(_casts(_PINK_CASTS), {"res": [2, "x", 2, 2, 2]})
+    assert result["candidates"] == _expected_candidates(
+        _PINK_CASTS, res=[2, None, 2, 2, 2]) == [492]
+    assert result["monster_id"] == 492
+    # A full numeric vector constrains exactly as before.
+    full = resolve(_casts(_PINK_CASTS), {"res": [2, 2, 2, 2, 2]})
+    assert full["candidates"] == _expected_candidates(
+        _PINK_CASTS, res=[2, 2, 2, 2, 2]) == [492]
+    # A dict res constrains only the slots it names numerically.
+    by_name = resolve(_casts(_PINK_CASTS),
+                      {"res": {"neutral": 2, "earth": "x"}})
+    assert by_name["candidates"] == _expected_candidates(
+        _PINK_CASTS, res=[2, None, None, None, None]) == [492]
+
+
+def test_spawn_hp_and_res_must_hold_on_the_same_grade():
+    # Grade simultaneity extends to spawn_hp: the all-2-resist grade of
+    # every Pink-cast candidate sits below 200 HP (492's is 180), so no
+    # single grade satisfies spawn_hp 200 + res [2,2,2,2,2].
+    result = resolve(_casts(_PINK_CASTS),
+                     {"spawn_hp": 200, "res": [2, 2, 2, 2, 2]})
+    assert result["candidates"] == _expected_candidates(
+        _PINK_CASTS, spawn_hp=200, res=[2, 2, 2, 2, 2]) == []
+    assert result == {"monster_id": None, "candidates": [], "margin": 0.0}
+
+
+def test_evil_res_objects_never_crash_or_zero():
+    from collections.abc import Sequence
+
+    class _EvilSequence(Sequence):
+        def __len__(self):
+            raise RuntimeError("boom")
+
+        def __getitem__(self, index):
+            raise RuntimeError("boom")
+
+    class _EvilFloat:
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    casts_only = resolve(_casts(_PINK_CASTS), {})
+    for junk in (_EvilSequence(), [_EvilFloat(), 0, 0, 0, 0]):
+        result = resolve(_casts(_PINK_CASTS), {"res": junk})
+        assert result == casts_only
+        assert 492 in result["candidates"]

@@ -18,7 +18,7 @@ Contract (fixed, imported by the serving worker)::
 * ``profile`` is the observable stat block of that actor::
 
       {"max_hp": float, "level": float, "res": [5], "ap_max": float,
-       "mp_max": float, "is_boss": bool}
+       "mp_max": float, "is_boss": bool, "spawn_hp": float}
 
   Every field is optional. ``res`` is a 5-vector in the codebase-canonical
   order ``[neutral, earth, fire, water, air]`` (the order used by
@@ -26,8 +26,9 @@ Contract (fixed, imported by the serving worker)::
   element name, and the aliases ``max_ap``/``max_mp``/``action_points``/
   ``movement_points``/``life_points``, are also accepted. Optional extras
   that constrain only when present: ``ap_dodge``/``mp_dodge`` (also
-  ``pa_dodge``/``pm_dodge``), ``wisdom``, ``is_mini_boss``, and ``name``
-  (matched case-insensitively against ``name_id``; never required).
+  ``pa_dodge``/``pm_dodge``), ``wisdom``, ``spawn_hp`` (see below),
+  ``is_mini_boss``, and ``name`` (matched case-insensitively against
+  ``name_id``; never required).
 
 Filtering rules
 ---------------
@@ -37,6 +38,26 @@ Filtering rules
   ``movement_points == mp_max`` -- with tolerance 0 (exact equality after
   float conversion). Satisfying different fields from different grades
   does not count.
+* ``spawn_hp`` (old-format payloads, whose profile publishes no maxima):
+  the first-seen hp of the actor. It is only a necessary condition --
+  the matching grade must satisfy ``life_points >= spawn_hp`` (a
+  monster's max hp is at least the hp it was first seen at) -- and it
+  applies only when ``max_hp`` is absent (absent after parsing, so a
+  non-numeric ``max_hp`` value does not block it). When ``max_hp`` is
+  present it wins as before (exact equality, tolerance 0) and
+  ``spawn_hp`` is ignored entirely, however contradictory. A malformed
+  ``spawn_hp`` (absent, ``None``, boolean, or non-numeric) constrains
+  nothing. ``spawn_hp`` is a grade field like any other: it must hold
+  on the same grade as every other present field.
+* Malformed ``res`` constrains nothing, per element slot: a ``None``
+  element, a non-numeric element, or a boolean element is an
+  unconstrained slot while the remaining numeric slots of a length-5
+  vector still constrain; a sequence ``res`` whose length is not 5
+  (including ``[]``), a string/bytes/scalar ``res``, and an absent
+  ``res`` are wholly unconstrained. A dict ``res`` constrains only the
+  element slots it names with numeric values. Junk resists therefore
+  never crash ``resolve`` and never empty the candidate set by
+  themselves.
 * Spell subset: the observed cast spell ids must be a subset of the
   monster's allowed kit, the union of its ``monsters.jsonl`` ``spell_ids``
   and its ``enemy_kits_empirical.json`` keys. An empty cast set constrains
@@ -255,29 +276,49 @@ def _field(profile: Any, *names: str) -> Any:
 
 def _res_vector(profile: Any) -> Tuple[Optional[float], ...]:
     """Profile resists as a [neutral, earth, fire, water, air] tuple of
-    Optional[float]; a ``None`` element imposes no constraint."""
+    Optional[float]; a ``None`` element imposes no constraint.
+
+    Per element slot: a ``None``/boolean/non-numeric element of a
+    length-5 sequence (or of a dict ``res``) leaves only that slot
+    unconstrained. A sequence whose length is not 5, a string/bytes/
+    scalar, and any object that raises while being read are wholly
+    unconstrained -- junk resists must never crash the resolver or
+    empty the candidate set on their own.
+    """
     vec: List[Optional[float]] = [None] * 5
-    raw = _field(profile, "res", "resist_percent", "resists", "resist")
-    if isinstance(raw, dict):
-        for key, value in raw.items():
-            name = str(key).strip().lower()
-            for suffix in ("_percent", "_res", "_resistance"):
-                if name.endswith(suffix):
-                    name = name[: -len(suffix)]
-                    break
-            idx = _RES_INDEX.get(name)
-            if idx is not None:
+    try:
+        raw = _field(profile, "res", "resist_percent", "resists", "resist")
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                name = str(key).strip().lower()
+                for suffix in ("_percent", "_res", "_resistance"):
+                    if name.endswith(suffix):
+                        name = name[: -len(suffix)]
+                        break
+                idx = _RES_INDEX.get(name)
+                if idx is not None:
+                    vec[idx] = _num(value)
+        elif isinstance(raw, Sequence) and not isinstance(
+                raw, (str, bytes, bytearray)):
+            if len(raw) != 5:
+                return tuple(vec)
+            for idx, value in enumerate(raw):
                 vec[idx] = _num(value)
-    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        for idx, value in enumerate(raw[:5]):
-            vec[idx] = _num(value)
+    except Exception:  # noqa: BLE001 - junk resists constrain nothing
+        return (None,) * 5
     return tuple(vec)
 
 
 def _grade_matches(grade: tuple, want: Dict[str, Any]) -> bool:
     level, life, ap, mp, res, pa_dodge, pm_dodge, wisdom = grade
-    if want["max_hp"] is not None and life != want["max_hp"]:
-        return False
+    if want["max_hp"] is not None:
+        if life != want["max_hp"]:
+            return False
+    elif want["spawn_hp"] is not None:
+        # Old-format payloads publish no max_hp: first-seen hp is only a
+        # necessary condition on the grade (max_hp >= first-seen hp).
+        if life is None or life < want["spawn_hp"]:
+            return False
     if want["level"] is not None and level != want["level"]:
         return False
     if want["ap_max"] is not None and ap != want["ap_max"]:
@@ -316,6 +357,7 @@ def _resolve(casts: Any, profile: Any) -> Dict[str, Any]:
     observed = _cast_spell_ids(casts)
     want: Dict[str, Any] = {
         "max_hp": _num(_field(profile, "max_hp", "life_points")),
+        "spawn_hp": _num(_field(profile, "spawn_hp")),
         "level": _num(_field(profile, "level")),
         "ap_max": _num(_field(profile, "ap_max", "max_ap", "action_points")),
         "mp_max": _num(_field(profile, "mp_max", "max_mp", "movement_points")),
@@ -326,7 +368,7 @@ def _resolve(casts: Any, profile: Any) -> Dict[str, Any]:
     }
     has_grade_constraint = any(
         want[key] is not None
-        for key in ("max_hp", "level", "ap_max", "mp_max",
+        for key in ("max_hp", "spawn_hp", "level", "ap_max", "mp_max",
                     "ap_dodge", "mp_dodge", "wisdom")
     ) or any(value is not None for value in want["res"])
     is_boss = _bool(_field(profile, "is_boss", "boss"))
