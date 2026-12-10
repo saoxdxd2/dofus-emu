@@ -435,3 +435,123 @@ def test_evil_res_objects_never_crash_or_zero():
         result = resolve(_casts(_PINK_CASTS), {"res": junk})
         assert result == casts_only
         assert 492 in result["candidates"]
+
+
+# --- w48 matcher damage profile: caller-priced expected_damage ------------
+#
+# The equal-HP Piwi pair left by spawn_hp 220 (see
+# test_spawn_hp_narrows_strictly_pink_casts_at_top_grade: [492, 2790]) is
+# identical on every exact observable, so only damage can separate them.
+# Observed damages below are the real dice expectations of the two
+# damaging Pink spells in the shipped spells.jsonl (7653 Aqueous Pecking
+# 16d20 -> 168; 7669 Steamy Pecking 2x8d10 -> 88; the feathering spells
+# 7655/7671 are buffs with no damage line). The per-candidate expected
+# maps are the caller's pricing job, fabricated here from those same
+# real kits: truth 492 priced at the dice expectation, rival 2790 (a
+# grade-40 Dusty Piwi whose empirical kit covers these casts) priced at
+# 3x -- outside any +/-40% band around the observed values. Median (not
+# mean/single-cast) reduction is what keeps one crit cast from
+# excluding the truth.
+
+_SPELLS = REPO_ROOT / "data" / "game_graph" / "spells.jsonl"
+
+
+def _dice_ev(spell_id):
+    for line in _SPELLS.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if int(row["spell_id"]) == spell_id:
+            return sum(
+                float(e["dice_num"]) * (float(e["dice_side"]) + 1) / 2
+                for e in row["levels"][0]["effects"] if e["dice_side"])
+    raise AssertionError(f"spell {spell_id} absent from spells.jsonl")
+
+
+def _pink_damage_casts(damages_7653, key="damage"):
+    """Pink parity casts with observed damage on the damaging spells."""
+    casts = [{"spell_id": 7655}, {"spell_id": 7671},
+             {"spell_id": 7669, key: _dice_ev(7669)}]
+    casts += [{"spell_id": 7653, key: float(d)} for d in damages_7653]
+    return casts
+
+
+def _piwi_pair_expected(truth_scale=1.0, rival_scale=3.0, truth_spells=None):
+    def priced(scale, spells):
+        base = {7653: _dice_ev(7653), 7669: _dice_ev(7669)}
+        return {str(s): base[s] * scale for s in (spells or base)}
+    return {492: priced(truth_scale, truth_spells),
+            2790: priced(rival_scale, None)}
+
+
+def test_damage_profile_narrows_equal_hp_piwi_pair_to_unique():
+    # Casts-only + spawn_hp is the known ambiguous pair (no guessing).
+    baseline = resolve(_casts(_PINK_CASTS), {"spawn_hp": 220})
+    assert baseline["candidates"] == [492, 2790]
+    assert baseline["monster_id"] is None
+    assert baseline["margin"] == pytest.approx(0.5)
+    # Same casts carrying their real observed damage, plus caller-priced
+    # per-candidate expected damage (string keys, as in a JSON payload):
+    # 2790's expectation is 3x the observed median, outside the band.
+    casts = _pink_damage_casts([_dice_ev(7653)])
+    profile = {"spawn_hp": 220,
+               "expected_damage": _piwi_pair_expected()}
+    assert resolve(casts, profile) == {"monster_id": 492,
+                                       "candidates": [492], "margin": 1.0}
+
+
+def test_damage_missing_anywhere_is_byte_identical_to_today():
+    baseline = resolve(_casts(_PINK_CASTS), {"spawn_hp": 220})
+    expected = _piwi_pair_expected()
+    damaging = _pink_damage_casts([_dice_ev(7653)])
+    # Damage present, expected_damage absent: damage alone constrains nothing.
+    assert resolve(damaging, {"spawn_hp": 220}) == baseline
+    # Expected present, no cast carries damage: unchanged ambiguity.
+    assert resolve(_casts(_PINK_CASTS),
+                   {"spawn_hp": 220, "expected_damage": expected}) == baseline
+    # Junk damage / junk expected values and non-positive damage: no constraint.
+    junk_casts = [{"spell_id": 7653, "damage": "xx", "dealt": None},
+                  {"spell_id": 7655},
+                  {"spell_id": 7669, "damage": 0},
+                  {"spell_id": 7671, "damage": -5}]
+    for junk_expected in ("junk", {"7653": "x"}, {492: {"7653": "x"}}):
+        profile = {"spawn_hp": 220, "expected_damage": junk_expected}
+        assert resolve(junk_casts, profile) == baseline, junk_expected
+        assert resolve(damaging, profile) == baseline, junk_expected
+
+
+def test_median_keeps_truth_despite_one_outlier_crit_cast():
+    # live_data per-cast shape: the damage rides on `dealt`. One 7653
+    # cast at 420 (+150% over the 168 expectation, far outside the band
+    # a single cast would imply) sits among two normal casts; the median
+    # (175) is what the band is measured against, and 168 is inside
+    # +/-40% of it ([105, 245]) while the rival's 504 is not.
+    ev = _dice_ev(7653)
+    casts = _pink_damage_casts([ev, ev + 7, ev * 2.5], key="dealt")
+    profile = {"spawn_hp": 220,
+               "expected_damage": _piwi_pair_expected()}
+    assert resolve(casts, profile) == {"monster_id": 492,
+                                       "candidates": [492], "margin": 1.0}
+
+
+def test_missing_expected_spell_unconstrained_and_flat_shape():
+    casts = _pink_damage_casts([_dice_ev(7653)])
+    # Truth priced only for 7653: the observed 7669 damage is
+    # unconstrained for 492, yet 2790 still fails on 7653 alone.
+    profile = {"spawn_hp": 220,
+               "expected_damage": _piwi_pair_expected(truth_spells=(7653,))}
+    assert resolve(casts, profile)["candidates"] == [492]
+    # Flat {spell_id: damage} applies to every candidate equally: a
+    # fitting flat map keeps the pair unresolved (it cannot separate).
+    flat_fit = {"spawn_hp": 220,
+                "expected_damage": {7653: _dice_ev(7653),
+                                    7669: _dice_ev(7669)}}
+    flat_result = resolve(casts, flat_fit)
+    assert flat_result["candidates"] == [492, 2790]
+    assert flat_result["monster_id"] is None
+    assert flat_result["margin"] == pytest.approx(0.5)
+    # A flat map fitting nobody must not erase the pair either: the
+    # pre-damage set is retained (fail-open), never an empty guess.
+    flat_miss = {"spawn_hp": 220,
+                 "expected_damage": {7653: _dice_ev(7653) * 3}}
+    assert resolve(casts, flat_miss)["candidates"] == [492, 2790]

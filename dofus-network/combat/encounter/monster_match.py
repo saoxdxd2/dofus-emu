@@ -27,8 +27,9 @@ Contract (fixed, imported by the serving worker)::
   ``movement_points``/``life_points``, are also accepted. Optional extras
   that constrain only when present: ``ap_dodge``/``mp_dodge`` (also
   ``pa_dodge``/``pm_dodge``), ``wisdom``, ``spawn_hp`` (see below),
-  ``is_mini_boss``, and ``name`` (matched case-insensitively against
-  ``name_id``; never required).
+  ``is_mini_boss``, ``name`` (matched case-insensitively against
+  ``name_id``; never required), and ``expected_damage`` (see the damage
+  profile rule below; never required).
 
 Filtering rules
 ---------------
@@ -62,6 +63,32 @@ Filtering rules
   monster's allowed kit, the union of its ``monsters.jsonl`` ``spell_ids``
   and its ``enemy_kits_empirical.json`` keys. An empty cast set constrains
   nothing (subset of everything).
+* Damage profile (optional, caller-priced): a cast dict may also carry
+  the life-points that cast actually took off its target -- ``damage``
+  (aliases ``dealt``/``observed_damage``/``loss``/``mean``, the shapes
+  ``live_data`` publishes per cast and in its aggregated
+  ``observed_damage`` slots). Observed damages are grouped by spell id
+  and reduced to their median. The profile may carry
+  ``expected_damage`` pricing, precomputed by the caller (this module
+  stays pure and never prices damage itself) in either shape:
+  per candidate, ``{monster_id: {spell_id: expected_post_resist_damage}}``
+  (int or string keys), or flat ``{spell_id: expected_post_resist_damage}``
+  applying to every candidate equally. A candidate survives only if,
+  for every observed spell that has both a damage median and an entry
+  in that candidate's expected map, the expected value lies within
+  +/-40% of the observed median (``0.6 * median <= expected <= 1.4 *
+  median``). The band absorbs dice-roll spread around an expectation,
+  critical hits (a crit line runs well above the normal expectation),
+  and resist/power pricing slack; the median stops a single crit cast
+  from excluding the true monster. Spells missing from a candidate's
+  expected map, candidates missing from a per-candidate map,
+  non-positive observed/expected values, and malformed values are all
+  unconstrained. If the damage filter would remove every candidate,
+  the pre-damage candidate set is retained instead (an expected value
+  is a pricing estimate, so a systematic pricing error must not erase
+  identity the exact observables already established). With no usable
+  damage on any cast, or no usable ``expected_damage``, the result is
+  byte-identical to the casts+profile result.
 * Unknown/missing fields = no constraint. ``resolve`` never raises:
   malformed casts/profile values are skipped or treated as absent, and
   missing/corrupt data files yield the unresolved result
@@ -88,7 +115,11 @@ groups -- same level/HP/AP/MP/resists, overlapping spells) can never be
 separated by these observables, however long the fight runs; a single
 early cast likewise excludes only monsters whose kit lacks that spell.
 The empirical kit covers 2414 of the 2592 monsters, so the remainder rely
-on the static ``spell_ids`` alone and exclude less.
+on the static ``spell_ids`` alone and exclude less. The one lever left
+for equal-HP collision groups (e.g. the Piwi group, where ``spawn_hp``
+cannot narrow) is the caller-priced damage profile above: it separates
+candidates only when their priced damage for the same observed spell
+actually diverges by more than the +/-40% band.
 
 Data is loaded lazily on first use and cached at module level. Paths are
 resolved relative to this file (``dofus-network/data/game_graph/``), so
@@ -99,6 +130,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from statistics import median
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 __all__ = ["resolve", "clear_cache", "RES_ORDER", "MONSTERS_PATH", "EMPIRICAL_PATH"]
@@ -226,40 +258,168 @@ def _load_index() -> List[_IndexRow]:
     return _INDEX
 
 
-def _cast_spell_ids(casts: Any) -> frozenset:
+def _item_spell_id(item: Any) -> Optional[int]:
+    if isinstance(item, dict):
+        for key in ("spell_id", "spellId", "spell", "id"):
+            if key in item:
+                return _int(item.get(key))
+    elif isinstance(item, bool):
+        return None
+    elif isinstance(item, (int, float)):
+        return _int(item)
+    else:
+        for attr in ("spell_id", "spellId", "spell", "id"):
+            if hasattr(item, attr):
+                return _int(getattr(item, attr))
+    return None
+
+
+def _cast_items(casts: Any) -> List[Any]:
     if casts is None:
-        return frozenset()
+        return []
     if isinstance(casts, (dict, int, float)) and not isinstance(casts, bool):
-        casts = [casts]
+        return [casts]
     if isinstance(casts, (str, bytes)):
-        return frozenset()
+        return []
     try:
-        items: Iterable[Any] = casts
+        return list(casts)
     except TypeError:
-        return frozenset()
+        return []
+
+
+def _cast_spell_ids(casts: Any) -> frozenset:
     out = set()
     try:
-        for item in items:
-            sid: Optional[int] = None
-            if isinstance(item, dict):
-                for key in ("spell_id", "spellId", "spell", "id"):
-                    if key in item:
-                        sid = _int(item.get(key))
-                        break
-            elif isinstance(item, bool):
-                sid = None
-            elif isinstance(item, (int, float)):
-                sid = _int(item)
-            else:
-                for attr in ("spell_id", "spellId", "spell", "id"):
-                    if hasattr(item, attr):
-                        sid = _int(getattr(item, attr))
-                        break
+        for item in _cast_items(casts):
+            sid = _item_spell_id(item)
             if sid is not None:
                 out.add(sid)
     except TypeError:
         return frozenset(out)
     return frozenset(out)
+
+
+#: Cast keys carrying observed damage, in precedence order: the contract
+#: key ``damage``, then the shapes ``live_data`` actually publishes --
+#: per-cast ``dealt`` (``_fight_actions`` rows), a numeric
+#: ``observed_damage`` on a cast, a raw ``loss``, and the per-hit
+#: ``mean`` of an aggregated ``observed_damage`` slot passed through as
+#: a cast. Non-numeric/None values fall through to the next alias.
+_DAMAGE_KEYS = ("damage", "dealt", "observed_damage", "loss", "mean")
+
+#: Relative half-band around the observed damage median for the
+#: caller-priced ``expected_damage`` comparison: expected must lie in
+#: ``[median * (1 - band), median * (1 + band)]``. +/-40% absorbs dice
+#: spread and a critical line running above the normal expectation,
+#: while still separating candidates priced more than ~2.3x apart.
+_DAMAGE_BAND_REL = 0.40
+
+
+def _item_damage(item: Any) -> Optional[float]:
+    try:
+        if isinstance(item, dict):
+            for key in _DAMAGE_KEYS:
+                if key in item:
+                    value = _num(item.get(key))
+                    if value is not None:
+                        return value
+        elif isinstance(item, bool) or isinstance(item, (int, float)):
+            return None
+        else:
+            for attr in _DAMAGE_KEYS:
+                if hasattr(item, attr):
+                    value = _num(getattr(item, attr))
+                    if value is not None:
+                        return value
+    except Exception:  # noqa: BLE001 - junk damage constrains nothing
+        return None
+    return None
+
+
+def _observed_damage_medians(casts: Any) -> Dict[int, float]:
+    """Per-spell median of positive observed cast damages.
+
+    Non-positive damages carry no constraint: ``live_data`` only
+    attributes positive ``dealt`` values (a shielded/zero hit publishes
+    no attribution), so a 0 here is absence of evidence, not a roll.
+    """
+    grouped: Dict[int, List[float]] = {}
+    try:
+        for item in _cast_items(casts):
+            sid = _item_spell_id(item)
+            damage = _item_damage(item)
+            if sid is not None and damage is not None and damage > 0:
+                grouped.setdefault(sid, []).append(damage)
+    except TypeError:
+        pass
+    return {sid: float(median(values))
+            for sid, values in grouped.items() if values}
+
+
+def _expected_maps(profile: Any) -> Tuple[Optional[Dict[int, float]],
+                                          Dict[int, Dict[int, float]]]:
+    """Split ``profile["expected_damage"]`` into (flat, per-candidate).
+
+    Per-candidate shape ``{monster_id: {spell_id: damage}}`` (any dict
+    value selects it; non-dict entries are skipped). Otherwise a flat
+    ``{spell_id: damage}`` map applying to every candidate. Anything
+    else -- absent, non-dict, all-junk -- is no constraint.
+    """
+    raw = _field(profile, "expected_damage")
+    if not isinstance(raw, dict) or not raw:
+        return None, {}
+    if any(isinstance(value, dict) for value in raw.values()):
+        per: Dict[int, Dict[int, float]] = {}
+        for monster_key, inner in raw.items():
+            mid = _int(monster_key)
+            if mid is None or not isinstance(inner, dict):
+                continue
+            spells: Dict[int, float] = {}
+            for spell_key, value in inner.items():
+                sid = _int(spell_key)
+                number = _num(value)
+                if sid is not None and number is not None:
+                    spells[sid] = number
+            per[mid] = spells
+        return None, per
+    flat: Dict[int, float] = {}
+    for spell_key, value in raw.items():
+        sid = _int(spell_key)
+        number = _num(value)
+        if sid is not None and number is not None:
+            flat[sid] = number
+    return (flat or None), {}
+
+
+def _damage_filter(candidates: List[int], medians: Dict[int, float],
+                   flat: Optional[Dict[int, float]],
+                   per_candidate: Dict[int, Dict[int, float]]) -> List[int]:
+    """Keep candidates whose expected damage fits every observed median.
+
+    Fail-open on an empty result: if no candidate is within the band,
+    return the pre-damage set unchanged (see module docstring).
+    """
+    if not medians or (flat is None and not per_candidate):
+        return candidates
+    kept: List[int] = []
+    for mid in candidates:
+        expected = per_candidate.get(mid) if per_candidate else flat
+        if not expected:
+            kept.append(mid)
+            continue
+        for sid, observed_median in medians.items():
+            if sid not in expected:
+                continue
+            value = expected[sid]
+            if value is None or value <= 0:
+                continue
+            if not (observed_median * (1.0 - _DAMAGE_BAND_REL)
+                    <= value
+                    <= observed_median * (1.0 + _DAMAGE_BAND_REL)):
+                break
+        else:
+            kept.append(mid)
+    return kept or candidates
 
 
 def _field(profile: Any, *names: str) -> Any:
@@ -391,6 +551,14 @@ def _resolve(casts: Any, profile: Any) -> Dict[str, Any]:
             continue
         candidates.append(mid)
 
+    candidates.sort()
+    # Damage-profile disambiguation (optional): narrows the survivors
+    # of the exact filters above when both observed cast damage and
+    # caller-priced expected damage are present; a no-op otherwise.
+    flat_expected, per_candidate_expected = _expected_maps(profile)
+    candidates = _damage_filter(
+        candidates, _observed_damage_medians(casts),
+        flat_expected, per_candidate_expected)
     candidates.sort()
     margin = (1.0 / len(candidates)) if candidates else 0.0
     return {
