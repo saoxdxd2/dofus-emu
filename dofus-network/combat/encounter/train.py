@@ -76,36 +76,14 @@ def _empirical_actions(state, tables, cfg, key, kits_mat,
     `opponent_empirical.py` imports jax at module scope, and this module has
     to stay loadable on the numpy-only interpreter.
 
-    Run board-by-board (a scan over single-board slices): the shipped
-    `empirical_actions` computes its fallback target as
-    `where(tm[B,N,N], zeros_like(hp)[B,N], -1)`, which only broadcasts for
-    B == 1 and misaligns (64,5,5) vs (64,5) on a real batch -- measured on
-    the boss smoke. Keeping the batch axis (unlike a vmap, which env ops
-    such as `action_masks`' `acting[:, None]` cannot survive) leaves every
-    board's arithmetic identical and that module untouched; `key` is split
-    per board so the categorical draws stay independent. Follow-up: the
-    one-line upstream fix (`zeros_like(hp)` -> scalar `0.0` in
-    opponent_empirical) makes the direct batched call work and this scan
-    can go.
+    Called batched, directly on the full [B, N] state: `empirical_actions`'
+    fallback target is now `where(tm[B,N,N], 0.0, -1.0)`, so the scalar
+    broadcasts at any batch size. The per-actor `emp_has_kit` blend stays
+    outside, in `_opponent_actions`.
     """
     from combat.encounter.opponent_empirical import empirical_actions
-    batch = int(state["hp"].shape[0])
-    keys = jax.random.split(key, batch)
-
-    def _one(b, k):
-        s = jax.tree_util.tree_map(
-            lambda x: jax.lax.dynamic_slice_in_dim(x, b, 1, axis=0), state)
-        t = jax.tree_util.tree_map(
-            lambda x: jax.lax.dynamic_slice_in_dim(x, b, 1, axis=0), tables)
-        out = empirical_actions(s, t, cfg, k, kits_mat,
-                                deterministic=deterministic)
-        return {kk: vv[0] for kk, vv in out.items()}
-
-    def _body(_, b):
-        return None, _one(b, keys[b])
-
-    _, stacked = jax.lax.scan(_body, None, jnp.arange(batch))
-    return stacked
+    return empirical_actions(state, tables, cfg, key, kits_mat,
+                             deterministic=deterministic)
 
 
 def _load_empirical_kits(path):

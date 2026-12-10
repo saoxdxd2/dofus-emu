@@ -109,7 +109,7 @@ def empirical_actions(state, tables, cfg: Config, key, kits_mat,
                        jnp.where(spell < cfg.spells, most_injured, 0))
     tm = jnp.take_along_axis(masks["target"], idx[:, :, None, None], axis=2)[:, :, 0, :]
     legal_t = jnp.take_along_axis(tm, jnp.clip(target, 0, N - 1)[:, :, None], axis=-1)[:, :, 0]
-    fallback_t = jnp.argmax(jnp.where(tm, jnp.zeros_like(hp), -1.0), axis=-1)
+    fallback_t = jnp.argmax(jnp.where(tm, 0.0, -1.0), axis=-1)
     target = jnp.where(legal_t, target, fallback_t)
     target = jnp.where(spell < cfg.spells, target, 0).astype(jnp.int32)
 
