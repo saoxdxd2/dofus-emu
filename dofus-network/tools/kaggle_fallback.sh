@@ -12,6 +12,12 @@
 #   use_fallback_if_needed            # export KAGGLE_API_TOKEN=fallback when
 #                                     # primary quota TPU remaining == 0 or auth fails
 #   tools/kaggle_fallback.sh run kernels status <slug>   # standalone exec mode
+#
+# Multi-account slots (one key per 2 classes, 8 accounts for 16 classes):
+#   primary                  ~/.kaggle/access_token              (classes 1-2)
+#   ~/.kaggle/access_token_fallback        (classes 3-4)
+#   ~/.kaggle/access_token_fallback2..7    (classes 5-16)
+# Run a command as a specific slot:  kaggle_as 3 quota   (slot 0 = primary)
 
 FALLBACK_FILE="${KAGGLE_FALLBACK_TOKEN_FILE:-$HOME/.kaggle/access_token_fallback}"
 
@@ -51,6 +57,22 @@ kaggle_fb() {
         return $?
     fi
     return $rc
+}
+
+# kaggle_as <slot> <args…>: run kaggle as account slot (0=primary, 1=fallback, 2..7=fallback2..7)
+kaggle_as() {
+    local slot="$1"; shift
+    local f
+    if [ "$slot" = "0" ] || [ -z "$slot" ]; then
+        kaggle "$@"
+        return $?
+    elif [ "$slot" = "1" ]; then
+        f="$HOME/.kaggle/access_token_fallback"
+    else
+        f="$HOME/.kaggle/access_token_fallback$slot"
+    fi
+    [ -f "$f" ] || { echo "[kaggle-fallback] no token file for slot $slot: $f" >&2; return 1; }
+    KAGGLE_API_TOKEN="$(tr -d '\r\n' <"$f")" kaggle "$@"
 }
 
 if [ "${BASH_SOURCE[0]:-}" = "$0" ] && [ "${1:-}" = "run" ]; then
