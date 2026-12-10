@@ -396,8 +396,12 @@ def _check_init_geometry(payload: Dict[str, Any], hidden: int, layers: int,
                          head: int) -> Tuple[int, int, int]:
     """Refuse a checkpoint whose *architecture* differs from the requested one.
 
-    Only the input widths may differ (that is the net2net pad); hidden width, trunk depth and
-    action-head width are the geometry of the weights themselves and have no zero-row answer.
+    Only the input widths may differ (that is the net2net pad); hidden width and
+    action-head width are exact, and trunk depth must already match -- a shallower
+    checkpoint is grafted to the requested depth by `_pad_init_depth` before this
+    check runs, so by the time it gets here the depth is the requested one. A
+    deeper checkpoint still refuses: padding can append identity blocks, never
+    drop trained ones.
     """
     params = payload["params"]
     got = (int(payload.get("hidden", params["enc1"][0].shape[1])),
@@ -408,6 +412,38 @@ def _check_init_geometry(payload: Dict[str, Any], hidden: int, layers: int,
             f"initial checkpoint geometry {got} does not match requested "
             f"{(int(hidden), int(layers), int(head))} (hidden, layers, head width)")
     return got
+
+
+def _pad_init_depth(payload: Dict[str, Any], to_layers: int) -> Dict[str, Any]:
+    """Graft identity blocks onto a shallower checkpoint's trunk (depth warm start).
+
+    The depth analogue of `_pad_init_observation`: resuming a 2-layer checkpoint
+    into a `--layers 4` run appends two identity blocks at the end of the trunk
+    stack (`model.pad_depth`), so the grafted network computes exactly the
+    function the checkpoint did and only then learns to use the extra depth.
+    Equal depth is returned unchanged (a block-list copy); a deeper checkpoint
+    refuses here, naming both depths -- there is no identity answer for dropping
+    trained blocks. Identity blocks are zero-init output projections over a
+    deterministic tiled-identity upstream (see `model.identity_block`), so the
+    graft needs no RNG key and leaves the training stream untouched, exactly as
+    `_ensure_dest_head` leaves it when it grafts that head.
+
+    Returns a new payload with `layers` metadata updated to `to_layers`; the
+    input payload is not mutated. Hidden width and head width are untouched --
+    `_check_init_geometry` still gates those (and depth, after this graft).
+    """
+    params = payload["params"]
+    from_layers = int(payload.get("layers", len(params["blocks"])))
+    to_layers = int(to_layers)
+    if to_layers < from_layers:
+        raise ValueError(
+            f"initial checkpoint has {from_layers} layers but {to_layers} were "
+            f"requested; a deeper checkpoint cannot be depth-grafted down "
+            f"(padding appends identity blocks, it never drops trained ones) -- "
+            f"train with --layers {from_layers} or resume from a checkpoint of "
+            f"at most {to_layers} layers")
+    padded = model.pad_depth(params, from_layers, to_layers)
+    return {**payload, "params": padded, "layers": to_layers}
 
 
 # `env.observe` layout arithmetic, mirrored here because the warm-start padder has to place
@@ -1375,6 +1411,17 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             init_payload = pickle.load(fh)
         init_params = init_payload["params"]
         want_feat, want_glob = int(obs0.shape[-1]), int(glob0.shape[-1])
+        # Depth graft, the trunk analogue of the observation pad below: a
+        # shallower checkpoint (e.g. a salvaged 2-layer policy) warm-starts a
+        # deeper run (--layers 4) by appending identity blocks, which needs no
+        # RNG and changes no output. Equal depth is untouched; a deeper
+        # checkpoint falls through to _check_init_geometry, which refuses it.
+        from_layers = int(init_payload.get("layers", len(init_params["blocks"])))
+        if from_layers < int(args.layers):
+            init_payload = _pad_init_depth(init_payload, int(args.layers))
+            init_params = init_payload["params"]
+            print(f"[init] padded depth {from_layers}->{int(args.layers)} "
+                  f"(identity blocks)")
         _check_init_geometry(init_payload, args.hidden, args.layers, cfg.n_spells)
         got_feat = int(init_params["enc1"][0].shape[0])
         got_glob = int(init_params["glob"][0].shape[0])

@@ -88,6 +88,104 @@ def init_params(key: Array, feat_dim: int, global_dim: int,
     return p
 
 
+def identity_block(hidden: int) -> Dict[str, Any]:
+    """One pre-LN transformer block that is exactly the identity map.
+
+    The trunk block (`trunk`) is residual in both sub-blocks:
+
+        tokens += attention(ln1(tokens))          # ends in dense `out`
+        tokens += mlp2(relu(mlp1(ln2(tokens))))   # ends in dense `mlp2`
+
+    Zeroing the OUTPUT projection of each sub-block (`out` and `mlp2`,
+    weights and biases) therefore zeroes each residual branch for every
+    input, whatever the layer norms and upstream projections compute, and
+    the block returns its input tokens unchanged -- bit for bit, because a
+    finite residual stream plus an all-zero branch is the stream itself.
+
+    The upstream projections (`qkv`, `mlp1`) are NOT zero: they are the
+    deterministic tiled identity `[I I I]` / `[I I]`, so the activations the
+    output projections read are the (layer-normed) tokens themselves. A
+    fully-zero block would be a dead block -- the gradient into `out`/`mlp2`
+    is the outer product of that activation with the incoming residual
+    gradient, and a zero activation can never wake the block up. With a
+    live activation the output projections receive gradient on the first
+    step and the block starts learning from there. Deterministic tiling
+    also means the graft needs no RNG key and disturbs no draw sequence.
+    Layer norms match `init_params` (ones/zeros); they are inert here
+    because both branches they feed are multiplied by zero downstream.
+    """
+    hidden = int(hidden)
+    if hidden < 1:
+        raise ValueError(f"hidden must be positive, got {hidden}")
+    eye = XP.eye(hidden, dtype=XP.float32)
+    return {
+        "ln1": (XP.ones((hidden,), dtype=XP.float32),
+                XP.zeros((hidden,), dtype=XP.float32)),
+        "qkv": (XP.concatenate([eye, eye, eye], axis=1),
+                XP.zeros((3 * hidden,), dtype=XP.float32)),
+        "out": (XP.zeros((hidden, hidden), dtype=XP.float32),
+                XP.zeros((hidden,), dtype=XP.float32)),
+        "ln2": (XP.ones((hidden,), dtype=XP.float32),
+                XP.zeros((hidden,), dtype=XP.float32)),
+        "mlp1": (XP.concatenate([eye, eye], axis=1),
+                 XP.zeros((2 * hidden,), dtype=XP.float32)),
+        "mlp2": (XP.zeros((2 * hidden, hidden), dtype=XP.float32),
+                 XP.zeros((hidden,), dtype=XP.float32)),
+    }
+
+
+def pad_depth(params: Params, from_layers: int, to_layers: int) -> Params:
+    """Warm-start `params` at a greater trunk depth by appending identity blocks.
+
+    Returns a new param tree whose `blocks` list is the original blocks
+    followed by `(to_layers - from_layers)` `identity_block`s at the END of
+    the trunk (just before the heads read the tokens), so the padded
+    network computes exactly the function the original did: every original
+    key, shape and array is preserved, and each appended block passes the
+    residual stream through unchanged (see `identity_block`).
+
+    `to_layers == from_layers` is a copy with the same blocks; a shallower
+    target or a `from_layers` that disagrees with the block list refuses,
+    because there is no identity answer for dropping trained blocks or for
+    grafting onto a tree that is not the one the caller described. The
+    input tree is not mutated.
+    """
+    from_layers, to_layers = int(from_layers), int(to_layers)
+    blocks = params["blocks"]
+    if from_layers < 0 or to_layers < from_layers:
+        raise ValueError(
+            f"pad_depth cannot pad {from_layers} -> {to_layers} layers; "
+            f"padding only appends identity blocks (to_layers >= from_layers >= 0)")
+    if len(blocks) != from_layers:
+        raise ValueError(
+            f"params carry {len(blocks)} blocks but from_layers={from_layers}; "
+            f"pad_depth grafts onto the block list it is given, so the counts must agree")
+    padded = dict(params)
+    padded["blocks"] = list(blocks)
+    if to_layers == from_layers:
+        return padded
+    try:
+        hidden = int(params["enc1"][0].shape[1])
+    except (KeyError, IndexError, TypeError, AttributeError):
+        if not blocks:
+            raise ValueError(
+                "pad_depth cannot infer the hidden width from params with no "
+                "'enc1' entry and no existing blocks") from None
+        hidden = int(blocks[0]["out"][0].shape[1])
+    for i, block in enumerate(blocks):
+        want = {"qkv": (hidden, 3 * hidden), "out": (hidden, hidden),
+                "mlp1": (hidden, 2 * hidden), "mlp2": (2 * hidden, hidden)}
+        for key, shape in want.items():
+            if tuple(block[key][0].shape) != shape:
+                raise ValueError(
+                    f"block {i} '{key}' has shape {tuple(block[key][0].shape)}, "
+                    f"expected {shape} at hidden={hidden}; refusing to graft "
+                    f"identity blocks of a different width")
+    padded["blocks"] = list(blocks) + [
+        identity_block(hidden) for _ in range(to_layers - from_layers)]
+    return padded
+
+
 def _dense_apply(x: Array, wb: Tuple[Array, Array]) -> Array:
     w, b = wb
     return x @ w + b
