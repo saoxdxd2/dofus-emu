@@ -362,8 +362,10 @@ def main() -> int:
                          "same flag; matching checkpoints must have the wider "
                          "observation (train.py zero-pads on --init)")
     ap.add_argument("--boss-pack", action="store_true",
-                    help="every board carries a boss from the papycha rule table at its own "
-                         "real grade, with its mechanic in the rule columns")
+                    help="every board carries a boss from the papycha rule table at its "
+                         "dungeon-fetched grade (the monsters.jsonl grade nearest the "
+                         "level its dungeon recommends, stats as-is), with its mechanic "
+                         "in the rule columns")
     ap.add_argument("--boss-supported-only", action="store_true",
                     help="restrict --boss-pack to bosses whose condition the env simulates")
     ap.add_argument("--boss-player-ap", type=int, default=12,
@@ -558,12 +560,35 @@ def main() -> int:
                       if r["monster_id"] in monsters
                       and (not args.boss_supported_only
                            or (r.get("supported", True) and r.get("primitive") != "none"))]
+        # w46 fetched grades (correction pass): a boss's grade is FETCHED
+        # from monsters.jsonl as-is, paired with its dungeon the way
+        # build_dataset.boss_by_dungeon_level pairs them (BD:642-646) --
+        # the species is met in a dungeon that recommends a specific
+        # level, and the fetched grade is the monster grade whose level
+        # is nearest that dungeon level (BD:643). GE's game graph carries
+        # that grouping as papycha_boss_map.json ({dungeon, level,
+        # monster_ids} per dungeon); Touch's dungeons_fr.json, which BD
+        # joins through, is not part of GG. No uniform draw over all
+        # grades, no cap, no scaling: fetched stats are the boss's real
+        # stats. Species with no dungeon entry (the 4 Tynril variants in
+        # the full table; none under --boss-supported-only) have no
+        # fetched anchor and leave the draw pool.
+        _papycha = json.loads((GG / "papycha_boss_map.json")
+                              .read_text(encoding="utf-8"))
+        dungeon_level_by_monster = {}
+        for _entry in _papycha:
+            for _mid in _entry.get("monster_ids") or []:
+                dungeon_level_by_monster[int(_mid)] = int(_entry.get("level") or 0)
+        _boss_rows_before = len(boss_table)
+        boss_table = [r for r in boss_table
+                      if dungeon_level_by_monster.get(int(r["monster_id"]))]
         if not boss_table:
             raise SystemExit("no boss rows resolve in the monster table")
         for mon in monsters.values():
             for sub in mon.get("subareas") or []:
                 mates_by_subarea.setdefault(sub, []).append(mon["monster_id"])
-        print(f"boss pack: {len(boss_table)} boss rows, "
+        print(f"boss pack: {len(boss_table)} boss rows "
+              f"({_boss_rows_before - len(boss_table)} without a papycha dungeon level excluded), "
               f"supported only={args.boss_supported_only}, "
               f"player HP curve=base*(1+{args.hp_per_level}*(level-20)) [PLACEHOLDER]")
 
@@ -573,20 +598,30 @@ def main() -> int:
         if boss_table:
             row = rng.choice(boss_table)
             mon = monsters[row["monster_id"]]
-            # No artificial level cap: real Dofus bosses carry grades at monster level
-            # 220, 440, 800+ (a papycha bracket names the recommended *player* level,
-            # not the grade's own). The boss enters at its real grade.
+            # Fetched grade (w46, BD:643 precedent): the monster grade
+            # whose level is nearest the level this species' dungeon
+            # recommends, stats exactly as shipped in monsters.jsonl.
+            # The pre-w46 uniform draw over all grades put raid grades
+            # (monster level 440/800+) on ordinary boards; the fetch
+            # clusters grades at dungeon levels instead. Ties take the
+            # first grade at the minimal distance, as BD's min() does.
+            # No artificial level cap on the fetched grade: a level-200
+            # dungeon boss whose shipped grades sit at monster level 220
+            # enters at 220, fetched as-is.
+            dungeon_level = dungeon_level_by_monster[int(row["monster_id"])]
             grades = [g for g in (mon.get("grades") or [])
                       if (g.get("life_points") or 0) > 0
                       and 1 <= int(g.get("level") or 0)]
             if not grades:
                 continue
-            # The boss enters at its real grade, not at the player's band and not
-            # under the 1500 HP trash-mob cap: its HP and resists ARE the mechanic.
-            grade = rng.choice(grades)
-            # The character side is capped at level 200; the boss's own grade can
-            # sit above it (a level-200 dungeon boss can carry monster level 220;
-            # some carry 440 or 800). Kit / player level clamp, boss stats don't.
+            # The boss enters at its fetched grade, not at the player's band
+            # and not under the 1500 HP trash-mob cap: its HP and resists
+            # ARE the mechanic.
+            grade = min(grades, key=lambda g: abs(
+                int(g.get("level") or 0) - dungeon_level) or 0)
+            # The character side is capped at level 200; the fetched boss
+            # grade can sit above it. Kit / player level clamp, boss
+            # grade fetch does not.
             boss_level = max(1, min(200, int(grade.get("level") or args.player_level)))
             player_spells = kit_for_level(boss_level)
             _grid_map = None
