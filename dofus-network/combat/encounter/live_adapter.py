@@ -1626,6 +1626,159 @@ def _apply_summon_columns(row: dict, level_row: dict, summoner_level: int,
     return row
 
 
+# Canonical mech-emission staging, shared with the live serving path
+# (`combat.plan_value`): table key -> row key for every scalar `[B, N, S]`
+# column `FightAdapter.build` emits under `mech_tables=True` (the block at
+# the `if self.mech_tables:` staging in `build`), in that block's emission
+# order. Rows are the priced dicts the `_apply_*_columns` helpers and
+# `spell_row_from_level` build (`kill/push/...`, `state_add_id/...`,
+# `shield_points`, `buff_ap/...`, `summon_bodies/...`, `max_cast_turn/...`,
+# `duration_cut/...`, `self_damage/...`, `dmg_min/dmg_max`), so a serving
+# caller copies adapter-priced rows through this one mapping instead of
+# re-deriving keys or re-pricing. `spell_ids` is staged the same way in
+# `build` (outside the mech block) and rides along here.
+MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
+    ("spell_dmg_min", "dmg_min"),
+    ("spell_dmg_max", "dmg_max"),
+    ("spell_kill", "kill"),
+    ("spell_push", "push"),
+    ("spell_ap_delta", "ap_delta"),
+    ("spell_mp_delta", "mp_delta"),
+    ("spell_duration", "duration"),
+    ("spell_triggered_start_of_turn", "triggered_start_of_turn"),
+    ("spell_triggered_end_of_turn", "triggered_end_of_turn"),
+    ("spell_state_add", "state_add_id"),
+    ("spell_state_remove", "state_remove_id"),
+    ("spell_state_duration", "state_add_duration"),
+    ("spell_shield", "shield_points"),
+    ("spell_buff_ap", "buff_ap"),
+    ("spell_buff_mp", "buff_mp"),
+    ("spell_buff_power", "buff_power"),
+    ("spell_buff_range", "buff_range"),
+    ("spell_buff_shield", "buff_shield"),
+    ("spell_summon_bodies", "summon_bodies"),
+    ("spell_summon_hp", "summon_hp"),
+    ("spell_summon_damage", "summon_damage"),
+    ("spell_max_cast_turn", "max_cast_turn"),
+    ("spell_max_cast_target", "max_cast_target"),
+    ("spell_max_cast_fight", "max_cast_fight"),
+    ("spell_initial_cooldown", "initial_cooldown"),
+    ("spell_global_cooldown", "global_cooldown"),
+    ("spell_min_cast_interval", "min_cast_interval"),
+    ("spell_duration_cut", "duration_cut"),
+    ("spell_dispel_spell", "dispel_spell"),
+    ("spell_dispel_all", "dispel_all"),
+    ("spell_roll_clamp", "roll_clamp"),
+    ("spell_roll_clamp_duration", "roll_clamp_duration"),
+    ("spell_steal_damage", "steal_damage"),
+    ("spell_steal_element", "steal_element"),
+    ("spell_triggered_start_of_turn_heal", "triggered_start_of_turn_heal"),
+    ("spell_triggered_end_of_turn_heal", "triggered_end_of_turn_heal"),
+    ("spell_immunity_spell", "immunity_spell"),
+    ("spell_immunity_duration", "immunity_duration"),
+    ("spell_cooldown_mod_spell", "cooldown_mod_spell"),
+    ("spell_cooldown_mod", "cooldown_mod"),
+    ("spell_cooldown_set", "cooldown_set"),
+    ("spell_self_damage", "self_damage"),
+    ("spell_self_damage_elem", "self_damage_elem"),
+    ("spell_self_heal", "self_heal"),
+)
+
+#: Per-element `[B, N, S, 5]` twin of `MECH_TABLE_ROW_KEYS`, same contract.
+MECH_ELEM_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
+    ("spell_buff_resist", "buff_resist"),
+    ("spell_damage_elem", "damage_elem"),
+    ("spell_triggered_start_of_turn_elem", "triggered_start_of_turn_elem"),
+    ("spell_triggered_end_of_turn_elem", "triggered_end_of_turn_elem"),
+)
+
+#: Scalar default for a mech table whose row carries no value. Every column
+#: is 0 (absent column == no effect) except `spell_cooldown_set`, whose
+#: build default is -1 ("no set" -- see `_apply_family_columns`).
+MECH_TABLE_DEFAULTS: Dict[str, float] = {"spell_cooldown_set": -1.0}
+
+
+def boss_spec_columns(casts_by_slot: Dict[int, object],
+                      profiles_by_slot: Dict[int, dict],
+                      n_actors: int,
+                      monsters: Optional[Dict[int, dict]] = None
+                      ) -> Dict[str, np.ndarray]:
+    """Boss identity columns for one board, or `{}` when unresolved.
+
+    `casts_by_slot` / `profiles_by_slot` map actor slot -> observed casts /
+    observable stat block for `combat.encounter.monster_match.resolve`
+    (its contract: `resolve(casts, profile) -> {"monster_id": ...}`).
+    The import is lazy and total: a missing module (the identity worker's
+    file lands in a parallel worktree) or a raising resolver means
+    "unresolved", never a crashed build/allocation -- the caller then
+    keeps its legacy spec bit for bit.
+
+    On a resolution the fragment carries batched `[1, n_actors]` spec
+    arrays: `monster_id` (0 = unresolved slot) and `boss`, plus the
+    `boss_rules.columns_for` rule block (`rule_kind/rule_p1/rule_p2/
+    rule_p3`) when a resolved monster is a boss or carries a nonzero
+    rule -- emitting an all-zero rule block for an ordinary resolved
+    trash monster would widen every board to the boss layout for no
+    rule, so the widening is gated on the boss actually being there.
+    """
+    try:
+        from combat.encounter.monster_match import resolve
+    except Exception:  # noqa: BLE001 - absent module == unresolved, by contract
+        return {}
+
+    def resolved_id(result) -> Optional[int]:
+        def as_int(value) -> Optional[int]:
+            if isinstance(value, bool) or value is None:
+                return None
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+        if isinstance(result, dict):
+            return as_int(result.get("monster_id"))
+        if isinstance(result, (int, float)):
+            return as_int(result)
+        return as_int(getattr(result, "monster_id", None))
+
+    ids = [0] * int(n_actors)
+    any_resolved = False
+    for slot, profile in (profiles_by_slot or {}).items():
+        slot = int(slot)
+        if not 0 <= slot < len(ids):
+            continue
+        try:
+            mid = resolved_id(resolve(casts_by_slot.get(slot, ()), profile or {}))
+        except Exception:  # noqa: BLE001 - a raising resolver resolves nothing
+            mid = None
+        if mid:
+            ids[slot] = mid
+            any_resolved = True
+    if not any_resolved:
+        return {}
+    try:
+        from combat.encounter import boss_rules
+        cols = boss_rules.columns_for(ids, int(n_actors))
+    except Exception:  # noqa: BLE001 - identity stands even if the rule table is unreadable
+        cols = {"rule_kind": np.zeros(int(n_actors), dtype=np.int32),
+                "rule_p1": np.zeros(int(n_actors), dtype=np.float32),
+                "rule_p2": np.zeros(int(n_actors), dtype=np.float32),
+                "rule_p3": np.zeros(int(n_actors), dtype=np.float32)}
+    boss = np.zeros(int(n_actors), dtype=bool)
+    for slot, mid in enumerate(ids):
+        row = (monsters or {}).get(mid) if mid else None
+        boss[slot] = bool((row or {}).get("is_boss")
+                          or (row or {}).get("is_mini_boss")
+                          or int(cols["rule_kind"][slot]) != 0)
+    out: Dict[str, np.ndarray] = {
+        "monster_id": np.asarray(ids, dtype=np.int32)[None, :],
+        "boss": boss[None, :],
+    }
+    if bool(boss.any()):
+        for key in ("rule_kind", "rule_p1", "rule_p2", "rule_p3"):
+            out[key] = np.asarray(cols[key])[None, :]
+    return out
+
+
 def grade_for_hp(grades: List[dict], hp: int) -> dict:
     if not grades:
         return {}
@@ -2127,6 +2280,30 @@ class FightAdapter:
             "initiative": initiative, "alive": alive,
             "first_team": np.zeros((1,), dtype=np.int32),
         }
+        # Boss identity, live style: resolve each enemy slot from its priced
+        # kit + observable profile (`boss_spec_columns`, lazy
+        # `monster_match` import inside it -- absent module or no resolution
+        # leaves this spec exactly as built above). A resolved boss adds
+        # `monster_id`/`boss` and the `boss_rules.columns_for` rule block.
+        _casts = {ai: [{"spell_id": r.get("spell_id")} for r in rows]
+                  for ai, rows in slots.items()}
+        _profiles: Dict[int, dict] = {}
+        for idx, actor in enumerate(actors):
+            if idx == 0:
+                continue
+            _mid = self.resolve_actor(actor.get("name"), actor.get("hp") or 0)
+            _mon = self.monsters.get(_mid) if _mid is not None else None
+            _grade = grade_for_hp((_mon or {}).get("grades") or [],
+                                  actor.get("hp") or 0)
+            _profiles[idx] = {
+                "max_hp": float(max_hp[0, idx] or actor.get("hp") or 0),
+                "level": float(_grade.get("level") or actor.get("level") or 0),
+                "res": [float(v) for v in res[0, idx]],
+                "ap_max": float(ap_max[0, idx] or 0),
+                "mp_max": float(mp_max[0, idx] or 0),
+                "name": actor.get("name"),
+            }
+        spec.update(boss_spec_columns(_casts, _profiles, n, self.monsters))
         # Grid mode (opt-in by presence): emit per-actor cell + arena_id only
         # when every slotted actor carries a recorded cell and an arena can be
         # resolved. Missing cell/map => no grid keys => pairwise replay/step,

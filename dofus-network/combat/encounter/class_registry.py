@@ -14,10 +14,14 @@ an explicit `breed`/`breed_id`/`class` key still wins when a future payload
 carries one, because a declared identity beats an inferred one.
 
 Geometry is a hard gate, not a warning: a checkpoint whose observation width
-differs from the running binding (49 per-actor features / 9 globals today) would
-score a *different* observation, so it is refused and the generalist keeps the
-turn. That is what keeps a 67-wide boss-tier checkpoint out of the live path
-until the live binding grows the rule block too.
+differs from the table set the live binding emits would score a *different*
+observation, so it is refused and the generalist keeps the turn. The gate is
+conditioned on the checkpoint's declared width (`observation_width`): a
+49-wide checkpoint serves over the legacy 7 tables, and a widened checkpoint
+(69 mech, 67 boss, 61 summon, 87 boss+mech, ...) serves over exactly the
+table/spec set its layout names (`admit_checkpoint` below; `plan_value`
+allocates that set). A checkpoint whose declared width matches no layout, or
+whose emitted set disagrees with it, is still refused and logged.
 """
 
 from __future__ import annotations
@@ -169,3 +173,142 @@ def observation_width(params: Dict[str, Any]) -> Tuple[int, int]:
     enc1 = params["enc1"][0]
     glob = params["glob"][0]
     return int(enc1.shape[0]), int(glob.shape[0])
+
+
+# -- width gate -------------------------------------------------------------
+# Layout arithmetic mirrors `train._layout_dims` / `env.observe`'s presence
+# gates (kept local so this module stays importable without the training
+# stack; `plan_value` mirrors the same formulas for allocation). A layout is
+# `(has_rules, has_mech, has_summons, has_powervec)`; at 4 spells: legacy
+# 49/9, mech 69/9, boss 67/13, summon 61/13, boss+mech 87/13.
+
+def _all_layouts() -> Tuple[Tuple[bool, bool, bool, bool], ...]:
+    return tuple(
+        (rules, mech, summons, powervec)
+        for rules in (False, True) for mech in (False, True)
+        for summons in (False, True) for powervec in (False, True))
+
+
+def layout_dims(layout: Sequence[bool], spells: int = 4) -> Tuple[int, int]:
+    """(per-actor features, globals) a layout emits at `spells` spell slots."""
+    flags = tuple(bool(v) for v in layout)
+    if len(flags) == 3:
+        flags += (False,)
+    if len(flags) != 4:
+        raise ValueError(f"layout needs 3-4 flags, got {layout!r}")
+    rules, mech, summons, powervec = flags
+    feat = 13 + (4 if powervec else 0) + (18 if rules else 0) \
+        + int(spells) * (9 + (5 if mech else 0) + (3 if summons else 0))
+    glob = 9 + (4 if summons else 0) + (4 if rules else 0)
+    return feat, glob
+
+
+def layout_for_width(width, spells: int = 4):
+    """The unique layout emitting `width`, else None (unknown or ambiguous).
+
+    `width` is a feat count (`69`), a `(feat, glob)` pair (`(69, 9)`), or a
+    params dict (its `observation_width` is taken).
+    """
+    if isinstance(width, dict) and "enc1" in width:
+        width = observation_width(width)
+    if isinstance(width, (list, tuple)):
+        if len(width) != 2:
+            return None
+        want = (int(width[0]), int(width[1]))
+        matches = [lay for lay in _all_layouts()
+                   if layout_dims(lay, spells) == want]
+    else:
+        try:
+            feat = int(width)
+        except (TypeError, ValueError):
+            return None
+        matches = [lay for lay in _all_layouts()
+                   if layout_dims(lay, spells)[0] == feat]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _key_set(keys) -> frozenset:
+    if keys is None:
+        return frozenset()
+    if isinstance(keys, dict):
+        return frozenset(keys.keys())
+    return frozenset(keys)
+
+
+def emitted_layout(table_keys, spec_keys=(), power_ndim: int = 2
+                   ) -> Tuple[bool, bool, bool, bool]:
+    """Layout implied by an emitted table/spec set, `env.observe`-style.
+
+    Presence gates exactly as the environment applies them: rules iff
+    `rule_kind` is in the spec, mech iff every `MECH_TABLES` column is
+    emitted, summons iff every `SUMMON_TABLES` column is, powervec iff the
+    spec `power` array is 3-D. Physics-only tables (triggered/state/limit/
+    buff/...) never widen the observation, so they do not enter the layout.
+    """
+    from combat.encounter.env import MECH_TABLES, SUMMON_TABLES
+    tables = _key_set(table_keys)
+    spec = _key_set(spec_keys)
+    return ("rule_kind" in spec,
+            all(key in tables for key in MECH_TABLES),
+            all(key in tables for key in SUMMON_TABLES),
+            int(power_ndim) == 3)
+
+
+def admit_for_width(width, table_keys, spec_keys=(), spells: int = 4,
+                    power_ndim: int = 2) -> Tuple[bool, Dict[str, Any]]:
+    """`(admitted, detail)` for a declared checkpoint width vs an emitted set.
+
+    Admitted iff the layout implied by the emitted tables/spec emits
+    exactly the declared width at `spells` slots. Anything else -- a
+    declared width no layout emits, or an emitted set for a different
+    layout -- is refused with a `width_mismatch` detail and a log line:
+    scoring a different observation than the trained one is the failure
+    this gate exists to prevent, widened checkpoints included.
+    """
+    declared = observation_width(width) if isinstance(width, dict) \
+        and "enc1" in width else width
+    if isinstance(declared, (list, tuple)):
+        declared_dims = (int(declared[0]), int(declared[1]))
+    else:
+        try:
+            declared_dims = layout_dims(layout_for_width(int(declared), spells),
+                                        spells)
+        except (TypeError, ValueError):
+            declared_dims = None
+    emitted = emitted_layout(table_keys, spec_keys, power_ndim)
+    emitted_dims = layout_dims(emitted, spells)
+    detail: Dict[str, Any] = {
+        "width": declared_dims, "emitted_width": emitted_dims,
+        "emitted_layout": emitted,
+        "layout": layout_for_width(declared_dims, spells)
+        if declared_dims is not None else None,
+    }
+    if declared_dims is None:
+        detail["reason"] = "unknown_width"
+    elif declared_dims != emitted_dims:
+        detail["reason"] = "width_mismatch"
+    else:
+        detail["reason"] = "ok"
+        return True, detail
+    logger.warning(
+        "refusing checkpoint width %s: live binding emits %s (%s) -- %s",
+        declared_dims, emitted_dims, emitted, detail["reason"])
+    return False, detail
+
+
+def admit_checkpoint(params: Dict[str, Any], tables, spec=None,
+                     spells: int = 4) -> Tuple[bool, Dict[str, Any]]:
+    """`(admitted, detail)` for checkpoint `params` over emitted `tables`.
+
+    `tables`/`spec` are the live binding's dicts (or bare key collections).
+    This is the registry-side gate `live_policy` consults per specialist:
+    the generalist's own width is no longer the only admissible one -- a
+    69/87-wide specialist is admitted exactly when the binding emits the
+    69/87 table set, and refused (with a log) otherwise.
+    """
+    spec_keys = _key_set(spec)
+    power_ndim = 2
+    if isinstance(spec, dict) and "power" in spec:
+        power_ndim = int(getattr(spec["power"], "ndim", 2))
+    return admit_for_width(observation_width(params), tables, spec_keys,
+                           spells=spells, power_ndim=power_ndim)
