@@ -27,16 +27,23 @@ Each test here pins the number that a wrong implementation moves:
              corpus without the column reports nothing rather than an empty section
 
 Runs under `DOFUS_FIGHT_BACKEND=numpy` on the interpreter that ships (no jax).
+
+The TPU bundle tests at the end (device layout, minibatch sharding plan,
+single-device grad equivalence, pmap chunked rollout, Kaggle metadata) are
+pure index math plus CPU-jax checks; the jax ones skip themselves on the
+numpy backend, where the layout/metadata tests still run.
 """
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 import numpy as np
 
+from combat.encounter import backend as enc_backend
 from combat.encounter import env, train
 
 
@@ -537,6 +544,233 @@ class LoadEncountersTest(unittest.TestCase):
         _, spec = train.load_encounters(path)
         self.assertFalse([k for k in spec if k.startswith("rule_")])
         self.assertIn("monster_id", spec)
+
+
+class DeviceLayoutTest(unittest.TestCase):
+    """Multi-device layout/sharding arithmetic (w42 TPU bundle).
+
+    The old resolver silently decremented the device count until the batch
+    divided evenly (10 boards on 4 devices ran on 2); the new one keeps the
+    devices and drops the trailing boards, logging the drop in `train()`.
+    """
+
+    def test_single_device_layout_is_identity(self):
+        self.assertEqual(train._resolve_device_layout(1, 8, 512), (1, 512, 0))
+        self.assertEqual(train._resolve_device_layout(0, 1, 512), (1, 512, 0))
+        self.assertEqual(train._resolve_device_layout(1, 1, 7), (1, 7, 0))
+
+    def test_multi_device_drops_trailing_boards_not_devices(self):
+        # 10 boards / 4 devices: usable 8, dropped 2 -- devices stay 4.
+        self.assertEqual(train._resolve_device_layout(0, 4, 10), (4, 8, 2))
+        self.assertEqual(train._resolve_device_layout(8, 8, 512), (8, 512, 0))
+        self.assertEqual(train._resolve_device_layout(4, 8, 10), (4, 8, 2))
+        # Devices are capped at the board count, never above it.
+        self.assertEqual(train._resolve_device_layout(8, 8, 5), (5, 5, 0))
+        with self.assertRaises(ValueError):
+            train._resolve_device_layout(0, 4, 0)
+
+    def test_minibatch_plan_splits_global_size_across_devices(self):
+        # The bundle's --minibatch 8192 on 8 TPU cores: 1024 rows/device/step.
+        self.assertEqual(train._minibatch_plan(30720, 8192, 8), (1024, 30, 0))
+        # Last partial per-device slice is dropped, and counted.
+        self.assertEqual(train._minibatch_plan(100, 32, 2), (16, 6, 4))
+        # A global size indivisible by the device count floors per-device.
+        self.assertEqual(train._minibatch_plan(100, 33, 2), (16, 6, 4))
+        # Single-device sizing is the identity (the loop keeps its own tail).
+        self.assertEqual(train._minibatch_plan(100, 32, 1), (32, 3, 4))
+        with self.assertRaisesRegex(ValueError, "smaller than the device count"):
+            train._minibatch_plan(100, 4, 8)
+        with self.assertRaisesRegex(ValueError, "exceeds the"):
+            train._minibatch_plan(16, 8192, 8)
+
+    def test_pmap_minibatch_slices_carry_each_devices_own_rows(self):
+        # Rows encode device*100 + row, so a slice mixing devices (or taking
+        # the neighbour's rows) is visible as a wrong number.
+        batch = {"ret": (np.arange(2)[:, None] * 100
+                         + np.arange(4)[None, :]).astype(np.float32),
+                 "obs": np.arange(2 * 4 * 3).reshape(2, 4, 3)}
+        first = train._slice_pmap_minibatch(batch, 0, 2)
+        second = train._slice_pmap_minibatch(batch, 2, 2)
+        np.testing.assert_array_equal(first["ret"], [[0.0, 1.0], [100.0, 101.0]])
+        np.testing.assert_array_equal(second["ret"], [[2.0, 3.0], [102.0, 103.0]])
+        np.testing.assert_array_equal(first["obs"], batch["obs"][:, :2])
+        shuffled = train._permute_pmap_batch(batch, np.array([3, 2, 1, 0]))
+        np.testing.assert_array_equal(
+            train._slice_pmap_minibatch(shuffled, 0, 2)["ret"],
+            [[3.0, 2.0], [103.0, 102.0]])
+
+
+class TpuBundleMetadataTest(unittest.TestCase):
+    """The committed kernel metadata is the TPU variant, and the builder
+    renders both variants with no hardcoded `--devices 1` in the entry."""
+
+    def _builder(self):
+        import importlib.util
+        path = (Path(__file__).resolve().parent.parent
+                / "tools" / "build_encounter_training.py")
+        spec = importlib.util.spec_from_file_location(
+            "build_encounter_training_under_test", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_committed_metadata_is_valid_tpu_json(self):
+        path = (Path(__file__).resolve().parent.parent / "kaggle"
+                / "encounter_training" / "kernel-metadata.json")
+        meta = json.loads(path.read_text(encoding="utf-8"))  # valid JSON
+        self.assertIs(meta["enable_tpu"], True)
+        self.assertIs(meta["enable_gpu"], False)
+        # Kaggle selects the accelerator via machine_shape (official
+        # kernel-metadata schema); TpuV5E8 is the v5e-8 shape.
+        self.assertEqual(meta["machine_shape"], "TpuV5E8")
+        self.assertEqual(meta["code_file"], "kaggle_entry.py")
+        self.assertEqual(meta["dataset_sources"],
+                         ["tajdinenizar/dofusfarm-encounters-gen"])
+
+    def test_builder_variants_match_committed_metadata(self):
+        builder = self._builder()
+        tpu_meta = builder.kernel_metadata(tpu=True)
+        self.assertEqual((tpu_meta["enable_tpu"], tpu_meta["enable_gpu"],
+                          tpu_meta["machine_shape"]), (True, False, "TpuV5E8"))
+        gpu_meta = builder.kernel_metadata(tpu=False)
+        self.assertEqual((gpu_meta["enable_tpu"], gpu_meta["enable_gpu"],
+                          gpu_meta["machine_shape"]),
+                         (False, True, "NvidiaTeslaT4"))
+        committed = json.loads(
+            (Path(__file__).resolve().parent.parent / "kaggle"
+             / "encounter_training" / "kernel-metadata.json"
+             ).read_text(encoding="utf-8"))
+        self.assertEqual(committed, tpu_meta)
+        self.assertTrue(builder.build_parser().parse_args(["--tpu"]).tpu)
+        self.assertFalse(builder.build_parser().parse_args([]).tpu)
+
+    def test_entry_reads_device_count_at_runtime_on_tpu_variant(self):
+        builder = self._builder()
+        entry = builder._render_entry({"x": "e30="}, tpu=True)
+        # Both trainer argv sites (tiers and boss) use the runtime helper.
+        self.assertEqual(entry.count('"--devices", _train_devices()'), 2)
+        self.assertNotIn('"--devices", "1"', entry)
+        self.assertIn("len(jax.devices())", entry)
+        self.assertIn("if True:", entry)
+        gpu_entry = builder._render_entry({"x": "e30="}, tpu=False)
+        self.assertIn("if False:", gpu_entry)
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class SingleDeviceGradEquivalenceTest(unittest.TestCase):
+    """pmap over one device must reproduce the single-device grad exactly:
+    that is the `--devices 1` bit-identical claim, at the gradient level."""
+
+    def test_pmap_one_device_matches_single_device_grad(self):
+        import jax
+        import jax.numpy as jnp
+        from combat.encounter import model
+
+        cfg = env.Config(allies=1, enemies=1, spells=2)
+        params = model.init_params(jax.random.PRNGKey(0), 49, 9, cfg,
+                                   hidden=8, layers=0)
+        rng = np.random.default_rng(0)
+        B, N = 6, 2
+        batch = {
+            "obs": jnp.asarray(rng.normal(size=(B, N, 49)).astype(np.float32) * 0.1),
+            "glob": jnp.asarray(rng.normal(size=(B, 9)).astype(np.float32) * 0.1),
+            "amask": jnp.ones((B, N), dtype=bool),
+            "move": jnp.zeros((B, N), dtype=jnp.int32),
+            "spell": jnp.asarray(rng.integers(0, 3, size=(B, N)).astype(np.int32)),
+            "target": jnp.zeros((B, N), dtype=jnp.int32),
+            "move_mask": jnp.ones((B, N, 3), dtype=bool),
+            "spell_mask": jnp.ones((B, N, 3), dtype=bool),
+            "target_mask": jnp.ones((B, N, 3, N), dtype=bool),
+            "logp": jnp.zeros((B, N), dtype=jnp.float32),
+            "value": jnp.zeros((B,), dtype=jnp.float32),
+            "ret": jnp.asarray(np.array([1., -1., 1., 1., -1., 0.],
+                                        dtype=np.float32)),
+            "valid": jnp.ones((B,), dtype=bool),
+            "actor_mask": jnp.ones((B, N), dtype=bool),
+        }
+        loss_fn = train.make_loss(cfg)
+        (loss1, aux1), grads1 = jax.jit(
+            jax.value_and_grad(loss_fn, has_aux=True))(params, batch)
+        pmap_grad = jax.pmap(train.make_grad_step(loss_fn), axis_name="data",
+                             in_axes=(None, 0))
+        batch_p = {k: v[None, ...] for k, v in batch.items()}
+        (loss_p, aux_p), grads_p = pmap_grad(params, batch_p)
+        self.assertAlmostEqual(float(loss_p[0]), float(loss1), places=6)
+        for k in aux1:
+            self.assertAlmostEqual(float(aux_p[k][0]), float(aux1[k]), places=6)
+        grads_p0 = jax.tree_util.tree_map(lambda x: x[0], grads_p)
+        for one, many in zip(jax.tree_util.tree_leaves(grads1),
+                             jax.tree_util.tree_leaves(grads_p0)):
+            np.testing.assert_allclose(np.asarray(many), np.asarray(one),
+                                       rtol=1e-5, atol=1e-6)
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class PmapChunkedRolloutTest(unittest.TestCase):
+    """The pmap chunked rollout reuses `_scan_chunk`: on the rows the loss
+    actually trains on (`valid`), chunked and full-length rollouts agree,
+    and the chunked one really does stop early on a short fight."""
+
+    def test_pmap_chunked_matches_full_rollout_on_valid_rows(self):
+        import jax
+        import jax.numpy as jnp
+        from combat.encounter import model
+
+        B, N, S = 2, 2, 2
+        tables = {k: np.zeros((B, N, S), dtype=np.float32)
+                  for k in train.TABLE_KEYS}
+        tables["spell_ap"][:] = 1.0
+        tables["spell_damage"][:] = 10.0
+        tables["spell_rmax"][:] = 9.0
+        tables["spell_ally"] = np.zeros((B, N, S), dtype=bool)
+        tables["spell_element"] = np.zeros((B, N, S), dtype=np.int32)
+        spec = {
+            "hp": np.full((B, N), 6.0, dtype=np.float32),
+            "max_hp": np.full((B, N), 6.0, dtype=np.float32),
+            "ap_max": np.full((B, N), 3.0, dtype=np.float32),
+            "mp_max": np.full((B, N), 3.0, dtype=np.float32),
+            "power": np.zeros((B, N), dtype=np.float32),
+            "res": np.zeros((B, N, 5), dtype=np.float32),
+            "dist": np.ones((B, N), dtype=np.float32),
+            "initiative": np.ones((B, N), dtype=np.float32),
+            "alive": np.ones((B, N), dtype=bool),
+            "first_team": np.zeros((B,), dtype=np.int32),
+        }
+        tables_j = {k: jnp.asarray(v) for k, v in tables.items()}
+        spec_j = {k: jnp.asarray(v) for k, v in spec.items()}
+        cfg = env.Config(allies=1, enemies=1, spells=2, max_rounds=4)
+        state0 = env.initial_state(spec_j, tables_j, cfg)
+        obs0, glob0, _ = env.observe(state0, tables_j, cfg)
+        params = model.init_params(jax.random.PRNGKey(0), obs0.shape[-1],
+                                   glob0.shape[-1], cfg, hidden=8, layers=0)
+        rollout, _chunked, pmap_chunked = train.make_rollout(
+            cfg, 9, opponent="random")
+        dev_state = train._shard_inputs(state0, 1)
+        dev_tables = train._shard_inputs(tables_j, 1)
+        dev_keys = jax.random.split(jax.random.PRNGKey(7), 1)
+        full_pmap = jax.pmap(rollout, axis_name="data",
+                             in_axes=(None, 0, 0, 0))
+        traj_full = full_pmap(params, dev_state, dev_tables, dev_keys)
+        traj_chunk = pmap_chunked(params, dev_state, dev_tables, dev_keys,
+                                  chunk=3)
+        # High-damage boards end inside the first chunk: early exit fired.
+        self.assertLess(int(np.asarray(traj_chunk["sim_steps"])), 9)
+        np.testing.assert_array_equal(np.asarray(traj_chunk["winner"]),
+                                      np.asarray(traj_full["winner"]))
+        b_full = train.prepare_batch(traj_full, cfg)
+        b_chunk = train.prepare_batch(traj_chunk, cfg)
+        valid = np.asarray(b_chunk["valid"])
+        self.assertTrue(bool(valid.any()))
+        self.assertFalse(bool(valid.all()))  # padded rows are masked out
+        for k in b_full:
+            want, got = np.asarray(b_full[k]), np.asarray(b_chunk[k])
+            if want.dtype == bool:
+                np.testing.assert_array_equal(got[valid], want[valid])
+            else:
+                np.testing.assert_allclose(got[valid], want[valid],
+                                           rtol=1e-5, atol=1e-6, err_msg=k)
 
 
 if __name__ == "__main__":
