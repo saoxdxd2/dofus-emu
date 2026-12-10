@@ -362,7 +362,11 @@ def _self_damage_elem_vec(row: Dict[str, Any]) -> Optional[np.ndarray]:
     scalar element index), so this is the future-priced path: a
     length-5 row vector copies verbatim in env element order (like
     `damage_elem`); a scalar rides the live-adapter convention and
-    one-hots at its element index.
+    carries the row's `self_damage` amount at its element index --
+    the per-element AMOUNTS contract `generate_encounters` staging
+    expands to (vector sums to `spell_self_damage`), and the form
+    the env worker consumes. An idx-only row types no amount, so
+    the slot reads 0.0.
     """
     vec = row.get("self_damage_elem")
     if vec is None:
@@ -371,7 +375,7 @@ def _self_damage_elem_vec(row: Dict[str, Any]) -> Optional[np.ndarray]:
     if arr.ndim == 0:
         out = np.zeros((5,), dtype=np.float32)
         if 0 <= int(arr) < 5:
-            out[int(arr)] = 1.0
+            out[int(arr)] = float(row.get("self_damage") or 0.0)
         return out
     if arr.size != 5:
         raise ValueError(f"self_damage_elem must be scalar or length 5, "

@@ -105,7 +105,8 @@ class ContractEmissionTests(unittest.TestCase):
             "level": np.zeros((8, 5), dtype=np.float32),
         }
         # Scalar self_damage_elem rides the live-adapter convention:
-        # element index 2 one-hots in the [5] vector.
+        # element index 2 carries the row's self_damage amount (7.0)
+        # in the [5] vector, so the amounts sum to spell_self_damage.
         row = dict(PRICED_ROW, self_damage_elem=2)
         build_dataset._fill_ally(
             0, 0, 10, {10: [("Fake", [row])]}, 4,
@@ -118,10 +119,37 @@ class ContractEmissionTests(unittest.TestCase):
             self.assertEqual(want, float(tables[col][0, 0, 0]), col)
         np.testing.assert_array_equal(
             tables["spell_self_damage_elem"][0, 0, 0],
-            np.array([0, 0, 1, 0, 0], dtype=np.float32))
+            np.array([0, 0, 7, 0, 0], dtype=np.float32))
+        self.assertEqual(
+            float(tables["spell_self_damage"][0, 0, 0]),
+            float(tables["spell_self_damage_elem"][0, 0, 0].sum()))
         # Untouched padding slots keep env defaults.
         self.assertEqual(-1.0, float(tables["spell_cooldown_set"][0, 0, 1]))
         self.assertEqual(0.0, float(tables["spell_self_damage"][0, 0, 1]))
+
+    def test_self_damage_elem_vec_amounts(self):
+        # Scalar idx: the row's self_damage amount lands at the idx,
+        # so sum(amounts) == spell_self_damage (generate_encounters
+        # staging semantics; the env worker consumes amounts).
+        vec = build_dataset._self_damage_elem_vec(
+            {"self_damage_elem": 2, "self_damage": 7.0})
+        np.testing.assert_array_equal(
+            vec, np.array([0, 0, 7, 0, 0], dtype=np.float32))
+        self.assertEqual(7.0, float(vec.sum()))
+        # Idx-only row (no self_damage typed): amount 0.0.
+        vec = build_dataset._self_damage_elem_vec({"self_damage_elem": 3})
+        np.testing.assert_array_equal(
+            vec, np.zeros((5,), dtype=np.float32))
+        self.assertEqual(0.0, float(vec.sum()))
+        # Length-5 row: verbatim, amounts summing to self_damage.
+        vec = build_dataset._self_damage_elem_vec(
+            {"self_damage_elem": [1.0, 2.0, 0.0, 4.0, 0.0],
+             "self_damage": 7.0})
+        np.testing.assert_array_equal(
+            vec, np.array([1, 2, 0, 4, 0], dtype=np.float32))
+        self.assertEqual(7.0, float(vec.sum()))
+        # Absent: None (caller leaves the registered zeros).
+        self.assertIsNone(build_dataset._self_damage_elem_vec({}))
 
 
 class PricedEnemyRowTests(unittest.TestCase):
