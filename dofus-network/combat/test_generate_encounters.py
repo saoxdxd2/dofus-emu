@@ -316,7 +316,10 @@ class BossShufflePackTests(unittest.TestCase):
     (`boss == slot1`). The shuffle draws its slot uniformly over the
     enemy slots on the board; the boss flag, monster id and rule
     columns follow the drawn slot. Pinned on a seeded Feca boss pack
-    (16 boards at seed 11 carry a rule slot in every enemy slot).
+    (64 boards at seed 11 carry a rule slot in every enemy slot; the
+    w46 fetched-grade selection -- grade nearest the dungeon level
+    instead of a uniform draw over all grades -- shifts the RNG stream,
+    and 16 boards no longer hit every slot).
     Non-boss generation is untouched (no draw on that path), pinned by
     the legacy key-set and same-seed tests above.
     """
@@ -326,7 +329,8 @@ class BossShufflePackTests(unittest.TestCase):
         if not (GG / "spawn_pools.jsonl").is_file() or not GG.joinpath("live_fights").is_dir():
             raise unittest.SkipTest("game-graph data not present")
         cls.tmp = tempfile.TemporaryDirectory(prefix="w44_boss_")
-        cls.pack = _generate_boss(Path(cls.tmp.name) / "feca_boss.npz")
+        cls.pack = _generate_boss(Path(cls.tmp.name) / "feca_boss.npz",
+                                  samples=64)
 
     @classmethod
     def tearDownClass(cls):
