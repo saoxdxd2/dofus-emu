@@ -414,8 +414,8 @@ class BuildDatasetColumnRegistrationTests(unittest.TestCase):
         want = (8, cfg.n_actors, cfg.spells, 5) if col in ELEM_COLUMNS else \
             (8, cfg.n_actors, cfg.spells)
         self.assertEqual(want, data[col].shape, col)
-    for col in ELEM_COLUMNS:
-        np.testing.assert_array_equal(data[col], np.zeros_like(data[col]))
+        for col in ELEM_COLUMNS:
+            np.testing.assert_array_equal(data[col], np.zeros_like(data[col]))
 
 
 if __name__ == "__main__":
