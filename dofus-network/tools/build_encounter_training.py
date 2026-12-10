@@ -6,10 +6,17 @@ tools/build_full_training.py) and stages the generated encounters.npz
 from tools/generate_encounters.py as a Kaggle dataset.
 
 Run: python3 tools/build_encounter_training.py [--tpu]
+  [--only-classes bellaphone,cra] [--render-entry-to DIR]
   --tpu writes the TPU kernel-metadata variant (enable_tpu, TpuV5E8) and an
   entry that trains on every visible JAX device at runtime; without it the
   shipped GPU variant (single device) is written. The bundle is otherwise
   identical.
+  --only-classes bakes a class subset into the entry (tiers default->real +
+  boss per class, w46 retry-until-beaten semantics unchanged); default
+  (unset) is every discovered class. Per-account pair kernels use
+  --render-entry-to DIR (render-only, no dataset/metadata staging); the
+  baked subset is still intersected at runtime with a DOFUS_ONLY_CLASSES
+  env var when one is set.
 Push:
   kaggle datasets create -p kaggle/encounter_training/dataset
   kaggle kernels push -p kaggle/encounter_training
@@ -62,6 +69,12 @@ import zlib
 from pathlib import Path
 
 _BLOBS = __BLOBS__
+
+# Baked per-account class-pair filter (builder `only_classes`); None means
+# every discovered class. Kaggle kernels cannot receive env vars, so a
+# pair kernel bakes its subset here; a runtime DOFUS_ONLY_CLASSES env var,
+# when present, narrows this by intersection (see main()).
+ONLY_CLASSES = __ONLY_CLASSES__
 
 # Measured on the local dev host on 2026-12-07 (linux x86_64, 8 cores,
 # 7,899,468 kB RAM, no GPU). Printed next to this host's live numbers so the
@@ -246,6 +259,18 @@ def main() -> int:
     classes = sorted({c for c, _t in ladder}) if ladder else sorted(class_sets)
     if not classes:
         classes = ["gen"]
+    # Class-pair filter: baked ONLY_CLASSES (None = all discovered) narrowed
+    # by intersection with runtime DOFUS_ONLY_CLASSES (comma/space sep,
+    # case-insensitive) when set. Discovery order (sorted) is preserved.
+    _only = ONLY_CLASSES
+    _env_only = os.environ.get("DOFUS_ONLY_CLASSES", "")
+    if _env_only.strip():
+        _env_set = {c.strip().lower() for c in _env_only.replace(",", " ").split() if c.strip()}
+        _only = tuple(c for c in _only if c.lower() in _env_set) if _only is not None else tuple(sorted(_env_set))
+    if _only is not None:
+        _only_set = {c.lower() for c in _only}
+        classes = [c for c in classes if c.lower() in _only_set]
+        print(f"[ladder] only_classes={list(_only)} classes={classes}", flush=True)
     only = os.environ.get("DOFUS_CLASS")
     if only:
         classes = [c for c in classes if c == only.lower()]
@@ -260,7 +285,8 @@ def main() -> int:
     # (explicit deviation below) instead of abandoning the ladder.
     iters = 2 if smoke else int(os.environ.get("DOFUS_TIER_ITERS", "48"))
     attempts_max = 1 if smoke else int(os.environ.get("DOFUS_TIER_ATTEMPTS", "30"))
-    summary = {"jobs": [], "smoke": smoke, "mode": "ladder" if ladder else "flat"}
+    summary = {"jobs": [], "smoke": smoke, "mode": "ladder" if ladder else "flat",
+               "only_classes": list(_only) if _only is not None else None}
     resources = []
     for cls in classes:
         if ladder:
@@ -519,9 +545,48 @@ def kernel_metadata(tpu: bool = False) -> dict:
     }
 
 
-def _render_entry(blobs: dict, tpu: bool = False) -> str:
+def _normalize_only_classes(only_classes) -> tuple | None:
+    """None -> None (all classes). A comma/space string or an iterable of
+    class names -> sorted, deduped, lowercased tuple. Empty -> ValueError
+    (pass None for all classes, not an empty subset)."""
+    if only_classes is None:
+        return None
+    if isinstance(only_classes, str):
+        parts = only_classes.replace(",", " ").split()
+    else:
+        parts = []
+        for item in only_classes:
+            parts.extend(str(item).replace(",", " ").split())
+    normalized = tuple(sorted({p.strip().lower() for p in parts if p.strip()}))
+    if not normalized:
+        raise ValueError("only_classes is empty; pass None for all classes")
+    return normalized
+
+
+def _render_entry(blobs: dict, tpu: bool = False, only_classes=None) -> str:
+    normalized = _normalize_only_classes(only_classes)
     return (ENTRY_TEMPLATE.replace("__BLOBS__", repr(blobs))
-            .replace("__TPU_MODE__", "True" if tpu else "False"))
+            .replace("__TPU_MODE__", "True" if tpu else "False")
+            .replace("__ONLY_CLASSES__", repr(normalized)))
+
+
+def render_entry_to_dir(target_dir, only_classes=None, tpu: bool = False,
+                        blobs: dict | None = None) -> Path:
+    """Render kaggle_entry.py into target_dir (created if needed) and
+    return its path. Render-only: no dataset staging, no committed-entry
+    or kernel-metadata writes -- per-account pair kernels (e.g.
+    only_classes=("bellaphone", "cra")) are pushed from target_dir."""
+    if blobs is None:
+        blobs = {}
+        for name, path in MODULES:
+            if not path.is_file():
+                raise SystemExit(f"missing module source: {path}")
+            blobs[name] = base64.b64encode(zlib.compress(path.read_bytes(), 9)).decode("ascii")
+    target = Path(target_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    out = target / "kaggle_entry.py"
+    out.write_text(_render_entry(blobs, tpu=tpu, only_classes=only_classes), encoding="utf-8")
+    return out
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -530,11 +595,24 @@ def build_parser() -> argparse.ArgumentParser:
                    help="write the TPU kernel-metadata variant and an entry "
                         "that trains on every visible JAX device at runtime "
                         "(default: shipped GPU single-device variant)")
+    p.add_argument("--only-classes", default=None, metavar="CLASSES",
+                   help="comma-separated class names baked into the entry, "
+                        "e.g. bellaphone,cra (default: all classes); "
+                        "intersected at runtime with DOFUS_ONLY_CLASSES")
+    p.add_argument("--render-entry-to", default=None, metavar="DIR",
+                   help="render-only: write kaggle_entry.py to DIR and exit "
+                        "without staging the dataset/kernel metadata or "
+                        "touching the committed entry")
     return p
 
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    only_classes = _normalize_only_classes(args.only_classes)
+    if args.render_entry_to:
+        out = render_entry_to_dir(args.render_entry_to, only_classes=only_classes, tpu=args.tpu)
+        print(f"entry rendered: {out} only_classes={list(only_classes) if only_classes else None}")
+        return 0
     import os as _os
     src = Path(_os.environ.get("ENCOUNTERS_NPZ", ROOT / "data" / "game_graph" / "encounters_gen.npz"))
     if not src.is_file():
@@ -564,7 +642,7 @@ def main(argv=None) -> int:
         if not path.is_file():
             raise SystemExit(f"missing module source: {path}")
         blobs[name] = base64.b64encode(zlib.compress(path.read_bytes(), 9)).decode("ascii")
-    entry = _render_entry(blobs, tpu=args.tpu)
+    entry = _render_entry(blobs, tpu=args.tpu, only_classes=only_classes)
     (BUNDLE / "kaggle_entry.py").write_text(entry, encoding="utf-8")
 
     kernel_meta = kernel_metadata(tpu=args.tpu)
