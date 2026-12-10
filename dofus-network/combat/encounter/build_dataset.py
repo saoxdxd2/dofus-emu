@@ -121,6 +121,27 @@ PHYSICS_KEYS = ("duration_cut", "dispel_spell", "dispel_all", "roll_clamp",
                 "cooldown_mod", "cooldown_set", "self_damage", "self_heal")
 PHYSICS_DEFAULTS = {"cooldown_set": -1.0}
 
+# w49 wave2 physics columns (buff / range / teleport-zone families +
+# grid-align + the range boostability gate): row keys as typed by
+# `mechanics` (`mechanic_columns` / `columns_from_record`; Touch rows
+# spread the mechanic columns, official rows read them off the typed
+# record). Registered like `PHYSICS_KEYS` above -- additive keys only,
+# no RNG draws, written per row in both write loops at env defaults
+# where the source types nothing (zeros, except `range_can_boost` 1.0 =
+# boostable: only an explicit False on a level gates, mirroring
+# `live_adapter._apply_range_columns`). `buff_resist` is the [B,N,S,5]
+# vector sibling and `buff_active` the all-zero [B,N,S,N] table, both
+# registered beside `spell_self_damage_elem` in `build`.
+WAVE2_PHYSICS_KEYS = ("buff_ap", "buff_mp", "buff_power", "buff_range",
+                      "buff_shield", "range_delta", "range_spell_delta",
+                      "range_spell", "range_steal", "range_lock",
+                      "range_lock_spell", "range_can_boost",
+                      "teleport_kind", "teleport_ref", "swap", "carry",
+                      "throw", "zone_kind", "zone_radius", "zone_damage",
+                      "zone_spell", "test_los", "cast_in_line",
+                      "cast_in_diagonal")
+WAVE2_PHYSICS_DEFAULTS = {"range_can_boost": 1.0}
+
 
 def _avg(roll: Dict[str, Any]) -> float:
     return (float(roll.get("min_roll") or 0) + float(roll.get("max_roll") or 0)) / 2.0
@@ -518,7 +539,7 @@ def _fill_ally(b: int, a: int, level: int,
         tables["spell_shield"][b, a, s] = float(row.get("shield_points", 0.0))
 
         for key in ("damage_elem", "triggered_start_of_turn_elem",
-                    "triggered_end_of_turn_elem"):
+                    "triggered_end_of_turn_elem", "buff_resist"):
             vec = row.get(key)
             if vec is not None:
                 tables["spell_" + key][b, a, s] = vec
@@ -535,6 +556,13 @@ def _fill_ally(b: int, a: int, level: int,
         for key in PHYSICS_KEYS:
             tables["spell_" + key][b, a, s] = float(
                 row.get(key, PHYSICS_DEFAULTS.get(key, 0.0)))
+        # w49 wave2 physics columns off the row when typed (official
+        # rows: buff/range/telezone/grid values from
+        # `columns_from_record`, `range_can_boost` untagged -> 1.0),
+        # env defaults otherwise.
+        for key in WAVE2_PHYSICS_KEYS:
+            tables["spell_" + key][b, a, s] = float(
+                row.get(key, WAVE2_PHYSICS_DEFAULTS.get(key, 0.0)))
         vec = _self_damage_elem_vec(row)
         if vec is not None:
             tables["spell_self_damage_elem"][b, a, s] = vec
@@ -784,6 +812,19 @@ def build(samples: int, seed: int, max_enemies: int = 4,
         tables["spell_" + key] = np.full(
             (samples, n, slots), PHYSICS_DEFAULTS.get(key, 0.0),
             dtype=np.float32)
+    # w49 wave2 physics columns, registered the same way (additive keys,
+    # env defaults where untyped -- `range_can_boost` 1.0 = boostable).
+    # `buff_resist` is the per-element vector sibling; `buff_active` is
+    # all-zero by contract (no per-target already-buffed state at
+    # row-build, exactly as the live adapter emits it).
+    for key in WAVE2_PHYSICS_KEYS:
+        tables["spell_" + key] = np.full(
+            (samples, n, slots), WAVE2_PHYSICS_DEFAULTS.get(key, 0.0),
+            dtype=np.float32)
+    tables["spell_buff_resist"] = np.zeros(
+        (samples, n, slots, 5), dtype=np.float32)
+    tables["spell_buff_active"] = np.zeros(
+        (samples, n, slots, n), dtype=np.float32)
     tables["spell_self_damage_elem"] = np.zeros(
         (samples, n, slots, 5), dtype=np.float32)
 
@@ -982,7 +1023,7 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 tables["spell_shield"][b, slot, s] = float(
                     row.get("shield_points", 0.0))
                 for key in ("damage_elem", "triggered_start_of_turn_elem",
-                            "triggered_end_of_turn_elem"):
+                            "triggered_end_of_turn_elem", "buff_resist"):
                     vec = row.get(key)
                     if vec is not None:
                         tables["spell_" + key][b, slot, s] = vec
@@ -1000,6 +1041,14 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 for key in PHYSICS_KEYS:
                     tables["spell_" + key][b, slot, s] = float(
                         row.get(key, PHYSICS_DEFAULTS.get(key, 0.0)))
+                # w49 wave2 physics columns off the Touch row when there
+                # is one (buff/range/telezone/grid-align values spread
+                # from `mechanic_columns`, `range_can_boost` carried by
+                # the slot); invented enemy lines type none and read
+                # the registered defaults (`range_can_boost` 1.0).
+                for key in WAVE2_PHYSICS_KEYS:
+                    tables["spell_" + key][b, slot, s] = float(
+                        row.get(key, WAVE2_PHYSICS_DEFAULTS.get(key, 0.0)))
                 vec = _self_damage_elem_vec(row)
                 if vec is not None:
                     tables["spell_self_damage_elem"][b, slot, s] = vec

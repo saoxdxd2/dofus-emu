@@ -102,6 +102,19 @@ HOT_COLUMNS = (
     "spell_triggered_start_of_turn_heal", "spell_triggered_end_of_turn_heal",
 )
 
+# w49 grid-alignment carriage (live_adapter emits spell_test_los /
+# spell_cast_in_line / spell_cast_in_diagonal only under
+# mech_tables=True, priced off the level row by `_apply_grid_align`)
+# plus the range boostability gate (spell_range_can_boost, 1.0 unless
+# the level explicitly carries False). Registered only under
+# --mech-tables like every other optional column, so legacy packs keep
+# their exact key set; values flow from the adapter tables through
+# `_pack_row_source` like every other mech column.
+GRID_ALIGN_COLUMNS = (
+    "spell_test_los", "spell_cast_in_line", "spell_cast_in_diagonal",
+    "spell_range_can_boost",
+)
+
 # w42 player-stat ladder, slow-reduce order: the user-declared default
 # sheet STARTS the ladder, then the pre-existing tiers run untouched
 # (max -> high -> mid -> low -> real); train.py's win gate advances a
@@ -539,7 +552,7 @@ def main() -> int:
                     "spell_max_cast_target", "spell_max_cast_fight",
                     "spell_initial_cooldown", "spell_global_cooldown",
                     "spell_min_cast_interval") + PHYSICS_COLUMNS \
-                + BUFF_COLUMNS + HOT_COLUMNS:
+                + BUFF_COLUMNS + HOT_COLUMNS + GRID_ALIGN_COLUMNS:
             rows[_mk] = []
     if args.stats_preset == "default":
         # Carried regime columns ([B, N] scalars off the spec): registered

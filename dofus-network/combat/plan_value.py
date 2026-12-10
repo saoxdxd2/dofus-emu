@@ -26,9 +26,9 @@ from combat.damage_calculator import CharacterStats
 from combat.encounter import model
 from combat.encounter.env import (
     COOLDOWN_MOD_TABLES, DAMAGE_ELEM_TABLES, DISPEL_TABLES,
-    DURATION_CUT_TABLES, HOT_TABLES, IMMUNITY_TABLES, LIMIT_TABLES,
-    MECH_TABLES, ROLL_CLAMP_TABLES, SELF_TABLES, SHIELD_TABLES,
-    STATE_TABLES, STEAL_TABLES, SUMMON_TABLES,
+    DURATION_CUT_TABLES, GRID_ALIGN_TABLES, HOT_TABLES, IMMUNITY_TABLES,
+    LIMIT_TABLES, MECH_TABLES, ROLL_CLAMP_TABLES, SELF_TABLES,
+    SHIELD_TABLES, STATE_TABLES, STEAL_TABLES, SUMMON_TABLES,
     Config, initial_state, observe,
 )
 
@@ -242,6 +242,17 @@ def wide_table_keys(layout) -> Tuple[str, ...]:
     keys += ["spell_buff_ap", "spell_buff_mp", "spell_buff_power",
              "spell_buff_range", "spell_buff_resist", "spell_buff_shield",
              "spell_buff_active"]
+    # Range-modifier family + boostability gate, teleport/swap/carry/
+    # throw/zone family, and grid-alignment carriage: physics-only like
+    # the families above (env consumes by presence, observe never emits
+    # them), staged from adapter rows through `MECH_TABLE_ROW_KEYS`.
+    keys += ["spell_range_delta", "spell_range_spell_delta",
+             "spell_range_spell", "spell_range_steal", "spell_range_lock",
+             "spell_range_lock_spell", "spell_range_can_boost",
+             "spell_teleport_kind", "spell_teleport_ref", "spell_swap",
+             "spell_carry", "spell_throw", "spell_zone_kind",
+             "spell_zone_radius", "spell_zone_damage", "spell_zone_spell"]
+    keys += list(GRID_ALIGN_TABLES)
     if summons:
         keys += list(SUMMON_TABLES)
     keys += list(DAMAGE_ELEM_TABLES)

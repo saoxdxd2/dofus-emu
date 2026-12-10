@@ -149,6 +149,8 @@ class MechanicColumnsJsonlTests(unittest.TestCase):
                           "zone_kind": 0.0, "zone_radius": 0.0,
                           "zone_damage": 0.0, "zone_spell": 0.0,
                           "bomb_count": 0.0, "aura": 0.0,
+                          "test_los": 0.0, "cast_in_line": 0.0,
+                          "cast_in_diagonal": 0.0,
                           "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0,
                           "buff_range": 0.0, "buff_resist": [0.0] * 5,
                           "buff_shield": 0.0}, got)
@@ -905,6 +907,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         # all zero on these witnesses, and range_can_boost 0.0 because
         # every picked level (326/1406/1006/2343/5536) ships
         # rangeCanBeBoosted False in class_SpellLevels.
+        # w49-s2a adds the grid-align keys (_apply_grid_align): the
+        # picked levels' own need_los/cast_in_line values (326: line
+        # only; 1406/2343: los only; 1006/5536: neither; diagonal
+        # nowhere in these five).
         # Named witnesses: spell 66 / level 326 / effect 98 (pure TB),
         # spell 282 / level 1406 (pure TE), spell 202 / level 1006 (pure I).
         adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
@@ -950,6 +956,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
               "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
               "bomb_count": 0.0, "aura": 0.0,
+              "test_los": 0.0, "cast_in_line": 1.0,
+              "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -990,6 +998,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
               "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
               "bomb_count": 0.0, "aura": 0.0,
+              "test_los": 1.0, "cast_in_line": 0.0,
+              "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -1031,6 +1041,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
               "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
               "bomb_count": 0.0, "aura": 0.0,
+              "test_los": 0.0, "cast_in_line": 0.0,
+              "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -1073,6 +1085,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
               "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
               "bomb_count": 0.0, "aura": 0.0,
+              "test_los": 1.0, "cast_in_line": 0.0,
+              "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -1114,6 +1128,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
               "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
               "bomb_count": 0.0, "aura": 0.0,
+              "test_los": 0.0, "cast_in_line": 0.0,
+              "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -1926,6 +1942,7 @@ class PositionalConditionRetentionTests(unittest.TestCase):
                  "teleport_kind", "teleport_ref", "swap", "carry",
                  "throw", "zone_kind", "zone_radius", "zone_damage",
                  "zone_spell", "bomb_count", "aura",
+                 "test_los", "cast_in_line", "cast_in_diagonal",
                  "self_damage", "self_damage_elem", "self_heal",
                  "state_add_self_id", "state_add_self_duration",
                  "state_remove_self_id",
@@ -2158,6 +2175,7 @@ class SummonEmissionTests(unittest.TestCase):
                  "teleport_kind", "teleport_ref", "swap", "carry",
                  "throw", "zone_kind", "zone_radius", "zone_damage",
                  "zone_spell", "bomb_count", "aura",
+                 "test_los", "cast_in_line", "cast_in_diagonal",
                          "self_damage", "self_damage_elem", "self_heal",
                          "state_add_self_id", "state_add_self_duration",
                          "state_remove_self_id",
@@ -4318,6 +4336,195 @@ class TelezoneTests(unittest.TestCase):
                     "throw", "zone_kind", "zone_radius", "zone_damage",
                     "zone_spell", "bomb_count", "aura"):
             self.assertNotIn(key, row)
+
+
+GRID_ALIGN_TABLES_NEW = ("spell_test_los", "spell_cast_in_line",
+                         "spell_cast_in_diagonal", "spell_range_can_boost")
+
+
+class GridAlignEmissionTests(unittest.TestCase):
+    """w49-s2a: grid-alignment + range-boost-gate emission.
+
+    Grid-align values are the level row's own cast-geometry facts
+    (graph `need_los`/`cast_in_line`/`cast_in_diagonal`, raw
+    `castTestLos`/`castInLine`/`castInDiagonal` -- the same fields
+    `encode_level` types into los/line/diagonal). Shipped witnesses:
+    spell 684 level 2968 (need_los True, cast_in_line False,
+    cast_in_diagonal True -- the diagonal rarity, 194 of 21656 shipped
+    levels); spell 66 level 326 (line only); spell 282 level 1406
+    (los only). `spell_range_can_boost` mirrors the row carriage in
+    `_apply_range_columns`: 0.0 only on an explicit False.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adapter = FightAdapter(Config())
+
+    def level_tables(self, level_id, mech_tables=True):
+        adapter = FightAdapter(Config(spells=1, enemies=0),
+                               mech_tables=mech_tables)
+        lv = adapter.levels[level_id]
+        sp = {"id": lv["spell_id"], "spell_level_id": level_id}
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        _spec, tables, slots, _grades = adapter.build(
+            fighters, [sp], pins={0: [lv["spell_id"]]})
+        self.assertEqual([lv["spell_id"]], slots[0])
+        return adapter, lv, tables
+
+    def grid_of(self, tables):
+        return (float(tables["spell_test_los"][0, 0, 0]),
+                float(tables["spell_cast_in_line"][0, 0, 0]),
+                float(tables["spell_cast_in_diagonal"][0, 0, 0]))
+
+    # -- shipped witnesses --------------------------------------------------
+    def test_diagonal_witness_684_level_2968(self):
+        _adapter, lv, tables = self.level_tables(2968)
+        self.assertEqual(684, lv["spell_id"])
+        self.assertEqual((True, False, True),
+                         (lv["need_los"], lv["cast_in_line"],
+                          lv["cast_in_diagonal"]))
+        self.assertEqual((1.0, 0.0, 1.0), self.grid_of(tables))
+
+    def test_line_and_los_witnesses(self):
+        _adapter, _lv, tables = self.level_tables(326)
+        self.assertEqual((0.0, 1.0, 0.0), self.grid_of(tables))
+        _adapter, _lv, tables = self.level_tables(1406)
+        self.assertEqual((1.0, 0.0, 0.0), self.grid_of(tables))
+
+    def test_grid_values_match_priced_columns(self):
+        # The tables carry exactly what the producers price off the row.
+        for level_id in (2968, 326, 1406, 1006):
+            with self.subTest(level_id=level_id):
+                _adapter, lv, tables = self.level_tables(level_id)
+                cols = mechanic_columns_jsonl(lv, _mechanic_vocab())
+                self.assertEqual(
+                    (cols["test_los"], cols["cast_in_line"],
+                     cols["cast_in_diagonal"]),
+                    self.grid_of(tables))
+
+    # -- producers: raw camel / graph snake / typed record ------------------
+    def test_mechanic_columns_reads_raw_camel_fields(self):
+        level = {"effects": [], "castTestLos": True, "castInLine": False,
+                 "castInDiagonal": True}
+        cols = mechanic_columns(level, MechanicVocabulary({}))
+        self.assertEqual((1.0, 0.0, 1.0),
+                         (cols["test_los"], cols["cast_in_line"],
+                          cols["cast_in_diagonal"]))
+
+    def test_columns_from_record_reads_typed_record(self):
+        from combat.encounter.mechanics import columns_from_record
+        rec = {"kinds": [], "amounts": [], "los": True, "line": True,
+               "diagonal": False}
+        cols = columns_from_record(rec)
+        self.assertEqual((1.0, 1.0, 0.0),
+                         (cols["test_los"], cols["cast_in_line"],
+                          cols["cast_in_diagonal"]))
+        # Level-shaped record: raw spellings win when present.
+        rec = {"kinds": [], "amounts": [], "castTestLos": True,
+               "castInDiagonal": True}
+        cols = columns_from_record(rec)
+        self.assertEqual((1.0, 0.0, 1.0),
+                         (cols["test_los"], cols["cast_in_line"],
+                          cols["cast_in_diagonal"]))
+
+    def test_fixture_row_camel_fields_flow_through_build(self):
+        # Labelled synthetic fixture row carrying the raw spellings:
+        # build tables must match the fixture exactly.
+        adapter = FightAdapter(Config(spells=1, enemies=0),
+                               mech_tables=True)
+        lv = {"level_id": 990000001, "spell_id": 424242,
+              "min_player_level": 0, "ap_cost": 3, "min_range": 1,
+              "range": 4, "castTestLos": True, "castInLine": True,
+              "castInDiagonal": True,
+              "effects": [{"effect_id": 100, "dice_num": 5, "dice_side": 5,
+                           "value": 0, "duration": 0}]}
+        adapter.levels[990000001] = lv
+        sp = {"id": 424242, "spell_level_id": 990000001}
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        _spec, tables, slots, _g = adapter.build(fighters, [sp],
+                                                 pins={0: [424242]})
+        self.assertEqual([424242], slots[0])
+        self.assertEqual((1.0, 1.0, 1.0), self.grid_of(tables))
+        # The fixture carries no range_can_boost: absent gates nothing.
+        self.assertEqual(1.0, float(tables["spell_range_can_boost"][0, 0, 0]))
+
+    # -- can_boost gate: explicit False / absent / True ---------------------
+    def test_can_boost_explicit_false_and_true_shipped(self):
+        _adapter, lv, tables = self.level_tables(17933)
+        self.assertFalse(lv["range_can_boost"])
+        self.assertEqual(0.0, float(tables["spell_range_can_boost"][0, 0, 0]))
+        _adapter, lv, tables = self.level_tables(11477)
+        self.assertTrue(lv["range_can_boost"])
+        self.assertEqual(1.0, float(tables["spell_range_can_boost"][0, 0, 0]))
+
+    def test_can_boost_absent_row_defaults_boostable(self):
+        # A fallback row (no level resolved, no carriage at all) reads
+        # boostable through the table default, never gated.
+        adapter = FightAdapter(Config(spells=1, enemies=0),
+                               mech_tables=True)
+        sp = {"id": 999999, "ap_cost": 2, "min_range": 1, "range": 4,
+              "spell_level_id": None}
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        _spec, tables, slots, _g = adapter.build(fighters, [sp],
+                                                 pins={0: [999999]})
+        self.assertEqual([999999], slots[0])
+        self.assertEqual(1.0, float(tables["spell_range_can_boost"][0, 0, 0]))
+        self.assertEqual((0.0, 0.0, 0.0), self.grid_of(tables))
+
+    # -- legacy: mech_tables=False key set + values unchanged ---------------
+    def test_mech_tables_false_omits_grid_and_can_boost(self):
+        # Spell 202 (level 1006): no tick split and no ally flip, so
+        # every legacy key must be value-identical on/off.
+        _adapter, _lv, off = self.level_tables(1006, mech_tables=False)
+        _adapter, _lv, on = self.level_tables(1006, mech_tables=True)
+        for key in GRID_ALIGN_TABLES_NEW:
+            self.assertNotIn(key, off)
+            self.assertIn(key, on)
+            self.assertEqual((1, 1, 1), on[key].shape)
+        for key, value in off.items():
+            self.assertEqual(value.tolist(), on[key].tolist(), key)
+
+    def test_mech_tables_false_rows_carry_no_grid_keys(self):
+        off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+        row = {r["spell_id"]: r
+               for r in off._rows_for_spell_ids([66, 684], 1)}[66]
+        for key in ("test_los", "cast_in_line", "cast_in_diagonal"):
+            self.assertNotIn(key, row)
+
+    # -- registrations: plan_value serving + build_dataset corpus ----------
+    def test_plan_value_registers_wave2_keys_wide_only(self):
+        from combat.plan_value import LEGACY_LAYOUT, table_keys_for_layout
+        wide = table_keys_for_layout("mech")
+        for key in GRID_ALIGN_TABLES_NEW + (
+                "spell_range_delta", "spell_range_spell_delta",
+                "spell_range_spell", "spell_range_steal",
+                "spell_range_lock", "spell_range_lock_spell",
+                "spell_teleport_kind", "spell_teleport_ref", "spell_swap",
+                "spell_carry", "spell_throw", "spell_zone_kind",
+                "spell_zone_radius", "spell_zone_damage",
+                "spell_zone_spell", "spell_buff_ap"):
+            self.assertIn(key, wide, key)
+        legacy = table_keys_for_layout(LEGACY_LAYOUT)
+        for key in GRID_ALIGN_TABLES_NEW:
+            self.assertNotIn(key, legacy, key)
+
+    def test_build_dataset_registers_wave2_keys(self):
+        from combat.encounter import build_dataset
+        data = build_dataset.build(2, 5)
+        for key in GRID_ALIGN_TABLES_NEW + (
+                "spell_range_delta", "spell_teleport_kind",
+                "spell_zone_kind", "spell_buff_ap", "spell_buff_shield"):
+            self.assertIn(key, data, key)
+            self.assertEqual((2, 5, 4), data[key].shape, key)
+        self.assertEqual((2, 5, 4, 5), data["spell_buff_resist"].shape)
+        self.assertEqual((2, 5, 4, 5), data["spell_buff_active"].shape)
+        self.assertEqual(0.0, float(data["spell_buff_active"].max()))
+        # Untyped rows (official player / invented enemy) read the
+        # carriage default: boostable, never gated.
+        self.assertTrue(bool((data["spell_range_can_boost"] == 1.0).all()))
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
                                         SHIELD_EFFECTS,
                                         TELEZONE_EFFECT_IDS,
                                         buff_columns_for_effects,
+                                        grid_align_columns_for_level,
                                         range_can_boost_of,
                                         range_columns_for_effects,
                                         resolve_executed_effects,
@@ -1523,7 +1524,8 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
            "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
            "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
-           "aura": 0.0}
+           "aura": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
+           "cast_in_diagonal": 0.0}
     expanded = _expand_effects(level_row, level_row.get("effects") or [],
                                level_resolver)
     # Range-modifier family (see `mechanics.range_columns_for_effects`):
@@ -1552,6 +1554,10 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
                 "buff_range": buff["buff_range"],
                 "buff_resist": list(buff["buff_resist"]),
                 "buff_shield": buff["buff_shield"]})
+    # Cast-geometry carriage (grid-align): the graph level's own
+    # need_los/cast_in_line/cast_in_diagonal fields, never effect-priced
+    # (see `mechanics.grid_align_columns_for_level`).
+    out.update(grid_align_columns_for_level(level_row))
     for effect in expanded:
         eid = int(effect.get("effect_id") or -1)
         kind = kinds.get(eid) or "other"
@@ -1731,10 +1737,10 @@ def _apply_range_columns(row: dict, level_row: dict, mech: dict) -> dict:
     ride `mech` (priced by `mechanics.range_columns_for_effects` in
     `mechanic_columns_jsonl`, caster delta already gated there on this
     level's explicit `range_can_boost`); `range_can_boost` itself is
-    row carriage only (1.0 unless the level explicitly carries False --
-    `load_graph` backfills shipped levels from the raw class table, the
-    `touch_source` slot rows carry the same float) with no table this
-    wave: the env range pool that would consume it is follow-up work.
+    1.0 unless the level explicitly carries False (`load_graph` backfills
+    shipped levels from the raw class table, the `touch_source` slot
+    rows carry the same float) -- carriage on the row, and staged as the
+    `spell_range_can_boost` table by the mech block in `build`.
 
     Ally flip mirrors `_apply_buff_columns`: a pure row (no damage/heal)
     whose range effect lands caster-side becomes ally -- shipped masks
@@ -1788,6 +1794,26 @@ def _apply_telezone_columns(row: dict, mech: dict) -> dict:
     row["zone_spell"] = float(mech.get("zone_spell", 0.0) or 0.0)
     row["bomb_count"] = float(mech.get("bomb_count", 0.0) or 0.0)
     row["aura"] = float(mech.get("aura", 0.0) or 0.0)
+    return row
+
+
+def _apply_grid_align(row: dict, level_row: dict, mech: Optional[dict] = None) -> dict:
+    """Copy the cast-geometry carriage onto a build row, in place.
+
+    Callers gate this on `mech_tables=True` only, exactly like the range
+    keys: off, rows carry no grid-align keys and stay bit-identical.
+    Values are the level's own cast-geometry facts (1.0 = the cast
+    requires line-of-sight / a straight line / a diagonal), priced by
+    `mechanics.grid_align_columns_for_level` into `mech`
+    (`mechanic_columns_jsonl` reads the graph spellings need_los /
+    cast_in_line / cast_in_diagonal; a mech dict predating the keys
+    falls back to the level row's own fields, raw or graph spelling).
+    No ally flip: alignment constrains geometry, not the target side.
+    """
+    mech = mech or {}
+    grid = grid_align_columns_for_level(level_row)
+    for key in ("test_los", "cast_in_line", "cast_in_diagonal"):
+        row[key] = float(mech.get(key, grid.get(key, 0.0)) or 0.0)
     return row
 
 
@@ -1953,6 +1979,7 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_range_steal", "range_steal"),
     ("spell_range_lock", "range_lock"),
     ("spell_range_lock_spell", "range_lock_spell"),
+    ("spell_range_can_boost", "range_can_boost"),
     ("spell_teleport_kind", "teleport_kind"),
     ("spell_teleport_ref", "teleport_ref"),
     ("spell_swap", "swap"),
@@ -1962,6 +1989,9 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_zone_radius", "zone_radius"),
     ("spell_zone_damage", "zone_damage"),
     ("spell_zone_spell", "zone_spell"),
+    ("spell_test_los", "test_los"),
+    ("spell_cast_in_line", "cast_in_line"),
+    ("spell_cast_in_diagonal", "cast_in_diagonal"),
 )
 
 #: Per-element `[B, N, S, 5]` twin of `MECH_TABLE_ROW_KEYS`, same contract.
@@ -1974,8 +2004,11 @@ MECH_ELEM_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
 
 #: Scalar default for a mech table whose row carries no value. Every column
 #: is 0 (absent column == no effect) except `spell_cooldown_set`, whose
-#: build default is -1 ("no set" -- see `_apply_family_columns`).
-MECH_TABLE_DEFAULTS: Dict[str, float] = {"spell_cooldown_set": -1.0}
+#: build default is -1 ("no set" -- see `_apply_family_columns`), and
+#: `spell_range_can_boost`, whose carriage default is 1.0 (only an
+#: explicit False on the level gates -- see `_apply_range_columns`).
+MECH_TABLE_DEFAULTS: Dict[str, float] = {"spell_cooldown_set": -1.0,
+                                         "spell_range_can_boost": 1.0}
 
 
 def _matcher_float(value: object) -> Optional[float]:
@@ -2756,6 +2789,7 @@ class FightAdapter:
                 _apply_buff_columns(row, mech)
                 _apply_range_columns(row, lv, mech)
                 _apply_telezone_columns(row, mech)
+                _apply_grid_align(row, lv, mech)
                 _apply_limit_columns(row, lv)
                 _apply_family_columns(row, lv, mech, caster_ctx)
                 _apply_self_columns(row, lvx, caster_ctx)
@@ -2853,6 +2887,7 @@ class FightAdapter:
                             _apply_buff_columns(row, mech)
                             _apply_range_columns(row, lv, mech)
                             _apply_telezone_columns(row, mech)
+                            _apply_grid_align(row, lv, mech)
                             _apply_limit_columns(row, lv)
                             _apply_family_columns(row, lv, mech, crit_ctx)
                             _apply_self_columns(row, lvx, crit_ctx)
@@ -3092,8 +3127,11 @@ class FightAdapter:
             # modifiable, 0 = none, the roll_clamp shape), and the two
             # referenced-spell scalars `spell_range_spell` /
             # `spell_range_lock_spell` (0 = none, the immunity_spell /
-            # dispel_spell shape). `range_can_boost` carriage stays on
-            # the row only -- no table this wave.
+            # dispel_spell shape), and the boostability gate
+            # `spell_range_can_boost` (1.0 unless the level explicitly
+            # carries False -- the row carriage in `_apply_range_columns`;
+            # the table default mirrors it, so a row with no carriage
+            # reads boostable, never gated).
             tables["spell_range_delta"] = table(
                 "range_delta", lambda r: r.get("range_delta", 0.0))
             tables["spell_range_spell_delta"] = table(
@@ -3106,6 +3144,8 @@ class FightAdapter:
                 "range_lock", lambda r: r.get("range_lock", 0.0))
             tables["spell_range_lock_spell"] = table(
                 "range_lock_spell", lambda r: r.get("range_lock_spell", 0.0))
+            tables["spell_range_can_boost"] = table(
+                "range_can_boost", lambda r: r.get("range_can_boost", 1.0))
             # Teleport/swap/carry/throw/zone family (physics-only like
             # the columns above: the env position/zone application
             # consuming them is follow-up work, so `observe` never emits
@@ -3150,6 +3190,22 @@ class FightAdapter:
                 "zone_damage", lambda r: r.get("zone_damage", 0.0))
             tables["spell_zone_spell"] = table(
                 "zone_spell", lambda r: r.get("zone_spell", 0.0))
+            # Grid-alignment carriage (physics-only, `env.GRID_ALIGN_TABLES`:
+            # env enforces in grid mode, `observe` never emits them, so
+            # width is unchanged). Presence-gated on this same flag: with
+            # `mech_tables=False` none of the three keys exist and the
+            # board plays unconstrained, bit-identical to before. 1.0 =
+            # the cast requires line-of-sight (`spell_test_los`, graph
+            # `need_los` / raw `castTestLos`), a straight line
+            # (`spell_cast_in_line`), or a diagonal
+            # (`spell_cast_in_diagonal`), priced off the level row by
+            # `_apply_grid_align`.
+            tables["spell_test_los"] = table(
+                "test_los", lambda r: r.get("test_los", 0.0))
+            tables["spell_cast_in_line"] = table(
+                "cast_in_line", lambda r: r.get("cast_in_line", 0.0))
+            tables["spell_cast_in_diagonal"] = table(
+                "cast_in_diagonal", lambda r: r.get("cast_in_diagonal", 0.0))
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
         for _ai, _rows in slots.items():
             for _si, _r in enumerate(_rows):

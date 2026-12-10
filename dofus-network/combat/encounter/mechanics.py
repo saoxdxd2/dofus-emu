@@ -788,6 +788,45 @@ def range_can_boost_of(level: Dict[str, Any]) -> Optional[bool]:
     return None
 
 
+def _grid_align_flag(source: Dict[str, Any], *keys: str) -> float:
+    """1.0 when the first present of `keys` on `source` is truthy, else 0.0.
+
+    Grid-alignment carriage under its three spellings (`castTestLos` raw
+    spelllevels, `need_los` graph rows, `los` typed records): the first
+    spelling a source carries wins, mirroring `range_can_boost_of`'s
+    two-spelling lookup above. Absent everywhere reads unconstrained
+    (0.0) -- the pre-emission read, never a guessed constraint.
+    """
+    if not isinstance(source, dict):
+        return 0.0
+    for key in keys:
+        if key in source and source[key] is not None:
+            return 1.0 if source[key] else 0.0
+    return 0.0
+
+
+def grid_align_columns_for_level(level: Dict[str, Any]) -> Dict[str, float]:
+    """Cast-geometry row keys (`test_los`/`cast_in_line`/`cast_in_diagonal`).
+
+    1.0 when the level requires line-of-sight / a straight line / a
+    diagonal, read off the same source fields the feature record types
+    (`castTestLos`/`castInLine`/`castInDiagonal` on raw level rows);
+    graph rows carry the snake spellings (`need_los`/`cast_in_line`/
+    `cast_in_diagonal`) and typed records the short ones (`los`/`line`/
+    `diagonal`). Physics only: `env` refuses unconstrained-grid casts
+    violating a set flag in grid mode (env.GRID_ALIGN_TABLES); every
+    other consumer ignores the keys exactly as before.
+    """
+    return {
+        "test_los": _grid_align_flag(level, "castTestLos", "need_los",
+                                     "test_los", "los"),
+        "cast_in_line": _grid_align_flag(level, "castInLine", "cast_in_line",
+                                         "line"),
+        "cast_in_diagonal": _grid_align_flag(level, "castInDiagonal",
+                                             "cast_in_diagonal", "diagonal"),
+    }
+
+
 def range_columns_for_effects(effects,
                               range_can_boost: Optional[bool] = None
                               ) -> Dict[str, float]:
@@ -1589,7 +1628,8 @@ def mechanic_columns(level: Dict[str, Any],
            "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
            "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
            "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
-           "aura": 0.0}
+           "aura": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
+           "cast_in_diagonal": 0.0}
     expanded = _expanded_effects(level, level_resolver)
     # Range-modifier family (see `range_columns_for_effects`): caster delta
     # gated on this level's explicit rangeCanBeBoosted, per-spell delta /
@@ -1597,6 +1637,10 @@ def mechanic_columns(level: Dict[str, Any],
     # parent level (the summon attribution residual).
     _range_boost = range_can_boost_of(level)
     out.update(range_columns_for_effects(expanded, _range_boost))
+    # Cast-geometry carriage (grid-align): read off the level's own
+    # castTestLos/castInLine/castInDiagonal fields (the same source
+    # `encode_level` types into los/line/diagonal), never effect-priced.
+    out.update(grid_align_columns_for_level(level))
     # Teleport/swap/carry/throw/zone family (see
     # `telezone_columns_for_effects`): kind/ref/radius/spell priced off
     # the expanded list; trap/glyph payload damage resolves through
@@ -1756,6 +1800,16 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         "zone_spell": float(rec.get("zone_spell") or 0.0),
         "bomb_count": float(rec.get("bomb_count") or 0.0),
         "aura": float(rec.get("aura") or 0.0),
+        # Grid-alignment carriage off the record: explicit row keys win,
+        # then the typed record's los/line/diagonal (encode_level /
+        # encode_official), then a level-shaped record's raw/graph
+        # spellings. Absent everywhere reads unconstrained 0.0.
+        "test_los": _grid_align_flag(rec, "test_los", "los", "castTestLos",
+                                     "need_los"),
+        "cast_in_line": _grid_align_flag(rec, "cast_in_line", "line",
+                                         "castInLine"),
+        "cast_in_diagonal": _grid_align_flag(rec, "cast_in_diagonal",
+                                             "diagonal", "castInDiagonal"),
         # Heuristic buff columns off the record (`encode_level` prices them
         # from effect ids; official-prose records carry none -> honest 0).
         "buff_ap": float(rec.get("buff_ap") or 0.0),

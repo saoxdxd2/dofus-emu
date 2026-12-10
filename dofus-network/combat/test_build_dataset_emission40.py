@@ -39,7 +39,30 @@ PRICED_ROW = {
     "cooldown_mod_spell": 456.0, "cooldown_mod": 1.0, "cooldown_set": 4.0,
     "self_damage": 7.0, "self_damage_elem": [1.0, 2.0, 3.0, 4.0, 5.0],
     "self_heal": 9.0,
+    # w49 wave2 priced keys (CONTRACT_WAVE2 below): the Touch-row shape
+    # the enemy write loop must flow into the wave2 tables.
+    "buff_ap": 1.0, "buff_power": 4.0, "buff_resist": [0.0, 1.0, 0.0, 0.0, 2.0],
+    "range_delta": 3.0, "range_can_boost": 0.0,
+    "teleport_kind": 2.0, "zone_kind": 1.0,
+    "test_los": 1.0, "cast_in_diagonal": 1.0,
 }
+
+# w49 wave2 contract (build_dataset.WAVE2_PHYSICS_KEYS + the buff vector
+# and active siblings): registered like CONTRACT above, written per row
+# in both loops; `range_can_boost` defaults 1.0 (boostable -- only an
+# explicit False on a level gates, the live-adapter carriage rule).
+CONTRACT_WAVE2 = ("spell_buff_ap", "spell_buff_mp", "spell_buff_power",
+                  "spell_buff_range", "spell_buff_resist",
+                  "spell_buff_shield", "spell_buff_active",
+                  "spell_range_delta", "spell_range_spell_delta",
+                  "spell_range_spell", "spell_range_steal",
+                  "spell_range_lock", "spell_range_lock_spell",
+                  "spell_range_can_boost", "spell_teleport_kind",
+                  "spell_teleport_ref", "spell_swap", "spell_carry",
+                  "spell_throw", "spell_zone_kind", "spell_zone_radius",
+                  "spell_zone_damage", "spell_zone_spell",
+                  "spell_test_los", "spell_cast_in_line",
+                  "spell_cast_in_diagonal")
 
 
 class _PricedTouch:
@@ -183,6 +206,60 @@ class PricedEnemyRowTests(unittest.TestCase):
                              col)
         self.assertEqual(0, int(np.count_nonzero(
             data["spell_self_damage_elem"][:, 0])))
+
+
+class Wave2ContractTests(unittest.TestCase):
+    """w49-s2a: `build_dataset.build` registers + emits the wave2 rows."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.data = build_dataset.build(8, 5)
+
+    def test_every_wave2_column_present_with_contract_shape(self):
+        for col in CONTRACT_WAVE2:
+            self.assertIn(col, self.data, col)
+            want = ((8, 5, 4, 5) if col in ("spell_buff_resist",
+                                             "spell_buff_active")
+                    else (8, 5, 4))
+            self.assertEqual(want, self.data[col].shape, col)
+            self.assertEqual(np.float32, self.data[col].dtype, col)
+
+    def test_untyped_rows_read_wave2_defaults(self):
+        data = self.data
+        # Boostable by default: only an explicit False gates.
+        self.assertTrue(bool((data["spell_range_can_boost"] == 1.0).all()))
+        # All-zero by adapter contract (no per-target buffed state).
+        self.assertEqual(0.0, float(data["spell_buff_active"].max()))
+        # Buff/range/telezone families type honest zeros on both row
+        # sources here (official rows via `columns_from_record`,
+        # invented enemy lines); grid-align player values come from the
+        # encyclopedia characteristics and are not pinned zero.
+        for col in CONTRACT_WAVE2:
+            if col in ("spell_range_can_boost", "spell_buff_resist",
+                       "spell_buff_active", "spell_test_los",
+                       "spell_cast_in_line", "spell_cast_in_diagonal"):
+                continue
+            self.assertEqual(0, int(np.count_nonzero(data[col])), col)
+
+    def test_priced_touch_rows_reach_wave2_enemy_tables(self):
+        data = build_dataset.build(8, 11, touch=_PricedTouch(), stats={})
+        alive = data["alive"][:, 1:]
+        self.assertTrue(bool(alive.any()))
+        for key, want in PRICED_ROW.items():
+            col = "spell_" + key
+            if col not in CONTRACT_WAVE2 or key == "buff_resist":
+                continue
+            np.testing.assert_array_equal(
+                data[col][:, 1:, 0][alive],
+                np.full(int(alive.sum()), want, dtype=np.float32), col)
+        np.testing.assert_array_equal(
+            data["spell_buff_resist"][:, 1:, 0][alive],
+            np.broadcast_to(
+                np.array(PRICED_ROW["buff_resist"], dtype=np.float32),
+                (int(alive.sum()), 5)))
+        # Player slot stays on the boostable default (official rows
+        # carry no range_can_boost carriage).
+        self.assertTrue(bool((data["spell_range_can_boost"][:, 0, :] == 1.0).all()))
 
 
 if __name__ == "__main__":
