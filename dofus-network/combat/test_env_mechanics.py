@@ -35,8 +35,9 @@ import numpy as np
 
 from combat.encounter import boss_rules
 from combat.encounter.backend import XP
-from combat.encounter.env import (Config, RULE_INDEX, TRIGGER_INDEX, action_masks,
-                                  initial_state, observe, step)
+from combat.encounter.env import (BUFF_POOL_STATE_KEYS, Config, RULE_INDEX,
+                                  TRIGGER_INDEX, action_masks, initial_state, observe,
+                                  step)
 
 DN = Path(__file__).resolve().parent.parent
 
@@ -4465,6 +4466,413 @@ class StealPayOnceTests(unittest.TestCase):
         # (distance gap 3-1=2 <= loss 3): negative deltas ADD value.
         self.assertAlmostEqual(float(np.asarray(value)[0, 0, 0, 1]),
                                43.6667, places=3)
+
+
+
+class BuffPoolEnvTests(unittest.TestCase):
+    """Buff/range pools execute (SPEC s1): resist/power arm beside shield on
+    the shield recipient (ADD + max-rounds, -1 permanent), tick at the acted
+    boundary, clear on death, fold into damage/steal at step entry, and move
+    effective max range through f["rmax_eff"] (can_boost-gated, ref-matched
+    per-spell, floored at rmin). Boards are 1v1 pairwise: slot0 damage
+    (100 earth, AP12), slot1 ally buff (AP12), slots2-3 per-test carriers.
+    """
+
+    def _pool_board(self, *, sequential=False, first_team=0, dist=3.0,
+                    player_hp=300.0, player_max=None, enemy_hp=200.0,
+                    enemy_max=None, damage=100.0, duration=2.0):
+        cfg = Config(allies=1, enemies=1, spells=4, max_rounds=8, max_dist=12,
+                     casts_per_turn=4, sequential_casts=sequential)
+        spec = {
+            "hp": XP.asarray([[player_hp, enemy_hp]]),
+            "max_hp": XP.asarray([[player_max if player_max is not None else player_hp,
+                                   enemy_max if enemy_max is not None else enemy_hp]]),
+            "ap_max": XP.asarray([[12.0, 12.0]]),
+            "mp_max": XP.asarray([[0.0, 0.0]]),
+            "power": XP.asarray([[0.0, 0.0]]),
+            "res": XP.zeros((1, 2, 5)),
+            "dist": XP.asarray([[[0.0, dist], [dist, 0.0]]]),
+            "initiative": XP.asarray([[0.0, 1.0]]),
+            "alive": XP.asarray([[True, True]]),
+            "first_team": XP.asarray([first_team], dtype="int32"),
+        }
+
+        def col(vals, dtype=np.float32, default=0.0):
+            arr = np.full((1, 2, cfg.spells), default, dtype)
+            for (a, sl), v in vals.items():
+                arr[0, a, sl] = v
+            return XP.asarray(arr)
+
+        both = {(a, sl): 1 for a in (0, 1) for sl in range(4)}
+        tables = {
+            "spell_ap": col({k: 12.0 for k in both}),
+            "spell_rmin": col({(a, 0): 1.0 for a in (0, 1)}),
+            "spell_rmax": col({k: 6.0 for k in both}),
+            "spell_damage": col({(0, 0): damage, (1, 0): damage}),
+            "spell_heal": col({}),
+            "spell_element": col({(0, 0): 1, (1, 0): 1}, np.int32),
+            "spell_ally": col({(0, 1): True, (1, 1): True}, bool),
+            "spell_duration": col({(a, 1): duration for a in (0, 1)}),
+            # Pool tables present (zeroed); tests arm by setting cells.
+            "spell_buff_resist": XP.zeros((1, 2, cfg.spells, 5)),
+            "spell_buff_power": col({}),
+            "spell_buff_ap": col({}),
+            "spell_buff_mp": col({}),
+            "spell_buff_duration": col({}),
+            "spell_range_delta": col({}),
+            "spell_range_spell_delta": col({}),
+            "spell_range_spell": col({}),
+            "spell_range_steal": col({}),
+            "spell_range_lock": col({}),
+            "spell_range_lock_spell": col({}),
+            "spell_range_can_boost": col({}, default=1.0),
+            "spell_ids": col({(a, sl): 500 + sl for a in (0, 1) for sl in range(4)}),
+        }
+        return spec, tables, cfg
+
+    def _set(self, tables, key, actor, slot, value):
+        if key not in tables:
+            _shape = np.asarray(tables["spell_ap"]).shape
+            tables[key] = XP.zeros(_shape, np.float32)
+        arr = np.asarray(tables[key]).copy()
+        arr[0, actor, slot] = value
+        tables[key] = XP.asarray(arr)
+
+    def _set_vec(self, tables, key, actor, slot, vec):
+        arr = np.asarray(tables[key]).copy()
+        arr[0, actor, slot] = vec
+        tables[key] = XP.asarray(arr)
+
+    def _acts(self, cfg, p_spell, p_tgt, e_spell, e_tgt):
+        return {"move": XP.asarray([[1, 1]], dtype="int32"),
+                "spell": XP.asarray([[p_spell, e_spell]], dtype="int32"),
+                "target": XP.asarray([[p_tgt, e_tgt]], dtype="int32")}
+
+    def _hp(self, state, actor):
+        return float(np.asarray(state["hp"])[0, actor])
+
+    def _pl(self, state, key, actor=0):
+        return float(np.asarray(state[key])[0, actor])
+
+    def _mask_target(self, state, tables, cfg, actor, slot, tgt):
+        masks = action_masks(state, tables, cfg)
+        return bool(np.asarray(masks["target"])[0, actor, slot, tgt])
+
+    def test_resist_pool_arms_ticks_expires_and_permanent(self):
+        for dur, want_hits in ((2.0, (60.0, 100.0)), (1.0, (100.0, 100.0)),
+                               (-1.0, (60.0, 60.0))):
+            with self.subTest(duration=dur):
+                spec, tables, cfg = self._pool_board(duration=dur)
+                self._set_vec(tables, "spell_buff_resist", 0, 1,
+                              [0.0, 40.0, 0.0, 0.0, 0.0])
+                state = initial_state(spec, tables, cfg)
+                obs0, _, _ = observe(state, tables, cfg)
+                state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0), tables, cfg)
+                if dur == 1.0:
+                    # Duration-1 self-buff ticks out at its own step's end.
+                    self.assertEqual(0.0, self._pl(state, "resist_rounds"))
+                    self.assertEqual(0.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
+                else:
+                    self.assertEqual(40.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
+                    self.assertEqual(-1.0 if dur < 0 else dur - 1.0,
+                                     self._pl(state, "resist_rounds"))
+                    obs1, _, _ = observe(state, tables, cfg)
+                    self.assertEqual(obs0.shape, obs1.shape)
+                    # Earth resist feat: scalar board slot 8+1 at 40/100.
+                    self.assertAlmostEqual(0.4, float(np.asarray(obs1)[0, 0, 9]), places=5)
+                state = step(state, self._acts(cfg, cfg.spells, 0, 0, 0), tables, cfg)
+                self.assertEqual(300.0 - want_hits[0], self._hp(state, 0),
+                                 "resist_mod must cut the exact 100-damage hit")
+                state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0), tables, cfg)
+                if dur < 0:
+                    self.assertEqual(40.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
+                    self.assertEqual(-1.0, self._pl(state, "resist_rounds"))
+                else:
+                    self.assertEqual(0.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
+                state = step(state, self._acts(cfg, cfg.spells, 0, 0, 0), tables, cfg)
+                self.assertEqual(300.0 - want_hits[0] - want_hits[1], self._hp(state, 0))
+
+    def test_power_pool_exact_outgoing_change_and_expiry(self):
+        spec, tables, cfg = self._pool_board(enemy_hp=500.0)
+        self._set(tables, "spell_buff_power", 0, 1, 100.0)
+        state = initial_state(spec, tables, cfg)
+        state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0), tables, cfg)
+        self.assertEqual(100.0, self._pl(state, "power_mod"))
+        self.assertEqual(1.0, self._pl(state, "power_rounds"))  # dur2 ticked once
+        obs, _, _ = observe(state, tables, cfg)
+        self.assertAlmostEqual(0.5, float(np.asarray(obs)[0, 0, 7]), places=5)
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0), tables, cfg)
+        state = step(state, self._acts(cfg, 0, 1, cfg.spells, 0), tables, cfg)
+        self.assertEqual(300.0, self._hp(state, 1),
+                         "100 base at +100% power must pay exactly 200")
+        self.assertEqual(0.0, self._pl(state, "power_mod"),
+                         "duration-2 pool expires at the holder's second turn end")
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0), tables, cfg)
+        state = step(state, self._acts(cfg, 0, 1, cfg.spells, 0), tables, cfg)
+        self.assertEqual(200.0, self._hp(state, 1), "expired pool pays the raw 100")
+        # Control: same hit with the buff column zeroed pays 100.
+        spec, tables, cfg = self._pool_board(enemy_hp=500.0)
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts(cfg, 0, 1, cfg.spells, 0), tables, cfg)
+        self.assertEqual(400.0, self._hp(state, 1))
+
+    def test_ally_ap_gain_arms_and_refills(self):
+        for label, use_delta in (("ap_delta", True), ("buff_ap", False)):
+            with self.subTest(column=label):
+                spec, tables, cfg = self._pool_board()
+                spec["mp_max"] = XP.asarray([[4.0, 4.0]])
+                if use_delta:
+                    self._set(tables, "spell_ap_delta", 0, 1, 4.0)
+                    self._set(tables, "spell_mp_delta", 0, 1, 2.0)
+                else:
+                    tables.pop("spell_ap_delta", None)
+                    tables.pop("spell_mp_delta", None)
+                    self._set(tables, "spell_buff_ap", 0, 1, 4.0)
+                    self._set(tables, "spell_buff_mp", 0, 1, 2.0)
+                state = initial_state(spec, tables, cfg)
+                state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0), tables, cfg)
+                self.assertEqual(4.0, self._pl(state, "ap_mod"),
+                                 "ally ap_gain must arm ap_mod (landed-gated bug)")
+                self.assertEqual(2.0, self._pl(state, "mp_mod"))
+                state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0), tables, cfg)
+                self.assertEqual(16.0, float(np.asarray(state["ap"])[0, 0]),
+                                 "armed +4 AP must refill the holder's next turn")
+                self.assertEqual(6.0, float(np.asarray(state["mp"])[0, 0]))
+                state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0), tables, cfg)
+                self.assertEqual(0.0, self._pl(state, "ap_mod"))
+                state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0), tables, cfg)
+                self.assertEqual(12.0, float(np.asarray(state["ap"])[0, 0]))
+
+    def test_death_clears_all_pools(self):
+        spec, tables, cfg = self._pool_board(player_hp=50.0, first_team=1)
+        state = dict(initial_state(spec, tables, cfg))
+        state["resist_mod"] = XP.asarray([[[10.0] * 5, [0.0] * 5]])
+        state["power_mod"] = XP.asarray([[7.0, 7.0]])
+        state["power_rounds"] = XP.asarray([[-1.0, -1.0]])
+        state["range_mod"] = XP.asarray([[3.0, 0.0]])
+        state["range_spell_mod"] = XP.asarray([[2.0, 0.0]])
+        state["range_spell_ref"] = XP.asarray([[501.0, 0.0]])
+        state["range_lock_ref"] = XP.asarray([[501.0, 0.0]])
+        state["range_lock_val"] = XP.asarray([[1.0, 0.0]])
+        for key in ("resist_rounds", "range_rounds", "range_spell_rounds",
+                    "resist_source", "power_source", "range_source"):
+            state[key] = XP.asarray([[5.0, 5.0]])
+        state = step(state, self._acts(cfg, cfg.spells, 0, 0, 0), tables, cfg)
+        self.assertEqual(0.0, self._hp(state, 0))
+        for key in ("power_mod", "range_mod", "range_spell_mod", "range_spell_ref",
+                    "range_lock_ref", "range_lock_val", "resist_rounds",
+                    "power_rounds", "range_rounds", "range_spell_rounds",
+                    "resist_source", "power_source", "range_source"):
+            self.assertEqual(0.0, self._pl(state, key), key)
+        self.assertEqual(0.0, float(np.asarray(state["resist_mod"])[0, 0].sum()))
+        self.assertEqual(7.0, self._pl(state, "power_mod", actor=1),
+                         "the killer's permanent pool must survive")
+
+    def _range_board(self, *, can_boost0=1.0, dist=5.0):
+        spec, tables, cfg = self._pool_board(dist=dist)
+        self._set(tables, "spell_rmax", 0, 0, 3.0)
+        self._set(tables, "spell_range_delta", 0, 1, 3.0)
+        self._set(tables, "spell_buff_duration", 0, 1, 5.0)
+        self._set(tables, "spell_range_can_boost", 0, 0, can_boost0)
+        return spec, tables, cfg
+
+    def test_range_pool_extends_rmax_and_can_boost_suppresses(self):
+        spec, tables, cfg = self._range_board()
+        state = initial_state(spec, tables, cfg)
+        self.assertFalse(self._mask_target(state, tables, cfg, 0, 0, 1))
+        state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0), tables, cfg)
+        self.assertEqual(3.0, self._pl(state, "range_mod"))
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0), tables, cfg)
+        self.assertTrue(self._mask_target(state, tables, cfg, 0, 0, 1),
+                        "rmax 3 + pool 3 must reach the target at distance 5")
+        state = step(state, self._acts(cfg, 0, 1, cfg.spells, 0), tables, cfg)
+        self.assertEqual(100.0, self._hp(state, 1))
+        # can_boost=False on the damage row suppresses the caster pool...
+        spec, tables, cfg = self._range_board(can_boost0=0.0)
+        state = initial_state(spec, tables, cfg)
+        state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0), tables, cfg)
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0), tables, cfg)
+        self.assertEqual(3.0, self._pl(state, "range_mod"))
+        self.assertFalse(self._mask_target(state, tables, cfg, 0, 0, 1),
+                         "explicit can_boost False must suppress the caster delta")
+        # ...until a 282 unlock (lock -1 on spell 501) re-enables it.
+        self._set(tables, "spell_ally", 0, 2, True)
+        self._set(tables, "spell_range_lock", 0, 2, -1.0)
+        self._set(tables, "spell_range_lock_spell", 0, 2, 500.0)
+        self._set(tables, "spell_buff_duration", 0, 2, 5.0)
+        state = step(state, self._acts(cfg, 2, 0, cfg.spells, 0), tables, cfg)
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0), tables, cfg)
+        self.assertTrue(self._mask_target(state, tables, cfg, 0, 0, 1))
+
+    def test_per_spell_range_ref_match_and_lock_suppression(self):
+        spec, tables, cfg = self._pool_board(dist=5.0)
+        self._set(tables, "spell_rmax", 0, 0, 3.0)
+        self._set(tables, "spell_rmax", 0, 3, 3.0)
+        self._set(tables, "spell_damage", 0, 3, 100.0)
+        self._set(tables, "spell_element", 0, 3, 1)
+        self._set(tables, "spell_ally", 0, 1, True)
+        self._set(tables, "spell_range_spell", 0, 1, 500.0)
+        self._set(tables, "spell_range_spell_delta", 0, 1, 3.0)
+        self._set(tables, "spell_buff_duration", 0, 1, 5.0)
+        state = initial_state(spec, tables, cfg)
+        state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0), tables, cfg)
+        self.assertEqual(3.0, self._pl(state, "range_spell_mod"))
+        self.assertEqual(500.0, self._pl(state, "range_spell_ref"))
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0), tables, cfg)
+        self.assertTrue(self._mask_target(state, tables, cfg, 0, 0, 1),
+                        "281 delta must extend its referenced spell")
+        self.assertFalse(self._mask_target(state, tables, cfg, 0, 3, 1),
+                         "281 delta must not extend a different spell id")
+        # 2995 lock (+1) on 501 suppresses even the explicit per-spell delta.
+        self._set(tables, "spell_ally", 0, 2, True)
+        self._set(tables, "spell_range_lock", 0, 2, 1.0)
+        self._set(tables, "spell_range_lock_spell", 0, 2, 500.0)
+        self._set(tables, "spell_buff_duration", 0, 2, 5.0)
+        state = step(state, self._acts(cfg, 2, 0, cfg.spells, 0), tables, cfg)
+        self.assertEqual(1.0, self._pl(state, "range_lock_val"))
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0), tables, cfg)
+        self.assertFalse(self._mask_target(state, tables, cfg, 0, 0, 1))
+
+    def test_rmax_eff_floors_at_min_range(self):
+        for dist, want in ((2.0, True), (3.0, False), (1.0, False)):
+            with self.subTest(dist=dist):
+                spec, tables, cfg = self._pool_board(dist=dist)
+                self._set(tables, "spell_rmin", 0, 0, 2.0)
+                self._set(tables, "spell_rmax", 0, 0, 3.0)
+                state = dict(initial_state(spec, tables, cfg))
+                state["range_mod"] = XP.asarray([[-5.0, 0.0]])
+                state["range_rounds"] = XP.asarray([[3.0, 0.0]])
+                # rmax_eff = max(3-5, floor 2) = 2: legal exactly at dist 2,
+                # neither at 3 (above eff) nor 1 (below rmin).
+                self.assertEqual(want, self._mask_target(state, tables, cfg, 0, 0, 1))
+
+    def test_range_steal_moves_the_pool(self):
+        spec, tables, cfg = self._pool_board()
+        self._set(tables, "spell_range_steal", 0, 2, 2.0)
+        self._set(tables, "spell_buff_duration", 0, 2, 5.0)
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts(cfg, 2, 1, cfg.spells, 0), tables, cfg)
+        self.assertEqual(2.0, self._pl(state, "range_mod", actor=0))
+        self.assertEqual(-2.0, self._pl(state, "range_mod", actor=1))
+
+    def _steal_pool_board(self, *, power_mod=0.0, enemy_resist=None):
+        spec, tables, cfg = self._pool_board(player_hp=100.0, player_max=200.0,
+                                             damage=0.0)
+        sd = np.zeros((1, 2, cfg.spells), np.float32); sd[0, 0, 0] = 40.0
+        tables["spell_steal_damage"] = XP.asarray(sd)
+        se = np.zeros((1, 2, cfg.spells), np.float32); se[0, 0, 0] = 4.0
+        tables["spell_steal_element"] = XP.asarray(se)
+        state = dict(initial_state(spec, tables, cfg))
+        if power_mod:
+            state["power_mod"] = XP.asarray([[power_mod, 0.0]])
+            state["power_rounds"] = XP.asarray([[5.0, 0.0]])
+        if enemy_resist is not None:
+            rm = np.zeros((1, 2, 5), np.float32); rm[0, 1] = enemy_resist
+            state["resist_mod"] = XP.asarray(rm)
+            state["resist_rounds"] = XP.asarray([[0.0, 5.0]])
+        return state, tables, cfg
+
+    def test_steal_prices_on_effective_pools(self):
+        state, tables, cfg = self._steal_pool_board(power_mod=100.0)
+        state = step(state, self._acts(cfg, 0, 1, cfg.spells, 0), tables, cfg)
+        self.assertEqual(140.0, self._hp(state, 0),
+                         "floor(40 * (100+100)/100 * 0.5) = 40 heal-back on eff power")
+        state, tables, cfg = self._steal_pool_board(
+            enemy_resist=[0.0, 0.0, 0.0, 0.0, 50.0])
+        state = step(state, self._acts(cfg, 0, 1, cfg.spells, 0), tables, cfg)
+        self.assertEqual(110.0, self._hp(state, 0),
+                         "floor(40 * 1.0 * (100-50)/100 * 0.5) = 10 on eff resist")
+
+    def test_heuristic_steal_credit_uses_pools(self):
+        from combat.encounter.heuristic import action_values
+
+        for label, pools, want in (
+                ("raw", {}, 20.0),
+                ("power", {"power_mod": [[100.0, 0.0]]}, 40.0),
+                ("resist", {"resist_mod": [[[0.0] * 5,
+                                            [0.0, 0.0, 50.0, 0.0, 0.0]]]}, 10.0)):
+            with self.subTest(pool=label):
+                spec, tables = board(player_hp=100.0, enemy_hp=200.0,
+                                     spell_damage=0.0, spell_ap=6.0,
+                                     steal_damage=40.0, steal_element=2.0)
+                spec["max_hp"] = XP.asarray([[200.0, 200.0]])
+                spec["first_team"] = XP.asarray([0], dtype="int32")
+                state = dict(initial_state(spec, tables, CFG))
+                for key, val in pools.items():
+                    state[key] = XP.asarray(val)
+                value, _legal, _acting = action_values(state, tables, CFG)
+                self.assertAlmostEqual(want, float(np.asarray(value)[0, 0, 0, 1]),
+                                       places=4)
+
+    def test_dispel_clears_pools(self):
+        for label, key, val in (("dispel_all", "spell_dispel_all", 1.0),
+                                ("dispel_by_spell", "spell_dispel_spell", 501.0)):
+            with self.subTest(dispel=label):
+                spec, tables, cfg = self._pool_board(duration=5.0)
+                self._set_vec(tables, "spell_buff_resist", 0, 1,
+                              [0.0, 40.0, 0.0, 0.0, 0.0])
+                # Buff slot1 id is 501 in this fixture's spell_ids.
+                dt = np.zeros((1, 2, cfg.spells), np.float32); dt[0, 1, 2] = val
+                tables[key] = XP.asarray(dt)
+                state = initial_state(spec, tables, cfg)
+                state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0), tables, cfg)
+                self.assertEqual(40.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
+                if label == "dispel_by_spell":
+                    # slot1's id is 501 (500+slot); the dispel row names it.
+                    self.assertEqual(501.0, self._pl(state, "resist_source"))
+                state = step(state, self._acts(cfg, cfg.spells, 0, 2, 0), tables, cfg)
+                self.assertEqual(0.0, float(np.asarray(state["resist_mod"])[0, 0, 1]),
+                                 "dispel must expire the pool, not just its rounds")
+                self.assertEqual(0.0, self._pl(state, "resist_rounds"))
+
+    def test_sequential_pool_lifecycle(self):
+        spec, tables, cfg = self._pool_board(sequential=True, duration=2.0)
+        self._set_vec(tables, "spell_buff_resist", 0, 1, [0.0, 40.0, 0.0, 0.0, 0.0])             if False else None
+        arr = np.asarray(tables["spell_buff_resist"]).copy()
+        arr[0, 0, 1, 1] = 40.0
+        tables["spell_buff_resist"] = XP.asarray(arr)
+        state = initial_state(spec, tables, cfg)
+        queue = [(0, 0, 1, 0), (1, 1, 0, 0), (0, 0, cfg.spells, 0), (1, 1, 0, 0)]
+        want_hp = [300.0, 240.0, 240.0, 140.0]
+        for step_no, (team_want, pos_want, spell, tgt) in enumerate(queue):
+            self.assertEqual(team_want, int(np.asarray(state["acting_team"])[0]))
+            self.assertEqual(pos_want, int(np.asarray(state["turn_pos"])[0]))
+            acts = {"move": XP.asarray([[1, 1]], dtype="int32"),
+                    "spell": XP.asarray([[spell, spell]], dtype="int32"),
+                    "target": XP.asarray([[tgt, tgt]], dtype="int32")}
+            state = step(state, acts, tables, cfg)
+            self.assertEqual(want_hp[step_no], self._hp(state, 0),
+                             "seq step %d" % step_no)
+            if step_no == 0:
+                self.assertEqual(40.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
+                self.assertEqual(1.0, self._pl(state, "resist_rounds"))
+            if step_no == 2:
+                self.assertEqual(0.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
+
+    def test_no_pool_tables_no_pool_state_and_zero_identity(self):
+        spec, tables = board()
+        state = initial_state(spec, tables, CFG)
+        for key in BUFF_POOL_STATE_KEYS + ("resist_source", "power_source", "range_source"):
+            self.assertNotIn(key, state)
+        zed = dict(tables)
+        zed["spell_buff_resist"] = XP.zeros((1, 2, CFG.spells, 5))
+        for key in ("spell_buff_power", "spell_buff_ap", "spell_buff_mp",
+                    "spell_buff_duration", "spell_range_delta",
+                    "spell_range_spell_delta", "spell_range_spell",
+                    "spell_range_steal", "spell_range_lock",
+                    "spell_range_lock_spell"):
+            zed[key] = XP.zeros((1, 2, CFG.spells))
+        zed["spell_range_can_boost"] = XP.ones((1, 2, CFG.spells))
+        plain = initial_state(spec, tables, CFG)
+        zeroed = initial_state(spec, zed, CFG)
+        self.assertIn("resist_mod", zeroed)
+        for _ in range(3):
+            plain = step(plain, act(spell=0, target=1), tables, CFG)
+            zeroed = step(zeroed, act(spell=0, target=1), zed, CFG)
+            for key in ("hp", "ap", "mp", "dist", "alive"):
+                np.testing.assert_array_equal(np.asarray(plain[key]),
+                                              np.asarray(zeroed[key]), err_msg=key)
+
 
 
 if __name__ == "__main__":

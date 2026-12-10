@@ -233,6 +233,26 @@ DURATION_CUT_TABLES = ("spell_duration_cut",)
 DISPEL_TABLES = ("spell_dispel_spell", "spell_dispel_all")
 ROLL_CLAMP_TABLES = ("spell_roll_clamp", "spell_roll_clamp_duration")
 STEAL_TABLES = ("spell_steal_damage", "spell_steal_element")
+# Buff/range pools (SPEC s1): resist/power granted by a cast accumulate on
+# the recipient until their rounds expire, and the signed caster range delta
+# (`spell_range_delta` only -- `spell_buff_range` is its positive-half
+# heuristic duplicate and is never armed here, or range double-counts) moves
+# the caster's/target's effective max range. Physics-only like SHIELD_TABLES:
+# not in MECH_TABLES, `observe` folds the same pools into the existing
+# power/resist/rmax slots so widths are unchanged. Presence-gated: no pool
+# table (and no pool state carried in), no pool arrays, and every fold below
+# is the identity. Duration comes from `spell_buff_duration` when carried,
+# else the row's `spell_duration` floored at 1; -1 is permanent, stored
+# verbatim and never decremented. AP/MP buffs reuse ap_mod/mp_mod/mod_rounds.
+BUFF_POOL_TABLES = ("spell_buff_resist", "spell_buff_power", "spell_buff_ap",
+                    "spell_buff_mp", "spell_range_delta",
+                    "spell_range_spell_delta", "spell_range_spell",
+                    "spell_range_steal", "spell_range_lock",
+                    "spell_range_lock_spell", "spell_buff_duration")
+BUFF_POOL_STATE_KEYS = ("resist_mod", "power_mod", "range_mod",
+                        "range_spell_mod", "range_spell_ref", "range_lock_ref",
+                        "range_lock_val", "resist_rounds", "power_rounds",
+                        "range_rounds", "range_spell_rounds")
 HOT_TABLES = ("spell_triggered_start_of_turn_heal",
               "spell_triggered_end_of_turn_heal")
 IMMUNITY_TABLES = ("spell_immunity_spell", "spell_immunity_duration")
@@ -831,6 +851,25 @@ def initial_state(spec: Dict[str, jax.Array],
         # Presence-gated like the timers above: one shield pool per actor,
         # absorbing damage before HP until depleted (no expiry).
         state["shield"] = jnp.zeros((batch, cfg.n_actors))
+    if any(key in tables for key in BUFF_POOL_TABLES):
+        # Buff/range pools beside shield (see BUFF_POOL_TABLES): resist is a
+        # per-element vector like `res`, power/range scalars, one per-spell
+        # range slot and one lock slot (last-wins), per-family rounds, and an
+        # origin spell id per family for 406 dispel matching.
+        state["resist_mod"] = jnp.zeros((batch, cfg.n_actors, 5))
+        state["power_mod"] = jnp.zeros((batch, cfg.n_actors))
+        state["range_mod"] = jnp.zeros((batch, cfg.n_actors))
+        state["range_spell_mod"] = jnp.zeros((batch, cfg.n_actors))
+        state["range_spell_ref"] = jnp.zeros((batch, cfg.n_actors))
+        state["range_lock_ref"] = jnp.zeros((batch, cfg.n_actors))
+        state["range_lock_val"] = jnp.zeros((batch, cfg.n_actors))
+        state["resist_rounds"] = jnp.zeros((batch, cfg.n_actors))
+        state["power_rounds"] = jnp.zeros((batch, cfg.n_actors))
+        state["range_rounds"] = jnp.zeros((batch, cfg.n_actors))
+        state["range_spell_rounds"] = jnp.zeros((batch, cfg.n_actors))
+        state["resist_source"] = jnp.zeros((batch, cfg.n_actors))
+        state["power_source"] = jnp.zeros((batch, cfg.n_actors))
+        state["range_source"] = jnp.zeros((batch, cfg.n_actors))
     if any(key in tables for key in LIMIT_TABLES):
         # Presence-gated like the dot/state timers: a corpus without the
         # columns has no counter arrays and plays bit-for-bit as before.
@@ -1029,7 +1068,20 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("cooldown_set", "spell_cooldown_set", -1.0),
             ("spell_id", "spell_ids", -1.0),
             ("dmg_min", "spell_dmg_min", 0.0),
-            ("dmg_max", "spell_dmg_max", 0.0)):
+            ("dmg_max", "spell_dmg_max", 0.0),
+            ("buff_ap", "spell_buff_ap", 0.0),
+            ("buff_mp", "spell_buff_mp", 0.0),
+            ("buff_power", "spell_buff_power", 0.0),
+            ("range_delta", "spell_range_delta", 0.0),
+            ("range_spell_delta", "spell_range_spell_delta", 0.0),
+            ("range_spell", "spell_range_spell", 0.0),
+            ("range_steal", "spell_range_steal", 0.0),
+            ("range_lock", "spell_range_lock", 0.0),
+            ("range_lock_spell", "spell_range_lock_spell", 0.0),
+            # Absent table reads boostable (1.0): explicit-False rows were
+            # already priced 0 at emission, so an absent gate applies the
+            # emitted delta exactly as today.
+            ("range_can_boost", "spell_range_can_boost", 1.0)):
         if table_key in tables:
             out[out_key] = tables[table_key][b, i, idx]
         else:
@@ -1042,8 +1094,13 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("damage_elem", "spell_damage_elem"),
             ("triggered_start_of_turn_elem", "spell_triggered_start_of_turn_elem"),
             ("triggered_end_of_turn_elem", "spell_triggered_end_of_turn_elem"),
-            ("self_damage_elem", "spell_self_damage_elem")):
+            ("self_damage_elem", "spell_self_damage_elem"),
+            ("buff_resist", "spell_buff_resist")):
         out[out_key] = tables[table_key][b, i, idx] if table_key in tables else None
+    # Buff duration is None when the table is absent (arm sites fall back to
+    # `duration`); a carried 0 there falls back the same way at the arm site.
+    out["buff_duration"] = (tables["spell_buff_duration"][b, i, idx]
+                            if "spell_buff_duration" in tables else None)
     if ("spell_self_damage_elem" in tables
             and tables["spell_self_damage_elem"].ndim == 3):
         # Legacy live_adapter emission: a scalar dominant-element index per
@@ -1061,6 +1118,82 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
         out["self_damage_elem"] = (jnp.arange(5) == elem_idx[:, None]
                                    ).astype(amt.dtype) * amt[:, None]
     return out
+
+
+def _pool_rounds_after(old, armed, dur):
+    """Rounds after arming one pool slot: max(old, dur) on an arm, verbatim
+    old otherwise -- except a negative dur (the permanent -1) which stores
+    -1 outright, so a permanent grant is never shortened to the old timer.
+    `dur` <= 0 non-negative arms floor at 1 (a 0-duration row still lasts
+    the holder's current turn boundary, the ap_mod precedent)."""
+    return jnp.where(armed,
+                     jnp.where(dur < 0.0, -1.0, jnp.maximum(old, jnp.maximum(dur, 1.0))),
+                     old)
+
+
+def _pool_tick(rounds, pool, boundary):
+    """One acted-boundary tick for a buff/range pool family: decrement
+    positive rounds at `boundary`, zero the pool where the timer reaches 0
+    (a rounds==0 pool is cleaned at the same boundary). Permanent -1 never
+    decrements and never expires. Returns (new_rounds, new_pool); a [B,N,5]
+    pool broadcasts the expiry mask over its element axis."""
+    new_rounds = jnp.where(boundary & (rounds > 0.0), rounds - 1.0, rounds)
+    expired = boundary & (rounds >= 0.0) & (new_rounds <= 0.0)
+    if pool.ndim == 3:
+        expired = expired[:, :, None]
+    return new_rounds, jnp.where(expired, 0.0, pool)
+
+
+def _rmax_eff(rmax, rmin, can_boost, spell_id, range_mod_c, spell_mod_c,
+              spell_ref_c, lock_ref_c, lock_val_c):
+    """Effective max range for one (caster, spell) under the range pools.
+
+    Client formula (SPEC s1.5): a boostable spell -- static
+    `spell_range_can_boost`, or unlocked by a 282 lock (-1) on this spell id,
+    and not locked by 2995 (+1) -- applies caster pool + ref-matched
+    per-spell pool, floored at max(rmin, min(rmax, 1)). A non-boostable
+    spell still takes its explicit 281/294 per-spell delta (floored at
+    rmin) unless locked. A zero total delta is the identity on rmax, so a
+    zeroed pool board is bit-identical even where rmax < rmin rows exist.
+    All inputs broadcast against each other."""
+    sid = spell_id
+    valid_sid = (sid >= 0.0) & (lock_ref_c != 0.0)
+    spell_match = (spell_ref_c != 0.0) & (sid >= 0.0) & (spell_ref_c == sid)
+    lock_match = valid_sid & (lock_ref_c == sid)
+    spill = jnp.where(spell_match, spell_mod_c, 0.0)
+    locked = lock_match & (lock_val_c > 0.0)
+    boostable = ((can_boost > 0.0) | (lock_match & (lock_val_c < 0.0))) & ~locked
+    delta = range_mod_c + spill
+    eff_boost = jnp.maximum(rmax + delta, jnp.maximum(rmin, jnp.minimum(rmax, 1.0)))
+    eff_static = jnp.maximum(rmax + spill, rmin)
+    eff = jnp.where(locked, rmax, jnp.where(boostable, eff_boost, eff_static))
+    eff = jnp.where(boostable & (delta == 0.0), rmax, eff)
+    eff = jnp.where(~boostable & ~locked & (spill == 0.0), rmax, eff)
+    return eff
+
+
+def _rmax_eff_grid(state, tables, rmax_grid):
+    """[B,N,S] effective rmax under the state's range pools, or `rmax_grid`
+    unchanged when the state carries no pools (legacy identity)."""
+    if "range_mod" not in state:
+        return rmax_grid
+    shape = rmax_grid.shape
+    batch, n = shape[0], shape[1]
+    sid = (tables["spell_ids"] if "spell_ids" in tables
+           else jnp.full(shape, -1.0))
+    can = (tables["spell_range_can_boost"] if "spell_range_can_boost" in tables
+           else jnp.ones(shape))
+    def _pool(key):
+        v = state.get(key, jnp.zeros((batch, n)))
+        return jnp.broadcast_to(v[:, :, None], shape)
+    vals = jnp.broadcast_arrays(rmax_grid,
+                                jnp.broadcast_to(tables["spell_rmin"], shape),
+                                jnp.broadcast_to(can, shape),
+                                jnp.broadcast_to(sid, shape),
+                                _pool("range_mod"), _pool("range_spell_mod"),
+                                _pool("range_spell_ref"), _pool("range_lock_ref"),
+                                _pool("range_lock_val"))
+    return _rmax_eff(*vals)
 
 
 def _limit_ok(f, cast_turn, cast_target, cast_fight, cast_cd, rows, i, idx, tgt):
@@ -1615,6 +1748,33 @@ def step(state: Dict[str, jax.Array],
     has_shield = "spell_shield" in tables
     if has_shield:
         shield = state.get("shield", jnp.zeros((batch, cfg.n_actors)))
+    has_pools = (any(key in tables for key in BUFF_POOL_TABLES)
+                 or any(key in state for key in BUFF_POOL_STATE_KEYS))
+    if has_pools:
+        resist_mod = state.get("resist_mod", jnp.zeros((batch, cfg.n_actors, 5)))
+        power_mod = state.get("power_mod", jnp.zeros((batch, cfg.n_actors)))
+        range_mod = state.get("range_mod", jnp.zeros((batch, cfg.n_actors)))
+        range_spell_mod = state.get("range_spell_mod", jnp.zeros((batch, cfg.n_actors)))
+        range_spell_ref = state.get("range_spell_ref", jnp.zeros((batch, cfg.n_actors)))
+        range_lock_ref = state.get("range_lock_ref", jnp.zeros((batch, cfg.n_actors)))
+        range_lock_val = state.get("range_lock_val", jnp.zeros((batch, cfg.n_actors)))
+        resist_rounds = state.get("resist_rounds", jnp.zeros((batch, cfg.n_actors)))
+        power_rounds = state.get("power_rounds", jnp.zeros((batch, cfg.n_actors)))
+        range_rounds = state.get("range_rounds", jnp.zeros((batch, cfg.n_actors)))
+        range_spell_rounds = state.get("range_spell_rounds", jnp.zeros((batch, cfg.n_actors)))
+        resist_source = state.get("resist_source", jnp.zeros((batch, cfg.n_actors)))
+        power_source = state.get("power_source", jnp.zeros((batch, cfg.n_actors)))
+        range_source = state.get("range_source", jnp.zeros((batch, cfg.n_actors)))
+    # Step-entry fold (SPEC s1.4): effective power/resist are snapshotted once
+    # per step from the pools as they stand at entry; pools armed during this
+    # step bite from the next. No pools -> the raw arrays, bit-identical.
+    if has_pools:
+        power_eff = (power + power_mod[:, :, None] if power.ndim == 3
+                     else power + power_mod)
+        res_eff = res + resist_mod
+    else:
+        power_eff = power
+        res_eff = res
     has_limits = any(key in tables for key in LIMIT_TABLES)
     if has_limits:
         _s_dim = tables["spell_ap"].shape[2]
@@ -1716,6 +1876,17 @@ def step(state: Dict[str, jax.Array],
         tgt = jnp.clip(target[:, i], 0, cfg.n_actors - 1)
         # Per-caster spell-id for origin tagging (406 dispel) and cooldown mods.
         cast_spell_id = f.get("spell_id", jnp.full((batch,), -1.0))
+        if has_pools:
+            # Effective max range once per actor/spell, before any snap /
+            # legality / grid-move consumer: mutate the gathered f dict
+            # (rmax_eff threaded via f, _grid_legality/_grid_move untouched
+            # -- they read f["rmax"], which now carries the eff value).
+            f["rmax_eff"] = _rmax_eff(
+                f["rmax"], f["rmin"], f["range_can_boost"], cast_spell_id,
+                range_mod[rows, i], range_spell_mod[rows, i],
+                range_spell_ref[rows, i], range_lock_ref[rows, i],
+                range_lock_val[rows, i])
+            f["rmax"] = f["rmax_eff"]
 
         # -- movement first ------------------------------------------------
         # The client's turn is walk-then-cast, and `action_masks` admits a spell on
@@ -1806,12 +1977,12 @@ def step(state: Dict[str, jax.Array],
         # Power and resistance do not change inside a turn, so the per-cast
         # amount is computed once; only legality and the target's life are
         # re-read on each repetition.
-        resist = _element_resist(res, tgt, f["element"])
+        resist = _element_resist(res_eff, tgt, f["element"])
         # Per-element power: damage/ticks read this spell element's slot
         # (neutral -> earth), heals the fire/intelligence slot. On a scalar
         # board both pickers return the legacy scalar, unchanged.
-        spell_power = _power_for(power, i, f["element"])
-        heal_power = _heal_power(power, i)
+        spell_power = _power_for(power_eff, i, f["element"])
+        heal_power = _heal_power(power_eff, i)
         base_dmg = f["damage"]
         if has_timer_family:
             # 781/782 roll clamp (client :86617 caster's 781 minimizes outgoing
@@ -1833,8 +2004,8 @@ def step(state: Dict[str, jax.Array],
             # exactly the scalar line's arithmetic on its one element. A
             # zero raw vector pays `scalar_damage` instead (per-row fallback).
             damage = _vec_or_scalar(
-                _elem_total(f["damage_elem"], _power_for_elems(power, i),
-                            _gather_target(res, tgt)),
+                _elem_total(f["damage_elem"], _power_for_elems(power_eff, i),
+                            _gather_target(res_eff, tgt)),
                 scalar_damage, f["damage_elem"])
         else:
             damage = scalar_damage
@@ -1849,14 +2020,14 @@ def step(state: Dict[str, jax.Array],
         # pool, so this is the full post-resist steal amount; the heal-back
         # is caster-side and is not shield-absorbed.
         steal_comp = f.get("steal_damage", jnp.zeros_like(damage)) if has_timer_family else jnp.zeros_like(damage)
-        steal_power = _power_for(power, i, f["steal_element"])
-        steal_resist = _element_resist(res, tgt, f["steal_element"])
+        steal_power = _power_for(power_eff, i, f["steal_element"])
+        steal_resist = _element_resist(res_eff, tgt, f["steal_element"])
         steal_heal = jnp.floor(steal_comp * (100.0 + steal_power) / 100.0
                                * (100.0 - steal_resist) / 100.0 * 0.5)
         if has_self:
             # 1017 inverted: exec caster = parent target, victim = parent caster.
             # Scale by target's power (exec caster), resist by caster's own.
-            tgt_power = _gather_target(power, tgt)
+            tgt_power = _gather_target(power_eff, tgt)
             if f["self_damage_elem"] is not None:
                 # Canonical amounts [B, 5] (sum == spell_self_damage): floor
                 # each element against the exec caster's own power slot and
@@ -1864,10 +2035,10 @@ def step(state: Dict[str, jax.Array],
                 # damage_elem path, with power read from the target row.
                 self_damage = _elem_total(f["self_damage_elem"],
                                           _power_row_elems(tgt_power),
-                                          res[:, i])
+                                          res_eff[:, i])
             else:
                 self_resist = _element_resist(
-                    res, jnp.full((batch,), i, dtype=jnp.int32),
+                    res_eff, jnp.full((batch,), i, dtype=jnp.int32),
                     jnp.zeros((batch,), dtype=jnp.int32))
                 tgt_elem0_power = _power_row_pick(
                     tgt_power, jnp.zeros((batch,), dtype=jnp.int32))
@@ -1909,7 +2080,7 @@ def step(state: Dict[str, jax.Array],
             if has_rules:
                 # The rule path recomputes the damage per repetition: a strip applied by the
                 # previous hit, or a window the previous hit opened, must bite on this one.
-                out = _rule_cast(hp, max_hp, team, alive, dist, dist_legacy, power[:, i], res,
+                out = _rule_cast(hp, max_hp, team, alive, dist, dist_legacy, power_eff[:, i], res_eff,
                                  state["round"], acting, rule_kind, rule_p1, rule_p2,
                                  rule_p3, rule_window, res_strip, strip_rounds,
                                  boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
@@ -1996,8 +2167,8 @@ def step(state: Dict[str, jax.Array],
                     # vector) keeps its scalar tick via the per-row
                     # fallback, like the cast-damage path.
                     tick_vec = _elem_priced(f["triggered_start_of_turn_elem"],
-                                            _power_for_elems(power, i),
-                                            _gather_target(res, tgt))
+                                            _power_for_elems(power_eff, i),
+                                            _gather_target(res_eff, tgt))
                     tick = _vec_or_scalar(jnp.sum(tick_vec, axis=1), scalar_tick,
                                           f["triggered_start_of_turn_elem"])
                     dot_damage_elem = at(dot_damage_elem)[rows, tgt].set(
@@ -2024,7 +2195,7 @@ def step(state: Dict[str, jax.Array],
                 if has_dot_eot_elem and f["triggered_end_of_turn_elem"] is not None:
                     tick_vec_eot = _elem_priced(
                         f["triggered_end_of_turn_elem"],
-                        _power_for_elems(power, i), _gather_target(res, tgt))
+                        _power_for_elems(power_eff, i), _gather_target(res_eff, tgt))
                     tick_eot = _vec_or_scalar(
                         jnp.sum(tick_vec_eot, axis=1), scalar_tick_eot,
                         f["triggered_end_of_turn_elem"])
@@ -2086,6 +2257,75 @@ def step(state: Dict[str, jax.Array],
                 gained = legal & (f["shield"] > 0.0)
                 shield = at(shield)[rows, recip].add(
                     jnp.where(gained, f["shield"], 0.0))
+            if has_pools:
+                # Buff/range pools arm beside shield on the shield recipient
+                # (ally -> target, hostile -> caster): ADD + max-rounds, -1
+                # permanent. Caster range delta is the pinned exception:
+                # positive to the caster, negative to the target. Per-spell
+                # 281/294 overwrites its one slot on the shield recipient;
+                # steal 320 moves range victim -> caster; the 282/2995 lock
+                # sets ref/val on the caster, last-wins, no rounds in v1.
+                recip = jnp.where(f["ally"], tgt, jnp.full_like(tgt, i))
+                _bdur = (f["buff_duration"] if f["buff_duration"] is not None
+                         else f["duration"])
+                _bdur = jnp.where(_bdur == 0.0, f["duration"], _bdur)
+                if f["buff_resist"] is not None:
+                    _rarm = legal & jnp.any(f["buff_resist"] > 0.0, axis=1)
+                    resist_mod = at(resist_mod)[rows, recip].add(
+                        jnp.where(_rarm[:, None], f["buff_resist"], 0.0))
+                    resist_rounds = at(resist_rounds)[rows, recip].set(
+                        _pool_rounds_after(resist_rounds[rows, recip], _rarm, _bdur))
+                    resist_source = at(resist_source)[rows, recip].set(
+                        jnp.where(_rarm, cast_spell_id, resist_source[rows, recip]))
+                _parm = legal & (f["buff_power"] > 0.0)
+                power_mod = at(power_mod)[rows, recip].add(
+                    jnp.where(_parm, f["buff_power"], 0.0))
+                power_rounds = at(power_rounds)[rows, recip].set(
+                    _pool_rounds_after(power_rounds[rows, recip], _parm, _bdur))
+                power_source = at(power_source)[rows, recip].set(
+                    jnp.where(_parm, cast_spell_id, power_source[rows, recip]))
+                _rup = legal & (f["range_delta"] > 0.0)
+                range_mod = at(range_mod)[rows, i].add(
+                    jnp.where(_rup, f["range_delta"], 0.0))
+                range_rounds = at(range_rounds)[rows, i].set(
+                    _pool_rounds_after(range_rounds[rows, i], _rup, _bdur))
+                range_source = at(range_source)[rows, i].set(
+                    jnp.where(_rup, cast_spell_id, range_source[rows, i]))
+                _rdn = legal & (f["range_delta"] < 0.0)
+                range_mod = at(range_mod)[rows, tgt].add(
+                    jnp.where(_rdn, f["range_delta"], 0.0))
+                range_rounds = at(range_rounds)[rows, tgt].set(
+                    _pool_rounds_after(range_rounds[rows, tgt], _rdn, _bdur))
+                range_source = at(range_source)[rows, tgt].set(
+                    jnp.where(_rdn, cast_spell_id, range_source[rows, tgt]))
+                _sarm = legal & (f["range_spell"] != 0.0)
+                range_spell_mod = at(range_spell_mod)[rows, recip].set(
+                    jnp.where(_sarm, f["range_spell_delta"], range_spell_mod[rows, recip]))
+                range_spell_ref = at(range_spell_ref)[rows, recip].set(
+                    jnp.where(_sarm, f["range_spell"], range_spell_ref[rows, recip]))
+                range_spell_rounds = at(range_spell_rounds)[rows, recip].set(
+                    _pool_rounds_after(range_spell_rounds[rows, recip], _sarm, _bdur))
+                range_source = at(range_source)[rows, recip].set(
+                    jnp.where(_sarm, cast_spell_id, range_source[rows, recip]))
+                _tarm = landed & (f["range_steal"] > 0.0)
+                range_mod = at(range_mod)[rows, tgt].add(
+                    jnp.where(_tarm, -f["range_steal"], 0.0))
+                range_mod = at(range_mod)[rows, i].add(
+                    jnp.where(_tarm, f["range_steal"], 0.0))
+                range_rounds = at(range_rounds)[rows, tgt].set(
+                    _pool_rounds_after(range_rounds[rows, tgt], _tarm, _bdur))
+                range_rounds = at(range_rounds)[rows, i].set(
+                    _pool_rounds_after(range_rounds[rows, i], _tarm, _bdur))
+                range_source = at(range_source)[rows, tgt].set(
+                    jnp.where(_tarm, cast_spell_id, range_source[rows, tgt]))
+                range_source = at(range_source)[rows, i].set(
+                    jnp.where(_tarm, cast_spell_id, range_source[rows, i]))
+                _larm = legal & (f["range_lock"] != 0.0)
+                range_lock_ref = at(range_lock_ref)[rows, i].set(
+                    jnp.where(_larm, f["range_lock_spell"], range_lock_ref[rows, i]))
+                range_lock_val = at(range_lock_val)[rows, i].set(
+                    jnp.where(_larm, f["range_lock"], range_lock_val[rows, i]))
+
 
             if has_timer_family:
                 # HoT (108/143 TB, 81 TE): arm timer on target, tick at holder
@@ -2133,6 +2373,33 @@ def step(state: Dict[str, jax.Array],
                 clamp_max_rounds = at(clamp_max_rounds)[rows, tgt].set(_cut(clamp_max_rounds[rows, tgt]))
                 immunity_rounds = at(immunity_rounds)[rows, tgt].set(_cut(immunity_rounds[rows, tgt]))
                 state_rounds = at(state_rounds)[rows, tgt].set(_cut(state_rounds[rows, tgt]))
+                if has_pools:
+                    # 1075 cut reaches the buff/range pools too: a rounds value
+                    # cut to 0 expires its pool (and source) at the same site.
+                    _nr = _cut(resist_rounds[rows, tgt])
+                    resist_rounds = at(resist_rounds)[rows, tgt].set(_nr)
+                    resist_mod = at(resist_mod)[rows, tgt].set(
+                        jnp.where((_nr == 0.0)[:, None], 0.0, resist_mod[rows, tgt]))
+                    resist_source = at(resist_source)[rows, tgt].set(
+                        jnp.where(_nr == 0.0, 0.0, resist_source[rows, tgt]))
+                    _nr = _cut(power_rounds[rows, tgt])
+                    power_rounds = at(power_rounds)[rows, tgt].set(_nr)
+                    power_mod = at(power_mod)[rows, tgt].set(
+                        jnp.where(_nr == 0.0, 0.0, power_mod[rows, tgt]))
+                    power_source = at(power_source)[rows, tgt].set(
+                        jnp.where(_nr == 0.0, 0.0, power_source[rows, tgt]))
+                    _nr = _cut(range_rounds[rows, tgt])
+                    range_rounds = at(range_rounds)[rows, tgt].set(_nr)
+                    range_mod = at(range_mod)[rows, tgt].set(
+                        jnp.where(_nr == 0.0, 0.0, range_mod[rows, tgt]))
+                    range_source = at(range_source)[rows, tgt].set(
+                        jnp.where(_nr == 0.0, 0.0, range_source[rows, tgt]))
+                    _nr = _cut(range_spell_rounds[rows, tgt])
+                    range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_nr)
+                    range_spell_mod = at(range_spell_mod)[rows, tgt].set(
+                        jnp.where(_nr == 0.0, 0.0, range_spell_mod[rows, tgt]))
+                    range_spell_ref = at(range_spell_ref)[rows, tgt].set(
+                        jnp.where(_nr == 0.0, 0.0, range_spell_ref[rows, tgt]))
 
                 # 406 dispel by origin spell id (STRONG, dispellable buffs only).
                 dispel_sid = jnp.where(landed, f.get("dispel_spell", jnp.zeros_like(heal)), 0.0)
@@ -2151,6 +2418,22 @@ def step(state: Dict[str, jax.Array],
                 state_rounds = at(state_rounds)[rows, tgt].set(jnp.where(st_match, 0.0, state_rounds[rows, tgt]))
                 state_id = at(state_id)[rows, tgt].set(jnp.where(st_match, 0.0, state_id[rows, tgt]))
                 state_source = at(state_source)[rows, tgt].set(jnp.where(st_match, 0.0, state_source[rows, tgt]))
+                if has_pools:
+                    # 406 by origin spell id reaches the buff/range pools; a
+                    # matched rounds value expires its pool at the same site.
+                    _rv, _sv = _dispel_by_sid(resist_rounds[rows, tgt], resist_source[rows, tgt])
+                    resist_rounds = at(resist_rounds)[rows, tgt].set(_rv); resist_source = at(resist_source)[rows, tgt].set(_sv)
+                    resist_mod = at(resist_mod)[rows, tgt].set(jnp.where((_rv == 0.0)[:, None], 0.0, resist_mod[rows, tgt]))
+                    _rv, _sv = _dispel_by_sid(power_rounds[rows, tgt], power_source[rows, tgt])
+                    power_rounds = at(power_rounds)[rows, tgt].set(_rv); power_source = at(power_source)[rows, tgt].set(_sv)
+                    power_mod = at(power_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, power_mod[rows, tgt]))
+                    _rv, _sv = _dispel_by_sid(range_rounds[rows, tgt], range_source[rows, tgt])
+                    range_rounds = at(range_rounds)[rows, tgt].set(_rv); range_source = at(range_source)[rows, tgt].set(_sv)
+                    range_mod = at(range_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_mod[rows, tgt]))
+                    _rv, _sv = _dispel_by_sid(range_spell_rounds[rows, tgt], range_source[rows, tgt])
+                    range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_rv)
+                    range_spell_mod = at(range_spell_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_spell_mod[rows, tgt]))
+                    range_spell_ref = at(range_spell_ref)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_spell_ref[rows, tgt]))
 
                 # 132 broad dispel (dispellable only; all our timers treated as dispellable, residual documented).
                 dispel_all = landed & (f.get("dispel_all", jnp.zeros_like(heal)) > 0.0)
@@ -2166,6 +2449,25 @@ def step(state: Dict[str, jax.Array],
                 immunity_rounds = at(immunity_rounds)[rows, tgt].set(_dall(immunity_rounds[rows, tgt]))
                 state_rounds = at(state_rounds)[rows, tgt].set(jnp.where(dispel_all & (state_rounds[rows, tgt] > 0.0) & (state_rounds[rows, tgt] < 63.0), 0.0, state_rounds[rows, tgt]))
                 state_id = at(state_id)[rows, tgt].set(jnp.where(dispel_all & (state_rounds[rows, tgt] <= 0.0), 0.0, state_id[rows, tgt]))
+                if has_pools:
+                    # 132 broad dispel reaches the pools on the same terms as
+                    # the timers above (permanent -1 rounds never dall).
+                    _nr = _dall(resist_rounds[rows, tgt])
+                    resist_rounds = at(resist_rounds)[rows, tgt].set(_nr)
+                    resist_mod = at(resist_mod)[rows, tgt].set(jnp.where((_nr == 0.0)[:, None], 0.0, resist_mod[rows, tgt]))
+                    resist_source = at(resist_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, resist_source[rows, tgt]))
+                    _nr = _dall(power_rounds[rows, tgt])
+                    power_rounds = at(power_rounds)[rows, tgt].set(_nr)
+                    power_mod = at(power_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, power_mod[rows, tgt]))
+                    power_source = at(power_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, power_source[rows, tgt]))
+                    _nr = _dall(range_rounds[rows, tgt])
+                    range_rounds = at(range_rounds)[rows, tgt].set(_nr)
+                    range_mod = at(range_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_mod[rows, tgt]))
+                    range_source = at(range_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_source[rows, tgt]))
+                    _nr = _dall(range_spell_rounds[rows, tgt])
+                    range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_nr)
+                    range_spell_mod = at(range_spell_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_mod[rows, tgt]))
+                    range_spell_ref = at(range_spell_ref)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_ref[rows, tgt]))
 
                 # 1035/1036/1045 cooldown mods by spell id (diceNum), amount in value.
                 mod_sid = f.get("cooldown_mod_spell", jnp.zeros_like(heal))
@@ -2219,7 +2521,7 @@ def step(state: Dict[str, jax.Array],
                     cell, collided = _grid_slide(grid, cell, i, tgt, f["push"], landed, alive)
                     dist = _grid_recompute_dist(grid, cell, dist, cfg)
                     hp, _coll_shield = _apply_grid_collision(
-                        hp, shield if has_shield else None, res, rows, tgt, collided)
+                        hp, shield if has_shield else None, res_eff, rows, tgt, collided)
                     if has_shield:
                         shield = _coll_shield
                 else:
@@ -2241,20 +2543,38 @@ def step(state: Dict[str, jax.Array],
                     rule_window = at(rule_window)[rows, tgt].set(
                         jnp.maximum(rule_window[rows, tgt],
                                     jnp.where(push_open, pp2, 0.0)))
-            if "spell_ap_delta" in tables or "spell_mp_delta" in tables:
+            if ("spell_ap_delta" in tables or "spell_mp_delta" in tables
+                    or "spell_buff_ap" in tables or "spell_buff_mp" in tables):
                 # A reduction in AP or MP is a timed modifier in these tables -- the client writes
                 # "-#1 AP (2 turns)" -- so it bites on the victim's own turns, which is the only
                 # place it can. A reduction with no stated duration lasts one turn. The old
                 # immediate subtraction was not a simplification, it was a no-op: the victim's AP
                 # is refilled at the start of its next turn, so a value subtracted during someone
                 # else's turn never survived to be spent.
-                landed_mod = landed & ((f["ap_delta"] != 0.0) | (f["mp_delta"] != 0.0))
-                ap_mod = at(ap_mod)[rows, tgt].add(jnp.where(landed_mod, f["ap_delta"], 0.0))
-                mp_mod = at(mp_mod)[rows, tgt].add(jnp.where(landed_mod, f["mp_delta"], 0.0))
-                rounds = jnp.where(landed_mod, jnp.maximum(f["duration"], 1.0), 0.0)
+                # Ally gains arm on `legal`: the old arm keyed on `landed`
+                # (hostile-only), so an ally ap_gain/mp_gain never armed.
+                # The gain prefers a positive ap/mp_delta; a buff_ap/buff_mp
+                # only row (the same ap_gain rows shipped packs also price
+                # into the delta columns) arms from the buff column, never
+                # both -- no double count where both columns carry the row.
+                _ap_gain = jnp.where(f["ap_delta"] > 0.0, f["ap_delta"],
+                                     jnp.maximum(f["buff_ap"], 0.0))
+                _mp_gain = jnp.where(f["mp_delta"] > 0.0, f["mp_delta"],
+                                     jnp.maximum(f["buff_mp"], 0.0))
+                _ap_pos = legal & f["ally"] & (_ap_gain > 0.0)
+                _mp_pos = legal & f["ally"] & (_mp_gain > 0.0)
+                _ap_arm = (landed & (f["ap_delta"] != 0.0)) | _ap_pos
+                _mp_arm = (landed & (f["mp_delta"] != 0.0)) | _mp_pos
+                ap_mod = at(ap_mod)[rows, tgt].add(jnp.where(
+                    _ap_arm, jnp.where(_ap_pos, _ap_gain, f["ap_delta"]), 0.0))
+                mp_mod = at(mp_mod)[rows, tgt].add(jnp.where(
+                    _mp_arm, jnp.where(_mp_pos, _mp_gain, f["mp_delta"]), 0.0))
+                _mdur = (f["buff_duration"] if f["buff_duration"] is not None
+                         else f["duration"])
+                _mdur = jnp.where(_mdur == 0.0, f["duration"], _mdur)
                 mod_rounds = at(mod_rounds)[rows, tgt].set(
-                    jnp.where(landed_mod, jnp.maximum(mod_rounds[rows, tgt], rounds),
-                              mod_rounds[rows, tgt]))
+                    _pool_rounds_after(mod_rounds[rows, tgt],
+                                       _ap_arm | _mp_arm, _mdur))
             if has_rules:
                 # AP spent this turn is what ap_spend_death reads at the turn boundary.
                 ap_spent = at(ap_spent)[:, i].add(jnp.where(legal, f["ap"], 0.0))
@@ -2418,6 +2738,24 @@ def step(state: Dict[str, jax.Array],
     alive = hp > 0.0
     if has_shield:
         shield = jnp.where(alive, shield, 0.0)
+    if has_pools:
+        # Death clears every buff/range pool beside shield: revive rules
+        # must not resurrect buffs.
+        _dead = ~alive
+        resist_mod = jnp.where(_dead[:, :, None], 0.0, resist_mod)
+        power_mod = jnp.where(_dead, 0.0, power_mod)
+        range_mod = jnp.where(_dead, 0.0, range_mod)
+        range_spell_mod = jnp.where(_dead, 0.0, range_spell_mod)
+        range_spell_ref = jnp.where(_dead, 0.0, range_spell_ref)
+        range_lock_ref = jnp.where(_dead, 0.0, range_lock_ref)
+        range_lock_val = jnp.where(_dead, 0.0, range_lock_val)
+        resist_rounds = jnp.where(_dead, 0.0, resist_rounds)
+        power_rounds = jnp.where(_dead, 0.0, power_rounds)
+        range_rounds = jnp.where(_dead, 0.0, range_rounds)
+        range_spell_rounds = jnp.where(_dead, 0.0, range_spell_rounds)
+        resist_source = jnp.where(_dead, 0.0, resist_source)
+        power_source = jnp.where(_dead, 0.0, power_source)
+        range_source = jnp.where(_dead, 0.0, range_source)
 
     team_alive = jnp.stack([
         jnp.any(alive & (team == t), axis=1) for t in range(2)
@@ -2441,10 +2779,24 @@ def step(state: Dict[str, jax.Array],
     # without the columns has zero rounds everywhere, so both branches below leave the refill at
     # `ap_max`, exactly as before.
     acted = (team == acting[:, None])
+    _old_mod_rounds = mod_rounds
     mod_rounds = jnp.where(acted & (mod_rounds > 0), mod_rounds - 1, mod_rounds)
-    expired = acted & (mod_rounds <= 0)
+    # -1 (permanent) never expires; the >=0 domain is the legacy expiry.
+    expired = acted & (_old_mod_rounds >= 0) & (mod_rounds <= 0)
     ap_mod = jnp.where(expired, 0.0, ap_mod)
     mp_mod = jnp.where(expired, 0.0, mp_mod)
+    if has_pools:
+        # Buff/range pools tick at the same acted boundary (see _pool_tick).
+        resist_rounds, resist_mod = _pool_tick(resist_rounds, resist_mod, acted)
+        resist_source = jnp.where(resist_rounds == 0.0, 0.0, resist_source)
+        power_rounds, power_mod = _pool_tick(power_rounds, power_mod, acted)
+        power_source = jnp.where(power_rounds == 0.0, 0.0, power_source)
+        range_rounds, range_mod = _pool_tick(range_rounds, range_mod, acted)
+        range_spell_rounds, range_spell_mod = _pool_tick(
+            range_spell_rounds, range_spell_mod, acted)
+        range_spell_ref = jnp.where(range_spell_rounds == 0.0, 0.0, range_spell_ref)
+        range_source = jnp.where(
+            (range_rounds == 0.0) & (range_spell_rounds == 0.0), 0.0, range_source)
     ap = jnp.where(done[:, None], ap,
                    jnp.where(next_team_acts, jnp.maximum(state["ap_max"] + ap_mod, 0.0), 0.0))
     mp = jnp.where(done[:, None], mp,
@@ -2497,6 +2849,21 @@ def step(state: Dict[str, jax.Array],
         out["state_rounds"] = state_rounds
     if has_shield:
         out["shield"] = shield
+    if has_pools:
+        out["resist_mod"] = resist_mod
+        out["power_mod"] = power_mod
+        out["range_mod"] = range_mod
+        out["range_spell_mod"] = range_spell_mod
+        out["range_spell_ref"] = range_spell_ref
+        out["range_lock_ref"] = range_lock_ref
+        out["range_lock_val"] = range_lock_val
+        out["resist_rounds"] = resist_rounds
+        out["power_rounds"] = power_rounds
+        out["range_rounds"] = range_rounds
+        out["range_spell_rounds"] = range_spell_rounds
+        out["resist_source"] = resist_source
+        out["power_source"] = power_source
+        out["range_source"] = range_source
     if has_limits:
         out["cast_turn_counts"] = cast_turn_counts
         out["cast_target_counts"] = cast_target_counts
@@ -2625,6 +2992,33 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     has_shield = "spell_shield" in tables
     if has_shield:
         shield = state.get("shield", jnp.zeros((batch, n)))
+    has_pools = (any(key in tables for key in BUFF_POOL_TABLES)
+                 or any(key in state for key in BUFF_POOL_STATE_KEYS))
+    if has_pools:
+        resist_mod = state.get("resist_mod", jnp.zeros((batch, n, 5)))
+        power_mod = state.get("power_mod", jnp.zeros((batch, n)))
+        range_mod = state.get("range_mod", jnp.zeros((batch, n)))
+        range_spell_mod = state.get("range_spell_mod", jnp.zeros((batch, n)))
+        range_spell_ref = state.get("range_spell_ref", jnp.zeros((batch, n)))
+        range_lock_ref = state.get("range_lock_ref", jnp.zeros((batch, n)))
+        range_lock_val = state.get("range_lock_val", jnp.zeros((batch, n)))
+        resist_rounds = state.get("resist_rounds", jnp.zeros((batch, n)))
+        power_rounds = state.get("power_rounds", jnp.zeros((batch, n)))
+        range_rounds = state.get("range_rounds", jnp.zeros((batch, n)))
+        range_spell_rounds = state.get("range_spell_rounds", jnp.zeros((batch, n)))
+        resist_source = state.get("resist_source", jnp.zeros((batch, n)))
+        power_source = state.get("power_source", jnp.zeros((batch, n)))
+        range_source = state.get("range_source", jnp.zeros((batch, n)))
+    # Step-entry fold (SPEC s1.4): effective power/resist are snapshotted once
+    # per step from the pools as they stand at entry; pools armed during this
+    # step bite from the next. No pools -> the raw arrays, bit-identical.
+    if has_pools:
+        power_eff = (power + power_mod[:, :, None] if power.ndim == 3
+                     else power + power_mod)
+        res_eff = res + resist_mod
+    else:
+        power_eff = power
+        res_eff = res
     has_limits = any(key in tables for key in LIMIT_TABLES)
     if has_limits:
         _s_dim = tables["spell_ap"].shape[2]
@@ -2656,6 +3050,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             & ~actor_done[:, i] & still_running
         s = spell_a[:, i]
         f = _take_actor_spell(tables, i, jnp.minimum(s, pass_index))
+        if has_pools:
+            _sid = f.get("spell_id", jnp.full((batch,), -1.0))
+            f["rmax_eff"] = _rmax_eff(
+                f["rmax"], f["rmin"], f["range_can_boost"], _sid,
+                range_mod[rows, i], range_spell_mod[rows, i],
+                range_spell_ref[rows, i], range_lock_ref[rows, i],
+                range_lock_val[rows, i])
+            f["rmax"] = f["rmax_eff"]
         is_pass = s == pass_index
         want_move = move_a[:, i] != 1
         moved_before = moved[:, i]
@@ -2717,11 +3119,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             g_applies = (grid["row_valid"] & (cell[:, i] >= 0)
                          & (tgt_cell >= 0))
             range_ok = jnp.where(g_applies, g_ok, range_ok)
-        resist = _element_resist(res, tgt, f["element"])
+        resist = _element_resist(res_eff, tgt, f["element"])
         # Same per-element picks as the legacy body: spell element for
         # damage/ticks (neutral -> earth), fire slot for heals.
-        spell_power = _power_for(power, i, f["element"])
-        heal_power = _heal_power(power, i)
+        spell_power = _power_for(power_eff, i, f["element"])
+        heal_power = _heal_power(power_eff, i)
         # 781/782 roll clamp, mirroring the team body: bounds come from
         # spell_dmg_min/max, maximize wins, and the clamped base prices
         # only the scalar path (a nonzero per-element vector prices its
@@ -2754,8 +3156,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             # (one roll cannot price five elements); that residual is
             # unchanged from the dominant-only bounds.
             damage = _vec_or_scalar(
-                _elem_total(f["damage_elem"], _power_for_elems(power, i),
-                            _gather_target(res, tgt)),
+                _elem_total(f["damage_elem"], _power_for_elems(power_eff, i),
+                            _gather_target(res_eff, tgt)),
                 scalar_damage, f["damage_elem"])
         else:
             damage = scalar_damage
@@ -2763,21 +3165,21 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # Steal heal-back channel, mirroring the team body: priced on
         # spell_steal_element (power and resist), paid once below.
         steal_comp = f.get("steal_damage", jnp.zeros_like(damage)) if has_timer_family else jnp.zeros_like(damage)
-        steal_power = _power_for(power, i, f["steal_element"])
-        steal_resist = _element_resist(res, tgt, f["steal_element"])
+        steal_power = _power_for(power_eff, i, f["steal_element"])
+        steal_resist = _element_resist(res_eff, tgt, f["steal_element"])
         steal_heal = jnp.floor(steal_comp * (100.0 + steal_power) / 100.0
                                * (100.0 - steal_resist) / 100.0 * 0.5)
         if has_self:
             # Same inverted-exec pricing as the team body: power from the
             # target (exec caster) row, resistance from the caster's own.
-            tgt_power = _gather_target(power, tgt)
+            tgt_power = _gather_target(power_eff, tgt)
             if f["self_damage_elem"] is not None:
                 self_damage = _elem_total(f["self_damage_elem"],
                                           _power_row_elems(tgt_power),
-                                          res[:, i])
+                                          res_eff[:, i])
             else:
                 self_resist = _element_resist(
-                    res, jnp.full((batch,), i, dtype=jnp.int32),
+                    res_eff, jnp.full((batch,), i, dtype=jnp.int32),
                     jnp.zeros((batch,), dtype=jnp.int32))
                 tgt_elem0_power = _power_row_pick(
                     tgt_power, jnp.zeros((batch,), dtype=jnp.int32))
@@ -2800,7 +3202,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             legal = legal & ~immune_match
         landed = legal & ~f["ally"]
         if has_rules:
-            out = _rule_cast(hp, max_hp, team, alive, dist, dist_legacy, power[:, i], res,
+            out = _rule_cast(hp, max_hp, team, alive, dist, dist_legacy, power_eff[:, i], res_eff,
                              state["round"], acting, rule_kind, rule_p1, rule_p2,
                              rule_p3, rule_window, res_strip, strip_rounds,
                              boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
@@ -2854,8 +3256,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                                     * (100.0 - resist) / 100.0)
             if has_dot_elem and f["triggered_start_of_turn_elem"] is not None:
                 tick_vec = _elem_priced(f["triggered_start_of_turn_elem"],
-                                        _power_for_elems(power, i),
-                                        _gather_target(res, tgt))
+                                        _power_for_elems(power_eff, i),
+                                        _gather_target(res_eff, tgt))
                 tick = _vec_or_scalar(jnp.sum(tick_vec, axis=1), scalar_tick,
                                       f["triggered_start_of_turn_elem"])
                 dot_damage_elem = at(dot_damage_elem)[rows, tgt].set(
@@ -2878,7 +3280,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             if has_dot_eot_elem and f["triggered_end_of_turn_elem"] is not None:
                 tick_vec_eot = _elem_priced(
                     f["triggered_end_of_turn_elem"],
-                    _power_for_elems(power, i), _gather_target(res, tgt))
+                    _power_for_elems(power_eff, i), _gather_target(res_eff, tgt))
                 tick_eot = _vec_or_scalar(
                     jnp.sum(tick_vec_eot, axis=1), scalar_tick_eot,
                     f["triggered_end_of_turn_elem"])
@@ -2921,6 +3323,75 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             gained = legal & (f["shield"] > 0.0)
             shield = at(shield)[rows, recip].add(
                 jnp.where(gained, f["shield"], 0.0))
+        if has_pools:
+            # Buff/range pools arm beside shield on the shield recipient
+            # (ally -> target, hostile -> caster): ADD + max-rounds, -1
+            # permanent. Caster range delta is the pinned exception:
+            # positive to the caster, negative to the target. Per-spell
+            # 281/294 overwrites its one slot on the shield recipient;
+            # steal 320 moves range victim -> caster; the 282/2995 lock
+            # sets ref/val on the caster, last-wins, no rounds in v1.
+            recip = jnp.where(f["ally"], tgt, jnp.full_like(tgt, i))
+            _bdur = (f["buff_duration"] if f["buff_duration"] is not None
+                     else f["duration"])
+            _bdur = jnp.where(_bdur == 0.0, f["duration"], _bdur)
+            if f["buff_resist"] is not None:
+                _rarm = legal & jnp.any(f["buff_resist"] > 0.0, axis=1)
+                resist_mod = at(resist_mod)[rows, recip].add(
+                    jnp.where(_rarm[:, None], f["buff_resist"], 0.0))
+                resist_rounds = at(resist_rounds)[rows, recip].set(
+                    _pool_rounds_after(resist_rounds[rows, recip], _rarm, _bdur))
+                resist_source = at(resist_source)[rows, recip].set(
+                    jnp.where(_rarm, cast_spell_id, resist_source[rows, recip]))
+            _parm = legal & (f["buff_power"] > 0.0)
+            power_mod = at(power_mod)[rows, recip].add(
+                jnp.where(_parm, f["buff_power"], 0.0))
+            power_rounds = at(power_rounds)[rows, recip].set(
+                _pool_rounds_after(power_rounds[rows, recip], _parm, _bdur))
+            power_source = at(power_source)[rows, recip].set(
+                jnp.where(_parm, cast_spell_id, power_source[rows, recip]))
+            _rup = legal & (f["range_delta"] > 0.0)
+            range_mod = at(range_mod)[rows, i].add(
+                jnp.where(_rup, f["range_delta"], 0.0))
+            range_rounds = at(range_rounds)[rows, i].set(
+                _pool_rounds_after(range_rounds[rows, i], _rup, _bdur))
+            range_source = at(range_source)[rows, i].set(
+                jnp.where(_rup, cast_spell_id, range_source[rows, i]))
+            _rdn = legal & (f["range_delta"] < 0.0)
+            range_mod = at(range_mod)[rows, tgt].add(
+                jnp.where(_rdn, f["range_delta"], 0.0))
+            range_rounds = at(range_rounds)[rows, tgt].set(
+                _pool_rounds_after(range_rounds[rows, tgt], _rdn, _bdur))
+            range_source = at(range_source)[rows, tgt].set(
+                jnp.where(_rdn, cast_spell_id, range_source[rows, tgt]))
+            _sarm = legal & (f["range_spell"] != 0.0)
+            range_spell_mod = at(range_spell_mod)[rows, recip].set(
+                jnp.where(_sarm, f["range_spell_delta"], range_spell_mod[rows, recip]))
+            range_spell_ref = at(range_spell_ref)[rows, recip].set(
+                jnp.where(_sarm, f["range_spell"], range_spell_ref[rows, recip]))
+            range_spell_rounds = at(range_spell_rounds)[rows, recip].set(
+                _pool_rounds_after(range_spell_rounds[rows, recip], _sarm, _bdur))
+            range_source = at(range_source)[rows, recip].set(
+                jnp.where(_sarm, cast_spell_id, range_source[rows, recip]))
+            _tarm = landed & (f["range_steal"] > 0.0)
+            range_mod = at(range_mod)[rows, tgt].add(
+                jnp.where(_tarm, -f["range_steal"], 0.0))
+            range_mod = at(range_mod)[rows, i].add(
+                jnp.where(_tarm, f["range_steal"], 0.0))
+            range_rounds = at(range_rounds)[rows, tgt].set(
+                _pool_rounds_after(range_rounds[rows, tgt], _tarm, _bdur))
+            range_rounds = at(range_rounds)[rows, i].set(
+                _pool_rounds_after(range_rounds[rows, i], _tarm, _bdur))
+            range_source = at(range_source)[rows, tgt].set(
+                jnp.where(_tarm, cast_spell_id, range_source[rows, tgt]))
+            range_source = at(range_source)[rows, i].set(
+                jnp.where(_tarm, cast_spell_id, range_source[rows, i]))
+            _larm = legal & (f["range_lock"] != 0.0)
+            range_lock_ref = at(range_lock_ref)[rows, i].set(
+                jnp.where(_larm, f["range_lock_spell"], range_lock_ref[rows, i]))
+            range_lock_val = at(range_lock_val)[rows, i].set(
+                jnp.where(_larm, f["range_lock"], range_lock_val[rows, i]))
+
         if has_timer_family:
             # Timer-family cast physics mirroring the team body exactly:
             # HoT arming, 781/782 clamp arming, 1044 immunity arming, 1075
@@ -2966,6 +3437,33 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             clamp_max_rounds = at(clamp_max_rounds)[rows, tgt].set(_cut(clamp_max_rounds[rows, tgt]))
             immunity_rounds = at(immunity_rounds)[rows, tgt].set(_cut(immunity_rounds[rows, tgt]))
             state_rounds = at(state_rounds)[rows, tgt].set(_cut(state_rounds[rows, tgt]))
+            if has_pools:
+                # 1075 cut reaches the buff/range pools too: a rounds value
+                # cut to 0 expires its pool (and source) at the same site.
+                _nr = _cut(resist_rounds[rows, tgt])
+                resist_rounds = at(resist_rounds)[rows, tgt].set(_nr)
+                resist_mod = at(resist_mod)[rows, tgt].set(
+                    jnp.where((_nr == 0.0)[:, None], 0.0, resist_mod[rows, tgt]))
+                resist_source = at(resist_source)[rows, tgt].set(
+                    jnp.where(_nr == 0.0, 0.0, resist_source[rows, tgt]))
+                _nr = _cut(power_rounds[rows, tgt])
+                power_rounds = at(power_rounds)[rows, tgt].set(_nr)
+                power_mod = at(power_mod)[rows, tgt].set(
+                    jnp.where(_nr == 0.0, 0.0, power_mod[rows, tgt]))
+                power_source = at(power_source)[rows, tgt].set(
+                    jnp.where(_nr == 0.0, 0.0, power_source[rows, tgt]))
+                _nr = _cut(range_rounds[rows, tgt])
+                range_rounds = at(range_rounds)[rows, tgt].set(_nr)
+                range_mod = at(range_mod)[rows, tgt].set(
+                    jnp.where(_nr == 0.0, 0.0, range_mod[rows, tgt]))
+                range_source = at(range_source)[rows, tgt].set(
+                    jnp.where(_nr == 0.0, 0.0, range_source[rows, tgt]))
+                _nr = _cut(range_spell_rounds[rows, tgt])
+                range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_nr)
+                range_spell_mod = at(range_spell_mod)[rows, tgt].set(
+                    jnp.where(_nr == 0.0, 0.0, range_spell_mod[rows, tgt]))
+                range_spell_ref = at(range_spell_ref)[rows, tgt].set(
+                    jnp.where(_nr == 0.0, 0.0, range_spell_ref[rows, tgt]))
 
             dispel_sid = jnp.where(landed, f.get("dispel_spell", jnp.zeros_like(heal)), 0.0)
             def _dispel_by_sid(rnds, src):
@@ -2985,6 +3483,22 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             state_rounds = at(state_rounds)[rows, tgt].set(jnp.where(st_match, 0.0, state_rounds[rows, tgt]))
             state_id = at(state_id)[rows, tgt].set(jnp.where(st_match, 0.0, state_id[rows, tgt]))
             state_source = at(state_source)[rows, tgt].set(jnp.where(st_match, 0.0, state_source[rows, tgt]))
+            if has_pools:
+                # 406 by origin spell id reaches the buff/range pools; a
+                # matched rounds value expires its pool at the same site.
+                _rv, _sv = _dispel_by_sid(resist_rounds[rows, tgt], resist_source[rows, tgt])
+                resist_rounds = at(resist_rounds)[rows, tgt].set(_rv); resist_source = at(resist_source)[rows, tgt].set(_sv)
+                resist_mod = at(resist_mod)[rows, tgt].set(jnp.where((_rv == 0.0)[:, None], 0.0, resist_mod[rows, tgt]))
+                _rv, _sv = _dispel_by_sid(power_rounds[rows, tgt], power_source[rows, tgt])
+                power_rounds = at(power_rounds)[rows, tgt].set(_rv); power_source = at(power_source)[rows, tgt].set(_sv)
+                power_mod = at(power_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, power_mod[rows, tgt]))
+                _rv, _sv = _dispel_by_sid(range_rounds[rows, tgt], range_source[rows, tgt])
+                range_rounds = at(range_rounds)[rows, tgt].set(_rv); range_source = at(range_source)[rows, tgt].set(_sv)
+                range_mod = at(range_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_mod[rows, tgt]))
+                _rv, _sv = _dispel_by_sid(range_spell_rounds[rows, tgt], range_source[rows, tgt])
+                range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_rv)
+                range_spell_mod = at(range_spell_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_spell_mod[rows, tgt]))
+                range_spell_ref = at(range_spell_ref)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_spell_ref[rows, tgt]))
 
             dispel_all = landed & (f.get("dispel_all", jnp.zeros_like(heal)) > 0.0)
             def _dall(rnds):
@@ -3001,6 +3515,25 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             immunity_rounds = at(immunity_rounds)[rows, tgt].set(_dall(immunity_rounds[rows, tgt]))
             state_rounds = at(state_rounds)[rows, tgt].set(jnp.where(dispel_all & (state_rounds[rows, tgt] > 0.0) & (state_rounds[rows, tgt] < 63.0), 0.0, state_rounds[rows, tgt]))
             state_id = at(state_id)[rows, tgt].set(jnp.where(dispel_all & (state_rounds[rows, tgt] <= 0.0), 0.0, state_id[rows, tgt]))
+            if has_pools:
+                # 132 broad dispel reaches the pools on the same terms as
+                # the timers above (permanent -1 rounds never dall).
+                _nr = _dall(resist_rounds[rows, tgt])
+                resist_rounds = at(resist_rounds)[rows, tgt].set(_nr)
+                resist_mod = at(resist_mod)[rows, tgt].set(jnp.where((_nr == 0.0)[:, None], 0.0, resist_mod[rows, tgt]))
+                resist_source = at(resist_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, resist_source[rows, tgt]))
+                _nr = _dall(power_rounds[rows, tgt])
+                power_rounds = at(power_rounds)[rows, tgt].set(_nr)
+                power_mod = at(power_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, power_mod[rows, tgt]))
+                power_source = at(power_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, power_source[rows, tgt]))
+                _nr = _dall(range_rounds[rows, tgt])
+                range_rounds = at(range_rounds)[rows, tgt].set(_nr)
+                range_mod = at(range_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_mod[rows, tgt]))
+                range_source = at(range_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_source[rows, tgt]))
+                _nr = _dall(range_spell_rounds[rows, tgt])
+                range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_nr)
+                range_spell_mod = at(range_spell_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_mod[rows, tgt]))
+                range_spell_ref = at(range_spell_ref)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_ref[rows, tgt]))
 
             mod_sid = f.get("cooldown_mod_spell", jnp.zeros_like(heal))
             mod_amt = f.get("cooldown_mod", jnp.zeros_like(heal))
@@ -3039,7 +3572,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 cell, collided = _grid_slide(grid, cell, i, tgt, f["push"], landed, alive)
                 dist = _grid_recompute_dist(grid, cell, dist, cfg)
                 hp, _coll_shield = _apply_grid_collision(
-                    hp, shield if has_shield else None, res, rows, tgt, collided)
+                    hp, shield if has_shield else None, res_eff, rows, tgt, collided)
                 if has_shield:
                     shield = _coll_shield
             else:
@@ -3060,14 +3593,29 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 rule_window = at(rule_window)[rows, tgt].set(
                     jnp.maximum(rule_window[rows, tgt],
                                 jnp.where(push_open, pp2, 0.0)))
-        if "spell_ap_delta" in tables or "spell_mp_delta" in tables:
-            landed_mod = landed & ((f["ap_delta"] != 0.0) | (f["mp_delta"] != 0.0))
-            ap_mod = at(ap_mod)[rows, tgt].add(jnp.where(landed_mod, f["ap_delta"], 0.0))
-            mp_mod = at(mp_mod)[rows, tgt].add(jnp.where(landed_mod, f["mp_delta"], 0.0))
-            rounds = jnp.where(landed_mod, jnp.maximum(f["duration"], 1.0), 0.0)
+        if ("spell_ap_delta" in tables or "spell_mp_delta" in tables
+                or "spell_buff_ap" in tables or "spell_buff_mp" in tables):
+            # Ally ap/mp gains arm on `legal` (landed is hostile-only), the
+            # gain preferring a positive delta and falling back to the
+            # buff_ap/buff_mp column -- never both (see the team body).
+            _ap_gain = jnp.where(f["ap_delta"] > 0.0, f["ap_delta"],
+                                 jnp.maximum(f["buff_ap"], 0.0))
+            _mp_gain = jnp.where(f["mp_delta"] > 0.0, f["mp_delta"],
+                                 jnp.maximum(f["buff_mp"], 0.0))
+            _ap_pos = legal & f["ally"] & (_ap_gain > 0.0)
+            _mp_pos = legal & f["ally"] & (_mp_gain > 0.0)
+            _ap_arm = (landed & (f["ap_delta"] != 0.0)) | _ap_pos
+            _mp_arm = (landed & (f["mp_delta"] != 0.0)) | _mp_pos
+            ap_mod = at(ap_mod)[rows, tgt].add(jnp.where(
+                _ap_arm, jnp.where(_ap_pos, _ap_gain, f["ap_delta"]), 0.0))
+            mp_mod = at(mp_mod)[rows, tgt].add(jnp.where(
+                _mp_arm, jnp.where(_mp_pos, _mp_gain, f["mp_delta"]), 0.0))
+            _mdur = (f["buff_duration"] if f["buff_duration"] is not None
+                     else f["duration"])
+            _mdur = jnp.where(_mdur == 0.0, f["duration"], _mdur)
             mod_rounds = at(mod_rounds)[rows, tgt].set(
-                jnp.where(landed_mod, jnp.maximum(mod_rounds[rows, tgt], rounds),
-                          mod_rounds[rows, tgt]))
+                _pool_rounds_after(mod_rounds[rows, tgt],
+                                   _ap_arm | _mp_arm, _mdur))
         if has_rules:
             ap_spent = at(ap_spent)[:, i].add(jnp.where(legal, f["ap"], 0.0))
         if has_limits:
@@ -3242,11 +3790,47 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     alive = hp > 0.0
     if has_shield:
         shield = jnp.where(alive, shield, 0.0)
+    if has_pools:
+        # Death clears every buff/range pool beside shield: revive rules
+        # must not resurrect buffs.
+        _dead = ~alive
+        resist_mod = jnp.where(_dead[:, :, None], 0.0, resist_mod)
+        power_mod = jnp.where(_dead, 0.0, power_mod)
+        range_mod = jnp.where(_dead, 0.0, range_mod)
+        range_spell_mod = jnp.where(_dead, 0.0, range_spell_mod)
+        range_spell_ref = jnp.where(_dead, 0.0, range_spell_ref)
+        range_lock_ref = jnp.where(_dead, 0.0, range_lock_ref)
+        range_lock_val = jnp.where(_dead, 0.0, range_lock_val)
+        resist_rounds = jnp.where(_dead, 0.0, resist_rounds)
+        power_rounds = jnp.where(_dead, 0.0, power_rounds)
+        range_rounds = jnp.where(_dead, 0.0, range_rounds)
+        range_spell_rounds = jnp.where(_dead, 0.0, range_spell_rounds)
+        resist_source = jnp.where(_dead, 0.0, resist_source)
+        power_source = jnp.where(_dead, 0.0, power_source)
+        range_source = jnp.where(_dead, 0.0, range_source)
     acted = (team == acting[:, None])
-    expired = flip[:, None] & acted & (mod_rounds <= 0)
+    _pb = flip[:, None] & acted
+    # ap/mp expiry keeps its legacy pre-decrement timing on the >=0 domain
+    # (zeroed at the flip after rounds reach 0, before that refill); a -1
+    # permanent timer is excluded and never decrements.
+    expired = _pb & (mod_rounds == 0.0)
     ap_mod = jnp.where(expired, 0.0, ap_mod)
     mp_mod = jnp.where(expired, 0.0, mp_mod)
-    mod_rounds = jnp.where(flip[:, None] & acted, jnp.maximum(mod_rounds - 1, 0), mod_rounds)
+    mod_rounds = jnp.where(_pb & (mod_rounds > 0),
+                           jnp.maximum(mod_rounds - 1, 0), mod_rounds)
+    if has_pools:
+        # Buff/range pools tick at the flip and expire the flip their rounds
+        # reach 0 (post-decrement), the seq twin of the team acted tick.
+        resist_rounds, resist_mod = _pool_tick(resist_rounds, resist_mod, _pb)
+        resist_source = jnp.where(resist_rounds == 0.0, 0.0, resist_source)
+        power_rounds, power_mod = _pool_tick(power_rounds, power_mod, _pb)
+        power_source = jnp.where(power_rounds == 0.0, 0.0, power_source)
+        range_rounds, range_mod = _pool_tick(range_rounds, range_mod, _pb)
+        range_spell_rounds, range_spell_mod = _pool_tick(
+            range_spell_rounds, range_spell_mod, _pb)
+        range_spell_ref = jnp.where(range_spell_rounds == 0.0, 0.0, range_spell_ref)
+        range_source = jnp.where(
+            (range_rounds == 0.0) & (range_spell_rounds == 0.0), 0.0, range_source)
     next_acting = jnp.where(flip, 1 - acting, acting)
     next_team_acts = (team == next_acting[:, None]) & alive
     ap = jnp.where(flip[:, None] & next_team_acts,
@@ -3313,6 +3897,21 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["state_rounds"] = state_rounds
     if has_shield:
         out["shield"] = shield
+    if has_pools:
+        out["resist_mod"] = resist_mod
+        out["power_mod"] = power_mod
+        out["range_mod"] = range_mod
+        out["range_spell_mod"] = range_spell_mod
+        out["range_spell_ref"] = range_spell_ref
+        out["range_lock_ref"] = range_lock_ref
+        out["range_lock_val"] = range_lock_val
+        out["resist_rounds"] = resist_rounds
+        out["power_rounds"] = power_rounds
+        out["range_rounds"] = range_rounds
+        out["range_spell_rounds"] = range_spell_rounds
+        out["resist_source"] = resist_source
+        out["power_source"] = power_source
+        out["range_source"] = range_source
     if has_limits:
         out["cast_turn_counts"] = cast_turn_counts
         out["cast_target_counts"] = cast_target_counts
@@ -3394,14 +3993,23 @@ def observe(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         dist_feat,
         jnp.clip(state["initiative"] / 100.0, 0.0, 1.0),
     ]
+    # Obs folds the live pools into the same slots (widths unchanged):
+    # power/resist read effective values, spell rmax reads rmax_eff below.
+    _obs_power = state["power"]
+    _obs_res = state["res"]
+    if "power_mod" in state:
+        _obs_power = (_obs_power + state["power_mod"][:, :, None]
+                      if _obs_power.ndim == 3 else _obs_power + state["power_mod"])
+    if "resist_mod" in state:
+        _obs_res = _obs_res + state["resist_mod"]
     if state["power"].ndim == 3:
-        power_feats = [jnp.clip(state["power"][..., k] / 200.0, 0.0, 1.0)
+        power_feats = [jnp.clip(_obs_power[..., k] / 200.0, 0.0, 1.0)
                        for k in range(state["power"].shape[2])]
     else:
-        power_feats = [jnp.clip(state["power"] / 200.0, 0.0, 1.0)]
+        power_feats = [jnp.clip(_obs_power / 200.0, 0.0, 1.0)]
     base = jnp.stack(
         actor_head + power_feats
-        + [state["res"][..., k] / 100.0 for k in range(5)], axis=-1)
+        + [_obs_res[..., k] / 100.0 for k in range(5)], axis=-1)
 
     # The boss-rule block is presence-gated exactly like the mech/summon columns: a corpus
     # without `rule_kind` keeps its old observation width, so every shipped checkpoint still
@@ -3420,10 +4028,11 @@ def observe(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
     # heal are log-scaled: at level 60 the old linear clip saturated most
     # damage spells at the same value, so the policy could not rank them.
     ap_safe = jnp.maximum(tables["spell_ap"], 1.0)
+    _obs_rmax = _rmax_eff_grid(state, tables, tables["spell_rmax"])
     spell_feats = jnp.stack([
         tables["spell_ap"] / 12.0,
         tables["spell_rmin"] / float(cfg.max_dist),
-        tables["spell_rmax"] / float(cfg.max_dist),
+        _obs_rmax / float(cfg.max_dist),
         jnp.log1p(tables["spell_damage"]) / jnp.log(301.0),
         jnp.log1p(tables["spell_heal"]) / jnp.log(301.0),
         jnp.clip(tables["spell_element"] / 5.0, 0.0, 1.0),
@@ -3580,10 +4189,11 @@ def action_masks(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
                   & (_gctx["cell"][:, None, :] >= 0))
         pair = jnp.where(_valid, _raw, pair)
 
+    _rmax_grid = _rmax_eff_grid(state, tables, tables["spell_rmax"])
     for s in range(cfg.spells):
         ap_cost = tables["spell_ap"][:, :, s]
         rmin = tables["spell_rmin"][:, :, s]
-        rmax = tables["spell_rmax"][:, :, s]
+        rmax = _rmax_grid[:, :, s]
         ally = tables["spell_ally"][:, :, s]
         same_target = (team[:, None, :] == team[:, :, None])
         # The client lets an actor walk and then cast in the same turn, so a spell is legal

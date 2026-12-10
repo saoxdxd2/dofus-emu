@@ -689,14 +689,22 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
     if "spell_steal_damage" in tables:
         _se = (tables["spell_steal_element"]
                if "spell_steal_element" in tables else tables["spell_element"])
-        if state["power"].ndim == 2:
-            _spow = state["power"][:, :, None]               # [B,C,S] percent
+        # Steal credit prices on effective power/resist when the state
+        # carries the pools (env step-entry fold), raw state otherwise.
+        _eff_pow = state["power"]
+        if "power_mod" in state:
+            _eff_pow = (_eff_pow + state["power_mod"][:, :, None]
+                        if _eff_pow.ndim == 3 else _eff_pow + state["power_mod"])
+        _eff_res = (state["res"] + state["resist_mod"]
+                    if "resist_mod" in state else state["res"])
+        if _eff_pow.ndim == 2:
+            _spow = _eff_pow[:, :, None]                     # [B,C,S] percent
         else:
             _bsz, _na, _ns = _se.shape
             _spow = _power_row_pick(
-                jnp.repeat(state["power"].reshape(_bsz * _na, -1), _ns, axis=0),
+                jnp.repeat(_eff_pow.reshape(_bsz * _na, -1), _ns, axis=0),
                 _se.reshape(_bsz * _na * _ns)).reshape(_se.shape)
-        _sres = jnp.einsum("bte,bcse->bcst", state["res"], jax_one_hot(_se, 5))
+        _sres = jnp.einsum("bte,bcse->bcst", _eff_res, jax_one_hot(_se, 5))
         _spost = (jnp.clip(jnp.asarray(tables["spell_steal_damage"]), 0.0, None)[:, :, :, None]
                   * ((100.0 + _spow) / 100.0)[:, :, :, None]
                   * (1.0 - _sres / 100.0))
