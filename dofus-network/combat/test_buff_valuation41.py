@@ -150,6 +150,29 @@ class MpRangeValuationTests(unittest.TestCase):
                 self.assertAlmostEqual(expected, buff, delta=0.5)
                 self.assertGreater(buff, 2.0 + 1.0)  # not flat 0.5/pt
 
+    def test_range_buff_batch_gt_actors_no_broadcast_error(self):
+        # Regression w44-heur360: alive is [B,A] and the pairwise team
+        # mask is [B,A,A]; AND-ing them unindexed broadcasts [B,A] as
+        # [1,B,A] against [B,A,A] and crashes when B != A (pilot
+        # training: B=512, A=5). B=1 boards (the tests above) pass
+        # spuriously because 1 broadcasts against A=3. Mirror the
+        # :408 pattern: alive[:, None, :] is [B,1,A]. B=4 != A=3.
+        spec, tables, cfg = _board(monster_damage=18.0, buff_duration=2.0)
+        gain = np.zeros((1, 3, 2), np.float32)
+        gain[0, 1:, 1] = 2.0
+        tables["spell_buff_range"] = XP.asarray(gain)
+        batch = 4
+        spec_b = {k: XP.asarray(np.repeat(np.asarray(v), batch, axis=0))
+                  for k, v in spec.items()}
+        tables_b = {k: XP.asarray(np.repeat(np.asarray(v), batch, axis=0))
+                    for k, v in tables.items()}
+        value, _legal = _values(spec_b, tables_b, cfg)
+        # [B, caster, spell+pass, target]: spells=2 -> 3 slots.
+        self.assertEqual((batch, 3, 3, 3), value.shape)
+        self.assertTrue(np.isfinite(value).all())
+        for b in range(batch):
+            self.assertAlmostEqual(18.9, float(value[b, 1, 1, 2]), delta=0.5)
+
     def test_mp_buff_ev_capped_half_hp(self):
         # damage 200 -> turn 300; 0.35 x 300 x 2 = 210, capped at 100.
         spec, tables, cfg = _board(monster_damage=200.0, buff_duration=2.0)

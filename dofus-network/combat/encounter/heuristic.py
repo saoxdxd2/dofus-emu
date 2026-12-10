@@ -357,8 +357,8 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
             dist = dist_summary(state, cfg)
             # Value range if it enables an attack: nearest enemy out of max range but within gain.
             # Approximate: any opposing actor exists and distance gap closable.
-            enemy_alive = state["alive"] & (team[:, :, None] != team[:, None, :])
-            any_enemy = jnp.any(enemy_alive, axis=2)  # [B,A]? wait shape
+            enemy_alive = ((team[:, :, None] != team[:, None, :])
+                           & state["alive"][:, None, :])
             # dist is [B,T] distance from team perspective? In this env dist is per-actor.
             # Use dist_gap vs gain similar to mp.
             dist_gap = jnp.clip(dist[:, None, None, :] - 1.0, 0.0, float(cfg.max_dist))
