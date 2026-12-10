@@ -36,7 +36,9 @@ numpy backend, where the layout/metadata tests still run.
 
 from __future__ import annotations
 
+import ast
 import json
+import py_compile
 import tempfile
 import unittest
 from pathlib import Path
@@ -681,6 +683,191 @@ class BundleMetadataTest(unittest.TestCase):
         self.assertEqual(entry.count('"--opponent", "empirical"'), 1)
         self.assertEqual(entry.count('"--opponent", "heuristic"'), 1)
         self.assertIn('"--empirical-kits", str(_kits)', entry)
+
+
+class WarmstartSeedTemplateTest(unittest.TestCase):
+    """w49 warm-start seeding in the rendered pair entry (SPEC §5.1).
+
+    `_find_warmstarts` is exercised for real: the rendered entry is exec'd
+    with `__file__` in a temp dir, so its local `dataset/` root is a fixture
+    dir of synthetic `warmstart_*.pkl` files (unique class names, so a
+    staged Kaggle dataset on the host can never satisfy a fixture).
+    Precedence is pinned by extracting the actual `current_init` /
+    `boss_init` assignment expressions from the rendered entry's AST and
+    evaluating them against controlled `warm` dicts -- a replica of the
+    expression in the test would bless itself if the template drifted.
+    """
+
+    def _builder(self):
+        import importlib.util
+        path = (Path(__file__).resolve().parent.parent
+                / "tools" / "build_encounter_training.py")
+        spec = importlib.util.spec_from_file_location(
+            "build_encounter_training_under_test", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _entry_namespace(self, entry_dir):
+        """Exec the rendered entry with __file__ under entry_dir; return
+        (entry_text, namespace). Top level only sets env/cache dir and
+        defines functions -- main() does not run."""
+        builder = self._builder()
+        entry_text = builder._render_entry(
+            {"x": "e30="}, tpu=False, only_classes=("bellaphone", "cra"))
+        entry_path = Path(entry_dir) / "kaggle_entry.py"
+        ns = {"__file__": str(entry_path),
+              "__name__": "warmstart_entry_under_test"}
+        exec(compile(entry_text, str(entry_path), "exec"), ns)
+        return entry_text, ns
+
+    def _seed_expr(self, entry_text, target):
+        tree = ast.parse(entry_text)
+        main_fn = next(
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef) and n.name == "main")
+        for node in ast.walk(main_fn):
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id == target):
+                seg = ast.get_source_segment(entry_text, node.value)
+                if seg and "warm.get" in seg:
+                    return seg
+        self.fail(f"no warm.get seed assignment for {target} in entry main()")
+
+    def _eval_seed(self, entry_text, target, *, warm, cls,
+                   tiers=(("default", Path("enc_data.npz")),),
+                   init=Path("init_params.pkl"), last_ckpt=None):
+        expr = self._seed_expr(entry_text, target)
+        env = {"warm": warm, "cls": cls, "tiers": list(tiers),
+               "_init": init, "last_ckpt": last_ckpt}
+        return eval(expr, {"__builtins__": {}}, env)  # noqa: S307 - test pin
+
+    def _fixture_warm(self, cls, tiers_present, extra_files=()):
+        """Temp entry dir whose dataset/ holds synthetic warmstart files
+        for `cls`; returns (TemporaryDirectory, entry_text, warm-for-cls)."""
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        dataset = root / "dataset"
+        dataset.mkdir()
+        paths = {}
+        for tier in tiers_present:
+            p = dataset / f"warmstart_{cls}_{tier}.pkl"
+            p.write_bytes(b"synthetic")
+            paths[tier] = p
+        for name in extra_files:
+            (dataset / name).write_bytes(b"synthetic")
+        entry_text, ns = self._entry_namespace(root)
+        found = {k: v for k, v in ns["_find_warmstarts"]().items()
+                 if k[0] == cls}
+        return entry_text, found, paths
+
+    def test_find_warmstarts_default_and_boss_present_alias_ignored(self):
+        # Bare alias (= ladder-final copy, SPEC §7.1), alias-suffixed files
+        # and a non-{default,boss} warmstart tier must never resolve.
+        cls = "w49testcls"
+        _text, warm, paths = self._fixture_warm(
+            cls, ("default", "boss"),
+            extra_files=(f"encounter_policy_{cls}.pkl",
+                         f"encounter_policy_{cls}_default.pkl",
+                         f"encounter_policy_{cls}_boss.pkl",
+                         f"warmstart_{cls}_real.pkl"))
+        self.assertEqual(warm, {(cls, "default"): paths["default"],
+                                (cls, "boss"): paths["boss"]})
+
+    def test_default_present_seeds_ladder_and_boss_present_seeds_boss(self):
+        cls = "w49testcls"
+        entry_text, warm, paths = self._fixture_warm(cls, ("default", "boss"))
+        generic, last = Path("init_params.pkl"), Path("ladder_real.pkl")
+        # §5.1.2: salvaged default beats the generic 49/9 init.
+        self.assertEqual(
+            self._eval_seed(entry_text, "current_init", warm=warm, cls=cls,
+                            init=generic),
+            paths["default"])
+        # §5.1.3: salvaged boss beats last_ckpt and the generic init.
+        self.assertEqual(
+            self._eval_seed(entry_text, "boss_init", warm=warm, cls=cls,
+                            init=generic, last_ckpt=last),
+            paths["boss"])
+
+    def test_default_absent_falls_back_to_generic_init(self):
+        # Xelor form: no salvaged files at all -> generic seed (§5.1.2).
+        cls = "w49absentcls"
+        entry_text, warm, _paths = self._fixture_warm(cls, ())
+        generic = Path("init_params.pkl")
+        self.assertEqual(
+            self._eval_seed(entry_text, "current_init", warm=warm, cls=cls,
+                            init=generic),
+            generic)
+        self.assertEqual(
+            self._eval_seed(entry_text, "boss_init", warm=warm, cls=cls,
+                            init=generic, last_ckpt=None),
+            generic)
+
+    def test_flat_mode_falls_through_to_default_warmstart(self):
+        # tiers[0] is "flat" outside ladder mode: the (cls, "default")
+        # clause must still catch it before the generic init (§5.1.2).
+        cls = "w49testcls"
+        entry_text, warm, paths = self._fixture_warm(cls, ("default",))
+        self.assertEqual(
+            self._eval_seed(entry_text, "current_init", warm=warm, cls=cls,
+                            tiers=(("flat", Path("enc_data.npz")),),
+                            init=Path("init_params.pkl")),
+            paths["default"])
+
+    def test_sram_boss_missing_falls_back_to_last_ckpt(self):
+        # Sram form: default salvaged, boss missing -> boss seeds from the
+        # final ladder checkpoint (81/13 zero-padded to 99/17), never from
+        # the default warmstart (§5.1.3, §6).
+        cls = "sram"
+        entry_text, warm, _paths = self._fixture_warm(cls, ("default",))
+        # The fixture finder cannot see a staged sram boss on this host;
+        # drop any such key so the pin is about the expression, and assert
+        # the fixture itself resolved the default.
+        warm = {k: v for k, v in warm.items() if k != (cls, "boss")}
+        self.assertEqual(Path(warm[(cls, "default")]).name,
+                         f"warmstart_{cls}_default.pkl")
+        last = Path("encounter_policy_sram_real.pkl")
+        self.assertEqual(
+            self._eval_seed(entry_text, "boss_init", warm=warm, cls=cls,
+                            init=Path("init_params.pkl"), last_ckpt=last),
+            last)
+
+    def test_tier_keyed_lookup_never_cross_seeds(self):
+        # A boss file must never seed a ladder tier (99->81 narrowing
+        # refuses in train.py), and a default file must never seed boss.
+        cls = "w49testcls"
+        entry_text, _warm, paths = self._fixture_warm(cls, ("default", "boss"))
+        generic, last = Path("init_params.pkl"), Path("ladder_real.pkl")
+        self.assertEqual(
+            self._eval_seed(entry_text, "current_init",
+                            warm={(cls, "boss"): paths["boss"]}, cls=cls,
+                            init=generic),
+            generic)
+        self.assertEqual(
+            self._eval_seed(entry_text, "boss_init",
+                            warm={(cls, "default"): paths["default"]},
+                            cls=cls, init=generic, last_ckpt=last),
+            last)
+        self.assertEqual(
+            self._eval_seed(entry_text, "boss_init",
+                            warm={(cls, "default"): paths["default"]},
+                            cls=cls, init=generic, last_ckpt=None),
+            generic)
+
+    def test_rendered_slot0_entry_compiles_and_carries_warmstart(self):
+        builder = self._builder()
+        with tempfile.TemporaryDirectory() as td:
+            out = builder.render_entry_to_dir(
+                Path(td) / "slot0", only_classes=("bellaphone", "cra"))
+            py_compile.compile(str(out), cfile=str(Path(td) / "entry.pyc"),
+                               doraise=True)
+            text = out.read_text(encoding="utf-8")
+        self.assertIn("ONLY_CLASSES = ('bellaphone', 'cra')", text)
+        self.assertIn("def _find_warmstarts():", text)
+        self.assertIn('warm.get((cls, "default"))', text)
+        self.assertIn('warm.get((cls, "boss"))', text)
 
 
 @unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
