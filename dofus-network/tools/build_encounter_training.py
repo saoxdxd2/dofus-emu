@@ -212,6 +212,31 @@ def _find_init():
     return local if local.is_file() else None
 
 
+def _find_warmstarts():
+    """Salvaged per-class kernel-v2 checkpoints staged in the dataset as
+    warmstart_<class>_default.pkl (81/13) / warmstart_<class>_boss.pkl
+    (99/17). Returns {(class, tier): path}, first-seen wins (Kaggle dataset
+    before local dataset/, like _find_class_npzs). Only the warmstart_
+    names resolve -- never the bare encounter_policy_<class>.pkl alias,
+    which is a copy of the ladder-final checkpoint, not a boss seed."""
+    out = {}
+    kaggle_in = Path("/kaggle/input")
+    roots = [kaggle_in] if kaggle_in.is_dir() else []
+    roots.append(Path(__file__).resolve().parent / "dataset")
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for dirpath, _dirs, files in os.walk(root, followlinks=True):
+            for fname in sorted(files):
+                if not (fname.startswith("warmstart_") and fname.endswith(".pkl")):
+                    continue
+                p = Path(dirpath) / fname
+                cls, _, tier = p.stem[len("warmstart_"):].rpartition("_")
+                if cls and tier in ("default", "boss") and (cls, tier) not in out:
+                    out[(cls, tier)] = p
+    return out
+
+
 def _find_kits():
     """Empirical enemy kits JSON, staged beside the packs in the dataset."""
     kaggle_in = Path("/kaggle/input")
@@ -276,6 +301,7 @@ def main() -> int:
     _env_report()
     _res("start")
     _init = _find_init()
+    warm = _find_warmstarts()
     ladder = _find_ladder_npzs()
     class_sets = dict(_find_class_npzs())
     boss_packs = {name[:-5]: p for name, p in _find_class_npzs() if name.endswith("_boss")}
@@ -316,7 +342,7 @@ def main() -> int:
             tiers = [(t, ladder[(cls, t)]) for t in TIERS if (cls, t) in ladder]
         else:
             tiers = [("flat", class_sets.get(cls) or _find_npz())]
-        current_init = _init
+        current_init = warm.get((cls, tiers[0][0])) or warm.get((cls, "default")) or _init
         last_ckpt = None
         # Boss gate (w46): the boss stage runs LAST, only after the gate tier
         # -- "real" when present, else the final tier present -- was beaten
@@ -422,9 +448,10 @@ def main() -> int:
         # mid-ladder, never via the old STUCK -> fall-through-to-boss path
         # that left tiers past default untrained. A cap-exhausted gate tier
         # still admits the boss (the safety cap is the explicit DEVIATION
-        # logged above, not a pass). Warm start unchanged: the class's final
-        # ladder checkpoint (`last_ckpt`, 49/9); the boss corpus is 67/13 and
-        # the trainer zero-pads enc1/glob, so the ladder's skill is not thrown away.
+        # logged above, not a pass). Warm start (w49): salvaged
+        # `warmstart_<cls>_boss.pkl` (99/17, exact boss width) when staged,
+        # else the class's final ladder checkpoint (`last_ckpt`, zero-padded
+        # 81/13 -> 99/17 by the trainer), else the generic `_init`.
         # The boss checkpoint is written to its own file and never becomes the live
         # model: the live binding is still 49/9 and refuses it.
         boss_data = boss_packs.get(cls)
@@ -435,7 +462,7 @@ def main() -> int:
         if boss_data is not None and boss_ready and os.environ.get("DOFUS_BOSS", "on") != "off":
             out_path = out_dir / f"encounter_policy_{cls}_boss.pkl"
             report_path = out_dir / f"report_{cls}_boss.json"
-            boss_init = last_ckpt or _init
+            boss_init = warm.get((cls, "boss")) or last_ckpt or _init
             argv = ["--data", str(boss_data), "--out", str(out_path),
                     "--samples", "64" if smoke else "1024",
                     "--iters", "2" if smoke else os.environ.get("DOFUS_BOSS_ITERS", "48"),
