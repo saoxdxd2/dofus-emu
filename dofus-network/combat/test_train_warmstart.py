@@ -600,9 +600,10 @@ class DeviceLayoutTest(unittest.TestCase):
             [[3.0, 2.0], [103.0, 102.0]])
 
 
-class TpuBundleMetadataTest(unittest.TestCase):
-    """The committed kernel metadata is the TPU variant, and the builder
-    renders both variants with no hardcoded `--devices 1` in the entry."""
+class BundleMetadataTest(unittest.TestCase):
+    """The committed kernel metadata is the GPU script variant currently
+    running on Kaggle, and the builder renders both GPU and TPU variants
+    with no hardcoded `--devices 1` in the entry."""
 
     def _builder(self):
         import importlib.util
@@ -614,15 +615,17 @@ class TpuBundleMetadataTest(unittest.TestCase):
         spec.loader.exec_module(mod)
         return mod
 
-    def test_committed_metadata_is_valid_tpu_json(self):
+    def test_committed_metadata_is_valid_gpu_json(self):
         path = (Path(__file__).resolve().parent.parent / "kaggle"
                 / "encounter_training" / "kernel-metadata.json")
         meta = json.loads(path.read_text(encoding="utf-8"))  # valid JSON
-        self.assertIs(meta["enable_tpu"], True)
-        self.assertIs(meta["enable_gpu"], False)
+        self.assertIs(meta["enable_tpu"], False)
+        self.assertIs(meta["enable_gpu"], True)
+        self.assertIs(meta["enable_internet"], True)
+        self.assertEqual(meta["kernel_type"], "script")
         # Kaggle selects the accelerator via machine_shape (official
-        # kernel-metadata schema); TpuV5E8 is the v5e-8 shape.
-        self.assertEqual(meta["machine_shape"], "TpuV5E8")
+        # kernel-metadata schema); NvidiaTeslaT4 is the GPU T4 shape.
+        self.assertEqual(meta["machine_shape"], "NvidiaTeslaT4")
         self.assertEqual(meta["code_file"], "kaggle_entry.py")
         self.assertEqual(meta["dataset_sources"],
                          ["tajdinenizar/dofusfarm-encounters-gen"])
@@ -640,7 +643,7 @@ class TpuBundleMetadataTest(unittest.TestCase):
             (Path(__file__).resolve().parent.parent / "kaggle"
              / "encounter_training" / "kernel-metadata.json"
              ).read_text(encoding="utf-8"))
-        self.assertEqual(committed, tpu_meta)
+        self.assertEqual(committed, gpu_meta)
         self.assertTrue(builder.build_parser().parse_args(["--tpu"]).tpu)
         self.assertFalse(builder.build_parser().parse_args([]).tpu)
 
