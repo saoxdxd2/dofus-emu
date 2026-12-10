@@ -614,7 +614,7 @@ class CellMap:
 # centerless min-size from the live payload -- check with a board whose
 # spell carries zone_shape/zone_size plus the client effect rawZone string.
 
-_ZONE_GEOMETRY_CODES = frozenset("XLTC OVGWUQ#*+-/R".replace(" ", ""))
+_ZONE_GEOMETRY_CODES = frozenset("XLTC OVGWUQ#*+-/RI".replace(" ", ""))
 _ZONE_ALIASES = {
     "circle": "C", "diamond": "C",
     "cross": "X",
@@ -627,7 +627,6 @@ _ZONE_ALIASES = {
     "crossvoid": "Q", "cross-void": "Q",
     "plus": "+",
     "star": "*",
-    "chessboard": "X",  # client z-table has no D geometry (null); cross fallback
     "diagonal": "-",
     "rectangle": "R",
 }
@@ -2629,14 +2628,24 @@ class BattleSolver:
                           and not s.has_mechanic})
         if skipped:
             notes.append("not modelled yet (buff/utility/area only): " + ", ".join(skipped))
-        # Carry/throw (50/51) are classified and retained by name, never
-        # planned: a throw needs a carried fighter's state, which no board
-        # field carries. They are not dropped as unknown effects.
-        carry_family = sorted({s.name or str(s.id) for s in board.spells
-                               if s.is_carry_family})
-        if carry_family:
+        # Carry/throw (50/51) are classified and retained by name. A pure
+        # carry/throw spell is never planned (a throw needs a carried
+        # fighter's state, which no board field carries); a carry/throw
+        # riding on a damage/heal/mechanic spell is planned for that leg
+        # only. Neither is dropped as an unknown effect.
+        pure_carry = sorted({s.name or str(s.id) for s in board.spells
+                             if s.is_carry_family and not s.has_damage
+                             and not s.has_heal and not s.has_mechanic})
+        if pure_carry:
             notes.append("carry/throw retained, not planned: "
-                         + ", ".join(carry_family))
+                         + ", ".join(pure_carry))
+        planned_carry = sorted({s.name or str(s.id) for s in board.spells
+                                if s.is_carry_family and (s.has_damage
+                                or s.has_heal or s.has_mechanic)})
+        if planned_carry:
+            notes.append("carry/throw spells planned for their "
+                         "damage/heal/mechanic leg only: "
+                         + ", ".join(planned_carry))
         blocked = sorted({s.name or str(s.id) for s in board.spells if not s.castable})
         if blocked:
             notes.append("client marks as not castable: " + ", ".join(blocked))
@@ -3090,6 +3099,10 @@ class BattleSolver:
                                 f_hp = node.hp.get(fid, 0)
                                 if f_hp <= 0:
                                     continue
+                                # Heal leg is independent of the damage leg
+                                # (a hit may carry both); a fighter killed
+                                # by the damage leg gets no heal credit.
+                                killed_here = False
                                 if z_dmg > 0:
                                     eff = z_dmg + (chain_damage
                                                    if fid == template.target_id
@@ -3098,6 +3111,7 @@ class BattleSolver:
                                     new_hp[fid] = max(
                                         0, f_hp - int(round(eff)))
                                     if eff >= f_hp:
+                                        killed_here = True
                                         zone_kills.append(fid)
                                         zf = zone_fighters.get(fid)
                                         kill_bonus += KILL_BONUS * (
@@ -3107,7 +3121,7 @@ class BattleSolver:
                                     if fid != template.target_id:
                                         sec_ap_loss += z_ap
                                         sec_mp_loss += z_mp
-                                elif z_heal > 0:
+                                if z_heal > 0 and not killed_here:
                                     if fid == template.target_id:
                                         z_max = template.target_max_hp
                                     else:
