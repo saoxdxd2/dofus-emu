@@ -8,14 +8,17 @@ mass left over after the mask.
 
 from __future__ import annotations
 
+import importlib.util
 import unittest
 
 import numpy as np
 
-try:  # torch is deliberately not in the shipped gate requirements
-    import torch
+# torch is deliberately not in the shipped gate requirements. find_spec only
+# checks availability; importing torch is deferred to the test that needs it.
+try:
+    _HAS_TORCH = importlib.util.find_spec("torch") is not None
 except ImportError:
-    torch = None
+    _HAS_TORCH = False
 
 from ai.capability_head import (
     DESCRIPTOR_DIM,
@@ -62,9 +65,10 @@ class TestCapabilityHead(unittest.TestCase):
         self.assertEqual(matrix.shape, (len(names), DESCRIPTOR_DIM))
         self.assertTrue(np.isfinite(matrix).all())
 
-    @unittest.skipIf(torch is None, "torch is not installed")
+    @unittest.skipIf(not _HAS_TORCH, "torch is not installed")
     def test_capability_head_grows_without_changing_weights(self) -> None:
         from ai.capability_torch import build_head
+        import torch
 
         torch.manual_seed(3)
         head = build_head(feature_dim=12, hidden=16, depth=1, d_model=8)
