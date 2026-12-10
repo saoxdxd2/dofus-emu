@@ -547,7 +547,7 @@ def heuristic_actions(state: Dict[str, jax.Array],
         ally_eff, destination, axis=2)[:, :, 0]
     pair_gap = (jnp.clip(pair_chosen, rmin_chosen,
                          jnp.maximum(rmax_chosen, rmin_chosen)) - pair_chosen)
-    delta = jnp.where(ally_chosen & ~legacy, pair_gap, delta)
+    delta = jnp.where(ally_chosen & ~legacy[:, None], pair_gap, delta)
     away = 4 if cfg.n_moves == 5 else 2
     move = jnp.where(delta < 0, 0, jnp.where(delta > 0, away, 1))
     move = jnp.where(acting_actor & (has_real | jnp.any(candidate, axis=2)), move, 1)
