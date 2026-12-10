@@ -5,13 +5,18 @@ Bundles combat.encounter trainer modules into a single-file kernel entry
 tools/build_full_training.py) and stages the generated encounters.npz
 from tools/generate_encounters.py as a Kaggle dataset.
 
-Run: python3 tools/build_encounter_training.py
+Run: python3 tools/build_encounter_training.py [--tpu]
+  --tpu writes the TPU kernel-metadata variant (enable_tpu, TpuV5E8) and an
+  entry that trains on every visible JAX device at runtime; without it the
+  shipped GPU variant (single device) is written. The bundle is otherwise
+  identical.
 Push:
   kaggle datasets create -p kaggle/encounter_training/dataset
   kaggle kernels push -p kaggle/encounter_training
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import shutil
@@ -24,6 +29,8 @@ BUNDLE = ROOT / "kaggle" / "encounter_training"
 DATASET_DIR = BUNDLE / "dataset"
 DATASET_SLUG = "tajdinenizar/dofusfarm-encounters-gen"
 KERNEL_SLUG = "tajdinenizar/dofusfarm-encounter-training"
+GPU_MACHINE_SHAPE = "NvidiaTeslaT4"
+TPU_MACHINE_SHAPE = "TpuV5E8"
 
 MODULES = [
     ("combat.array_backend", ROOT / "combat" / "array_backend.py"),
@@ -79,6 +86,20 @@ def _load_modules():
         if parent_name in sys.modules:
             setattr(sys.modules[parent_name], leaf, mod)
         exec(compile(src, mod.__file__, "exec"), mod.__dict__)
+
+
+def _train_devices():
+    """`--devices` for the trainer: every visible device on the TPU variant
+    (train.py splits minibatches across them), single device as shipped on
+    the GPU variant. The TPU flag is baked in by build_encounter_training.py
+    (`__TPU_MODE__`); the count itself is read at runtime, never hardcoded."""
+    if __TPU_MODE__:
+        try:
+            import jax
+            return str(max(1, len(jax.devices())))
+        except Exception:
+            return "1"
+    return "1"
 
 
 def _meminfo():
@@ -259,10 +280,11 @@ def main() -> int:
                         # wall-clock per attempt.
                         "--stop-all-mobs-beaten", "--patience-evals", "3",
                         "--max-minutes", "25",
-                        # Single device: the minibatch path only exists there,
-                        # and it keeps the loss memory flat (the pmap full-batch
-                        # path OOM'd at 24.5GiB on the sequential scan).
-                        "--devices", "1",
+                        # Devices: TPU variant uses every visible device at
+                        # runtime (train.py splits the global minibatch across
+                        # them, keeping loss memory flat); GPU variant stays
+                        # single-device as shipped.
+                        "--devices", _train_devices(),
                         "--sequential", "--stochastic-damage"]
                 if current_init is not None:
                     argv += ["--init", str(current_init)]
@@ -334,7 +356,7 @@ def main() -> int:
                     # win rates; plateau + wall-clock bound the stage.
                     "--patience-evals", "3",
                     "--max-minutes", os.environ.get("DOFUS_BOSS_MINUTES", "25"),
-                    "--devices", "1", "--sequential", "--stochastic-damage"]
+                    "--devices", _train_devices(), "--sequential", "--stochastic-damage"]
             if boss_init is not None:
                 argv += ["--init", str(boss_init)]
             print(f"== class {cls} BOSS: data={boss_data} init={boss_init}", flush=True)
@@ -431,7 +453,44 @@ if __name__ == "__main__":
 '''
 
 
-def main() -> int:
+def kernel_metadata(tpu: bool = False) -> dict:
+    """kernel-metadata.json for one variant. Kaggle selects the accelerator
+    via `machine_shape` (GPU T4x2 as shipped, or `TpuV5E8`); there is no
+    supported `accelerator` field in the current kernel-metadata schema."""
+    return {
+        "id": KERNEL_SLUG,
+        "title": "DofusFarm Encounter Training",
+        "code_file": "kaggle_entry.py",
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": not tpu,
+        "enable_tpu": bool(tpu),
+        "enable_internet": True,  # internet-on GPU pool schedules faster (probe-verified)
+        "machine_shape": TPU_MACHINE_SHAPE if tpu else GPU_MACHINE_SHAPE,
+        "dataset_sources": [DATASET_SLUG],
+        "competition_sources": [],
+        "kernel_sources": [],
+        "model_sources": [],
+    }
+
+
+def _render_entry(blobs: dict, tpu: bool = False) -> str:
+    return (ENTRY_TEMPLATE.replace("__BLOBS__", repr(blobs))
+            .replace("__TPU_MODE__", "True" if tpu else "False"))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--tpu", action="store_true",
+                   help="write the TPU kernel-metadata variant and an entry "
+                        "that trains on every visible JAX device at runtime "
+                        "(default: shipped GPU single-device variant)")
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
     import os as _os
     src = Path(_os.environ.get("ENCOUNTERS_NPZ", ROOT / "data" / "game_graph" / "encounters_gen.npz"))
     if not src.is_file():
@@ -461,25 +520,10 @@ def main() -> int:
         if not path.is_file():
             raise SystemExit(f"missing module source: {path}")
         blobs[name] = base64.b64encode(zlib.compress(path.read_bytes(), 9)).decode("ascii")
-    entry = ENTRY_TEMPLATE.replace("__BLOBS__", repr(blobs))
+    entry = _render_entry(blobs, tpu=args.tpu)
     (BUNDLE / "kaggle_entry.py").write_text(entry, encoding="utf-8")
 
-    kernel_meta = {
-        "id": KERNEL_SLUG,
-        "title": "DofusFarm Encounter Training",
-        "code_file": "kaggle_entry.py",
-        "language": "python",
-        "kernel_type": "script",
-        "is_private": True,
-        "enable_gpu": True,
-        "enable_tpu": False,
-        "enable_internet": True,  # internet-on GPU pool schedules faster (probe-verified)
-        "machine_shape": "NvidiaTeslaT4",
-        "dataset_sources": [DATASET_SLUG],
-        "competition_sources": [],
-        "kernel_sources": [],
-        "model_sources": [],
-    }
+    kernel_meta = kernel_metadata(tpu=args.tpu)
     (BUNDLE / "kernel-metadata.json").write_text(json.dumps(kernel_meta, indent=2), encoding="utf-8")
     print(f"dataset staged: {DATASET_DIR} ({(DATASET_DIR / 'encounters_gen.npz').stat().st_size} bytes)")
     print(f"entry: {BUNDLE / 'kaggle_entry.py'}")

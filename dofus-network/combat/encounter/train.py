@@ -521,6 +521,71 @@ def _merge_time_device(value: jax.Array) -> jax.Array:
         (value.shape[0], value.shape[1] * value.shape[2]) + value.shape[3:])
 
 
+def _resolve_device_layout(requested: int, available: int,
+                           batch_size: int) -> Tuple[int, int, int]:
+    """`(n_dev, usable_boards, dropped_boards)` for sharding the corpus.
+
+    Requested devices are honoured (capped at what is visible and at the
+    board count); the trailing boards that would make the batch indivisible
+    are dropped instead of silently decrementing the device count, so an
+    8-core TPU with 10 boards keeps 8 devices and drops 2 boards. The caller
+    logs the drop. Single-device requests are the identity: `(1, B, 0)`.
+    """
+    available = max(1, int(available))
+    batch_size = int(batch_size)
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    requested = int(requested)
+    wanted = available if requested <= 0 else min(requested, available)
+    n_dev = min(max(1, wanted), batch_size)
+    usable = (batch_size // n_dev) * n_dev
+    return n_dev, usable, batch_size - usable
+
+
+def _minibatch_plan(n_per_device: int, minibatch: int,
+                    n_dev: int) -> Tuple[int, int, int]:
+    """`(per_device_minibatch, steps_per_epoch, dropped_rows_per_device)`.
+
+    `--minibatch` is a *global* step size (the single-device meaning), split
+    evenly across devices: each device contributes `minibatch // n_dev`
+    rows per step and the pmap grads are pmean-averaged, so the number of
+    updates per epoch matches the single-device loop. The last partial
+    slice on each device is dropped (its size is reported so the caller can
+    log it); a global size that does not divide by the device count floors
+    the per-device slice. For `n_dev=1` the sizing is the identity, though
+    the single-device loop keeps its own partial-tail handling.
+    """
+    n_per_device, minibatch, n_dev = int(n_per_device), int(minibatch), int(n_dev)
+    if n_dev < 1:
+        raise ValueError(f"n_dev must be positive, got {n_dev}")
+    if minibatch < 1:
+        raise ValueError(f"minibatch must be positive, got {minibatch}")
+    per_device = minibatch // n_dev
+    if per_device < 1:
+        raise ValueError(
+            f"--minibatch {minibatch} is smaller than the device count {n_dev}; "
+            "raise --minibatch or lower --devices")
+    steps = n_per_device // per_device
+    if steps < 1:
+        raise ValueError(
+            f"per-device minibatch {per_device} (global {minibatch} over {n_dev} "
+            f"devices) exceeds the {n_per_device} transitions each device holds; "
+            "raise --samples or lower --minibatch")
+    return per_device, steps, n_per_device - steps * per_device
+
+
+def _permute_pmap_batch(batch: Dict[str, Any], perm) -> Dict[str, Any]:
+    """Apply one row permutation to axis 1 of every `[D, rows, ...]` leaf."""
+    return {k: v[:, perm] for k, v in batch.items()}
+
+
+def _slice_pmap_minibatch(batch: Dict[str, Any], start: int,
+                          per_device: int) -> Dict[str, Any]:
+    """Rows `[start:start+per_device]` of each device's slice of a pmap batch."""
+    start, per_device = int(start), int(per_device)
+    return {k: v[:, start:start + per_device] for k, v in batch.items()}
+
+
 def _opponent_actions(state, tables, cfg, opponent: str,
                       key: jax.Array) -> Tuple[Dict[str, jax.Array], jax.Array]:
     """Actions for the monster side, and a mask of steps the policy owns."""
@@ -615,7 +680,50 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         out["sim_steps"] = np.asarray(sim_steps, dtype=np.int32)
         return out
 
-    return rollout, chunked
+    # pmap chunked rollout: the same `_scan_chunk` scan and the same
+    # break/pad loop as `chunked`, driven over sharded `[D, B, ...]` inputs.
+    # The scan itself is not restructured; only the driver gains a device
+    # axis, and the done check syncs once per chunk across every device.
+    _pmap_chunk_fns: Dict[int, Any] = {}
+
+    def pmap_chunked(params, state0, tables, key, chunk: int = 40):
+        def run_chunk(n, params_, state_, tables_, key_):
+            fn = _pmap_chunk_fns.get(n)
+            if fn is None:
+                fn = jax.pmap(
+                    lambda p, s, t, k, _n=n: _scan_chunk(_n, p, s, t, k),
+                    axis_name="data", in_axes=(None, 0, 0, 0))
+                _pmap_chunk_fns[n] = fn
+            return fn(params_, state_, tables_, key_)
+
+        state = state0
+        outs = []
+        t = 0
+        while t < length:
+            n = min(chunk, length - t)
+            state, key, out = run_chunk(n, params, state, tables, key)
+            outs.append(out)
+            t += n
+            if bool(np.all(np.asarray(state["done"]))):
+                break
+        out = {k: np.concatenate([np.asarray(o[k]) for o in outs], axis=1)
+               for k in outs[0]}
+        sim_steps = t
+        if sim_steps < length:
+            pad = length - sim_steps
+            for k, v in list(out.items()):
+                zeros = np.zeros((v.shape[0], pad) + v.shape[2:], dtype=v.dtype)
+                if k == "done_before":
+                    zeros[...] = True
+                out[k] = np.concatenate([v, zeros], axis=1)
+        out["winner"] = np.asarray(state["winner"])
+        out["final_hp"] = np.asarray(state["hp"])
+        out["final_max_hp"] = np.asarray(state["max_hp"])
+        out["final_round"] = np.asarray(state["round"])
+        out["sim_steps"] = np.asarray(sim_steps, dtype=np.int32)
+        return out
+
+    return rollout, chunked, pmap_chunked
 
 
 def make_eval_rollout(cfg: Config, length: int, opponent: str = "random",
@@ -712,7 +820,7 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
         flat = {}
         for key, value in traj.items():
             if key.startswith("final_") or key in (
-                    "winner", "team", "done_before", "learned"):
+                    "winner", "team", "done_before", "learned", "sim_steps"):
                 continue
             flat[key] = _merge_time_device(value)
         winner = jnp.broadcast_to(traj["winner"][:, None, :], (D, T, B))
@@ -880,25 +988,36 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     opt = adam_init(params)
 
     available = len(jax.local_devices())
-    n_dev = available if args.devices <= 0 else min(args.devices, available)
     batch_size = int(state0["hp"].shape[0])
-    while n_dev > 1 and batch_size % n_dev:
-        n_dev -= 1
+    n_dev, usable_boards, dropped_boards = _resolve_device_layout(
+        int(getattr(args, "devices", 0)), available, batch_size)
+    if dropped_boards:
+        print(f"[devices] devices={n_dev} available={available} "
+              f"batch={batch_size} usable_boards={usable_boards} "
+              f"dropped_boards={dropped_boards} (trailing boards dropped so "
+              "the batch shards evenly; device count is not decremented)")
     print(json.dumps({"devices": n_dev, "available": available,
-                      "batch": batch_size}, sort_keys=True))
+                      "batch": batch_size, "usable_boards": usable_boards,
+                      "dropped_boards": dropped_boards}, sort_keys=True))
 
     loss_fn = make_loss(cfg, ent_coef=getattr(args, "ent_coef", 0.01))
-    rollout_fn, chunked_rollout = make_rollout(cfg, length, opponent=args.opponent, blind=blind)
+    rollout_fn, chunked_rollout, pmap_chunked_rollout = make_rollout(
+        cfg, length, opponent=args.opponent, blind=blind)
     eval_random = make_eval_rollout(cfg, length, opponent="random", blind=blind)
     eval_heur = make_eval_rollout(cfg, length, opponent="heuristic", blind=blind)
+    # Eval rollouts stay unsharded single-device jits over the full corpus
+    # (left as-is for the TPU follow-up); rollout and grad below are sharded.
     eval_random_jit = jax.jit(eval_random)
     eval_heur_jit = jax.jit(eval_heur)
 
     if n_dev > 1:
-        dev_state0 = _shard_inputs(state0, n_dev)
-        dev_tables = _shard_inputs(tables, n_dev)
-        rollout = jax.pmap(rollout_fn, axis_name="data",
-                           in_axes=(None, 0, 0, 0))
+        shard_state0 = jax.tree_util.tree_map(
+            lambda x: x[:usable_boards], state0)
+        shard_tables = jax.tree_util.tree_map(
+            lambda x: x[:usable_boards], tables)
+        dev_state0 = _shard_inputs(shard_state0, n_dev)
+        dev_tables = _shard_inputs(shard_tables, n_dev)
+        rollout = pmap_chunked_rollout
         grad = jax.pmap(make_grad_step(loss_fn), axis_name="data",
                         in_axes=(None, 0))
     else:
@@ -946,6 +1065,14 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     slots = np.arange(cfg.n_actors)[None, :]
     player_slots = initial_alive & (slots < cfg.allies)
     enemy_slots = initial_alive & (slots >= cfg.allies)
+    # Training-rollout metrics index `traj` winners, which cover only the
+    # usable (device-sharded) boards; baseline/eval below still cover the
+    # full corpus, so they keep the unsliced arrays above.
+    rollout_group_np = group_np[:usable_boards]
+    rollout_boss_np = boss_np[:usable_boards]
+    rollout_first_np = first_np[:usable_boards]
+    rollout_player_slots = player_slots[:usable_boards]
+    rollout_enemy_slots = enemy_slots[:usable_boards]
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -989,13 +1116,14 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             traj = rollout(params, state0, tables, k_roll)
         batch = prepare_batch(traj, cfg)
         losses = []
-        if getattr(args, "minibatch", 0) and args.minibatch > 0 and n_dev == 1:
+        minibatch = int(getattr(args, "minibatch", 0) or 0)
+        if minibatch > 0 and n_dev == 1:
             # Minibatch PPO epochs (PureJaxRL/CleanRL pattern): the legacy
             # loop took only `epochs` full-batch gradient steps per rollout
             # collection, starving learning at any batch size and making the
             # loss memory-bound (OOM at batch 4063). Shuffled minibatches
             # give epochs * (B*T/minibatch) updates per collection at flat
-            # memory. Single-device path only; pmap keeps the legacy update.
+            # memory. The multi-device equivalent is the `elif` below.
             n0 = int(batch["obs"].shape[0])
             for _ep in range(args.epochs):
                 key, k_perm = jax.random.split(key)
@@ -1007,6 +1135,35 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     (loss, aux), grads = grad(params, _mb)
                     params, opt = adam_update(params, grads, opt, lr=args.lr)
                     losses.append((float(loss), {k: float(v) for k, v in aux.items()}))
+        elif minibatch > 0:
+            # Multi-device minibatch PPO: `--minibatch` stays a global step
+            # size, split evenly across devices (see `_minibatch_plan`). Each
+            # device permutes its own shard with the same permutation and
+            # contributes its slice; the pmap grad step pmeans the gradients,
+            # so loss memory stays flat instead of the full-batch epochs
+            # that OOM'd at 24.5GiB. The last partial per-device slice is
+            # dropped and logged, never silently taken short.
+            n_per_dev = int(batch["obs"].shape[1])
+            per_dev_mb, mb_steps, dropped_rows = _minibatch_plan(
+                n_per_dev, minibatch, n_dev)
+            if dropped_rows or minibatch % n_dev:
+                print(f"[minibatch] devices={n_dev} global_minibatch={minibatch} "
+                      f"per_device={per_dev_mb} steps_per_epoch={mb_steps} "
+                      f"dropped_rows_per_device={dropped_rows} "
+                      "(last partial slice dropped per device per epoch)")
+            for _ep in range(args.epochs):
+                key, k_perm = jax.random.split(key)
+                perm = jax.random.permutation(k_perm, n_per_dev)
+                shuffled = _permute_pmap_batch(batch, perm)
+                for _step in range(mb_steps):
+                    _mb = _slice_pmap_minibatch(
+                        shuffled, _step * per_dev_mb, per_dev_mb)
+                    (loss, aux), grads = grad(params, _mb)
+                    loss_value = float(loss[0])
+                    aux_values = {k: float(v[0]) for k, v in aux.items()}
+                    grads = jax.tree_util.tree_map(lambda value: value[0], grads)
+                    params, opt = adam_update(params, grads, opt, lr=args.lr)
+                    losses.append((loss_value, aux_values))
         else:
             for _ in range(args.epochs):
                 if n_dev > 1:
@@ -1046,21 +1203,21 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             "cast_rate": _cast_rate(traj, cfg),
             "rounds": float(final_round.mean()),
             "player_hp_left": float((
-                (final_hp * player_slots).sum(axis=1)
-                / np.maximum((final_max * player_slots).sum(axis=1), 1.0)
+                (final_hp * rollout_player_slots).sum(axis=1)
+                / np.maximum((final_max * rollout_player_slots).sum(axis=1), 1.0)
             ).mean()),
             "enemy_hp_left": float((
-                (final_hp * enemy_slots).sum(axis=1)
-                / np.maximum((final_max * enemy_slots).sum(axis=1), 1.0)
+                (final_hp * rollout_enemy_slots).sum(axis=1)
+                / np.maximum((final_max * rollout_enemy_slots).sum(axis=1), 1.0)
             ).mean()),
         }
         for group_size in range(1, cfg.enemies + 1):
             row[f"player_win_group{group_size}"] = _win_rate(
-                group_np == group_size, win)
-        row["player_win_boss"] = _win_rate(boss_np, win)
-        row["player_win_non_boss"] = _win_rate(~boss_np, win)
-        row["player_win_first"] = _win_rate(first_np == 0, win)
-        row["player_win_second"] = _win_rate(first_np == 1, win)
+                rollout_group_np == group_size, win)
+        row["player_win_boss"] = _win_rate(rollout_boss_np, win)
+        row["player_win_non_boss"] = _win_rate(~rollout_boss_np, win)
+        row["player_win_first"] = _win_rate(rollout_first_np == 0, win)
+        row["player_win_second"] = _win_rate(rollout_first_np == 1, win)
         if it % args.eval_every == 0 or it == args.iters:
             key, k_eval, k_heur = jax.random.split(key, 3)
             final = eval_random_jit(params, state0, tables, k_eval)
@@ -1177,8 +1334,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ent-coef", type=float, default=0.01,
                    help="entropy bonus weight; raise against cast-rate collapse")
     p.add_argument("--minibatch", type=int, default=0,
-                   help="trajectory minibatch size for PPO update epochs "
-                        "(0 = legacy full-batch epochs; single-device path only)")
+                   help="global trajectory minibatch size for PPO update epochs "
+                        "(0 = legacy full-batch epochs; on multiple devices the "
+                        "global size is split evenly across devices and the "
+                        "last partial per-device slice is dropped and logged)")
     p.add_argument("--sequential", action="store_true",
                    help="sequential-cast micro-step turns (env flag; rollout length scales up)")
     p.add_argument("--stochastic-damage", action="store_true",
