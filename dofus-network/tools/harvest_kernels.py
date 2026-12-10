@@ -62,6 +62,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -302,6 +303,50 @@ def trim_tail_lines(text: str, max_lines: int | None) -> str:
     return "".join(lines[-max_lines:])
 
 
+def _safe_proc_kill(proc) -> None:
+    kill = getattr(proc, "kill", None)
+    if not callable(kill):
+        return
+    try:
+        kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _kill_process_group(proc, pgid=None) -> None:
+    """SIGKILL ``proc``'s whole process group; never raises for gone groups.
+
+    Slots 1-7 launch as ``bash -c 'source ...; kaggle_as N ...'``, so
+    ``proc`` is only the bash wrapper: killing just it orphans the kaggle
+    child, which keeps the stdout pipe open and blocks the follow-up
+    ``communicate()`` on a live kernel. The group kill takes wrapper and
+    child together. ``pgid`` may be passed when the leader was already
+    reaped (normal-exit sweep): under ``start_new_session=True`` the
+    group id is the leader's pid, captured at launch before any reap
+    makes ``os.getpgid(pid)`` fail. Test fakes without a pid (or without
+    a session of their own) fall back to ``proc.kill()``.
+    """
+    if pgid is None:
+        pid = getattr(proc, "pid", None)
+        if pid is None:
+            _safe_proc_kill(proc)
+            return
+        try:
+            pgid = os.getpgid(proc.pid)
+        except (ProcessLookupError, PermissionError, OSError):
+            _safe_proc_kill(proc)
+            return
+        if pgid != pid:
+            # Not a session leader (factory ignored start_new_session):
+            # that pgid is the caller's own group — never killpg it.
+            _safe_proc_kill(proc)
+            return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        _safe_proc_kill(proc)
+
+
 def snapshot_logs(argv, seconds: float = 30, tail_lines: int | None = 1000,
                   popen_factory=subprocess.Popen):
     """Run ``kernels logs -f`` for ``seconds``, kill it, return (rc, tail).
@@ -309,15 +354,35 @@ def snapshot_logs(argv, seconds: float = 30, tail_lines: int | None = 1000,
     ``-f`` replays the log then tails live; a still-running kernel never
     exits on its own, so the timeout/kill is the snapshot boundary. A
     finished kernel may exit quickly with the full replay in stdout.
-    Returns ``(returncode, trimmed_text)``.
+    The child runs in its own session (``start_new_session=True``) so the
+    timeout path can SIGKILL the whole process group — the bash wrapper
+    is only the leader; the kaggle child holding the stdout pipe must
+    die with it, or the reap ``communicate()`` blocks on the live tail.
+    The normal-exit path sweeps the group too, for grandchildren the
+    wrapper left behind. Returns ``(returncode, trimmed_text)``.
     """
     proc = popen_factory(argv, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, bufsize=1)
+                         stderr=subprocess.STDOUT, text=True, bufsize=1,
+                         start_new_session=True)
+    # start_new_session=True makes the leader its own group leader, so
+    # pid == pgid; capture now — after a normal exit/reap getpgid(pid)
+    # would fail even if grandchildren linger in the group. A factory
+    # that ignored start_new_session leaves proc in the caller's group:
+    # verify instead of trusting pid, and fall back to proc.kill().
+    pgid = getattr(proc, "pid", None)
+    if pgid is not None:
+        try:
+            actual_pgid = os.getpgid(pgid)
+        except (ProcessLookupError, PermissionError, OSError):
+            actual_pgid = pgid  # fast exit under start_new_session: pid is pgid
+        if actual_pgid != pgid:
+            pgid = None
     try:
         out, _ = proc.communicate(timeout=seconds)
         rc = proc.returncode if proc.returncode is not None else 0
+        _kill_process_group(proc, pgid=pgid)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        _kill_process_group(proc, pgid=pgid)
         out, _ = proc.communicate()
         rc = proc.returncode if proc.returncode is not None else -9
     if isinstance(out, bytes):

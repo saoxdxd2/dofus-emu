@@ -4,15 +4,20 @@ Covers: per-slot auth command shapes (slot 0 = primary plain `kaggle`,
 slots 1-7 = kaggle_fallback.sh `kaggle_as <slot>`), dry-run printing
 without executing, status-output parsing + failure classification with
 subprocess mocked, logs tail trimming + snapshot kill path with a fake
-Popen, inventory parsing/building on fixture listings, boards-pack mapping
+Popen plus a real bash-wrapped sleeper process tree, inventory
+parsing/building on fixture listings, boards-pack mapping
 for checkpoints, the /tmp out-root refusal, and eval-row appending.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import shlex
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -212,14 +217,60 @@ def test_snapshot_logs_kills_and_trims():
         proc = _FakeProc(argv, **kw)
         made["proc"] = proc
         made["argv"] = argv
+        made["kw"] = kw
         return proc
 
     rc, text = hk.snapshot_logs(
         hk.logs_command(0), seconds=1, tail_lines=2, popen_factory=factory)
     assert made["argv"] == hk.logs_command(0)
+    # Own-session launch is what makes the group kill on timeout possible.
+    assert made["kw"].get("start_new_session") is True
     assert made["proc"].killed
     assert rc == -9
     assert text == "line3\nline4\n"
+
+
+def test_snapshot_logs_kills_bash_wrapped_sleeper_real_tree(tmp_path):
+    """Real process tree: bash wrapper + background sleeper grandchild.
+
+    Regression for the slots 1-7 argv shape (``bash -c '...; kaggle_as N
+    kernels logs -f ...'``): killing only the wrapper orphans the child,
+    which keeps stdout open and blocks the reap ``communicate()`` until
+    the sleeper exits on its own. The group kill must return in ~timeout
+    seconds and leave no sleeper behind. The sleeper records its own pid
+    so the orphan check is by pid, not a pgrep pattern other tests could
+    match.
+    """
+    pidfile = tmp_path / "sleeper.pid"
+    argv = ["bash", "-c",
+            f"sleep 30 & echo $! > {shlex.quote(str(pidfile))}; wait"]
+    child_pid = None
+    try:
+        t0 = time.monotonic()
+        rc, _text = hk.snapshot_logs(argv, seconds=1, tail_lines=10)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 5, f"snapshot took {elapsed:.1f}s (orphan held pipe?)"
+        assert rc == -9
+        child_pid = int(pidfile.read_text().strip())
+        # The orphan is reparented to init, which reaps it; poll briefly
+        # instead of demanding ProcessLookupError the instant we return.
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail(f"orphaned sleeper pid={child_pid} still alive")
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+    finally:
+        if child_pid is not None:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
 
 
 # -- inventory ----------------------------------------------------------------
