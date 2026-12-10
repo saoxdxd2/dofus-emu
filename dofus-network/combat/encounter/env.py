@@ -1617,8 +1617,6 @@ def step(state: Dict[str, jax.Array],
             base_dmg = jnp.where(target_max, dmax, base_dmg)
         damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
                            * (100.0 - resist) / 100.0)
-            damage = jnp.floor(f["damage"] * (100.0 + spell_power) / 100.0
-                               * (100.0 - resist) / 100.0)
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
         # Steal heal-back (82/91-95/1207): 50% of the steal component's
         # post-resist damage, capped at missing HP, paid to the caster. The
@@ -1628,7 +1626,6 @@ def step(state: Dict[str, jax.Array],
         steal_comp = f.get("steal_damage", jnp.zeros_like(damage)) if has_timer_family else jnp.zeros_like(damage)
         steal_heal = jnp.floor(steal_comp * (100.0 + spell_power) / 100.0
                                * (100.0 - resist) / 100.0 * 0.5)
-        heal = jnp.floor(f["heal"] * (100.0 + power[:, i]) / 100.0)
         if has_self:
             # 1017 inverted: exec caster = parent target, victim = parent caster.
             # Scale by target's power (exec caster), resist by caster's own.
