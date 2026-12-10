@@ -3,10 +3,12 @@
 The generator's rows dict used to register only the base tables plus the
 five MECH columns, so `--mech-tables` packs silently lacked the TB/TE tick
 columns, the state-id columns and the summon columns the adapter computes
-under the same flag -- generated packs never exercised that physics.
-Pinned here against real generated packs (seeded, game-graph data), plus
-the legacy-mode guarantee: without `--mech-tables` the key set is exactly
-the pre-fix 28 keys.
+under the same flag -- generated packs never exercised that physics. The
+same registration now covers the w35/w36 physics columns, the heuristic
+buff columns and the heal-over-time ticks the adapter emits under the
+same flag. Pinned here against real generated packs (seeded, game-graph
+data), plus the legacy-mode guarantee: without `--mech-tables` the key
+set is exactly the pre-fix 28 keys.
 """
 
 from __future__ import annotations
@@ -43,6 +45,45 @@ ELEM_COLUMNS = ("spell_damage_elem", "spell_triggered_start_of_turn_elem",
                 "spell_max_cast_turn", "spell_max_cast_target",
                 "spell_max_cast_fight", "spell_initial_cooldown",
                 "spell_global_cooldown", "spell_min_cast_interval")
+
+CAST_LIMIT_COLUMNS = ("spell_max_cast_turn", "spell_max_cast_target",
+                      "spell_max_cast_fight", "spell_initial_cooldown",
+                      "spell_global_cooldown", "spell_min_cast_interval")
+
+# w35/w36 physics columns (tools/generate_encounters.PHYSICS_COLUMNS):
+# emitted by the adapter under mech_tables=True, registered in generated
+# packs only under --mech-tables.
+PHYSICS_COLUMNS = (
+    "spell_duration_cut", "spell_dispel_spell", "spell_dispel_all",
+    "spell_roll_clamp", "spell_roll_clamp_duration",
+    "spell_steal_damage", "spell_steal_element",
+    "spell_immunity_spell", "spell_immunity_duration",
+    "spell_cooldown_mod_spell", "spell_cooldown_mod", "spell_cooldown_set",
+    "spell_self_damage", "spell_self_damage_elem", "spell_self_heal")
+
+# Heuristic buff columns the adapter emits under mech_tables=True
+# (live_adapter tables["spell_buff_*"]) plus the heal-over-time ticks
+# (env.HOT_TABLES): generated packs must register them under the same flag.
+BUFF_COLUMNS = ("spell_buff_ap", "spell_buff_mp", "spell_buff_power",
+                "spell_buff_range", "spell_buff_resist", "spell_buff_shield",
+                "spell_buff_active")
+HOT_COLUMNS = ("spell_triggered_start_of_turn_heal",
+               "spell_triggered_end_of_turn_heal")
+
+# Every optional column a --mech-tables generated pack carries. Kept apart
+# from OPTIONAL_MECH_COLUMNS above, which is shared with the build_dataset
+# parity pin at the bottom of this file (build_dataset emits the physics
+# columns but not the buff/HoT ones).
+GENERATED_MECH_COLUMNS = OPTIONAL_MECH_COLUMNS + CAST_LIMIT_COLUMNS \
+    + PHYSICS_COLUMNS + BUFF_COLUMNS + HOT_COLUMNS
+
+# Columns whose pack shape carries a trailing element axis. Membership in
+# ELEM_COLUMNS is NOT this set: it also holds the scalar summon-damage and
+# cast-limit tables, whose shape is [B, N, S].
+VECTOR_COLUMNS = frozenset({
+    "spell_damage_elem", "spell_triggered_start_of_turn_elem",
+    "spell_triggered_end_of_turn_elem", "spell_self_damage_elem",
+    "spell_buff_resist"})
 
 # The npz key set legacy mode (no --mech-tables) produced before the
 # triggered/state/summon registration existed, read off a pre-fix pack.
@@ -113,12 +154,17 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
     def test_mech_tables_registers_all_optional_columns(self):
         cfg = Config()
         for pack in (self.sram_mech, self.sadida_mech):
-            for col in OPTIONAL_MECH_COLUMNS:
+            for col in GENERATED_MECH_COLUMNS:
                 self.assertIn(col, pack, col)
-                want = (pack["hp"].shape[0], cfg.n_actors, cfg.spells, 5) \
-                    if col in ELEM_COLUMNS else \
-                    (pack["hp"].shape[0], cfg.n_actors, cfg.spells)
+                if col == "spell_buff_active":
+                    want = (pack["hp"].shape[0], cfg.n_actors, cfg.spells,
+                            cfg.n_actors)
+                elif col in VECTOR_COLUMNS:
+                    want = (pack["hp"].shape[0], cfg.n_actors, cfg.spells, 5)
+                else:
+                    want = (pack["hp"].shape[0], cfg.n_actors, cfg.spells)
                 self.assertEqual(want, pack[col].shape, col)
+                self.assertTrue(np.all(np.isfinite(pack[col])), col)
 
     def test_generated_dist_is_pairwise_symmetric_zero_diagonal(self):
         cfg = Config()
@@ -192,9 +238,21 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
             int(np.count_nonzero(self.sram_mech["spell_min_cast_interval"])), 0,
             "min-cast intervals must reach generated packs (not just register)")
 
+    def test_mech_tables_carry_nonzero_buff_columns(self):
+        # Registration alone would pass with all-zero buff columns; the
+        # shipped kits carry priced AP/MP/power/resist/shield buffs.
+        # spell_buff_active is all-zero by adapter contract (no
+        # already-buffed state at row-build time).
+        hits = sum(int(np.count_nonzero(pack[k]))
+                   for pack in (self.sram_mech, self.sadida_mech, self.feca_mech)
+                   for k in BUFF_COLUMNS if k != "spell_buff_active")
+        self.assertGreater(hits, 0, "buff pricing must reach generated packs")
+        for pack in (self.sram_mech, self.sadida_mech, self.feca_mech):
+            self.assertEqual(0, int(np.count_nonzero(pack["spell_buff_active"])))
+
     def test_legacy_mode_key_set_is_the_pre_fix_set(self):
         self.assertEqual(LEGACY_KEYS, frozenset(self.sram_legacy))
-        for col in OPTIONAL_MECH_COLUMNS:
+        for col in GENERATED_MECH_COLUMNS:
             self.assertNotIn(col, self.sram_legacy, col)
 
     def test_first_team_matches_the_higher_initiative_side(self):
@@ -255,7 +313,8 @@ def _generate_build(out: Path, build: str, element: str = "", samples: int = 8) 
 class GeneratedPackBuildArchetypeTests(unittest.TestCase):
     """`--build` splits the tier budget across the class's elements (Sadida:
     earth/fire/water). Budget B is the TOTAL across the chosen elements;
-    enemy power stays the broadcast scalar zero vector in the [B,N,5] pack."""
+    enemy power stays the broadcast scalar enemy power (10 on occupied
+    slots, w29) in the [B,N,5] pack, zero on padding slots."""
 
     @classmethod
     def setUpClass(cls):
@@ -279,8 +338,14 @@ class GeneratedPackBuildArchetypeTests(unittest.TestCase):
         np.testing.assert_allclose(
             pack["power"][:, 0, :], np.broadcast_to(want_row, pack["power"][:, 0, :].shape))
         np.testing.assert_allclose(pack["power"][:, 0, :].sum(axis=1), 150.0)
-        # Monsters carry no per-element stats: broadcast scalar zeros.
-        np.testing.assert_allclose(pack["power"][:, 1:, :], 0.0)
+        # Monsters carry no per-element stats: their scalar enemy power
+        # (10, unified in w29; live_adapter sets power[0, idx] = 10.0 for
+        # foes) broadcasts across all five slots on occupied rows, and
+        # padding slots stay zero.
+        occupied = pack["monster_id"][:, 1:] != 0
+        self.assertTrue(bool(occupied.any()))
+        np.testing.assert_allclose(pack["power"][:, 1:, :][occupied], 10.0)
+        np.testing.assert_allclose(pack["power"][:, 1:, :][~occupied], 0.0)
         self.assertEqual(elements, str(pack["power_build_elements"]))
 
     def test_mono_defaults_to_first_class_element_in_env_order(self):
