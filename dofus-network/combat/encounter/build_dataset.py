@@ -20,7 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -578,6 +578,80 @@ def _fill_ally(b: int, a: int, level: int,
     spec["level"][b, a] = level
 
 
+def _spawn_zone_mask(zone: Any, nb_cells: int) -> Optional[np.ndarray]:
+    """Normalise one deployment zone to a bool ``[nb_cells]`` mask or None.
+
+    Accepted forms: a bool mask (or bool sequence) of length ``nb_cells``, or
+    an iterable of cell ids. ``None`` and empty zones normalise to ``None``,
+    which is what keeps a board without zone data on the legacy uniform draw.
+    """
+    if zone is None:
+        return None
+    if isinstance(zone, (set, frozenset)):
+        zone = sorted(int(c) for c in zone)
+    arr = np.asarray(zone)
+    if arr.dtype == bool:
+        mask = arr.ravel().astype(bool)
+        if mask.size != int(nb_cells):
+            raise ValueError("spawn zone mask has %d cells, expected %d"
+                             % (mask.size, int(nb_cells)))
+        return mask if bool(mask.any()) else None
+    cells = arr.ravel()
+    if cells.size == 0:
+        return None
+    ids = cells.astype(np.int64)
+    if ids.size and (int(ids.min()) < 0 or int(ids.max()) >= int(nb_cells)):
+        raise ValueError("spawn zone cell outside [0, %d)" % int(nb_cells))
+    mask = np.zeros(int(nb_cells), dtype=bool)
+    mask[ids] = True
+    return mask
+
+
+def _resolve_spawn_zones(spawn_mask: Any, arena_id: int,
+                         arena: Any) -> Tuple[Optional[np.ndarray],
+                                              Optional[np.ndarray]]:
+    """``(player_zone, enemy_zone)`` bool masks for one arena, or Nones.
+
+    ``spawn_mask`` is either a mapping ``arena_id -> zone(s)`` or one zone
+    applied to every arena. A per-arena value is a single zone for both
+    teams, ``(player_zone, enemy_zone)``, a ``[2, nb_cells]`` bool array, or
+    a mapping keyed by ``0``/``1``, ``"team1"``/``"team2"`` or
+    ``"player"``/``"enemy"``. Entries may be None (that team falls back).
+    """
+    if spawn_mask is None:
+        return (None, None)
+    nb_cells = int(np.asarray(arena.walkable).size)
+    value: Any = None
+    if isinstance(spawn_mask, Mapping):
+        if int(arena_id) in spawn_mask:
+            value = spawn_mask[int(arena_id)]
+        elif str(int(arena_id)) in spawn_mask:
+            value = spawn_mask[str(int(arena_id))]
+    else:
+        value = spawn_mask
+    if value is None:
+        return (None, None)
+    if isinstance(value, Mapping):
+        def _pick(*keys: Any) -> Any:
+            for key in keys:
+                if key in value:
+                    return value[key]
+            return None
+
+        return (_spawn_zone_mask(_pick(0, "team1", "player"), nb_cells),
+                _spawn_zone_mask(_pick(1, "team2", "enemy"), nb_cells))
+    if isinstance(value, np.ndarray) and value.ndim == 2 and value.shape[0] == 2:
+        return (_spawn_zone_mask(value[0], nb_cells),
+                _spawn_zone_mask(value[1], nb_cells))
+    if (isinstance(value, (tuple, list)) and len(value) == 2 and all(
+            e is None or isinstance(e, (np.ndarray, list, tuple, set, frozenset))
+            for e in value)):
+        return (_spawn_zone_mask(value[0], nb_cells),
+                _spawn_zone_mask(value[1], nb_cells))
+    mask = _spawn_zone_mask(value, nb_cells)
+    return (mask, mask)
+
+
 def build(samples: int, seed: int, max_enemies: int = 4,
           level_min: int = 1, level_max: int = 60,
           allies: int = 1, enemies: int = 4, slots: int = 4,
@@ -586,7 +660,17 @@ def build(samples: int, seed: int, max_enemies: int = 4,
           enemy_level_bonus: int = 4, enemy_level_low: int = -1, touch=None,
           stats: Optional[Dict[str, Any]] = None,
           grid: bool = False, regime: Any = None,
-          boss_shuffle: bool = False) -> Dict[str, np.ndarray]:
+          boss_shuffle: bool = False,
+          spawn_mask: Any = None) -> Dict[str, np.ndarray]:
+    """Build one pack. ``spawn_mask`` (grid mode only, default None) is the
+    deployment-zone seam: per-arena fight-start placement zones (see
+    ``_resolve_spawn_zones`` for the accepted shapes). ``None`` -- and any
+    arena/team a mask does not cover -- keeps the legacy uniform
+    main-component draw, so packs built without zone data are bit-identical.
+    No shipped placement-zone table exists yet (``spawn_pools.jsonl`` is
+    per-subarea monster pools; ``class_MapPositions.json`` carries no
+    placement cells), so this wires the seam only and invents no zones.
+    """
     resolved_regime = _resolve_regime(regime)
     rng = np.random.default_rng(seed)
     stats = stats if stats is not None else {}
@@ -974,6 +1058,15 @@ def build(samples: int, seed: int, max_enemies: int = 4,
     # Optional grid mode: real-arena cells + arena_id. Off by default so
     # legacy packs remain byte-identical. Dist stays the pairwise draw above;
     # env.initial_state re-gathers dist from cells for grid rows.
+    #
+    # Deployment zones (`spawn_mask`, default None): when a per-arena zone
+    # covers a team, that team's living slots are drawn without replacement
+    # from (zone & main component) instead of the whole main component, and
+    # already-chosen cells are excluded so slots never collide. A team whose
+    # zone is missing, empty, or smaller than its living slots falls back to
+    # the uniform main-component draw. When neither team is zoned for an
+    # arena the board takes the exact legacy single `sample_spawn_cells`
+    # call below, so grid packs without zone data stay bit-identical.
     if grid:
         from combat.encounter import grid_arenas as _ga
         pool = _ga.arena_pool()
@@ -985,9 +1078,41 @@ def build(samples: int, seed: int, max_enemies: int = 4,
             # sample enough for all living slots; dead/padding keep -1.
             alive_slots = [i for i in range(n) if spec["alive"][b, i]]
             if len(alive_slots) > 0:
-                sp = _ga.sample_spawn_cells(arena, len(alive_slots), rng)
-                for k, i in enumerate(alive_slots):
-                    cells[b, i] = int(sp[k])
+                zone_player, zone_enemy = _resolve_spawn_zones(
+                    spawn_mask, aid, arena)
+                if zone_player is None and zone_enemy is None:
+                    sp = _ga.sample_spawn_cells(arena, len(alive_slots), rng)
+                    for k, i in enumerate(alive_slots):
+                        cells[b, i] = int(sp[k])
+                else:
+                    stats["spawn_zone_boards"] = int(
+                        stats.get("spawn_zone_boards", 0)) + 1
+                    main_mask = _ga.main_component_mask(arena.walkable)
+                    chosen: set = set()
+                    for team, zone in ((0, zone_player), (1, zone_enemy)):
+                        team_slots = [i for i in alive_slots
+                                      if (0 if i < allies else 1) == team]
+                        if not team_slots:
+                            continue
+                        cand = np.flatnonzero(
+                            main_mask if zone is None else main_mask & zone)
+                        if chosen:
+                            cand = cand[~np.isin(cand, list(chosen))]
+                        if cand.size < len(team_slots):
+                            # Zone present but too small here: uniform fallback.
+                            cand = np.flatnonzero(main_mask)
+                            if chosen:
+                                cand = cand[~np.isin(cand, list(chosen))]
+                        if cand.size < len(team_slots):
+                            raise ValueError(
+                                "arena %d has %d main-component cells, need %d"
+                                % (aid, cand.size, len(team_slots)))
+                        picks = rng.choice(
+                            cand.astype(np.int32), size=len(team_slots),
+                            replace=False).astype(np.int32)
+                        for k, i in enumerate(team_slots):
+                            cells[b, i] = int(picks[k])
+                            chosen.add(int(picks[k]))
             arena_ids[b] = aid
         spec["cell"] = cells
         spec["arena_id"] = arena_ids
