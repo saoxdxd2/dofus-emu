@@ -20,6 +20,7 @@ actually creates.
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import pickle
 import time
@@ -42,6 +43,32 @@ from combat.encounter.env import (MECH_TABLES, RULE_KINDS, SUMMON_TABLES,
                                   Config, action_masks, initial_state, observe,
                                   sample_actions, sample_random_actions, step,
                                   terminal_reward)
+
+
+def _release_host_memory() -> None:
+    """Reclaim freed host RAM at attempt boundaries; never raises.
+
+    A retry-until-beaten ladder runs many attempts in one process, and the
+    salvaged kernel-v2 run leaked ~0.5-1.1GB of host RSS per attempt
+    (2,086 -> 30,559MiB over 44 attempts) while the GPUs stayed healthy.
+    `gc.collect()` drops unreachable cycles left by rollout/eval buffers,
+    then glibc `malloc_trim(0)` returns the freed heap pages to the OS
+    instead of keeping them in the arena for the next attempt to re-fault.
+    Each step is guarded independently: no ctypes, no glibc, or no
+    `malloc_trim` symbol is a no-op for that step only, and neither step
+    may raise into training. JIT caches are deliberately left alone --
+    clearing them would thrash recompilation on every attempt.
+    """
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (ImportError, OSError, AttributeError):
+        pass
 
 
 def _heuristic_actions(state, tables, cfg, masks=None, precomputed=None):
@@ -1362,6 +1389,10 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         baseline_row[f"baseline_boards_group{group_size}"] = int(
             (group_np == group_size).sum())
     print(json.dumps(baseline_row, sort_keys=True))
+    # Attempt boundary (post-baseline): the baseline rollout's host buffers
+    # are consumed, and on a retry this also trims the previous attempt's
+    # freed heap before the training loop allocates its own.
+    _release_host_memory()
     slots = np.arange(cfg.n_actors)[None, :]
     player_slots = initial_alive & (slots < cfg.allies)
     enemy_slots = initial_alive & (slots >= cfg.allies)
@@ -1629,6 +1660,9 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         rp.parent.mkdir(parents=True, exist_ok=True)
         rp.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"report {rp} mobs_beaten={report['mobs_beaten']}/{report['mobs_total']}")
+    # Attempt boundary: checkpoint and report are on disk (consumed by the
+    # ladder loop); reclaim host RAM before returning to it.
+    _release_host_memory()
     return payload
 
 
