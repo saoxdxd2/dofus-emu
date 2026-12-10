@@ -70,6 +70,22 @@ CLASS_ELEMENTS = {
     "bella": ("air", "earth", "water"),
 }
 
+# w35/w36 physics columns (env families DURATION_CUT / DISPEL / ROLL_CLAMP /
+# STEAL / IMMUNITY / COOLDOWN_MOD / SELF_TABLES in combat/encounter/env.py):
+# registered only under --mech-tables like the other optional columns, so
+# legacy packs keep their exact key set. Defaults mirror env.py's gather
+# mapping (spell_cooldown_set -1.0 sentinel for unset, rest 0.0).
+PHYSICS_COLUMNS = (
+    "spell_duration_cut", "spell_dispel_spell", "spell_dispel_all",
+    "spell_roll_clamp", "spell_roll_clamp_duration",
+    "spell_steal_damage", "spell_steal_element",
+    "spell_immunity_spell", "spell_immunity_duration",
+    "spell_cooldown_mod_spell", "spell_cooldown_mod", "spell_cooldown_set",
+    "spell_self_damage", "spell_self_damage_elem", "spell_self_heal",
+)
+PHYSICS_DEFAULTS = {col: (-1.0 if col == "spell_cooldown_set" else 0.0)
+                    for col in PHYSICS_COLUMNS}
+
 
 def _class_elements(class_name: str):
     """The class's three build elements, env order (earth, fire, water, air)."""
@@ -152,6 +168,49 @@ def _write_player_power(spec, budget, shares) -> None:
     spec["power"][0, 0] = (float(budget) * shares).astype(np.float32)
 
 
+def _pack_row_source(k, spec, tables, cfg):
+    """One encounter's [N, S] (or [N, S, 5] for `_elem`) row for pack key `k`.
+
+    Priced where the adapter tables (or spec) carry the key -- those values
+    already encode the fighter/spell row pricing -- else the zero-default
+    fallback, with PHYSICS_DEFAULTS overriding the fill (spell_cooldown_set
+    -1.0, matching env.py). Legacy keys keep the pre-existing fallback
+    byte for byte (0.0 fill, `_elem` -> trailing 5).
+    """
+    if k in tables:
+        src = np.asarray(tables[k])
+    elif k in spec:
+        src = np.asarray(spec[k])
+    else:
+        shape = ((1, cfg.n_actors, cfg.spells, 5) if k.endswith("_elem")
+                 else (1, cfg.n_actors, cfg.spells))
+        return np.full(shape, PHYSICS_DEFAULTS.get(k, 0.0),
+                       dtype=np.float32)[0]
+    if k == "spell_self_damage_elem" and src.ndim == 3:
+        # live_adapter prices this column as a scalar dominant-element index
+        # per spell ([1, N, S]); the pack contract is the per-element amount
+        # vector ([B, N, S, 5] once stacked). Expand the priced index by the
+        # priced spell_self_damage amount, so the vector sums to the scalar
+        # column exactly like spell_damage_elem sums to spell_damage. With
+        # no priced amount source the vector stays all-zero (the default).
+        vec = np.zeros(src.shape + (5,), dtype=np.float32)
+        dmg_src = tables.get("spell_self_damage",
+                             spec.get("spell_self_damage")
+                             if hasattr(spec, "get") else None)
+        if dmg_src is not None:
+            try:
+                amt = np.broadcast_to(np.asarray(dmg_src, dtype=np.float32),
+                                      src.shape)
+            except ValueError:
+                amt = None
+            if amt is not None:
+                idx = np.clip(src.astype(np.int64), 0, 4)
+                np.put_along_axis(vec, idx[..., None],
+                                  np.ascontiguousarray(amt)[..., None], axis=-1)
+        return vec[0]
+    return src[0]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--samples", type=int, default=4096)
@@ -186,6 +245,8 @@ def main() -> int:
     ap.add_argument("--mech-tables", action="store_true",
                     help="emit spell_kill/push/ap_delta/mp_delta/duration so observe() "
                          "widens, plus the physics-only triggered/state columns, the "
+                         "w35/w36 physics columns (duration-cut/dispel/roll-clamp/"
+                         "steal/immunity/cooldown-mod/self-damage), the "
                          "summon columns and the per-element damage vectors "
                          "(spell_damage_elem + tick vectors; spell_damage then "
                          "carries the summed EV) the adapter computes under the "
@@ -348,7 +409,8 @@ def main() -> int:
         # Every optional column the adapter emits under mech_tables=True
         # (live_adapter.FightAdapter.build): the five MECH_TABLES observe()
         # widens on, the TB/TE tick columns, the state-id columns, the
-        # summon columns, and the physics-only shield column. Registering
+        # summon columns, the physics-only shield column, and the w35/w36
+        # PHYSICS_COLUMNS. Registering
         # only the five left generated packs
         # without ticks/state/summons even though the adapter computed them.
         # Gated on the flag exactly like the adapter, so legacy packs keep
@@ -365,7 +427,7 @@ def main() -> int:
                     "spell_max_cast_turn",
                     "spell_max_cast_target", "spell_max_cast_fight",
                     "spell_initial_cooldown", "spell_global_cooldown",
-                    "spell_min_cast_interval"):
+                    "spell_min_cast_interval") + PHYSICS_COLUMNS:
             rows[_mk] = []
     meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [], "first_team": []}
     band_lo, band_hi = args.player_level - 5, args.player_level + 15
@@ -496,11 +558,7 @@ def main() -> int:
             for k in rows:
                 if k in boss_rules.RULE_COLUMNS:
                     continue
-                src = (tables[k] if k in tables else spec[k] if k in spec
-                       else np.zeros((1, cfg.n_actors, cfg.spells, 5)
-                                     if k.endswith("_elem") else
-                                     (1, cfg.n_actors, cfg.spells), dtype=np.float32))
-                rows[k].append(np.asarray(src)[0])
+                rows[k].append(_pack_row_source(k, spec, tables, cfg))
             rule_cols = boss_rules.columns_for(mids + [0] * (cfg.n_actors - len(mids)),
                                                cfg.n_actors)
             for k, v in rule_cols.items():
@@ -606,11 +664,7 @@ def main() -> int:
         spec["hp"][0, 0] *= _hp_mult
         spec["max_hp"][0, 0] *= _hp_mult
         for k in rows:
-            src = (tables[k] if k in tables else spec[k] if k in spec
-                   else np.zeros((1, cfg.n_actors, cfg.spells, 5)
-                                 if k.endswith("_elem") else
-                                 (1, cfg.n_actors, cfg.spells), dtype=np.float32))
-            rows[k].append(np.asarray(src)[0])
+            rows[k].append(_pack_row_source(k, spec, tables, cfg))
         levels += [0] * (cfg.n_actors - len(levels))
         mids += [0] * (cfg.n_actors - len(mids))
         bosses += [False] * (cfg.n_actors - len(bosses))
