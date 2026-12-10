@@ -13,6 +13,7 @@ set is exactly the pre-fix 28 keys.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -376,6 +377,97 @@ class BossShufflePackTests(unittest.TestCase):
         np.testing.assert_array_equal(pack["power"][:, 0], 150.0)
         np.testing.assert_array_equal(
             pack["res"][:, 0, :], np.full((b, 5), 30.0, dtype=np.float32))
+
+
+class BossFetchedGradeTests(unittest.TestCase):
+    """w46 fetched-grade pin: boss rows carry the grade FETCHED at the
+    species' dungeon level (papycha_boss_map nearest grade), not a
+    uniform draw over all grades.
+
+    The shuffle tests above pass under either grade selection; this one
+    re-derives the fetched grade independently -- parsed here from
+    papycha_boss_map.json + monsters.jsonl, nearest grade by abs(level
+    diff), first-minimal tie-break in shipped grade order, reimplemented
+    rather than imported from the generator -- and requires every row to
+    carry a boss-flagged slot whose (level, hp) equals it EXACTLY. A
+    revert to the uniform grade draw mismatches on some row with
+    overwhelming probability (every matched species in the seed-11 pack
+    is multi-grade). Minimal fixture: the helper-default 16 boards at
+    seed 11 (verified: all 16 match, and one row's fetched grade sits
+    above 200 -- shipped fetched grades reach level 440 -- so a
+    <=200 clamp on the fetched grade fails here too). Mate bosses added
+    beside the placed boss are exempt: only the at-least-one match per
+    row is asserted.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not (GG / "spawn_pools.jsonl").is_file() or not GG.joinpath("live_fights").is_dir():
+            raise unittest.SkipTest("game-graph data not present")
+        cls.tmp = tempfile.TemporaryDirectory(prefix="w49_bossfetch_")
+        cls.pack = _generate_boss(Path(cls.tmp.name) / "feca_boss_fetched.npz",
+                                  samples=16)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _fetched_grades(self):
+        """{monster_id: (level, life_points)} fetched at dungeon level."""
+        dungeon_level = {}
+        for entry in json.loads(
+                (GG / "papycha_boss_map.json").read_text(encoding="utf-8")):
+            for mid in entry.get("monster_ids") or []:
+                dungeon_level[int(mid)] = int(entry.get("level") or 0)
+        fetched = {}
+        for line in (GG / "monsters.jsonl").read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            mon = json.loads(line)
+            mid = int(mon["monster_id"])
+            if mid not in dungeon_level:
+                continue
+            grades = [g for g in (mon.get("grades") or [])
+                      if (g.get("life_points") or 0) > 0
+                      and 1 <= int(g.get("level") or 0)]
+            if not grades:
+                continue
+            best, best_dist = None, None
+            for g in grades:  # shipped order; strict < keeps first-minimal
+                dist = abs(int(g.get("level") or 0) - dungeon_level[mid])
+                if best_dist is None or dist < best_dist:
+                    best, best_dist = g, dist
+            fetched[mid] = (int(best.get("level") or 0),
+                            int(best.get("life_points") or 0))
+        return fetched
+
+    def test_boss_rows_carry_fetched_grade_at_dungeon_level(self):
+        pack = self.pack
+        fetched = self._fetched_grades()
+        n_rows, n_actors = pack["hp"].shape
+        self.assertGreater(n_rows, 0)
+        no_match = []
+        over_200 = 0
+        for b in range(n_rows):
+            matches = []
+            for slot in range(1, n_actors):
+                if not pack["boss"][b, slot]:
+                    continue
+                want = fetched.get(int(pack["monster_id"][b, slot]))
+                if want is None:
+                    continue
+                got = (int(pack["level"][b, slot]), float(pack["hp"][b, slot]))
+                if got == (want[0], float(want[1])):
+                    matches.append(want)
+            if not matches:
+                no_match.append(b)
+            elif any(level > 200 for level, _hp in matches):
+                over_200 += 1
+        self.assertEqual([], no_match,
+                         "boss rows without a fetched-grade (level, hp) match")
+        self.assertGreater(over_200, 0,
+                           "no row carries a fetched grade above level 200; "
+                           "a <=200 clamp would pass silently")
 
 
 def _generate_build(out: Path, build: str, element: str = "", samples: int = 8) -> dict:
