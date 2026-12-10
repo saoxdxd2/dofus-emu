@@ -1,11 +1,12 @@
 {
   "id": "tajdinenizar/dofusfarm-encounter-training",
   "title": "DofusFarm Encounter Training",
-  "code_file": "notebook.ipynb",
+  "code_file": "kaggle_entry.py",
   "language": "python",
-  "kernel_type": "notebook",
+  "kernel_type": "script",
   "is_private": true,
   "enable_gpu": true,
+  "enable_tpu": false,
   "enable_internet": true,
   "machine_shape": "NvidiaTeslaT4",
   "dataset_sources": [
