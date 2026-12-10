@@ -81,15 +81,72 @@ def _buff_info(tables: Dict[str, jax.Array]):
     return is_buff, ally | is_buff
 
 
+def precompute_tables(tables: Dict[str, jax.Array]) -> Dict[str, object]:
+    """Corpus-constant heuristic inputs for one table set, computed once.
+
+    Everything here is a pure function of `tables` (never of `state`), so a
+    training scan can build it once before the scan and pass it to every
+    micro-step instead of recomputing it per step: the buff classification
+    (`_buff_info` over the [B,N,S(,5)] buff/damage columns), the spell-element
+    one-hot, the per-row damage-vector presence flag, and the clipped buff
+    duration. Values are identical to the inline computations they replace;
+    `masks` are state-dependent and are not part of this bundle (callers that
+    already computed `action_masks` for the policy pass those separately).
+    """
+    pre: Dict[str, object] = {
+        "buff_info": _buff_info(tables),
+        "onehot": jax_one_hot(tables["spell_element"], 5),
+    }
+    if "spell_damage_elem" in tables:
+        pre["vec_rows"] = jnp.sum(
+            jnp.asarray(tables["spell_damage_elem"]), axis=-1) > 0.0
+    if "spell_duration" in tables:
+        dur = tables["spell_duration"].astype(jnp.float32)
+        pre["duration"] = jnp.where(dur < 0.0, 6.0, jnp.clip(dur, 1.0, 6.0))
+    return pre
+
+
+def _resolve_precomputed(precomputed, buff_info, masks):
+    """Normalize the optional precomputed inputs shared by the entry points.
+
+    `precomputed` is either a dict from `precompute_tables` (any of
+    `buff_info`/`onehot`/`vec_rows`/`duration`, plus optionally `masks`), a
+    bare `(is_buff, ally_eff)` buff-info tuple, or None. Explicit `buff_info`/
+    `masks` arguments win over dict entries. Returns `(pre, buff_info, masks)`
+    with `pre` a dict or None; all-None means compute everything inline,
+    exactly as before.
+    """
+    pre = None
+    if precomputed is not None:
+        if isinstance(precomputed, dict):
+            pre = precomputed
+        elif isinstance(precomputed, (tuple, list)) and len(precomputed) == 2:
+            if buff_info is None:
+                buff_info = (precomputed[0], precomputed[1])
+        else:
+            raise TypeError(
+                "precomputed must be a dict from precompute_tables(), a "
+                "(is_buff, ally_eff) tuple, or None")
+    if pre is not None:
+        if buff_info is None and "buff_info" in pre:
+            buff_info = pre["buff_info"]
+        if masks is None and "masks" in pre:
+            masks = pre["masks"]
+    return pre, buff_info, masks
+
+
 def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
-                  cfg: Config, attention: jax.Array = None, weight: float = 0.0):
+                  cfg: Config, attention: jax.Array = None, weight: float = 0.0,
+                  precomputed=None, *, buff_info=None, masks=None):
     """The score tensor behind the scripted rule: [B, caster, spell, target], illegal at -1e9.
 
     Exposed because a channel that adds to a score has to be *priced against the score's own units*.
     A bid count of 0-4 added to a damage value in the hundreds is inert by arithmetic, not by
     design, and the only honest way to choose the weight is to look at the gap it must overturn.
     """
-    masks = action_masks(state, tables, cfg)
+    pre, buff_info, masks = _resolve_precomputed(precomputed, buff_info, masks)
+    if masks is None:
+        masks = action_masks(state, tables, cfg)
     team = state["team"]
     acting = state["acting_team"][:, None]
     acting_actor = state["alive"] & (team == acting)
@@ -116,7 +173,9 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
             jnp.full_like(flat_element, _HEAL_POWER_INDEX)).reshape(element.shape)
         damage = tables["spell_damage"] * ((100.0 + spell_power) / 100.0)
         heal = tables["spell_heal"] * ((100.0 + heal_power) / 100.0)
-    onehot = jax_one_hot(tables["spell_element"], 5)          # [B,N,S,5]
+    _onehot = pre.get("onehot") if pre is not None else None
+    onehot = _onehot if _onehot is not None else jax_one_hot(
+        tables["spell_element"], 5)          # [B,N,S,5]
     # Resistance of each *target* to each caster's spell element:
     # state.res [B,T,E], onehot [B,C,S,E] -> [B,C,S,T].
     target_res = jnp.einsum("bte,bcse->bcst", state["res"], onehot)
@@ -158,7 +217,7 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
             picked.reshape((n_targets,) + vec_damage.shape[:3]), (1, 2, 3, 0))
     hp_ratio = state["hp"] / jnp.maximum(state["max_hp"], 1.0)
     heal = heal[:, :, :, None] * (1.0 - hp_ratio[:, None, None, :])
-    is_buff, ally_eff = _buff_info(tables)
+    is_buff, ally_eff = buff_info if buff_info is not None else _buff_info(tables)
     if is_buff is None:
         real_value = jnp.where(tables["spell_ally"][:, :, :, None],
                                heal, jnp.maximum(damage, 0.0))    # [B,N,S,T]
@@ -173,7 +232,9 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         if "spell_damage_elem" in tables:
             vec_elem = jnp.einsum("bcse,bte->bcste", priced,
                                   1.0 - state["res"] / 100.0)   # [B,C,S,T,E]
-            vec_rows = jnp.sum(tables["spell_damage_elem"], axis=-1) > 0
+            _vec_rows = pre.get("vec_rows") if pre is not None else None
+            vec_rows = _vec_rows if _vec_rows is not None else (
+                jnp.sum(tables["spell_damage_elem"], axis=-1) > 0)
             dmg_elem = jnp.where(vec_rows[:, :, :, None, None],
                                  vec_elem, scalar_elem)
         else:
@@ -199,7 +260,10 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         # to price MP/range enablement (below), mirroring the AP unlock.
         best_turn_ev = jnp.max(
             jnp.where(opposing, jnp.sum(turn_ev, axis=-1), 0.0), axis=2)  # [B,A]
-        if "spell_duration" in tables:
+        _duration = pre.get("duration") if pre is not None else None
+        if _duration is not None:
+            duration = _duration
+        elif "spell_duration" in tables:
             dur = tables["spell_duration"].astype(jnp.float32)
             duration = jnp.where(dur < 0.0, 6.0, jnp.clip(dur, 1.0, 6.0))
         else:
@@ -526,7 +590,9 @@ def heuristic_actions(state: Dict[str, jax.Array],
                       tables: Dict[str, jax.Array],
                       cfg: Config,
                       attention: jax.Array = None,
-                      weight: float = 0.0) -> Dict[str, jax.Array]:
+                      weight: float = 0.0,
+                      precomputed=None, *,
+                      buff_info=None, masks=None) -> Dict[str, jax.Array]:
     """One team's turn. `attention` is the team's shared bid -- a [B,T] count of how many allies
     this actor's own first-hop plan already aimed at each target -- and `weight` prices it.
 
@@ -548,8 +614,19 @@ def heuristic_actions(state: Dict[str, jax.Array],
     at Feathering scale prevented (~3.6) loses to a full damage cast
     (~18), so AP-scarce turns still hit first.
     """
-    value, legal, acting_actor = action_values(state, tables, cfg, attention, weight)
-    is_buff, ally_eff = _buff_info(tables)
+    # Buff info is resolved once here and shared with `action_values` (which
+    # previously computed it, then this function computed it again). Callers
+    # in a scan pass `precompute_tables(tables)` / the masks they already
+    # computed for the policy, so neither is recomputed per micro-step.
+    pre, buff_info, masks = _resolve_precomputed(precomputed, buff_info, masks)
+    if buff_info is None:
+        buff_info = _buff_info(tables)
+    _pre = dict(pre) if pre is not None else {}
+    _pre["buff_info"] = buff_info
+    value, legal, acting_actor = action_values(
+        state, tables, cfg, attention, weight,
+        precomputed=_pre, buff_info=buff_info, masks=masks)
+    is_buff, ally_eff = buff_info
     if is_buff is not None:
         real_legal = legal[:, :, :cfg.spells, :]              # [B,N,S,T]
         legal_spell = jnp.any(real_legal, axis=3)              # [B,N,S]

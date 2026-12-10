@@ -44,15 +44,78 @@ from combat.encounter.env import (MECH_TABLES, RULE_KINDS, SUMMON_TABLES,
                                   terminal_reward)
 
 
-def _heuristic_actions(state, tables, cfg):
+def _heuristic_actions(state, tables, cfg, masks=None, precomputed=None):
     """The scripted opponent, imported where it is used.
 
     `heuristic.py` imports jax at module scope; importing it here keeps this module (and the
     warm-start/report helpers in it) loadable on the numpy-only interpreter, without which the
     pad contract cannot even be tested on the machine that ships it.
+
+    `masks`/`precomputed` are the rollout's already-computed policy masks and
+    the per-tables corpus-constant bundle (see
+    `heuristic.precompute_tables`); passing them avoids recomputing
+    `action_masks` and `_buff_info` inside the heuristic on every micro-step.
+    Both default to None, which keeps the old recompute-everything behaviour.
     """
     from combat.encounter.heuristic import heuristic_actions
-    return heuristic_actions(state, tables, cfg)
+    return heuristic_actions(state, tables, cfg,
+                             precomputed=precomputed, masks=masks)
+
+
+def _heuristic_precompute(tables):
+    """`heuristic.precompute_tables(tables)`, lazily imported like the above."""
+    from combat.encounter.heuristic import precompute_tables
+    return precompute_tables(tables)
+
+
+def _policy_logits(params, obs, glob, amask, state, cfg):
+    """`model.forward` with the action heads sliced to the acting actor.
+
+    Sequential mode only (`cfg.sequential_casts` with a `turn_pos` in state):
+    the trunk (encoder + transformer) and the value readout still run over
+    every actor token because the acting token's representation and the
+    per-board value pool over the full cast -- slicing those would change
+    the numbers. What is sliced is the per-token heads (`move`/`spell`/
+    `t_q`/`t_k` dense applies and the target attention row), which are
+    independent per actor: only the `turn_pos` row is computed, then
+    zero-padded back to [B,N,...] so downstream sampling keeps its exact
+    full-batch shapes (and therefore its RNG draws); the padded rows are
+    masked illegal and discarded by `env.step`'s sequential gather. In
+    team-step mode several actors act per board, so there is no single row
+    to slice and this is plain `model.forward`.
+
+    The head arithmetic mirrors `model.forward` (same dense applies, same
+    `t_bias`, same `value_readout`); keep the two in sync if the heads change.
+    """
+    if not (getattr(cfg, "sequential_casts", False) and "turn_pos" in state):
+        return model.forward(params, obs, glob, amask)
+    actors, glob_token = model.trunk(params, obs, glob, amask)
+    hidden = params["enc1"][0].shape[1]
+    count = jnp.maximum(jnp.sum(amask, axis=1, keepdims=True), 1.0)
+    value, _hidden = model.value_readout(params, actors, glob_token,
+                                         amask, count)
+    idx = state["turn_pos"]                                   # [B]
+    rows = jnp.arange(obs.shape[0])
+    act = actors[rows, idx]                                   # [B,H]
+    move_w, move_b = params["move"]
+    spell_w, spell_b = params["spell"]
+    tq_w, tq_b = params["t_q"]
+    tk_w, tk_b = params["t_k"]
+    move_row = act @ move_w + move_b                          # [B,M]
+    spell_row = act @ spell_w + spell_b                       # [B,S+1]
+    q_row = act @ tq_w + tq_b                                 # [B,H]
+    k_all = actors @ tk_w + tk_b                              # [B,N,H] context
+    att_row = jnp.einsum("bh,bjh->bj", q_row, k_all) / jnp.sqrt(
+        jnp.float32(hidden))                                  # [B,N]
+    target_row = att_row[:, None, :] + params["t_bias"][None, :, :]
+    batch, n_actors = obs.shape[0], obs.shape[1]
+    move = jnp.zeros((batch, n_actors, move_row.shape[-1]),
+                     dtype=move_row.dtype).at[rows, idx].set(move_row)
+    spell = jnp.zeros((batch, n_actors, spell_row.shape[-1]),
+                      dtype=spell_row.dtype).at[rows, idx].set(spell_row)
+    target = jnp.zeros((batch, n_actors) + target_row.shape[1:],
+                       dtype=target_row.dtype).at[rows, idx].set(target_row)
+    return {"move": move, "spell": spell, "target": target, "value": value}
 
 
 def _tree_zeros(params) -> Any:
@@ -587,29 +650,48 @@ def _slice_pmap_minibatch(batch: Dict[str, Any], start: int,
 
 
 def _opponent_actions(state, tables, cfg, opponent: str,
-                      key: jax.Array) -> Tuple[Dict[str, jax.Array], jax.Array]:
-    """Actions for the monster side, and a mask of steps the policy owns."""
+                      key: jax.Array, masks=None,
+                      precomputed=None) -> Tuple[Dict[str, jax.Array], jax.Array]:
+    """Actions for the monster side, and a mask of steps the policy owns.
+
+    `masks` is the caller's already-computed `action_masks` for this state:
+    the rollout body computes it for the policy anyway, so the heuristic and
+    random opponents reuse it instead of recomputing it per micro-step.
+    """
     if opponent == "self":
         return None, jnp.ones_like(state["done"])
     if opponent == "heuristic":
-        return _heuristic_actions(state, tables, cfg), state["acting_team"] == 0
-    return sample_random_actions(key, action_masks(state, tables, cfg), cfg), \
-        state["acting_team"] == 0
+        return (_heuristic_actions(state, tables, cfg, masks=masks,
+                                   precomputed=precomputed),
+                state["acting_team"] == 0)
+    if masks is None:
+        masks = action_masks(state, tables, cfg)
+    return sample_random_actions(key, masks, cfg), state["acting_team"] == 0
 
 
 def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple = ()):
-    def body_fn(params, tables):
+    # Acting-actor slicing (w47): in sequential mode the policy heads and the
+    # heuristic's mask/buff recomputation are sliced to the acting actor (see
+    # `_policy_logits`); `observe`, the transformer trunk and `env.step` stay
+    # full-batch because the acting token attends over the whole cast, the
+    # value pools over it, and `step` takes [B,N] actions (its sequential
+    # gather is env.py -- slicing inside step/observe needs an env change).
+    # `precomputed` below is the per-tables corpus-constant heuristic bundle,
+    # built once per scan/chunk instead of per micro-step.
+    def body_fn(params, tables, precomputed=None):
         def body(carry, _):
             state, key = carry
             k1, k2 = jax.random.split(key)
             obs, glob, amask = observe(state, tables, cfg, blind=blind)
             masks = action_masks(state, tables, cfg)
-            logits = model.forward(params, obs, glob, amask)
+            logits = _policy_logits(params, obs, glob, amask, state, cfg)
             acts = sample_actions(k1, logits, masks, cfg)
             policy_logp = acts["logp"]
             own = jnp.ones_like(state["done"])
             if opponent != "self":
-                other, _ = _opponent_actions(state, tables, cfg, opponent, k2)
+                other, _ = _opponent_actions(state, tables, cfg, opponent, k2,
+                                             masks=masks,
+                                             precomputed=precomputed)
                 use_other = state["acting_team"] == 1
                 acts = {k: jnp.where(use_other[:, None], other[k], acts[k])
                         for k in ("move", "spell", "target")}
@@ -628,8 +710,9 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         return body
 
     def rollout(params, state0, tables, key):
-        (state, _), out = jax.lax.scan(body_fn(params, tables), (state0, key),
-                                       None, length=length)
+        pre = _heuristic_precompute(tables) if opponent == "heuristic" else None
+        (state, _), out = jax.lax.scan(body_fn(params, tables, pre),
+                                       (state0, key), None, length=length)
         out["winner"] = state["winner"]
         out["final_hp"] = state["hp"]
         out["final_max_hp"] = state["max_hp"]
@@ -637,8 +720,12 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         return out
 
     def _scan_chunk(n, params, state, tables, key):
-        (state, key), out = jax.lax.scan(body_fn(params, tables), (state, key),
-                                         None, length=n)
+        # Outside the scan: the heuristic bundle is a function of the tables
+        # only, so under the chunk jit/pmap it is computed once per chunk
+        # invocation instead of once per micro-step inside the scan body.
+        pre = _heuristic_precompute(tables) if opponent == "heuristic" else None
+        (state, key), out = jax.lax.scan(body_fn(params, tables, pre),
+                                         (state, key), None, length=n)
         return state, key, out
 
     # Static-length scan, jitted once per chunk size (full chunk + remainder).
@@ -661,22 +748,29 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             state, key, out = scan_jit(n, params, state, tables, key)
             outs.append(out)
             t += n
+            # The one remaining host sync per chunk: the early-exit check.
             if bool(np.all(np.asarray(state["done"]))):
                 break
-        out = {k: np.concatenate([np.asarray(o[k]) for o in outs], axis=0)
-               for k in outs[0]}
+        # Device-resident stacking (w47): concat/pad stay on the device as
+        # jax arrays for `prepare_batch`/PPO; no NumPy round-trip of the
+        # [T,B,...] trajectory between rollout and the loss.
+        if len(outs) == 1:
+            out = dict(outs[0])
+        else:
+            out = {k: jnp.concatenate([o[k] for o in outs], axis=0)
+                   for k in outs[0]}
         sim_steps = t
         if sim_steps < length:
             pad = length - sim_steps
             for k, v in list(out.items()):
-                zeros = np.zeros((pad,) + v.shape[1:], dtype=v.dtype)
-                if k == "done_before":
-                    zeros[...] = True
-                out[k] = np.concatenate([v, zeros], axis=0)
-        out["winner"] = np.asarray(state["winner"])
-        out["final_hp"] = np.asarray(state["hp"])
-        out["final_max_hp"] = np.asarray(state["max_hp"])
-        out["final_round"] = np.asarray(state["round"])
+                shape = (pad,) + v.shape[1:]
+                zeros = (jnp.ones(shape, dtype=bool) if k == "done_before"
+                         else jnp.zeros(shape, dtype=v.dtype))
+                out[k] = jnp.concatenate([v, zeros], axis=0)
+        out["winner"] = state["winner"]
+        out["final_hp"] = state["hp"]
+        out["final_max_hp"] = state["max_hp"]
+        out["final_round"] = state["round"]
         out["sim_steps"] = np.asarray(sim_steps, dtype=np.int32)
         return out
 
@@ -706,20 +800,25 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             t += n
             if bool(np.all(np.asarray(state["done"]))):
                 break
-        out = {k: np.concatenate([np.asarray(o[k]) for o in outs], axis=1)
-               for k in outs[0]}
+        # Device-resident stacking, as in `chunked` above (axis 1 is time
+        # for the [D,T,B,...] pmap trajectory).
+        if len(outs) == 1:
+            out = dict(outs[0])
+        else:
+            out = {k: jnp.concatenate([o[k] for o in outs], axis=1)
+                   for k in outs[0]}
         sim_steps = t
         if sim_steps < length:
             pad = length - sim_steps
             for k, v in list(out.items()):
-                zeros = np.zeros((v.shape[0], pad) + v.shape[2:], dtype=v.dtype)
-                if k == "done_before":
-                    zeros[...] = True
-                out[k] = np.concatenate([v, zeros], axis=1)
-        out["winner"] = np.asarray(state["winner"])
-        out["final_hp"] = np.asarray(state["hp"])
-        out["final_max_hp"] = np.asarray(state["max_hp"])
-        out["final_round"] = np.asarray(state["round"])
+                shape = (v.shape[0], pad) + v.shape[2:]
+                zeros = (jnp.ones(shape, dtype=bool) if k == "done_before"
+                         else jnp.zeros(shape, dtype=v.dtype))
+                out[k] = jnp.concatenate([v, zeros], axis=1)
+        out["winner"] = state["winner"]
+        out["final_hp"] = state["hp"]
+        out["final_max_hp"] = state["max_hp"]
+        out["final_round"] = state["round"]
         out["sim_steps"] = np.asarray(sim_steps, dtype=np.int32)
         return out
 
@@ -730,6 +829,12 @@ def _make_eval_body_fn(cfg: Config, opponent: str, player: str, blind: tuple):
     """`make_body(params, tables) -> scan body` for one eval step, shared by
     the fixed-length and chunked eval rollouts below so the two cannot drift."""
     def make_body(params, tables):
+        # Same acting-actor slicing as `make_rollout` (see `_policy_logits`):
+        # sequential heads on the acting row only, heuristic reuses the
+        # masks/precomputed bundle instead of recomputing them per step.
+        # The bundle is a function of the tables only, so it is built once
+        # per scan/chunk here instead of once per micro-step in the body.
+        pre = _heuristic_precompute(tables) if opponent == "heuristic" else None
         def body(carry, _):
             state, key = carry
             k1, k2 = jax.random.split(key)
@@ -738,13 +843,14 @@ def _make_eval_body_fn(cfg: Config, opponent: str, player: str, blind: tuple):
             if player == "random":
                 chosen = sample_random_actions(k1, masks, cfg)
             else:
-                logits = model.forward(params, obs, glob, amask)
+                logits = _policy_logits(params, obs, glob, amask, state, cfg)
                 chosen = (model.greedy_actions(logits, masks, cfg) if player == "greedy"
                           else sample_actions(k1, logits, masks, cfg))
             if opponent == "random":
                 other = sample_random_actions(k2, masks, cfg)
             elif opponent == "heuristic":
-                other = _heuristic_actions(state, tables, cfg)
+                other = _heuristic_actions(state, tables, cfg, masks=masks,
+                                           precomputed=pre)
             else:
                 other = None
             if other is not None:
@@ -808,8 +914,10 @@ def make_eval_chunked_rollout(cfg: Config, length: int, opponent: str = "random"
 def make_baseline_rollout(cfg: Config, length: int):
     """Both sides on the scripted opponent: the environment's fair-fight rate."""
     def rollout(state0, tables):
+        pre = _heuristic_precompute(tables)
         def body(state, _):
-            return step(state, _heuristic_actions(state, tables, cfg),
+            return step(state, _heuristic_actions(state, tables, cfg,
+                                                  precomputed=pre),
                         tables, cfg), None
         state, _ = jax.lax.scan(body, state0, None, length=length)
         return state
@@ -823,8 +931,10 @@ def make_baseline_chunked_rollout(cfg: Config, length: int):
     the trajectory; the loop just stops once every board is done.
     """
     def _scan_chunk(n, state, tables):
+        pre = _heuristic_precompute(tables)
         def body(state, _):
-            return step(state, _heuristic_actions(state, tables, cfg),
+            return step(state, _heuristic_actions(state, tables, cfg,
+                                                  precomputed=pre),
                         tables, cfg), None
         state, _ = jax.lax.scan(body, state, None, length=n)
         return state
@@ -1277,12 +1387,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         final_hp = np.asarray(traj["final_hp"]).reshape(-1, cfg.n_actors)
         final_max = np.asarray(traj["final_max_hp"]).reshape(-1, cfg.n_actors)
         final_round = np.asarray(traj["final_round"]).reshape(-1)
+        # The stacked losses' one host sync per iter (above): losses[-1] is
+        # already the iteration-mean (loss, aux) as python floats, read back
+        # here for the row's loss/pg/vf/entropy/adv fields.
+        _last_loss, _last_aux = losses[-1]
+        last_loss = float(_last_loss)
+        last_aux = {k: float(v) for k, v in _last_aux.items()}
         row = {
             "iter": it,
-            "loss": losses[-1][0],
-            "pg": losses[-1][1]["pg"],
-            "vf": losses[-1][1]["vf"],
-            "entropy": losses[-1][1]["entropy"],
+            "loss": last_loss,
+            "pg": last_aux["pg"],
+            "vf": last_aux["vf"],
+            "entropy": last_aux["entropy"],
             # Learning-signal diagnostics: a PPO update with zero valid steps
             # is a silent no-op (pg=vf=entropy=0), which is indistinguishable
             # from "the NN cannot learn" without these counters.
@@ -1292,7 +1408,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             "done_steps": int(np.asarray(traj["done_before"]).sum()),
             "sim_steps": (int(np.asarray(traj["sim_steps"])) if "sim_steps" in traj
                           else int(length)),
-            "adv": losses[-1][1].get("adv"),
+            "adv": last_aux.get("adv"),
             "player_win": float((win == 0).mean()),
             "enemy_win": float((win == 1).mean()),
             "draw": float((win == 2).mean()),
