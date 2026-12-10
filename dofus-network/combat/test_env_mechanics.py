@@ -2585,29 +2585,24 @@ class MultiElementEnvTests(unittest.TestCase):
                                    [0, 0, 0, 0, 0])
 
     def test_sequential_tb_ticks_multi_element(self):
+        # Sequential twin of test_tb_tick_prices_each_element_at_arm_time:
+        # the priced vector tick (9) lands once per victim turn-start flip.
+        # (The body this replaced was a spliced copy of the shield
+        # sequential test -- undefined `shield_done`/`hit_done`, no tick
+        # assertion at all.)
         cfg = replace(ME_CFG, sequential_casts=True)
         spec, tables = me_board(
             damage_elem=[0, 0, 0, 0, 0], spell_damage=0.0,
             res=me_res((0, 50, 0, 0, 0)), tick_tb=12.0,
             tick_tb_elem=[0, 5, 7, 0, 0], duration=2.0, cfg=cfg)
-        tables["spell_ap"] = XP.asarray(
-            np.full((1, 2, cfg.spells), 12.0, np.float32))
         state = initial_state(spec, tables, cfg)
+        self.assertIn("dot_damage_elem", state)
         cast = False
         for _k in range(10):
             turn_pos = int(np.asarray(state["turn_pos"])[0])
             acting = int(np.asarray(state["acting_team"])[0])
             spell = np.full((1, 2), cfg.spells, dtype=np.int32)
             target = np.zeros((1, 2), dtype=np.int32)
-            event = None
-            if acting == 1 and turn_pos == 1 and not shield_done:
-                spell[0, 1] = 1
-                target[0, 1] = 1
-                event = "shield"
-            elif acting == 0 and turn_pos == 0 and shield_done and not hit_done:
-                spell[0, 0] = 0
-                target[0, 0] = 1
-                event = "hit"
             if acting == 0 and turn_pos == 0 and not cast:
                 spell[0, 0] = 0
                 target[0, 0] = 1
@@ -2616,15 +2611,13 @@ class MultiElementEnvTests(unittest.TestCase):
                     "spell": XP.asarray(spell, dtype="int32"),
                     "target": XP.asarray(target, dtype="int32")}
             state = step(state, acts, tables, cfg)
-            if event == "shield":
-                shield_done = True
-                self.assertEqual((100.0, 25.0), _hp_shield(state, 1))
-            elif event == "hit":
-                hit_done = True
-                break
-        self.assertTrue(shield_done and hit_done)
-        self.assertEqual((100.0, 15.0), _hp_shield(state, 1),
-                         "sequential hit must absorb into shield before HP")
+        self.assertTrue(cast)
+        self.assertEqual(182.0, float(np.asarray(state["hp"])[0, 1]),
+                         "sequential TB ticks (9+9) did not land")
+        self.assertEqual(0.0, float(np.asarray(state["dot_rounds"])[0, 1]))
+        self.assertEqual(0.0, float(np.asarray(state["dot_damage"])[0, 1]))
+        np.testing.assert_allclose(np.asarray(state["dot_damage_elem"])[0, 1],
+                                   [0, 0, 0, 0, 0])
 
 
 class ShieldParityTests(unittest.TestCase):
@@ -2659,11 +2652,6 @@ class ShieldParityTests(unittest.TestCase):
         shield_obs, _, _ = observe(shield_state, zed, CFG)
         self.assertEqual(np.asarray(plain_obs).shape, np.asarray(shield_obs).shape)
         np.testing.assert_allclose(np.asarray(plain_obs), np.asarray(shield_obs))
-        self.assertTrue(cast)
-        self.assertEqual(182.0, float(np.asarray(state["hp"])[0, 1]),
-                         "sequential TB ticks (9+9) did not land")
-        np.testing.assert_allclose(np.asarray(state["dot_damage_elem"])[0, 1],
-                                   [0, 0, 0, 0, 0])
 
     def test_rule_path_sums_elements_and_flat_reduction_is_cast_level(self):
         # No rule (kind 0 on both): summed per-element pricing on the rule path.

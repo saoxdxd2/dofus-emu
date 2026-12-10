@@ -532,14 +532,19 @@ def heuristic_actions(state: Dict[str, jax.Array],
     # is also preferable when the actor has no affordable enemy spell to move
     # into range for.
     legacy = _dist_legacy(state)
-    gap = jnp.where(tables["spell_ally"] & legacy[:, None, None], 0, gap)
+    # `ally_eff`, not raw `spell_ally`: a shipped buff row carries
+    # ally=False (adapter: ally = dmg==0 and heal>0) yet `_buff_info`
+    # reclassifies it ally-targeted. Keying the walk off the raw flag
+    # priced a legacy buff against the buff row's own range-1 window at
+    # the enemy distance and walked instead of holding.
+    gap = jnp.where(ally_eff & legacy[:, None, None], 0, gap)
     delta = jnp.take_along_axis(gap, destination, axis=2)[..., 0]
     pair = _as_pairwise(state["dist"])
     pair_chosen = jnp.take_along_axis(pair, target[:, :, None], axis=2)[:, :, 0]
     rmin_chosen = jnp.take_along_axis(tables["spell_rmin"], destination, axis=2)[:, :, 0]
     rmax_chosen = jnp.take_along_axis(tables["spell_rmax"], destination, axis=2)[:, :, 0]
     ally_chosen = jnp.take_along_axis(
-        tables["spell_ally"], destination, axis=2)[:, :, 0]
+        ally_eff, destination, axis=2)[:, :, 0]
     pair_gap = (jnp.clip(pair_chosen, rmin_chosen,
                          jnp.maximum(rmax_chosen, rmin_chosen)) - pair_chosen)
     delta = jnp.where(ally_chosen & ~legacy, pair_gap, delta)

@@ -759,7 +759,13 @@ def initial_state(spec: Dict[str, jax.Array],
         state["clamp_max_rounds"] = jnp.zeros((batch, n))
         state["immunity_spell_id"] = jnp.zeros((batch, n))
         state["immunity_rounds"] = jnp.zeros((batch, n))
-        state["cast_cooldowns"] = jnp.zeros((batch, n, cfg.n_spells))
+        # Slot dimension is the spell-table width (cfg.spells), NOT
+        # cfg.n_spells (spells+pass): the limits block above already set
+        # this counter at that width (seeded from spell_initial_cooldown),
+        # and overwriting it here wiped the initial cooldowns and broke
+        # every [B, S]-shaped consumer (cooldown-mod broadcast, masks).
+        _cd_dim = tables["spell_ap"].shape[2] if "spell_ap" in tables else cfg.spells
+        state.setdefault("cast_cooldowns", jnp.zeros((batch, n, _cd_dim)))
     if "rule_kind" in spec:
         # Rule columns are corpus-level, not per-spell: one boss rule per actor slot.
         state["rule_kind"] = spec["rule_kind"].astype(jnp.int32)
@@ -1444,6 +1450,10 @@ def step(state: Dict[str, jax.Array],
         cast_turn_seen = state.get(
             "cast_turn_seen", jnp.zeros((batch, cfg.n_actors), dtype=bool))
         state_source = state.get("state_source", jnp.zeros((batch, cfg.n_actors)))
+        # Timer-family cast physics (duration cut / dispel) reads these even
+        # on a limits board carrying no STATE tables.
+        state_id = state.get("state_id", jnp.zeros((batch, cfg.n_actors)))
+        state_rounds = state.get("state_rounds", jnp.zeros((batch, cfg.n_actors)))
     else:
         state_id = state.get("state_id", jnp.zeros((batch, cfg.n_actors)))
         state_rounds = state.get("state_rounds", jnp.zeros((batch, cfg.n_actors)))
@@ -1464,7 +1474,14 @@ def step(state: Dict[str, jax.Array],
         clamp_max_rounds = state.get("clamp_max_rounds", jnp.zeros((batch, cfg.n_actors)))
         immunity_spell_id = state.get("immunity_spell_id", jnp.zeros((batch, cfg.n_actors)))
         immunity_rounds = state.get("immunity_rounds", jnp.zeros((batch, cfg.n_actors)))
-        cast_cooldowns = state.get("cast_cooldowns", jnp.zeros((batch, cfg.n_actors, cfg.n_spells)))
+        if not has_limits:
+            # With limit tables present the block above owns this counter
+            # (state array or spell_initial_cooldown seed, spell-slot
+            # width); re-reading `state` here would drop that seed.
+            _cd_dim = (tables["spell_ap"].shape[2] if "spell_ap" in tables
+                       else cfg.spells)
+            cast_cooldowns = state.get(
+                "cast_cooldowns", jnp.zeros((batch, cfg.n_actors, _cd_dim)))
     has_self = any(key in tables for key in SELF_TABLES)
     # Boss-rule physics is presence-gated on the corpus column. With no `rule_kind` every
     # block below is skipped and the old fight is reproduced bit for bit.
@@ -1770,23 +1787,28 @@ def step(state: Dict[str, jax.Array],
                 armed = landed & (f["triggered_start_of_turn"] > 0.0) & (f["duration"] > 0.0)
                 dot_rounds = at(dot_rounds)[rows, tgt].set(
                     jnp.where(armed, f["duration"], dot_rounds[rows, tgt]))
+                scalar_tick = jnp.floor(f["triggered_start_of_turn"]
+                                        * (100.0 + spell_power) / 100.0
+                                        * (100.0 - resist) / 100.0)
                 if has_dot_elem and f["triggered_start_of_turn_elem"] is not None:
                     # Armed per element, priced at cast time (power and
                     # resistance as they stand now), stored as a vector so
                     # each tick pays its own element against the resistance
                     # the cast saw -- exactly the scalar tick's contract,
-                    # per element. `dot_damage` keeps the stored sum.
+                    # per element. `dot_damage` keeps the stored sum. A
+                    # scalar-only row in an elem-present pack (zero raw
+                    # vector) keeps its scalar tick via the per-row
+                    # fallback, like the cast-damage path.
                     tick_vec = _elem_priced(f["triggered_start_of_turn_elem"],
                                             _power_for_elems(power, i),
                                             _gather_target(res, tgt))
-                    tick = jnp.sum(tick_vec, axis=1)
+                    tick = _vec_or_scalar(jnp.sum(tick_vec, axis=1), scalar_tick,
+                                          f["triggered_start_of_turn_elem"])
                     dot_damage_elem = at(dot_damage_elem)[rows, tgt].set(
                         jnp.where(armed[:, None], tick_vec,
                                   dot_damage_elem[rows, tgt]))
                 else:
-                    tick = jnp.floor(f["triggered_start_of_turn"]
-                                     * (100.0 + spell_power) / 100.0
-                                     * (100.0 - resist) / 100.0)
+                    tick = scalar_tick
                 dot_damage = at(dot_damage)[rows, tgt].set(
                     jnp.where(armed, tick, dot_damage[rows, tgt]))
                 if has_timer_family:
@@ -1800,18 +1822,21 @@ def step(state: Dict[str, jax.Array],
                 armed_eot = landed & (f["triggered_end_of_turn"] > 0.0) & (f["duration"] > 0.0)
                 dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(
                     jnp.where(armed_eot, f["duration"], dot_eot_rounds[rows, tgt]))
+                scalar_tick_eot = jnp.floor(f["triggered_end_of_turn"]
+                                            * (100.0 + spell_power) / 100.0
+                                            * (100.0 - resist) / 100.0)
                 if has_dot_eot_elem and f["triggered_end_of_turn_elem"] is not None:
                     tick_vec_eot = _elem_priced(
                         f["triggered_end_of_turn_elem"],
                         _power_for_elems(power, i), _gather_target(res, tgt))
-                    tick_eot = jnp.sum(tick_vec_eot, axis=1)
+                    tick_eot = _vec_or_scalar(
+                        jnp.sum(tick_vec_eot, axis=1), scalar_tick_eot,
+                        f["triggered_end_of_turn_elem"])
                     dot_eot_damage_elem = at(dot_eot_damage_elem)[rows, tgt].set(
                         jnp.where(armed_eot[:, None], tick_vec_eot,
                                   dot_eot_damage_elem[rows, tgt]))
                 else:
-                    tick_eot = jnp.floor(f["triggered_end_of_turn"]
-                                         * (100.0 + spell_power) / 100.0
-                                         * (100.0 - resist) / 100.0)
+                    tick_eot = scalar_tick_eot
                 dot_eot_damage = at(dot_eot_damage)[rows, tgt].set(
                     jnp.where(armed_eot, tick_eot, dot_eot_damage[rows, tgt]))
                 if has_timer_family:
@@ -1845,6 +1870,11 @@ def step(state: Dict[str, jax.Array],
                     jnp.where(add, f["state_add"], state_id[rows, tgt]))
                 state_rounds = at(state_rounds)[rows, tgt].set(
                     jnp.where(add, f["state_duration"], state_rounds[rows, tgt]))
+                if has_timer_family:
+                    # Origin tracking for 406 dispel-by-spell, on the add
+                    # itself (not gated on a shield table being present).
+                    state_source = at(state_source)[rows, tgt].set(
+                        jnp.where(add, cast_spell_id, state_source[rows, tgt]))
             if has_shield:
                 # Shield points ADD to the recipient's pool on every legal
                 # cast (the client's incrementStats adds; no refresh, no
@@ -1860,9 +1890,6 @@ def step(state: Dict[str, jax.Array],
                 gained = legal & (f["shield"] > 0.0)
                 shield = at(shield)[rows, recip].add(
                     jnp.where(gained, f["shield"], 0.0))
-                if has_timer_family:
-                    state_source = at(state_source)[rows, tgt].set(
-                        jnp.where(add, cast_spell_id, state_source[rows, tgt]))
 
             if has_timer_family:
                 # HoT (108/143 TB, 81 TE): arm timer on target, tick at holder
@@ -2093,19 +2120,21 @@ def step(state: Dict[str, jax.Array],
         # both columns cannot cross-fire at one boundary.
         ending = (team == acting[:, None]) & alive & still_running[:, None]
         tick_eot_now = ending & (dot_eot_rounds > 0.0)
+        # One payment per tick: the priced per-element sum where a vector
+        # was armed, else the scalar tick -- masked to this boundary and
+        # shield-absorbed exactly once. (This block previously subtracted
+        # the scalar tick and then the vector/scalar amount again, paying
+        # every TE tick twice and bypassing the shield on the second pay.)
         _vec_amt = (jnp.sum(dot_eot_damage_elem, axis=-1) if has_dot_eot_elem
                     else None)
         eot_amt = (jnp.where(_vec_amt > 0.0, _vec_amt, dot_eot_damage)
                     if has_dot_eot_elem else dot_eot_damage)
-        tick_amt = jnp.where(tick_eot_now, dot_eot_damage, 0.0)
+        eot_amt = jnp.where(tick_eot_now, eot_amt, 0.0)
         if has_shield:
             s_abs = jnp.minimum(shield, eot_amt)
             eot_amt = eot_amt - s_abs
             shield = shield - s_abs
-        hp = hp - tick_amt
-        eot_amt = (jnp.sum(dot_eot_damage_elem, axis=-1) if has_dot_eot_elem
-                   else dot_eot_damage)
-        hp = hp - jnp.where(tick_eot_now, eot_amt, 0.0)
+        hp = hp - eot_amt
         dot_eot_rounds = jnp.where(tick_eot_now, dot_eot_rounds - 1.0, dot_eot_rounds)
         dot_eot_damage = jnp.where(dot_eot_rounds > 0.0, dot_eot_damage, 0.0)
         if has_dot_eot_elem:
@@ -2126,19 +2155,21 @@ def step(state: Dict[str, jax.Array],
         # is gone, with no tick before the first one and none after expiry.
         incoming = (team == (1 - acting)[:, None]) & alive & still_running[:, None]
         tick_now = incoming & (dot_rounds > 0.0)
+        # One payment per tick, mirroring the TE block above: priced
+        # per-element sum where a vector was armed, else the scalar tick,
+        # masked to this boundary and shield-absorbed exactly once. (This
+        # block previously paid the scalar tick and then the amount again,
+        # double-charging every TB tick.)
         _vec_amt = (jnp.sum(dot_damage_elem, axis=-1) if has_dot_elem
                     else None)
         tick_amt = (jnp.where(_vec_amt > 0.0, _vec_amt, dot_damage)
                     if has_dot_elem else dot_damage)
-        tick_amt = jnp.where(tick_now, dot_damage, 0.0)
+        tick_amt = jnp.where(tick_now, tick_amt, 0.0)
         if has_shield:
             s_abs = jnp.minimum(shield, tick_amt)
             tick_amt = tick_amt - s_abs
             shield = shield - s_abs
         hp = hp - tick_amt
-        tick_amt = (jnp.sum(dot_damage_elem, axis=-1) if has_dot_elem
-                    else dot_damage)
-        hp = hp - jnp.where(tick_now, tick_amt, 0.0)
         dot_rounds = jnp.where(tick_now, dot_rounds - 1.0, dot_rounds)
         dot_damage = jnp.where(dot_rounds > 0.0, dot_damage, 0.0)
         if has_dot_elem:
@@ -2273,8 +2304,8 @@ def step(state: Dict[str, jax.Array],
         out["cast_cooldowns"] = cast_cooldowns
         out["cast_turn_seen"] = cast_turn_seen
     if has_state or has_timer_family:
-        out["state_id"] = state_id if has_state else state.get("state_id", jnp.zeros_like(hp))
-        out["state_rounds"] = state_rounds if has_state else state.get("state_rounds", jnp.zeros_like(hp))
+        out["state_id"] = state_id
+        out["state_rounds"] = state_rounds
     if has_timer_family:
         out["state_source"] = state_source
         out["dot_source"] = dot_source
@@ -2381,7 +2412,16 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         clamp_max_rounds = state.get("clamp_max_rounds", jnp.zeros((batch, n)))
         immunity_spell_id = state.get("immunity_spell_id", jnp.zeros((batch, n)))
         immunity_rounds = state.get("immunity_rounds", jnp.zeros((batch, n)))
-        cast_cooldowns = state.get("cast_cooldowns", jnp.zeros((batch, n, cfg.n_spells)))
+        # Spell-slot width, not cfg.n_spells (spells+pass) -- see the
+        # team body's timer init. The limits block below re-seeds this
+        # counter from state / spell_initial_cooldown when present.
+        _cd_dim = tables["spell_ap"].shape[2] if "spell_ap" in tables else cfg.spells
+        cast_cooldowns = state.get("cast_cooldowns", jnp.zeros((batch, n, _cd_dim)))
+        if not has_state:
+            # Duration-cut / dispel cast physics reads these on
+            # timer-family boards without STATE tables.
+            state_id = state.get("state_id", jnp.zeros((batch, n)))
+            state_rounds = state.get("state_rounds", jnp.zeros((batch, n)))
     has_shield = "spell_shield" in tables
     if has_shield:
         shield = state.get("shield", jnp.zeros((batch, n)))
@@ -2481,6 +2521,20 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # damage/ticks (neutral -> earth), fire slot for heals.
         spell_power = _power_for(power, i, f["element"])
         heal_power = _heal_power(power, i)
+        # 781/782 roll clamp, mirroring the team body: bounds come from
+        # spell_dmg_min/max, maximize wins, and the clamped base prices
+        # only the scalar path (a nonzero per-element vector prices its
+        # own elements; a zero vector falls back to the clamped scalar).
+        base_dmg = f["damage"]
+        if has_timer_family:
+            dmin = f.get("dmg_min", base_dmg)
+            dmax = f.get("dmg_max", base_dmg)
+            caster_min = clamp_min_rounds[rows, i] > 0.0
+            target_max = clamp_max_rounds[rows, tgt] > 0.0
+            base_dmg = jnp.where(caster_min, dmin, base_dmg)
+            base_dmg = jnp.where(target_max, dmax, base_dmg)
+        scalar_damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
+                                  * (100.0 - resist) / 100.0)
         if getattr(cfg, "stochastic_damage", False) and key is not None \
                 and "spell_dmg_min" in tables and jax is not None:
             _idx = jnp.minimum(s, tables["spell_dmg_min"].shape[2] - 1)
@@ -2493,15 +2547,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             damage = jnp.floor(_roll * (100.0 + spell_power) / 100.0
                                * (100.0 - resist) / 100.0)
         elif f["damage_elem"] is not None:
-            # Same per-element pricing as the legacy body. The stochastic
-            # branch above keeps the scalar summed-bounds roll at the
-            # dominant element (one roll cannot price five elements);
-            # that residual is unchanged from the dominant-only bounds.
-            damage = _elem_total(f["damage_elem"], _power_for_elems(power, i),
-                                 _gather_target(res, tgt))
+            # Same per-element pricing as the legacy body, including the
+            # zero-vector scalar fallback. The stochastic branch above
+            # keeps the scalar summed-bounds roll at the dominant element
+            # (one roll cannot price five elements); that residual is
+            # unchanged from the dominant-only bounds.
+            damage = _vec_or_scalar(
+                _elem_total(f["damage_elem"], _power_for_elems(power, i),
+                            _gather_target(res, tgt)),
+                scalar_damage, f["damage_elem"])
         else:
-            damage = jnp.floor(f["damage"] * (100.0 + spell_power) / 100.0
-                               * (100.0 - resist) / 100.0)
+            damage = scalar_damage
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
         if has_self:
             # Same inverted-exec pricing as the team body: power from the
@@ -2523,12 +2579,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 tgt_power, jnp.full((batch,), _HEAL_POWER_INDEX, dtype=jnp.int32))
             self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_heal_power) / 100.0)
         tgt_alive = _gather_target(alive, tgt)
+        cast_spell_id = f.get("spell_id", jnp.full((batch,), -1.0))
         legal = act & ~is_pass & (ap[:, i] >= f["ap"]) & tgt_alive & team_ok & range_ok
         if has_limits:
             _s_idx = jnp.minimum(s, tables["spell_ap"].shape[2] - 1)
             legal = legal & _limit_ok(f, cast_turn_counts, cast_target_counts,
                                       cast_fight_counts, cast_cooldowns,
                                       rows, i, _s_idx, tgt)
+        if has_timer_family:
+            # 1044 immunity gate, mirroring the team body.
+            immune_match = (immunity_rounds[rows, tgt] > 0.0) & (immunity_spell_id[rows, tgt] == cast_spell_id) & (cast_spell_id >= 0.0)
+            legal = legal & ~immune_match
         landed = legal & ~f["ally"]
         if has_rules:
             out = _rule_cast(hp, max_hp, team, alive, dist, dist_legacy, power[:, i], res,
@@ -2574,38 +2635,49 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             armed = landed & (f["triggered_start_of_turn"] > 0.0) & (f["duration"] > 0.0)
             dot_rounds = at(dot_rounds)[rows, tgt].set(
                 jnp.where(armed, f["duration"], dot_rounds[rows, tgt]))
+            scalar_tick = jnp.floor(f["triggered_start_of_turn"]
+                                    * (100.0 + spell_power) / 100.0
+                                    * (100.0 - resist) / 100.0)
             if has_dot_elem and f["triggered_start_of_turn_elem"] is not None:
                 tick_vec = _elem_priced(f["triggered_start_of_turn_elem"],
                                         _power_for_elems(power, i),
                                         _gather_target(res, tgt))
-                tick = jnp.sum(tick_vec, axis=1)
+                tick = _vec_or_scalar(jnp.sum(tick_vec, axis=1), scalar_tick,
+                                      f["triggered_start_of_turn_elem"])
                 dot_damage_elem = at(dot_damage_elem)[rows, tgt].set(
                     jnp.where(armed[:, None], tick_vec,
                               dot_damage_elem[rows, tgt]))
             else:
-                tick = jnp.floor(f["triggered_start_of_turn"]
-                                 * (100.0 + spell_power) / 100.0
-                                 * (100.0 - resist) / 100.0)
+                tick = scalar_tick
             dot_damage = at(dot_damage)[rows, tgt].set(
                 jnp.where(armed, tick, dot_damage[rows, tgt]))
+            if has_timer_family:
+                dot_source = at(dot_source)[rows, tgt].set(
+                    jnp.where(armed, cast_spell_id, dot_source[rows, tgt]))
         if has_dot_eot:
             armed_eot = landed & (f["triggered_end_of_turn"] > 0.0) & (f["duration"] > 0.0)
             dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(
                 jnp.where(armed_eot, f["duration"], dot_eot_rounds[rows, tgt]))
+            scalar_tick_eot = jnp.floor(f["triggered_end_of_turn"]
+                                        * (100.0 + spell_power) / 100.0
+                                        * (100.0 - resist) / 100.0)
             if has_dot_eot_elem and f["triggered_end_of_turn_elem"] is not None:
                 tick_vec_eot = _elem_priced(
                     f["triggered_end_of_turn_elem"],
                     _power_for_elems(power, i), _gather_target(res, tgt))
-                tick_eot = jnp.sum(tick_vec_eot, axis=1)
+                tick_eot = _vec_or_scalar(
+                    jnp.sum(tick_vec_eot, axis=1), scalar_tick_eot,
+                    f["triggered_end_of_turn_elem"])
                 dot_eot_damage_elem = at(dot_eot_damage_elem)[rows, tgt].set(
                     jnp.where(armed_eot[:, None], tick_vec_eot,
                               dot_eot_damage_elem[rows, tgt]))
             else:
-                tick_eot = jnp.floor(f["triggered_end_of_turn"]
-                                     * (100.0 + spell_power) / 100.0
-                                     * (100.0 - resist) / 100.0)
+                tick_eot = scalar_tick_eot
             dot_eot_damage = at(dot_eot_damage)[rows, tgt].set(
                 jnp.where(armed_eot, tick_eot, dot_eot_damage[rows, tgt]))
+            if has_timer_family:
+                dot_eot_source = at(dot_eot_source)[rows, tgt].set(
+                    jnp.where(armed_eot, cast_spell_id, dot_eot_source[rows, tgt]))
         if has_state:
             # Same remove-then-add bookkeeping as the legacy body: matching-id
             # 951 clears, a non-matching one is a no-op, a 950 overwrites the
@@ -2616,12 +2688,18 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.where(rem, 0.0, state_id[rows, tgt]))
             state_rounds = at(state_rounds)[rows, tgt].set(
                 jnp.where(rem, 0.0, state_rounds[rows, tgt]))
+            if has_timer_family:
+                state_source = at(state_source)[rows, tgt].set(
+                    jnp.where(rem, 0.0, state_source[rows, tgt]))
             add = (landed & (f["state_add"] > 0.0)
                    & (f["state_duration"] != 0.0))
             state_id = at(state_id)[rows, tgt].set(
                 jnp.where(add, f["state_add"], state_id[rows, tgt]))
             state_rounds = at(state_rounds)[rows, tgt].set(
                 jnp.where(add, f["state_duration"], state_rounds[rows, tgt]))
+            if has_timer_family:
+                state_source = at(state_source)[rows, tgt].set(
+                    jnp.where(add, cast_spell_id, state_source[rows, tgt]))
         if has_shield:
             # Same add-to-recipient rule as the legacy body (ally -> target,
             # hostile -> caster; masks are caster-side for shield effects).
@@ -2629,6 +2707,99 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             gained = legal & (f["shield"] > 0.0)
             shield = at(shield)[rows, recip].add(
                 jnp.where(gained, f["shield"], 0.0))
+        if has_timer_family:
+            # Timer-family cast physics mirroring the team body exactly:
+            # HoT arming, 781/782 clamp arming, 1044 immunity arming, 1075
+            # duration cut, 406/132 dispels, 1035/1036/1045 cooldown mods.
+            # (Sequential mode previously carried the timer state without
+            # ever arming or ticking it.)
+            hot_tick = jnp.floor(f.get("triggered_start_of_turn_heal", jnp.zeros_like(heal))
+                                 * (100.0 + heal_power) / 100.0)
+            hot_armed = landed & (f.get("triggered_start_of_turn_heal", jnp.zeros_like(heal)) > 0.0) & (f["duration"] != 0.0)
+            hot_rounds = at(hot_rounds)[rows, tgt].set(jnp.where(hot_armed, f["duration"], hot_rounds[rows, tgt]))
+            hot_heal = at(hot_heal)[rows, tgt].set(jnp.where(hot_armed, hot_tick, hot_heal[rows, tgt]))
+            hot_source = at(hot_source)[rows, tgt].set(jnp.where(hot_armed, cast_spell_id, hot_source[rows, tgt]))
+            hot_tick_eot = jnp.floor(f.get("triggered_end_of_turn_heal", jnp.zeros_like(heal))
+                                     * (100.0 + heal_power) / 100.0)
+            hot_armed_eot = landed & (f.get("triggered_end_of_turn_heal", jnp.zeros_like(heal)) > 0.0) & (f["duration"] != 0.0)
+            hot_eot_rounds = at(hot_eot_rounds)[rows, tgt].set(jnp.where(hot_armed_eot, f["duration"], hot_eot_rounds[rows, tgt]))
+            hot_eot_heal = at(hot_eot_heal)[rows, tgt].set(jnp.where(hot_armed_eot, hot_tick_eot, hot_eot_heal[rows, tgt]))
+            hot_eot_source = at(hot_eot_source)[rows, tgt].set(jnp.where(hot_armed_eot, cast_spell_id, hot_eot_source[rows, tgt]))
+
+            clamp_min = landed & (f.get("roll_clamp", jnp.zeros_like(heal)) < 0.0)
+            clamp_max = landed & (f.get("roll_clamp", jnp.zeros_like(heal)) > 0.0)
+            clamp_dur = jnp.maximum(f.get("roll_clamp_duration", jnp.zeros_like(heal)), 1.0)
+            clamp_min_rounds = at(clamp_min_rounds)[rows, tgt].set(jnp.where(clamp_min, clamp_dur, clamp_min_rounds[rows, tgt]))
+            clamp_max_rounds = at(clamp_max_rounds)[rows, tgt].set(jnp.where(clamp_max, clamp_dur, clamp_max_rounds[rows, tgt]))
+
+            imm = landed & (f.get("immunity_spell", jnp.zeros_like(heal)) > 0.0)
+            immunity_spell_id = at(immunity_spell_id)[rows, tgt].set(jnp.where(imm, f.get("immunity_spell", jnp.zeros_like(heal)), immunity_spell_id[rows, tgt]))
+            immunity_rounds = at(immunity_rounds)[rows, tgt].set(jnp.where(imm, jnp.maximum(f.get("immunity_duration", jnp.zeros_like(heal)), 1.0), immunity_rounds[rows, tgt]))
+
+            cut = jnp.where(landed, f.get("duration_cut", jnp.zeros_like(heal)), 0.0)
+            def _cut(rnds):
+                movable = (rnds > 0.0) & (rnds < 63.0)
+                nr = jnp.where(movable, jnp.maximum(0.0, rnds + cut), rnds)
+                return nr
+            if has_dot:
+                dot_rounds = at(dot_rounds)[rows, tgt].set(_cut(dot_rounds[rows, tgt]))
+            if has_dot_eot:
+                dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(_cut(dot_eot_rounds[rows, tgt]))
+            hot_rounds = at(hot_rounds)[rows, tgt].set(_cut(hot_rounds[rows, tgt]))
+            hot_eot_rounds = at(hot_eot_rounds)[rows, tgt].set(_cut(hot_eot_rounds[rows, tgt]))
+            mod_rounds = at(mod_rounds)[rows, tgt].set(_cut(mod_rounds[rows, tgt]))
+            clamp_min_rounds = at(clamp_min_rounds)[rows, tgt].set(_cut(clamp_min_rounds[rows, tgt]))
+            clamp_max_rounds = at(clamp_max_rounds)[rows, tgt].set(_cut(clamp_max_rounds[rows, tgt]))
+            immunity_rounds = at(immunity_rounds)[rows, tgt].set(_cut(immunity_rounds[rows, tgt]))
+            state_rounds = at(state_rounds)[rows, tgt].set(_cut(state_rounds[rows, tgt]))
+
+            dispel_sid = jnp.where(landed, f.get("dispel_spell", jnp.zeros_like(heal)), 0.0)
+            def _dispel_by_sid(rnds, src):
+                match = (dispel_sid > 0.0) & (src == dispel_sid)
+                return jnp.where(match, 0.0, rnds), jnp.where(match, 0.0, src)
+            if has_dot:
+                dot_rounds_v, dot_source_v = _dispel_by_sid(dot_rounds[rows, tgt], dot_source[rows, tgt])
+                dot_rounds = at(dot_rounds)[rows, tgt].set(dot_rounds_v); dot_source = at(dot_source)[rows, tgt].set(dot_source_v)
+            if has_dot_eot:
+                dot_eot_rounds_v, dot_eot_source_v = _dispel_by_sid(dot_eot_rounds[rows, tgt], dot_eot_source[rows, tgt])
+                dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(dot_eot_rounds_v); dot_eot_source = at(dot_eot_source)[rows, tgt].set(dot_eot_source_v)
+            hot_rounds_v, hot_source_v = _dispel_by_sid(hot_rounds[rows, tgt], hot_source[rows, tgt])
+            hot_rounds = at(hot_rounds)[rows, tgt].set(hot_rounds_v); hot_source = at(hot_source)[rows, tgt].set(hot_source_v)
+            hot_eot_rounds_v, hot_eot_source_v = _dispel_by_sid(hot_eot_rounds[rows, tgt], hot_eot_source[rows, tgt])
+            hot_eot_rounds = at(hot_eot_rounds)[rows, tgt].set(hot_eot_rounds_v); hot_eot_source = at(hot_eot_source)[rows, tgt].set(hot_eot_source_v)
+            st_match = (dispel_sid > 0.0) & (state_source[rows, tgt] == dispel_sid)
+            state_rounds = at(state_rounds)[rows, tgt].set(jnp.where(st_match, 0.0, state_rounds[rows, tgt]))
+            state_id = at(state_id)[rows, tgt].set(jnp.where(st_match, 0.0, state_id[rows, tgt]))
+            state_source = at(state_source)[rows, tgt].set(jnp.where(st_match, 0.0, state_source[rows, tgt]))
+
+            dispel_all = landed & (f.get("dispel_all", jnp.zeros_like(heal)) > 0.0)
+            def _dall(rnds):
+                return jnp.where(dispel_all & (rnds > 0.0) & (rnds < 63.0), 0.0, rnds)
+            if has_dot:
+                dot_rounds = at(dot_rounds)[rows, tgt].set(_dall(dot_rounds[rows, tgt]))
+            if has_dot_eot:
+                dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(_dall(dot_eot_rounds[rows, tgt]))
+            hot_rounds = at(hot_rounds)[rows, tgt].set(_dall(hot_rounds[rows, tgt]))
+            hot_eot_rounds = at(hot_eot_rounds)[rows, tgt].set(_dall(hot_eot_rounds[rows, tgt]))
+            mod_rounds = at(mod_rounds)[rows, tgt].set(_dall(mod_rounds[rows, tgt]))
+            clamp_min_rounds = at(clamp_min_rounds)[rows, tgt].set(_dall(clamp_min_rounds[rows, tgt]))
+            clamp_max_rounds = at(clamp_max_rounds)[rows, tgt].set(_dall(clamp_max_rounds[rows, tgt]))
+            immunity_rounds = at(immunity_rounds)[rows, tgt].set(_dall(immunity_rounds[rows, tgt]))
+            state_rounds = at(state_rounds)[rows, tgt].set(jnp.where(dispel_all & (state_rounds[rows, tgt] > 0.0) & (state_rounds[rows, tgt] < 63.0), 0.0, state_rounds[rows, tgt]))
+            state_id = at(state_id)[rows, tgt].set(jnp.where(dispel_all & (state_rounds[rows, tgt] <= 0.0), 0.0, state_id[rows, tgt]))
+
+            mod_sid = f.get("cooldown_mod_spell", jnp.zeros_like(heal))
+            mod_amt = f.get("cooldown_mod", jnp.zeros_like(heal))
+            mod_set = f.get("cooldown_set", jnp.full_like(heal, -1.0))
+            do_mod = landed & (mod_sid > 0.0) & ((mod_amt != 0.0) | (mod_set >= 0.0))
+            if "spell_ids" in tables:
+                sid_table = tables["spell_ids"][rows, i, :]
+                slot_match = (sid_table == mod_sid[:, None]) & do_mod[:, None]
+                cur_cd = cast_cooldowns[rows, i, :]
+                new_cd = jnp.where(mod_set[:, None] >= 0.0, mod_set[:, None], cur_cd + mod_amt[:, None])
+                new_cd = jnp.maximum(0.0, new_cd)
+                cast_cooldowns = at(cast_cooldowns)[rows, i, :].set(
+                    jnp.where(slot_match, new_cd, cur_cd))
         if has_summons:
             called = legal & (f["bodies"] > 0)
             own = team[:, i]
@@ -2748,29 +2919,35 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         ending = ((team == acting[:, None]) & alive
                   & (flip & still_running)[:, None])
         tick_eot_now = ending & (dot_eot_rounds > 0.0)
-        tick_amt = jnp.where(tick_eot_now, dot_eot_damage, 0.0)
-        if has_shield:
-            s_abs = jnp.minimum(shield, tick_amt)
-            tick_amt = tick_amt - s_abs
-            shield = shield - s_abs
-        hp = hp - tick_amt
-        eot_amt = (jnp.sum(dot_eot_damage_elem, axis=-1) if has_dot_eot_elem
-                   else dot_eot_damage)
-        # Per-row fallback at payment: a scalar-armed tick stores a zero
-        # vector beside a nonzero `dot_eot_damage` (arm site above), so a
-        # zero vector sum pays the scalar. A vector-armed tick whose priced
-        # floors are all zero stored `dot_eot_damage` 0 at arm time, so the
-        # same where still pays 0 there.
+        # One payment per tick, mirroring the team body: per-row fallback
+        # at payment -- a scalar-armed tick stores a zero vector beside a
+        # nonzero `dot_eot_damage` (arm site above), so a zero vector sum
+        # pays the scalar; a vector-armed tick whose priced floors are all
+        # zero stored `dot_eot_damage` 0 at arm time, so the same where
+        # still pays 0 there. Masked to this boundary, shield-absorbed
+        # exactly once (previously paid twice: scalar, then amount again).
         _vec_amt = (jnp.sum(dot_eot_damage_elem, axis=-1) if has_dot_eot_elem
                     else None)
         eot_amt = (jnp.where(_vec_amt > 0.0, _vec_amt, dot_eot_damage)
                    if has_dot_eot_elem else dot_eot_damage)
-        hp = hp - jnp.where(tick_eot_now, eot_amt, 0.0)
+        eot_amt = jnp.where(tick_eot_now, eot_amt, 0.0)
+        if has_shield:
+            s_abs = jnp.minimum(shield, eot_amt)
+            eot_amt = eot_amt - s_abs
+            shield = shield - s_abs
+        hp = hp - eot_amt
         dot_eot_rounds = jnp.where(tick_eot_now, dot_eot_rounds - 1.0, dot_eot_rounds)
         dot_eot_damage = jnp.where(dot_eot_rounds > 0.0, dot_eot_damage, 0.0)
         if has_dot_eot_elem:
             dot_eot_damage_elem = jnp.where((dot_eot_rounds > 0.0)[:, :, None],
                                             dot_eot_damage_elem, 0.0)
+        if has_timer_family:
+            dot_eot_source = jnp.where(dot_eot_rounds > 0.0, dot_eot_source, 0.0)
+            hot_now = ending & (hot_eot_rounds != 0.0)
+            hp = jnp.minimum(max_hp, hp + jnp.where(hot_now, hot_eot_heal, 0.0))
+            hot_eot_rounds = jnp.where(hot_now & (hot_eot_rounds > 0.0), hot_eot_rounds - 1.0, hot_eot_rounds)
+            hot_eot_heal = jnp.where(hot_eot_rounds != 0.0, hot_eot_heal, 0.0)
+            hot_eot_source = jnp.where(hot_eot_rounds != 0.0, hot_eot_source, 0.0)
 
     if has_dot:
         # A team flip is the incoming team's turn start, exactly like the legacy
@@ -2778,24 +2955,25 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         incoming = ((team == (1 - acting)[:, None]) & alive
                     & (flip & still_running)[:, None])
         tick_now = incoming & (dot_rounds > 0.0)
-        tick_amt = jnp.where(tick_now, dot_damage, 0.0)
+        # One payment per tick, mirroring the team body (see the TE block
+        # above): masked, per-row elem-or-scalar, shield-absorbed once.
+        _vec_amt = (jnp.sum(dot_damage_elem, axis=-1) if has_dot_elem
+                    else None)
+        tick_amt = (jnp.where(_vec_amt > 0.0, _vec_amt, dot_damage)
+                    if has_dot_elem else dot_damage)
+        tick_amt = jnp.where(tick_now, tick_amt, 0.0)
         if has_shield:
             s_abs = jnp.minimum(shield, tick_amt)
             tick_amt = tick_amt - s_abs
             shield = shield - s_abs
         hp = hp - tick_amt
-        tick_amt = (jnp.sum(dot_damage_elem, axis=-1) if has_dot_elem
-                    else dot_damage)
-        _vec_amt = (jnp.sum(dot_damage_elem, axis=-1) if has_dot_elem
-                    else None)
-        tick_amt = (jnp.where(_vec_amt > 0.0, _vec_amt, dot_damage)
-                    if has_dot_elem else dot_damage)
-        hp = hp - jnp.where(tick_now, tick_amt, 0.0)
         dot_rounds = jnp.where(tick_now, dot_rounds - 1.0, dot_rounds)
         dot_damage = jnp.where(dot_rounds > 0.0, dot_damage, 0.0)
         if has_dot_elem:
             dot_damage_elem = jnp.where((dot_rounds > 0.0)[:, :, None],
                                         dot_damage_elem, 0.0)
+        if has_timer_family:
+            dot_source = jnp.where(dot_rounds > 0.0, dot_source, 0.0)
 
     if has_state:
         # A flip is the incoming team's turn start, exactly like the legacy
@@ -2805,6 +2983,30 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         dec = incoming & (state_rounds > 0.0)
         state_rounds = jnp.where(dec, state_rounds - 1.0, state_rounds)
         state_id = jnp.where(dec & (state_rounds <= 0.0), 0.0, state_id)
+        if has_timer_family:
+            state_source = jnp.where(state_rounds > 0.0, state_source, 0.0)
+
+    if has_timer_family:
+        # Holder turn-start timer ticks at the flip, mirroring the team
+        # body: HoT (TB) heal, clamp/immunity countdowns, and -- on
+        # timer-only boards -- the cast-cooldown decrement. With limit
+        # tables present `_limits_at_boundary` below sole-decrements
+        # cast_cooldowns (with its cast_seen first-turn guard), exactly
+        # as in the team body.
+        incoming = ((team == (1 - acting)[:, None]) & alive
+                    & (flip & still_running)[:, None])
+        hot_now = incoming & (hot_rounds != 0.0)
+        hp = jnp.minimum(max_hp, hp + jnp.where(hot_now, hot_heal, 0.0))
+        hot_rounds = jnp.where(hot_now & (hot_rounds > 0.0), hot_rounds - 1.0, hot_rounds)
+        hot_heal = jnp.where(hot_rounds != 0.0, hot_heal, 0.0)
+        hot_source = jnp.where(hot_rounds != 0.0, hot_source, 0.0)
+        clamp_min_rounds = jnp.where(incoming & (clamp_min_rounds > 0.0), clamp_min_rounds - 1.0, clamp_min_rounds)
+        clamp_max_rounds = jnp.where(incoming & (clamp_max_rounds > 0.0), clamp_max_rounds - 1.0, clamp_max_rounds)
+        immunity_rounds = jnp.where(incoming & (immunity_rounds > 0.0), immunity_rounds - 1.0, immunity_rounds)
+        immunity_spell_id = jnp.where(immunity_rounds > 0.0, immunity_spell_id, 0.0)
+        if not has_limits:
+            dec_cd = incoming[:, :, None] & (cast_cooldowns > 0.0)
+            cast_cooldowns = jnp.where(dec_cd, cast_cooldowns - 1.0, cast_cooldowns)
 
     hp = jnp.clip(hp, 0.0, max_hp)
     alive = hp > 0.0
@@ -2885,8 +3087,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["cast_cooldowns"] = cast_cooldowns
         out["cast_turn_seen"] = cast_turn_seen
     if has_state or has_timer_family:
-        out["state_id"] = state_id if has_state else state.get("state_id", jnp.zeros_like(hp))
-        out["state_rounds"] = state_rounds if has_state else state.get("state_rounds", jnp.zeros_like(hp))
+        out["state_id"] = state_id
+        out["state_rounds"] = state_rounds
     if has_timer_family:
         out["state_source"] = state_source
         out["dot_source"] = dot_source
@@ -3202,7 +3404,11 @@ def action_masks(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
             on_cd = cd > 0.0
         else:
             on_cd = False
-        can_cast = act & (state["ap"] >= ap_cost) & jnp.any(valid_target, axis=-1) & (~on_cd)
+        # Intersect, never recompute: `can_cast` above already carries the
+        # AP/act gates and (with limit tables) the per-turn/per-fight caps;
+        # rebuilding it from act/AP alone reopened capped spells in the
+        # mask while `step` still blocked them.
+        can_cast = can_cast & jnp.any(valid_target, axis=-1) & (~on_cd)
         spell_mask = at(spell_mask)[:, :, s].set(can_cast)
         target_mask = at(target_mask)[:, :, s, :].set(
             valid_target & can_cast[..., None])
