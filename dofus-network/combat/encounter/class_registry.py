@@ -22,6 +22,15 @@ conditioned on the checkpoint's declared width (`observation_width`): a
 table/spec set its layout names (`admit_checkpoint` below; `plan_value`
 allocates that set). A checkpoint whose declared width matches no layout, or
 whose emitted set disagrees with it, is still refused and logged.
+
+Admission also carries an action-layout check, orthogonal to observation
+width: a checkpoint whose params carry the dest-cell head (`dest` entry,
+`model.DEST_CELLS` logits) is admitted only when the serving side declares
+dest capacity (`action_layout="dest_cell"`, default `"legacy"`). Serving a
+dest head over a legacy binding would silently drop its dest choice, so it
+is refused with an `action_layout_mismatch` detail instead. A legacy
+checkpoint under a dest-capable serving layout is admitted -- capacity is a
+superset, and `forward` only emits dest logits for heads that exist.
 """
 
 from __future__ import annotations
@@ -175,6 +184,55 @@ def observation_width(params: Dict[str, Any]) -> Tuple[int, int]:
     return int(enc1.shape[0]), int(glob.shape[0])
 
 
+# -- action-layout gate ------------------------------------------------------
+# The serving side declares what action heads it can consume; the checkpoint
+# side declares what it trained. Param-tree presence is the checkpoint's
+# declaration (`dest`/`dest_cell` entry, as in `model.dest_head` / the
+# checkpoint loader), kept as a bare key test here so this module stays
+# importable without the model stack. `"legacy"` is the default everywhere:
+# no declaration, no dest head, no behaviour change.
+
+ACTION_LAYOUT_LEGACY = "legacy"
+ACTION_LAYOUT_DEST = "dest_cell"
+_DEST_ACTION_ALIASES = frozenset(
+    ("dest", "dest_cell", "destcell", "dest-cell", "dest_head", "dest-head"))
+
+
+def _normalize_action_layout(value: Any) -> Optional[str]:
+    """Canonical serving action layout for a declaration, else None (unknown).
+
+    Accepts the canonical strings, dest aliases, bools (`True` = dest
+    capacity), and layout dicts (`{"dest_cell": True}`); None/False/legacy
+    spellings all read as the legacy default.
+    """
+    if value is None or value is False:
+        return ACTION_LAYOUT_LEGACY
+    if value is True:
+        return ACTION_LAYOUT_DEST
+    if isinstance(value, dict):
+        for key in ("dest_cell", "dest", "dest_capacity", "has_dest"):
+            if key in value:
+                return ACTION_LAYOUT_DEST if value[key] else ACTION_LAYOUT_LEGACY
+        return ACTION_LAYOUT_LEGACY
+    text = str(value).strip().lower()
+    if text in _DEST_ACTION_ALIASES:
+        return ACTION_LAYOUT_DEST
+    if text in ("legacy", "none", "off", ""):
+        return ACTION_LAYOUT_LEGACY
+    return None
+
+
+def checkpoint_action_layout(params: Any) -> str:
+    """The action layout a checkpoint's params declare (presence = flag)."""
+    if isinstance(params, dict) and ("dest" in params or "dest_cell" in params):
+        return ACTION_LAYOUT_DEST
+    return ACTION_LAYOUT_LEGACY
+
+
+# Discoverable alias: the layout *of* these params, read the other way round.
+action_layout_for_params = checkpoint_action_layout
+
+
 # -- width gate -------------------------------------------------------------
 # Layout arithmetic mirrors `train._layout_dims` / `env.observe`'s presence
 # gates (kept local so this module stays importable without the training
@@ -255,7 +313,9 @@ def emitted_layout(table_keys, spec_keys=(), power_ndim: int = 2
 
 
 def admit_for_width(width, table_keys, spec_keys=(), spells: int = 4,
-                    power_ndim: int = 2) -> Tuple[bool, Dict[str, Any]]:
+                    power_ndim: int = 2,
+                    action_layout: Any = ACTION_LAYOUT_LEGACY
+                    ) -> Tuple[bool, Dict[str, Any]]:
     """`(admitted, detail)` for a declared checkpoint width vs an emitted set.
 
     Admitted iff the layout implied by the emitted tables/spec emits
@@ -264,6 +324,13 @@ def admit_for_width(width, table_keys, spec_keys=(), spells: int = 4,
     layout -- is refused with a `width_mismatch` detail and a log line:
     scoring a different observation than the trained one is the failure
     this gate exists to prevent, widened checkpoints included.
+
+    `action_layout` is the *serving* side's declared action layout
+    (default legacy). When `width` is a params dict the checkpoint's own
+    layout is read off its param tree; a dest-head checkpoint under a
+    serving layout without dest capacity is refused with an
+    `action_layout_mismatch` detail (after the width checks, so a width
+    refusal keeps its existing reason).
     """
     declared = observation_width(width) if isinstance(width, dict) \
         and "enc1" in width else width
@@ -277,27 +344,43 @@ def admit_for_width(width, table_keys, spec_keys=(), spells: int = 4,
             declared_dims = None
     emitted = emitted_layout(table_keys, spec_keys, power_ndim)
     emitted_dims = layout_dims(emitted, spells)
+    serving_layout = _normalize_action_layout(action_layout)
+    ckpt_layout = checkpoint_action_layout(width) \
+        if isinstance(width, dict) else ACTION_LAYOUT_LEGACY
     detail: Dict[str, Any] = {
         "width": declared_dims, "emitted_width": emitted_dims,
         "emitted_layout": emitted,
         "layout": layout_for_width(declared_dims, spells)
         if declared_dims is not None else None,
+        "action_layout": serving_layout
+        if serving_layout is not None else str(action_layout),
+        "serving_action_layout": serving_layout,
+        "checkpoint_action_layout": ckpt_layout,
     }
     if declared_dims is None:
         detail["reason"] = "unknown_width"
     elif declared_dims != emitted_dims:
         detail["reason"] = "width_mismatch"
+    elif serving_layout is None:
+        detail["reason"] = "unknown_action_layout"
+    elif ckpt_layout == ACTION_LAYOUT_DEST \
+            and serving_layout != ACTION_LAYOUT_DEST:
+        detail["reason"] = "action_layout_mismatch"
     else:
         detail["reason"] = "ok"
         return True, detail
     logger.warning(
-        "refusing checkpoint width %s: live binding emits %s (%s) -- %s",
-        declared_dims, emitted_dims, emitted, detail["reason"])
+        "refusing checkpoint width %s: live binding emits %s (%s), "
+        "action layout checkpoint=%s serving=%s -- %s",
+        declared_dims, emitted_dims, emitted, ckpt_layout,
+        detail["action_layout"], detail["reason"])
     return False, detail
 
 
 def admit_checkpoint(params: Dict[str, Any], tables, spec=None,
-                     spells: int = 4) -> Tuple[bool, Dict[str, Any]]:
+                     spells: int = 4,
+                     action_layout: Any = ACTION_LAYOUT_LEGACY
+                     ) -> Tuple[bool, Dict[str, Any]]:
     """`(admitted, detail)` for checkpoint `params` over emitted `tables`.
 
     `tables`/`spec` are the live binding's dicts (or bare key collections).
@@ -305,10 +388,17 @@ def admit_checkpoint(params: Dict[str, Any], tables, spec=None,
     the generalist's own width is no longer the only admissible one -- a
     69/87-wide specialist is admitted exactly when the binding emits the
     69/87 table set, and refused (with a log) otherwise.
+
+    `action_layout` declares the serving side's action capacity (default
+    legacy): a dest-head checkpoint is admitted only under
+    `action_layout="dest_cell"`; see `admit_for_width`.
     """
     spec_keys = _key_set(spec)
     power_ndim = 2
     if isinstance(spec, dict) and "power" in spec:
         power_ndim = int(getattr(spec["power"], "ndim", 2))
-    return admit_for_width(observation_width(params), tables, spec_keys,
-                           spells=spells, power_ndim=power_ndim)
+    # Pass params, not just their width: the action-layout check reads the
+    # checkpoint's declared layout off its param tree.
+    return admit_for_width(params, tables, spec_keys,
+                           spells=spells, power_ndim=power_ndim,
+                           action_layout=action_layout)

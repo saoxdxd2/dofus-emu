@@ -24,6 +24,25 @@ from combat.encounter.env import Config
 Params = Dict[str, Any]
 NEG = XP.float32(-1.0e9)
 
+# Dest-cell head contract (flag-gated parallel head; env/train decoding of the
+# dest choice is a follow-up, this layer only carries the head through params,
+# checkpoint and admission). 560 is `grid_arenas.NB_CELLS` -- one logit per
+# arena cell -- kept local so importing the contract does not widen the import
+# graph. The flag *is* the param tree: the head exists iff params carry a
+# `dest` (alias `dest_cell`) entry, and `forward` only emits it when the caller
+# also asks (`dest_cell=True`). Old checkpoints have no such entry and load and
+# score exactly as before.
+DEST_CELLS = 560
+DEST_PARAM_KEYS = ("dest", "dest_cell")
+
+
+def dest_head(params: Params):
+    """The dest-cell head `(W, b)` in `params`, or None when the flag is off."""
+    for key in DEST_PARAM_KEYS:
+        if key in params:
+            return params[key]
+    return None
+
 
 def dense(key: Array, fan_in: int, fan_out: int,
           scale: float = 2.0) -> Tuple[Array, Array]:
@@ -37,7 +56,7 @@ def _ln_init(key: Array, width: int) -> Tuple[Array, Array]:
 
 def init_params(key: Array, feat_dim: int, global_dim: int,
                 cfg: Config, hidden: int = 96, heads: int = 4,
-                layers: int = 2) -> Params:
+                layers: int = 2, dest_cell: bool = False) -> Params:
     keys = iter(random.split(key, 64))
     p: Params = {}
     p["enc1"] = dense(next(keys), feat_dim, hidden)
@@ -61,6 +80,11 @@ def init_params(key: Array, feat_dim: int, global_dim: int,
     p["t_bias"] = XP.zeros((cfg.n_spells, cfg.n_actors), dtype=XP.float32)
     p["value1"] = dense(next(keys), 2 * hidden, hidden)
     p["value2"] = dense(next(keys), hidden, 1, scale=1.0)
+    # Drawn last, after every legacy head, so requesting the dest head cannot
+    # shift the draws (hence the weights) of an otherwise identical init.
+    # A `cfg.dest_cell` attribute (once env carries one) also requests it.
+    if bool(dest_cell) or bool(getattr(cfg, "dest_cell", False)):
+        p["dest"] = dense(next(keys), hidden, DEST_CELLS)
     return p
 
 
@@ -120,8 +144,14 @@ def trunk(params: Params, obs: Array, glob: Array, attn_mask: Array,
 
 
 def forward(params: Params, obs: Array, glob: Array,
-            attn_mask: Array, heads: int = 4) -> Dict[str, Array]:
-    """obs [B,N,F], glob [B,G], attn_mask [B,N] -> logits and value [B]."""
+            attn_mask: Array, heads: int = 4,
+            dest_cell: bool = False) -> Dict[str, Array]:
+    """obs [B,N,F], glob [B,G], attn_mask [B,N] -> logits and value [B].
+
+    The dest-cell logits `[B,N,560]` appear only when the caller requests them
+    (`dest_cell=True`) *and* the param tree carries the head; either one alone
+    keeps the legacy output dict byte-identical.
+    """
     hidden = params["enc1"][0].shape[1]
     actors, global_token = trunk(params, obs, glob, attn_mask, heads)
     move = _dense_apply(actors, params["move"])
@@ -133,7 +163,18 @@ def forward(params: Params, obs: Array, glob: Array,
     target = att[:, :, None, :] + params["t_bias"][None, None, :, :]
     count = XP.maximum(XP.sum(attn_mask, axis=1, keepdims=True), 1.0)
     value, _ = value_readout(params, actors, global_token, attn_mask, count)
-    return {"move": move, "spell": spell, "target": target, "value": value}
+    out: Dict[str, Array] = {"move": move, "spell": spell,
+                             "target": target, "value": value}
+    head = dest_head(params) if dest_cell else None
+    if head is not None:
+        w, b = head
+        if tuple(w.shape) != (hidden, DEST_CELLS) \
+                or tuple(b.shape) != (DEST_CELLS,):
+            raise ValueError(
+                f"dest-cell head shape {(tuple(w.shape), tuple(b.shape))} does not "
+                f"match ({(hidden, DEST_CELLS)}, {(DEST_CELLS,)}) (hidden, cells)")
+        out["dest"] = _dense_apply(actors, head)
+    return out
 
 
 def value_readout(params: Params, actors: Array, global_token: Array,
@@ -153,23 +194,48 @@ def value_readout(params: Params, actors: Array, global_token: Array,
     return value, hidden
 
 
-def greedy_actions(logits: Dict[str, Array], masks: Dict[str, Array], cfg: Config):
+def _dest_entry(table: Dict[str, Array], what: str) -> Array:
+    for key in ("dest", "dest_cell"):
+        if key in table:
+            return table[key]
+    raise ValueError(
+        f"dest_cell=True but {what} has no 'dest' entry; run forward with "
+        f"dest_cell=True on params carrying the dest head first")
+
+
+def greedy_actions(logits: Dict[str, Array], masks: Dict[str, Array], cfg: Config,
+                   dest_cell: bool = False):
+    """Greedy move/spell/target per actor.
+
+    With `dest_cell=True` the parallel dest-cell choice `[B,N]` (argmax over
+    the 560 cells) joins the dict under `"dest"`; defaulting False leaves
+    every existing caller byte-identical, dest logits in the dict or not.
+    """
     move = XP.argmax(XP.where(masks["move"], logits["move"], NEG), axis=-1)
     spell = XP.argmax(XP.where(masks["spell"], logits["spell"], NEG), axis=-1)
     target_logits = XP.take_along_axis(logits["target"], spell[..., None, None], axis=2)[:, :, 0]
     target_mask = XP.take_along_axis(masks["target"], spell[..., None, None], axis=2)[:, :, 0]
     target = XP.argmax(XP.where(target_mask, target_logits, NEG), axis=-1)
-    return {"move": move.astype(XP.int32), "spell": spell.astype(XP.int32),
-            "target": XP.where(spell < cfg.spells, target, 0).astype(XP.int32)}
+    actions: Dict[str, Array] = {
+        "move": move.astype(XP.int32), "spell": spell.astype(XP.int32),
+        "target": XP.where(spell < cfg.spells, target, 0).astype(XP.int32)}
+    if dest_cell:
+        dest_logits = XP.where(_dest_entry(masks, "masks"),
+                               _dest_entry(logits, "logits"), NEG)
+        actions["dest"] = XP.argmax(dest_logits, axis=-1).astype(XP.int32)
+    return actions
 
 
 def factor_logp(logits: Dict[str, Array], masks: Dict[str, Array],
                 actions: Dict[str, Array],
-                cfg: Config) -> Tuple[Array, Array]:
+                cfg: Config, dest_cell: bool = False) -> Tuple[Array, Array]:
     """Per-actor log-probability and entropy of stored actions.
 
     The target distribution is conditioned on the sampled spell, matching the
     rollout. Pass has no target choice and contributes no target entropy.
+    Behind `dest_cell=True` the dest-cell factor (an independent categorical
+    over the 560 cells, per actor) adds its log-prob and entropy; defaulting
+    False keeps the legacy move/spell/target factor byte-identical.
     """
     move_logits = XP.where(masks["move"], logits["move"], NEG)
     spell_logits = XP.where(masks["spell"], logits["spell"], NEG)
@@ -192,4 +258,11 @@ def factor_logp(logits: Dict[str, Array], masks: Dict[str, Array],
            - XP.sum(XP.exp(spell_lp) * spell_lp, axis=-1)
            - XP.where(actions["spell"] < cfg.spells,
                        -XP.sum(XP.exp(target_lp) * target_lp, axis=-1), 0.0))
+    if dest_cell:
+        dest_logits = XP.where(_dest_entry(masks, "masks"),
+                               _dest_entry(logits, "logits"), NEG)
+        dest_lp = log_softmax(dest_logits, axis=-1)
+        lp = lp + XP.take_along_axis(
+            dest_lp, _dest_entry(actions, "actions")[..., None], -1)[..., 0]
+        ent = ent - XP.sum(XP.exp(dest_lp) * dest_lp, axis=-1)
     return lp, ent
