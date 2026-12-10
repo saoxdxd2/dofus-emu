@@ -644,14 +644,14 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
     # Static-length scan, jitted once per chunk size (full chunk + remainder).
     scan_jit = jax.jit(_scan_chunk, static_argnums=0)
 
-    def chunked(params, state0, tables, key, chunk: int = 40):
+    def chunked(params, state0, tables, key, chunk: int = 100):
         """Single-device rollout that stops once every board is done.
 
         Measured 84-93% of the fixed-length scan is post-fight padding. The
         chunk loop ends early when all boards are done; the trajectory is
         zero-padded back to `length` with done_before=1 rows, which the loss
         masks out (valid = ~done_before & learned), so training semantics are
-        unchanged. One host sync per chunk (40 steps) is the only cost.
+        unchanged. One host sync per chunk (100 steps) is the only cost.
         """
         state = state0
         outs = []
@@ -686,7 +686,7 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
     # axis, and the done check syncs once per chunk across every device.
     _pmap_chunk_fns: Dict[int, Any] = {}
 
-    def pmap_chunked(params, state0, tables, key, chunk: int = 40):
+    def pmap_chunked(params, state0, tables, key, chunk: int = 100):
         def run_chunk(n, params_, state_, tables_, key_):
             fn = _pmap_chunk_fns.get(n)
             if fn is None:
@@ -726,10 +726,10 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
     return rollout, chunked, pmap_chunked
 
 
-def make_eval_rollout(cfg: Config, length: int, opponent: str = "random",
-                      player: str = "learned", blind: tuple = ()):
-    """A player policy (learned or uniform-random) against a fixed opponent."""
-    def rollout(params, state0, tables, key):
+def _make_eval_body_fn(cfg: Config, opponent: str, player: str, blind: tuple):
+    """`make_body(params, tables) -> scan body` for one eval step, shared by
+    the fixed-length and chunked eval rollouts below so the two cannot drift."""
+    def make_body(params, tables):
         def body(carry, _):
             state, key = carry
             k1, k2 = jax.random.split(key)
@@ -755,9 +755,54 @@ def make_eval_rollout(cfg: Config, length: int, opponent: str = "random",
                 acts = chosen
             state = step(state, acts, tables, cfg, key=k2)
             return (state, k2), None
-        (state, _), _ = jax.lax.scan(body, (state0, key), None, length=length)
+        return body
+    return make_body
+
+
+def make_eval_rollout(cfg: Config, length: int, opponent: str = "random",
+                      player: str = "learned", blind: tuple = ()):
+    """A player policy (learned or uniform-random) against a fixed opponent."""
+    make_body = _make_eval_body_fn(cfg, opponent, player, blind)
+
+    def rollout(params, state0, tables, key):
+        (state, _), _ = jax.lax.scan(make_body(params, tables), (state0, key),
+                                     None, length=length)
         return state
     return rollout
+
+
+def make_eval_chunked_rollout(cfg: Config, length: int, opponent: str = "random",
+                              player: str = "learned", blind: tuple = ()):
+    """Chunked early-exit eval: the training rollout's scan/break loop.
+
+    Same per-chunk jitted scan as `make_rollout.chunked`, stopped once every
+    board is done instead of running the full fixed scan (480 micro-steps in
+    the sequential entry config, most of it post-fight padding). The key
+    threading inside each chunk is identical to the fixed scan, and done
+    boards are frozen by `step`, so the returned final state (winner/hp/
+    round) is the fixed scan's state at the all-done point. One host sync
+    per chunk; the returned callable is the python driver, not jitted.
+    """
+    make_body = _make_eval_body_fn(cfg, opponent, player, blind)
+
+    def _scan_chunk(n, params, state, tables, key):
+        (state, key), _ = jax.lax.scan(make_body(params, tables), (state, key),
+                                       None, length=n)
+        return state, key
+
+    scan_jit = jax.jit(_scan_chunk, static_argnums=0)
+
+    def chunked(params, state0, tables, key, chunk: int = 100):
+        state = state0
+        t = 0
+        while t < length:
+            n = min(chunk, length - t)
+            state, key = scan_jit(n, params, state, tables, key)
+            t += n
+            if bool(np.all(np.asarray(state["done"]))):
+                break
+        return state
+    return chunked
 
 
 def make_baseline_rollout(cfg: Config, length: int):
@@ -769,6 +814,34 @@ def make_baseline_rollout(cfg: Config, length: int):
         state, _ = jax.lax.scan(body, state0, None, length=length)
         return state
     return jax.jit(rollout)
+
+
+def make_baseline_chunked_rollout(cfg: Config, length: int):
+    """Chunked early-exit baseline: same loop as the chunked eval rollout.
+
+    Deterministic (no key in the body), so chunk boundaries cannot change
+    the trajectory; the loop just stops once every board is done.
+    """
+    def _scan_chunk(n, state, tables):
+        def body(state, _):
+            return step(state, _heuristic_actions(state, tables, cfg),
+                        tables, cfg), None
+        state, _ = jax.lax.scan(body, state, None, length=n)
+        return state
+
+    scan_jit = jax.jit(_scan_chunk, static_argnums=0)
+
+    def chunked(state0, tables, chunk: int = 100):
+        state = state0
+        t = 0
+        while t < length:
+            n = min(chunk, length - t)
+            state = scan_jit(n, state, tables)
+            t += n
+            if bool(np.all(np.asarray(state["done"]))):
+                break
+        return state
+    return chunked
 
 
 def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Config] = None):
@@ -1003,12 +1076,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     loss_fn = make_loss(cfg, ent_coef=getattr(args, "ent_coef", 0.01))
     rollout_fn, chunked_rollout, pmap_chunked_rollout = make_rollout(
         cfg, length, opponent=args.opponent, blind=blind)
-    eval_random = make_eval_rollout(cfg, length, opponent="random", blind=blind)
-    eval_heur = make_eval_rollout(cfg, length, opponent="heuristic", blind=blind)
-    # Eval rollouts stay unsharded single-device jits over the full corpus
-    # (left as-is for the TPU follow-up); rollout and grad below are sharded.
-    eval_random_jit = jax.jit(eval_random)
-    eval_heur_jit = jax.jit(eval_heur)
+    # Eval rollouts reuse the chunked early-exit scan (one host sync per
+    # 100-step chunk, stopped when every board is done) instead of a fixed
+    # full-length scan; they stay unsharded over the full corpus because
+    # the eval metrics and best_iter selection cover every board, whereas
+    # the pmap training rollout drops trailing boards to shard evenly.
+    eval_random = make_eval_chunked_rollout(cfg, length, opponent="random",
+                                            blind=blind)
+    eval_heur = make_eval_chunked_rollout(cfg, length, opponent="heuristic",
+                                          blind=blind)
+    # One jitted Adam step for the whole run (same jit distill_beam applies
+    # to adam_update); lr is constant per run, so this compiles once.
+    adam_step = jax.jit(adam_update)
 
     if n_dev > 1:
         shard_state0 = jax.tree_util.tree_map(
@@ -1026,7 +1105,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         rollout = chunked_rollout
         grad = jax.jit(jax.value_and_grad(loss_fn, has_aux=True))
 
-    baseline = make_baseline_rollout(cfg, length)(state0, tables)
+    baseline = make_baseline_chunked_rollout(cfg, length)(state0, tables)
     bw = np.asarray(baseline["winner"])
     baseline_row = {
         "baseline_heuristic_player_win": float((bw == 0).mean()),
@@ -1115,7 +1194,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         else:
             traj = rollout(params, state0, tables, k_roll)
         batch = prepare_batch(traj, cfg)
-        losses = []
+        # Per-minibatch losses stay on device and are stacked below: one
+        # host sync per iteration (the mean over the stacked array) instead
+        # of a float() per minibatch step, which also blocked the async
+        # pipeline before every Adam step. Grads are untouched.
+        loss_arrays = []
+        aux_arrays: Dict[str, list] = {}
+
+        def _record_loss(loss_value, aux):
+            loss_arrays.append(loss_value)
+            for _k, _v in aux.items():
+                aux_arrays.setdefault(_k, []).append(_v)
+
         minibatch = int(getattr(args, "minibatch", 0) or 0)
         if minibatch > 0 and n_dev == 1:
             # Minibatch PPO epochs (PureJaxRL/CleanRL pattern): the legacy
@@ -1133,8 +1223,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     _mb = jax.tree_util.tree_map(
                         lambda x: x[_mb_start:_mb_start + args.minibatch], shuffled)
                     (loss, aux), grads = grad(params, _mb)
-                    params, opt = adam_update(params, grads, opt, lr=args.lr)
-                    losses.append((float(loss), {k: float(v) for k, v in aux.items()}))
+                    params, opt = adam_step(params, grads, opt, lr=args.lr)
+                    _record_loss(loss, aux)
         elif minibatch > 0:
             # Multi-device minibatch PPO: `--minibatch` stays a global step
             # size, split evenly across devices (see `_minibatch_plan`). Each
@@ -1159,24 +1249,30 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     _mb = _slice_pmap_minibatch(
                         shuffled, _step * per_dev_mb, per_dev_mb)
                     (loss, aux), grads = grad(params, _mb)
-                    loss_value = float(loss[0])
-                    aux_values = {k: float(v[0]) for k, v in aux.items()}
+                    _record_loss(loss[0], {k: v[0] for k, v in aux.items()})
                     grads = jax.tree_util.tree_map(lambda value: value[0], grads)
-                    params, opt = adam_update(params, grads, opt, lr=args.lr)
-                    losses.append((loss_value, aux_values))
+                    params, opt = adam_step(params, grads, opt, lr=args.lr)
         else:
             for _ in range(args.epochs):
                 if n_dev > 1:
                     (loss, aux), grads = grad(params, batch)
-                    loss_value = float(loss[0])
-                    aux_values = {k: float(v[0]) for k, v in aux.items()}
+                    _record_loss(loss[0], {k: v[0] for k, v in aux.items()})
                     grads = jax.tree_util.tree_map(lambda value: value[0], grads)
                 else:
                     (loss, aux), grads = grad(params, batch)
-                    loss_value = float(loss)
-                    aux_values = {k: float(v) for k, v in aux.items()}
-                params, opt = adam_update(params, grads, opt, lr=args.lr)
-                losses.append((loss_value, aux_values))
+                    _record_loss(loss, aux)
+                params, opt = adam_step(params, grads, opt, lr=args.lr)
+        # Single host sync per iteration: stack [loss, *aux] per-step means
+        # into one [1+K, steps] array and take float()s of its row means.
+        # Row fields below keep reading losses[-1] (now the iteration mean,
+        # previously the last minibatch's values; logging only).
+        _aux_keys = list(aux_arrays)
+        _stacked = np.asarray(jnp.stack(
+            [jnp.stack(loss_arrays)]
+            + [jnp.stack(aux_arrays[_k]) for _k in _aux_keys]))
+        _means = _stacked.mean(axis=1)
+        losses = [(float(_means[0]),
+                   {_k: float(_means[_i + 1]) for _i, _k in enumerate(_aux_keys)})]
         win = np.asarray(traj["winner"]).reshape(-1)
         final_hp = np.asarray(traj["final_hp"]).reshape(-1, cfg.n_actors)
         final_max = np.asarray(traj["final_max_hp"]).reshape(-1, cfg.n_actors)
@@ -1220,11 +1316,11 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         row["player_win_second"] = _win_rate(rollout_first_np == 1, win)
         if it % args.eval_every == 0 or it == args.iters:
             key, k_eval, k_heur = jax.random.split(key, 3)
-            final = eval_random_jit(params, state0, tables, k_eval)
+            final = eval_random(params, state0, tables, k_eval)
             w = np.asarray(final["winner"])
             row["eval_random_player_win"] = float((w == 0).mean())
             row["eval_random_draw"] = float((w == 2).mean())
-            final = eval_heur_jit(params, state0, tables, k_heur)
+            final = eval_heur(params, state0, tables, k_heur)
             w = np.asarray(final["winner"])
             row["eval_heuristic_player_win"] = float((w == 0).mean())
             row["eval_heuristic_draw"] = float((w == 2).mean())
