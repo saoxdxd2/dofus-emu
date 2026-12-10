@@ -585,7 +585,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
           group_weights: Tuple[float, ...] = (0.25, 0.35, 0.25, 0.15),
           enemy_level_bonus: int = 4, enemy_level_low: int = -1, touch=None,
           stats: Optional[Dict[str, Any]] = None,
-          grid: bool = False, regime: Any = None) -> Dict[str, np.ndarray]:
+          grid: bool = False, regime: Any = None,
+          boss_shuffle: bool = False) -> Dict[str, np.ndarray]:
     resolved_regime = _resolve_regime(regime)
     rng = np.random.default_rng(seed)
     stats = stats if stats is not None else {}
@@ -595,6 +596,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                   "invented_slots": 0})
     if resolved_regime is not None:
         stats["player_regime"] = "default"
+    if boss_shuffle:
+        stats["boss_shuffle"] = True
     monsters = touch.monster_rows() if touch is not None else json.loads(
         MONSTERS_PATH.read_text(encoding="utf-8"))
     monsters = [m for m in monsters if m.get("grades")]
@@ -762,8 +765,21 @@ def build(samples: int, seed: int, max_enemies: int = 4,
         group = int(rng.choice(sizes, p=weights))
         can_boss = bool(boss_grade_levels or boss_by_dungeon_level)
         boss_slot = allies if (can_boss and rng.random() < boss_prob) else -1
+        if boss_slot >= 0 and boss_shuffle:
+            # w43: a boss pinned to the first enemy slot teaches
+            # boss==slot1. Draw the slot uniformly over the enemy bar
+            # this configuration can hold (`sizes` above); the spec
+            # boss flag follows the drawn slot in the loop below. This
+            # draw exists only on the shuffle path, so with the flag
+            # off the RNG stream -- and every legacy pack -- is
+            # bit-identical to before.
+            boss_slot = allies + int(rng.integers(int(sizes.size)))
         if boss_slot >= 0:
             group = min(group, 2)
+            if boss_shuffle:
+                # The shuffled slot must exist on the board: extend the
+                # group to hold it when it sits past the boss+1 cap.
+                group = max(group, boss_slot - allies + 1)
         spec["group"][b] = group
         enemy_inits = []
         for e in range(group):
@@ -1011,6 +1027,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                              " it the enemy attack lines stay invented")
     parser.add_argument("--grid", action="store_true",
                         help="emit grid-mode cells+arena_id (real map arenas); default off")
+    parser.add_argument("--boss-shuffle", action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help="place a boss in a uniformly random enemy slot "
+                             "(default on for packs built through this CLI; "
+                             "--no-boss-shuffle restores the legacy first-slot "
+                             "boss). build() itself defaults to off")
     parser.add_argument("--regime", default="", choices=["", "default"],
                         help="player-stat regime: empty = legacy sheet (default, "
                              "bit-identical packs); 'default' = the w42 declared "
@@ -1033,7 +1055,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                  enemy_level_low=args.enemy_level_low, slots=args.slots,
                  allies=args.allies,
                  touch=touch, stats=stats, grid=args.grid,
-                 regime=args.regime or None)
+                 regime=args.regime or None,
+                 boss_shuffle=bool(args.boss_shuffle))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(args.out, **data)
     meta = {
@@ -1045,6 +1068,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "max_enemies": args.max_enemies, "slots": args.slots,
         "level_min": args.level_min, "level_max": args.level_max,
         "boss_prob": args.boss_prob,
+        "boss_shuffle": bool(args.boss_shuffle),
         "group_weights": list(group_weights),
         "enemy_level_bonus": args.enemy_level_bonus,
         "enemy_level_low": args.enemy_level_low,

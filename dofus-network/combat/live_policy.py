@@ -35,8 +35,9 @@ from combat.encounter.checkpoint import load_params_config
 from combat.encounter.env import action_masks, initial_state, observe
 from combat.observation import live_view
 from combat.grid_infer import rank_plans as grid_rank_plans
-from combat.plan_value import (board_encounter, _empty_spell_row,
-                               _player_spell_rows)
+from combat.plan_value import (board_encounter, _allocate_encounter,
+                               _empty_spell_row, _player_spell_rows,
+                               LEGACY_LAYOUT)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CHECKPOINT = Path(os.environ.get("DOFUS_ENCOUNTER_CHECKPOINT",
@@ -146,6 +147,27 @@ class LivePolicy:
 
     # -- binding -------------------------------------------------------------
 
+    def _admit_specialist(self, params: Dict[str, Any], cfg
+                          ) -> Tuple[bool, Dict[str, Any]]:
+        """Registry width gate for one specialist over this live binding.
+
+        The binding emits the tables/spec of the layout the checkpoint
+        declares (`plan_value._allocate_encounter`), so
+        `class_registry.admit_checkpoint` admits a specialist exactly
+        when a named layout emits its width -- 49/9 legacy as before,
+        69/9 mech and 87/13 boss+mech included. A width no layout emits
+        is checked against the legacy binding and refused there, never
+        guessed into a layout.
+        """
+        width = class_registry.observation_width(params)
+        spells = int(getattr(cfg, "spells", 4) or 4)
+        layout = class_registry.layout_for_width(width, spells)
+        tables, spec = _allocate_encounter(
+            cfg, 1, layout=layout if layout is not None else LEGACY_LAYOUT)
+        admitted, detail = class_registry.admit_checkpoint(
+            params, tables, spec, spells=spells)
+        return admitted, {**detail, "width": width}
+
     def _activate(self, slug: Optional[str]) -> None:
         """Point this request at the class's checkpoint, or at the generalist."""
         if slug == (self.model_class or ""):
@@ -171,14 +193,31 @@ class LivePolicy:
                 self.model_class, self.model_source = None, "generalist"
                 return
             params, cfg = load_params_config(path)
-            width = class_registry.observation_width(params)
-            if width != self._generalist_width:
+            try:
+                admitted, admit_detail = self._admit_specialist(params, cfg)
+            except Exception:  # noqa: BLE001 - malformed params: refuse, never guess
+                try:
+                    bad_width = class_registry.observation_width(params)
+                except Exception:  # noqa: BLE001
+                    bad_width = None
+                admitted, admit_detail = False, {
+                    "reason": "width_mismatch", "width": bad_width,
+                    "emitted_width": self._generalist_width}
+            if not admitted:
                 # A wider/narrower observation is a different input contract, not a
-                # better model. Refusing here is what keeps a boss-tier (67/13)
-                # checkpoint out of the 49/9 live binding.
-                self.model_detail = {"class": slug, "reason": "width_mismatch",
-                                     "width": width, "expected": self._generalist_width,
-                                     "served_by": "generalist"}
+                # better model, unless the binding can emit that exact layout
+                # (admit_checkpoint above). Refusing here is what keeps a
+                # checkpoint whose width no layout emits -- boss-tier (67/9)
+                # included -- out of the live binding; the generalist serves.
+                detail: Dict[str, Any] = {
+                    "class": slug,
+                    "reason": admit_detail.get("reason", "width_mismatch"),
+                    "width": admit_detail.get("width"),
+                    "expected": self._generalist_width,
+                    "served_by": "generalist"}
+                for key, value in admit_detail.items():
+                    detail.setdefault(key, value)
+                self.model_detail = detail
                 self.params, self.cfg, self.checkpoint = self._generalist
                 self.model_class, self.model_source = None, "generalist"
                 return
@@ -1289,9 +1328,16 @@ class LivePolicy:
                 return base
         try:
             plan = self._current_plan(board)
+            # Emit the layout of the checkpoint actually serving this turn
+            # (49/9 legacy unchanged; an admitted wide specialist gets its
+            # wide tables instead of a legacy observation it cannot score).
+            try:
+                obs_width = class_registry.observation_width(self.params)
+            except Exception:  # noqa: BLE001 - malformed params: legacy alloc, forward refuses
+                obs_width = None
             tables, spec = board_encounter(
                 board, plan, self.cfg, first_team=0, player_rows=player_rows,
-                as_jax=False)
+                as_jax=False, obs_width=obs_width)
             logits, masks = self._bundle(
                 self.params, spec, tables,
                 float(max(0, board.my_ap)), float(max(0, board.my_mp)),

@@ -15,6 +15,7 @@ Winner is carried through only when recorded -- captures have
 
 Run: python3 tools/sim_parity_batch.py [--out PATH] [--mech-tables]
      [--limit N] [--sequential]
+     [--corpus {live_fights,live_fights2,both}]  (default: live_fights)
 """
 from __future__ import annotations
 
@@ -29,6 +30,11 @@ from combat.encounter.env import Config  # noqa: E402
 from combat.encounter.live_adapter import FightAdapter, replay_segment  # noqa: E402
 
 LIVE = ROOT / "data" / "game_graph" / "live_fights"
+CORPUS_DIRS = {
+    "live_fights": LIVE,
+    "live_fights2": ROOT / "data" / "game_graph" / "live_fights2",
+}
+DEFAULT_CORPUS = "live_fights"
 DEFAULT_OUT = ROOT / "data" / "game_graph" / "sim_parity_batch.json"
 
 
@@ -51,22 +57,11 @@ def to_segment(rec: dict) -> list:
     return seg
 
 
-def main(argv=None) -> int:
-    import argparse
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--sequential", action="store_true")
-    ap.add_argument("--mech-tables", action="store_true",
-                    help="thread mech_tables=True into FightAdapter (TB/TE split rows)")
-    ap.add_argument("--limit", type=int, default=None,
-                    help="replay at most N fights (default: all)")
-    ap.add_argument("--out", default=None,
-                    help=f"report path (default: {DEFAULT_OUT})")
-    parsed = ap.parse_args(argv)
-    files = sorted(LIVE.glob("fight_*.json"))
-    if parsed.limit is not None:
-        files = files[:parsed.limit]
-    adapter = FightAdapter(Config(sequential_casts=parsed.sequential),
-                           mech_tables=parsed.mech_tables)
+def _replay_corpus(corpus_dir: Path, adapter, limit, sequential: bool,
+                   mech_tables: bool) -> dict:
+    files = sorted(corpus_dir.glob("fight_*.json"))
+    if limit is not None:
+        files = files[:limit]
     per_fight = []
     clean_errs, all_errs = [], []
     clean_delta_errs, all_delta_errs = [], []
@@ -144,10 +139,10 @@ def main(argv=None) -> int:
     def mean(xs):
         return round(sum(xs) / len(xs), 2) if xs else None
 
-    report = {
+    return {
         "fights": len(per_fight),
-        "sequential": bool(parsed.sequential),
-        "mech_tables": bool(parsed.mech_tables),
+        "sequential": bool(sequential),
+        "mech_tables": bool(mech_tables),
         "clean_hp_abs_err_mean": mean(clean_errs),
         "clean_hp_abs_err_max": max(clean_errs) if clean_errs else None,
         "clean_comparisons": len(clean_errs),
@@ -178,15 +173,73 @@ def main(argv=None) -> int:
             "winner is None when the capture did not record one (won=None); never invented",
         ],
     }
-    out = Path(parsed.out) if parsed.out else DEFAULT_OUT
-    out.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(json.dumps({k: report[k] for k in
-                      ("fights", "clean_hp_abs_err_mean", "clean_hp_abs_err_max",
-                       "clean_comparisons", "clean_delta_hp_abs_err_mean",
-                       "clean_delta_comparisons", "all_hp_abs_err_mean",
-                       "alive_agreement", "alive_total", "death_step_exact",
-                       "death_step_total", "unresolved_comparisons")}, indent=2))
-    print(f"wrote {out}")
+
+
+def _out_path(parsed_out, corpus: str) -> Path:
+    """Report path for one corpus run.
+
+    Default single-corpus runs keep their historic paths byte-for-byte
+    (`sim_parity_batch.json` for live_fights, the `_live_fights2` sibling
+    otherwise). Under `--corpus both` every corpus gets a per-corpus
+    sibling of the requested `--out` (or of DEFAULT_OUT), so no corpus
+    overwrites another's report.
+    """
+    if parsed_out:
+        return Path(parsed_out)
+    if corpus == DEFAULT_CORPUS:
+        return DEFAULT_OUT
+    return DEFAULT_OUT.with_name(f"{DEFAULT_OUT.stem}_{corpus}{DEFAULT_OUT.suffix}")
+
+
+def _per_corpus_out_path(base: Path, corpus: str) -> Path:
+    suffix = base.suffix or ".json"
+    stem = base.stem if base.suffix else base.name
+    return base.with_name(f"{stem}_{corpus}{suffix}")
+
+
+def main(argv=None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sequential", action="store_true")
+    ap.add_argument("--mech-tables", action="store_true",
+                    help="thread mech_tables=True into FightAdapter (TB/TE split rows)")
+    ap.add_argument("--limit", type=int, default=None,
+                    help="replay at most N fights per corpus (default: all)")
+    ap.add_argument("--out", default=None,
+                    help=f"report path (default: {DEFAULT_OUT}; with --corpus both, "
+                         "per-corpus siblings <stem>_<corpus><suffix> of this path)")
+    ap.add_argument("--corpus", choices=("live_fights", "live_fights2", "both"),
+                    default=DEFAULT_CORPUS,
+                    help="fight corpus to replay (default: live_fights, output "
+                         "byte-compatible with runs before this flag existed; "
+                         "both writes one report per corpus)")
+    parsed = ap.parse_args(argv)
+    both = parsed.corpus == "both"
+    names = ("live_fights", "live_fights2") if both else (parsed.corpus,)
+    adapter = FightAdapter(Config(sequential_casts=parsed.sequential),
+                           mech_tables=parsed.mech_tables)
+    for name in names:
+        report = _replay_corpus(CORPUS_DIRS[name], adapter, parsed.limit,
+                                parsed.sequential, parsed.mech_tables)
+        # The default run stays byte-compatible: no `corpus` key is added
+        # to it. Non-default runs (live_fights2 alone, and both corpora
+        # under `both`) name their corpus first so a report is never
+        # mistaken for the historic live_fights one.
+        if both or name != DEFAULT_CORPUS:
+            report = {"corpus": name, **report}
+        if both:
+            base = Path(parsed.out) if parsed.out else DEFAULT_OUT
+            out = _per_corpus_out_path(base, name)
+        else:
+            out = _out_path(parsed.out, name)
+        out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(json.dumps({k: report[k] for k in
+                          ("fights", "clean_hp_abs_err_mean", "clean_hp_abs_err_max",
+                           "clean_comparisons", "clean_delta_hp_abs_err_mean",
+                           "clean_delta_comparisons", "all_hp_abs_err_mean",
+                           "alive_agreement", "alive_total", "death_step_exact",
+                           "death_step_total", "unresolved_comparisons")}, indent=2))
+        print(f"wrote {out}")
     return 0
 
 
