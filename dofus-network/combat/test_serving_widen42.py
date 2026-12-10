@@ -640,5 +640,167 @@ class SpawnHpFeedTests(unittest.TestCase):
             self.assertEqual({}, adapter._spawn_hp_by_id)
 
 
+class DamagePhaseTwoTests(unittest.TestCase):
+    """w48 matcher-damage wiring: two-phase resolve in the serving paths.
+
+    Phase 1 is the historical `resolve(casts, profile)`; phase 2 (inside
+    `live_adapter.boss_spec_columns`, shared by `plan_value._boss_columns`
+    and `FightAdapter.build`) prices each surviving candidate's damaging
+    spells post-resist and re-resolves with `expected_damage`. The Piwi
+    fixture is the equal-HP collision pair phase 1 cannot separate
+    (`spawn_hp` 220 leaves [492, 2790]: Pink Piwi grade 5 vs Dusty Piwi
+    grade 1, both empirical kits covering the Pink casts). Real shipped
+    Pink spells are single-level, so per-candidate pricing cannot diverge
+    on the real graph; the level rows here are synthetic (7653 water
+    16-20 EV 18 at the grade-30 pick, 54-60 EV 57 at the grade-40 pick)
+    while grades, kits, profile and the resolver are the real shipped
+    ones. Observed `dealt` 19.8 is the truth's priced EV (18 x the
+    serving enemy-power 1.1, zero target resists); the rival prices at
+    62.7, outside the matcher's +/-40% band around 19.8.
+    """
+
+    def _levels(self):
+        def row(level_id, min_level, lo, hi):
+            return {"level_id": level_id, "spell_id": 7653,
+                    "min_player_level": min_level, "ap_cost": 3,
+                    "min_range": 1, "range": 4,
+                    "effects": [{"effect_id": 96, "dice_num": lo,
+                                 "dice_side": hi}],
+                    "critical_effects": []}
+        return {101: row(101, 0, 16, 20), 102: row(102, 35, 54, 60)}
+
+    def _monsters(self):
+        return {
+            492: {"grades": [{"grade": 5, "level": 30, "life_points": 220,
+                              "action_points": 6, "movement_points": 3,
+                              "neutral_res": 6, "earth_res": 6,
+                              "fire_res": 6, "water_res": 6, "air_res": 6}]},
+            2790: {"grades": [{"grade": 1, "level": 40, "life_points": 400,
+                               "action_points": 5, "movement_points": 5,
+                               "neutral_res": 30, "earth_res": 15,
+                               "fire_res": 0, "water_res": 0,
+                               "air_res": 25}]},
+        }
+
+    _PLAIN = [{"spell_id": sid} for sid in (7653, 7655, 7669, 7671)]
+    _DAMAGED = [{"spell_id": 7653, "dealt": 19.8}] + _PLAIN[1:]
+
+    def test_equal_hp_piwi_pair_resolves_only_with_damage(self):
+        from combat.encounter.live_adapter import boss_spec_columns
+        from combat.encounter.monster_match import resolve
+        # Phase 1 alone is the known ambiguous pair, no guessing.
+        baseline = resolve(self._PLAIN, {"spawn_hp": 220.0})
+        self.assertEqual([492, 2790], baseline["candidates"])
+        self.assertIsNone(baseline["monster_id"])
+        # Damage-free serving path: still unresolved (empty fragment).
+        plain = boss_spec_columns(
+            {1: self._PLAIN}, {1: {"spawn_hp": 220.0}}, 5,
+            self._monsters(), levels=self._levels())
+        self.assertEqual({}, plain)
+        # With observed damage priced per candidate, phase 2 separates.
+        frag = boss_spec_columns(
+            {1: self._DAMAGED}, {1: {"spawn_hp": 220.0}}, 5,
+            self._monsters(), levels=self._levels())
+        self.assertEqual(492, int(frag["monster_id"][0, 1]))
+        self.assertFalse(bool(frag["boss"][0, 1]))
+
+    def test_pricing_exception_leaves_phase1_result(self):
+        from combat.encounter import live_adapter
+        from combat.encounter.live_adapter import boss_spec_columns
+        # Multi-candidate phase 1 + exploding pricing seam: the
+        # unresolved phase-1 result stands, never a crash or a guess.
+        with mock.patch.object(live_adapter, "expected_damage_by_elem",
+                               side_effect=RuntimeError("pricing boom")):
+            frag = boss_spec_columns(
+                {1: self._DAMAGED}, {1: {"spawn_hp": 220.0}}, 5,
+                self._monsters(), levels=self._levels())
+        self.assertEqual({}, frag)
+        # A phase-1-unique resolution (Blue Larva by name+grade) is
+        # likewise untouched by a pricing fault, damage casts or not.
+        casts = [{"spell_id": 5160}, {"spell_id": 5162, "dealt": 25.0},
+                 {"spell_id": 5164}]
+        profile = {"name": "Blue Larva", "level": 29.0, "ap_max": 8.0,
+                   "mp_max": 3.0, "spawn_hp": 240.0}
+        with mock.patch.object(live_adapter, "expected_damage_by_elem",
+                               side_effect=RuntimeError("pricing boom")):
+            frag = boss_spec_columns(
+                {1: casts}, {1: profile}, 5,
+                self._monsters(), levels=self._levels())
+        self.assertEqual(31, int(frag["monster_id"][0, 1]))
+
+    def test_plan_value_casts_carry_live_data_dealt(self):
+        from combat.encounter import live_adapter
+        captured = {}
+
+        def fake(casts, profiles, _n, _monsters=None):
+            captured["casts"] = casts
+            captured["profiles"] = profiles
+            return {}
+
+        foe = fighter(2, "Pink Piwi", cell(22, 20), "enemy", hp=220,
+                      max_hp=0, ap=6, mp=3, level=30, spells=(),
+                      spell_ids=(7653, 7655, 7669, 7671),
+                      resist_percent=())
+        board = board_with(cell(20, 20), cell(22, 20))
+        board.fighters = [board.fighters[0], foe]
+        # live_data attribution shape: a SpellCast + its attributed loss
+        # on this board's payload ring (`_fight_actions` owns the join).
+        board.source_payload = {"battle_log": [
+            {"type": "GameActionFightSpellCastMessage", "source": 2,
+             "target": 1, "spell": 7653},
+            {"type": "GameActionFightLifePointsLostMessage", "source": 2,
+             "target": 1, "loss": -19.8},
+        ]}
+        cfg = Config()
+        with mock.patch.object(live_adapter, "boss_spec_columns", fake):
+            plan_value.board_encounter(
+                board, _plan(board), cfg, as_jax=False, obs_width=87)
+        self.assertEqual(self._DAMAGED, captured["casts"][1])
+        # No published player resists / enemy power: no context keys are
+        # added -- the damage-free profile is byte-identical to before.
+        self.assertEqual({"level", "name", "spawn_hp"},
+                         set(captured["profiles"][1]))
+        # Without the payload ring the casts are exactly damage-free.
+        board.source_payload = None
+        with mock.patch.object(live_adapter, "boss_spec_columns", fake):
+            plan_value.board_encounter(
+                board, _plan(board), cfg, as_jax=False, obs_width=87)
+        self.assertEqual(self._PLAIN, captured["casts"][1])
+
+    def test_live_adapter_build_casts_carry_observed_damage_mean(self):
+        from combat.encounter.live_adapter import FightAdapter
+        seen = {}
+
+        def resolve(casts, profile):
+            seen["casts"] = casts
+            seen["profile"] = profile
+            return {"monster_id": 31, "candidates": [31], "margin": 1.0}
+
+        fake = types.ModuleType("combat.encounter.monster_match")
+        fake.resolve = resolve
+        adapter = FightAdapter(Config(spells=4, enemies=1))
+        player = {"id": 1, "is_me": True, "name": "me", "hp": 200,
+                  "ap": 6, "mp": 3, "cell": cell(20, 20),
+                  "resist_percent": {"water": 20}}
+        enemy = {"id": 2, "is_me": False,
+                 "name": "Monster That Does Not Exist", "hp": 100,
+                 "ap": 2, "mp": 1, "cell": cell(22, 20), "level": 29,
+                 "spell_ids": [7653, 7669],
+                 "observed_damage": [{"spell_id": 7653, "mean": 19.8,
+                                       "hits": 2, "total": 39.6}]}
+        with mock.patch.dict(sys.modules,
+                             {"combat.encounter.monster_match": fake}):
+            spec, _t, _s, _g = adapter.build([player, enemy], [])
+        # Aggregated live_data slot (mean) folds onto the cast as dealt;
+        # the undamaged spell stays a bare spell_id cast.
+        self.assertEqual([{"spell_id": 7653, "dealt": 19.8},
+                          {"spell_id": 7669}], seen["casts"])
+        # The player's published resists ride along as phase-2 target
+        # context (matcher phase 1 ignores the key).
+        self.assertEqual([None, None, None, 20.0, None],
+                         seen["profile"]["target_res"])
+        self.assertEqual(31, int(spec["monster_id"][0, 1]))
+
+
 if __name__ == "__main__":
     unittest.main()
