@@ -61,6 +61,15 @@ import types
 import zlib
 from pathlib import Path
 
+# XLA persistent compilation cache (best-effort): set before any module load
+# / jax import so jit recompiles across attempts hit the disk cache instead
+# of recompiling from scratch in every process.
+os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", "/kaggle/working/.jax_cache")
+try:
+    Path(os.environ["JAX_COMPILATION_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
+except Exception:
+    pass
+
 _BLOBS = __BLOBS__
 
 # Measured on the local dev host on 2026-12-07 (linux x86_64, 8 cores,
@@ -283,7 +292,7 @@ def main() -> int:
                 out_path = out_dir / f"encounter_policy_{cls}_{tier}.pkl"
                 report_path = out_dir / f"report_{cls}_{tier}.json"
                 argv = ["--data", str(data), "--out", str(out_path),
-                        "--samples", "64" if smoke else "512",
+                        "--samples", "64" if smoke else "1024",
                         "--iters", str(iters),
                         # Damping: 4 epochs on ~7k valid rows swung the policy
                         # +-15% win per iter (enutrof collapse at iter 6);
@@ -385,7 +394,7 @@ def main() -> int:
             report_path = out_dir / f"report_{cls}_boss.json"
             boss_init = last_ckpt or _init
             argv = ["--data", str(boss_data), "--out", str(out_path),
-                    "--samples", "64" if smoke else "512",
+                    "--samples", "64" if smoke else "1024",
                     "--iters", "2" if smoke else os.environ.get("DOFUS_BOSS_ITERS", "48"),
                     "--epochs", "2", "--ent-coef", "0.02",
                     "--minibatch", "8192", "--eval-every", "10",
