@@ -33,8 +33,10 @@ sys.path.insert(0, str(ROOT))
 
 from combat.encounter import env as enc_env  # noqa: E402
 from combat.encounter.env import Config  # noqa: E402
-from combat.encounter.mechanics import (EXECUTE_SPELL_EFFECTS,  # noqa: E402
+from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
+                                        EXECUTE_SPELL_EFFECTS,
                                         SHIELD_EFFECTS,
+                                        buff_columns_for_effects,
                                         resolve_executed_effects,
                                         resolve_executed_effects_framed,
                                         shield_points_for_effects)  # noqa: E402
@@ -586,7 +588,8 @@ def _vec_from_by_elem(by_elem) -> Tuple[Tuple[float, ...], Tuple[float, ...],
     return tuple(vec), tuple(dmin), tuple(dmax), int(dominant)
 
 
-def expected_damage_by_elem(level_row: dict, caster_ctx=None
+def expected_damage_by_elem(level_row: dict, caster_ctx=None,
+                            level_resolver=None
                             ) -> Tuple[Tuple[float, ...], float, Tuple[float, ...],
                                        Tuple[float, ...]]:
     """`(vec, heal, min_vec, max_vec)`: per-element expected damage (env
@@ -599,10 +602,13 @@ def expected_damage_by_elem(level_row: dict, caster_ctx=None
     = 18, where the dominant-only price is 9). Heal stays the normal
     line's EV, exactly as in `expected_damage`.
     """
-    by_elem, heal = _price_effects(level_row.get("effects") or [])
+    by_elem, heal = _price_effects(_expand_effects(
+        level_row, level_row.get("effects") or [], level_resolver))
     p = _crit_probability(level_row, caster_ctx)
     if p > 0:
-        crit_by, _crit_heal = _price_effects(_critical_effects(level_row))
+        crit_by, _crit_heal = _price_effects(_expand_effects(
+            level_row, _critical_effects(level_row), level_resolver,
+            critical=True))
         if crit_by:
             by_elem = _blended_by_elem(by_elem, crit_by, p,
                                        _critical_damage_bonus(caster_ctx))
@@ -610,7 +616,8 @@ def expected_damage_by_elem(level_row: dict, caster_ctx=None
     return vec, heal, dmin, dmax
 
 
-def expected_damage(level_row: dict, caster_ctx=None) -> Tuple[float, int, float, float, float]:
+def expected_damage(level_row: dict, caster_ctx=None,
+                    level_resolver=None) -> Tuple[float, int, float, float, float]:
     """(damage, element_idx, heal, dmg_min, dmg_max) — dominant-element
     expected value with its roll bounds, mirroring
     combat/encounter/build_dataset._spell_row semantics, plus the crit
@@ -957,7 +964,8 @@ def _partition_damage_by_elem(level_row: dict, caster_ctx=None, level_resolver=N
     return instant, tb, te
 
 
-def _triggered_damage(level_row: dict, trigger: str, caster_ctx=None) -> Optional[Tuple[float, int, int]]:
+def _triggered_damage(level_row: dict, trigger: str, caster_ctx=None,
+                      level_resolver=None) -> Optional[Tuple[float, int, int]]:
     """`(per_tick_expected_damage, element_idx, duration)` for one partition.
 
     The level is partitioned by trigger (see `_partition_damage`): the `TB`
@@ -1002,8 +1010,8 @@ def triggered_end_of_turn(level_row: dict, caster_ctx=None,
     return _triggered_damage(level_row, "TE", caster_ctx, level_resolver)
 
 
-def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None,
-                           level_resolver=None) -> dict:
+def _triggered_heal(level_row: dict, trigger: str, caster_ctx=None,
+                    level_resolver=None):
     """`(per_tick_expected_heal, duration)` for one heal trigger partition.
 
     Mirror of the damage TB/TE partition guards: heal effects (81/108/143 --
@@ -1017,7 +1025,8 @@ def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None,
     are non-uniform/non-positive: the heal then stays on the lumped instant
     line exactly as before (fallback, stated not hidden).
     """
-    part = [eff for eff in (level_row.get("effects") or [])
+    part = [eff for eff in _expand_effects(
+                level_row, level_row.get("effects") or [], level_resolver)
             if eff.get("effect_id") in HEAL_EFFECTS
             and str(eff.get("triggers") or "") == trigger]
     if not part:
@@ -1076,7 +1085,8 @@ def _steal_component(level_row: dict, caster_ctx=None) -> Tuple[float, int]:
     return by_elem[elem][0], elem
 
 
-def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None) -> dict:
+def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None,
+                           level_resolver=None) -> dict:
     """Set the mech-table tick columns and the I-only instant on `row` in place.
 
     Callers gate this on `mech_tables=True` only: with `mech_tables=False` the
@@ -1105,10 +1115,10 @@ def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None) -> dict:
     te = split[2] if split is not None else None
     row["triggered_start_of_turn"] = tb[0] if tb else 0.0
     row["triggered_end_of_turn"] = te[0] if te else 0.0
-    vec_split = _partition_damage_by_elem(level_row, caster_ctx)
+    vec_split = _partition_damage_by_elem(level_row, caster_ctx, level_resolver)
     if vec_split is None:
         vec, _heal, dmin_vec, dmax_vec = expected_damage_by_elem(
-            level_row, caster_ctx)
+            level_row, caster_ctx, level_resolver)
         row["damage_elem"] = vec
         row["triggered_start_of_turn_elem"] = (0.0,) * 5
         row["triggered_end_of_turn_elem"] = (0.0,) * 5
@@ -1120,8 +1130,8 @@ def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None) -> dict:
     # instant line (its EV would otherwise be paid twice -- instantly by
     # `spell_heal` and again per tick). A guard-failed partition (None from
     # `_triggered_heal` with rows present) keeps the lumped instant heal.
-    hot_tb = _triggered_heal(level_row, "TB")
-    hot_te = _triggered_heal(level_row, "TE")
+    hot_tb = _triggered_heal(level_row, "TB", caster_ctx, level_resolver)
+    hot_te = _triggered_heal(level_row, "TE", caster_ctx, level_resolver)
     row["triggered_start_of_turn_heal"] = hot_tb[0] if hot_tb else 0.0
     row["triggered_end_of_turn_heal"] = hot_te[0] if hot_te else 0.0
     if hot_tb or hot_te:
@@ -1227,10 +1237,13 @@ _STEAL_IDS = {82, 91, 92, 93, 94, 95}
 # different shipped texts, different semantics, and no species payload priced.
 _SUMMON_IDS = {181, 1011, 1008}
 # Shield grants (kind `other` in mechanics; amount rides the explicit id
-# set) compete for kit slots like summons: a priced shield is a real cast,
-# not a zero row. Retention only -- ranking stays damage/heal-first.
-_CONDITION_IDS = _KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS | set(SHIELD_EFFECTS)
-_CONDITION_IDS = _KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS | _TIMER_DISPEL_CLAMP_IDS
+# set) and priced buff grants (`mechanics.BUFF_EFFECT_IDS`: AP/MP/range/
+# power/%resist) compete for kit slots like summons: a priced shield/buff
+# is a real cast, not a zero row. Retention only -- ranking stays
+# damage/heal-first.
+_CONDITION_IDS = (_KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS
+                  | _TIMER_DISPEL_CLAMP_IDS | set(SHIELD_EFFECTS)
+                  | set(BUFF_EFFECT_IDS))
 # State identity by effect id, not by kind: 950's `value` is the state id it
 # adds and 951's `value` the id it removes. 952 ("#3 state deactivated", a
 # notification -- see mechanics.NAMED_KIND) carries neither.
@@ -1330,8 +1343,19 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "roll_clamp": 0.0, "roll_clamp_duration": 0.0,
            "immunity_spell": 0.0, "immunity_duration": 0.0,
            "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0, "cooldown_set": -1.0}
-    for effect in _expand_effects(level_row, level_row.get("effects") or [],
-                                  level_resolver):
+    expanded = _expand_effects(level_row, level_row.get("effects") or [],
+                               level_resolver)
+    # Heuristic buff columns (see `mechanics.buff_columns_for_effects`):
+    # positive AP/MP/range/power/%resist grants off the same expanded list;
+    # `buff_shield` rides the expanded shield pricing, `shield_points` above
+    # keeps its pre-existing parent-list pricing untouched.
+    buff = buff_columns_for_effects(expanded, caster_level, caster_max_hp)
+    out.update({"buff_ap": buff["buff_ap"], "buff_mp": buff["buff_mp"],
+                "buff_power": buff["buff_power"],
+                "buff_range": buff["buff_range"],
+                "buff_resist": list(buff["buff_resist"]),
+                "buff_shield": buff["buff_shield"]})
+    for effect in expanded:
         eid = int(effect.get("effect_id") or -1)
         kind = kinds.get(eid) or "other"
         duration = int(effect.get("duration") or 0)
@@ -1468,6 +1492,35 @@ def _apply_shield_columns(row: dict, mech: dict) -> dict:
     row["shield_points"] = mech.get("shield_points", 0.0)
     if row["shield_points"] > 0 and row.get("damage", 0.0) == 0 \
             and row.get("heal", 0.0) == 0:
+        row["ally"] = True
+    return row
+
+
+def _apply_buff_columns(row: dict, mech: dict) -> dict:
+    """Copy the heuristic buff amounts onto a build row, in place.
+
+    Callers gate this on `mech_tables=True` only, exactly like the shield
+    keys: off, rows carry no buff keys and stay bit-identical. A pure buff
+    row (no damage, no heal) becomes an ally row, mirroring
+    `_apply_shield_columns` -- `spell_row_from_level` ships it
+    damage 0 / heal 0 / ally False, which the env would offer only on
+    enemies; `heuristic._buff_info` also fixes ally-ness at valuation
+    time, but the env mask keys off `spell_ally`. Mixed damage+buff rows
+    keep their hostile flag (the heuristic likewise excludes damage-like
+    rows from its buff signal). `buff_shield` falls back to the existing
+    `shield_points` amount when a mech dict predates the buff keys.
+    """
+    row["buff_ap"] = float(mech.get("buff_ap", 0.0) or 0.0)
+    row["buff_mp"] = float(mech.get("buff_mp", 0.0) or 0.0)
+    row["buff_power"] = float(mech.get("buff_power", 0.0) or 0.0)
+    row["buff_range"] = float(mech.get("buff_range", 0.0) or 0.0)
+    row["buff_resist"] = [float(x) for x in (mech.get("buff_resist") or [0.0] * 5)]
+    row["buff_shield"] = float(mech.get(
+        "buff_shield", mech.get("shield_points", 0.0)) or 0.0)
+    if (row["buff_ap"] > 0 or row["buff_mp"] > 0 or row["buff_power"] > 0
+            or row["buff_range"] > 0 or row["buff_shield"] > 0
+            or any(v > 0 for v in row["buff_resist"])) \
+            and row.get("damage", 0.0) == 0 and row.get("heal", 0.0) == 0:
         row["ally"] = True
     return row
 
@@ -1645,6 +1698,7 @@ class FightAdapter:
                 _apply_triggered_split(row, lvx, caster_ctx)
                 _apply_state_columns(row, mech)
                 _apply_shield_columns(row, mech)
+                _apply_buff_columns(row, mech)
                 _apply_limit_columns(row, lv)
                 _apply_family_columns(row, lv, mech, caster_ctx)
                 _apply_self_columns(row, lvx, caster_ctx)
@@ -1722,6 +1776,7 @@ class FightAdapter:
                             _apply_triggered_split(row, lvx, crit_ctx)
                             _apply_state_columns(row, mech)
                             _apply_shield_columns(row, mech)
+                            _apply_buff_columns(row, mech)
                             _apply_limit_columns(row, lv)
                             _apply_family_columns(row, lv, mech, crit_ctx)
                             _apply_self_columns(row, lvx, crit_ctx)
@@ -1838,6 +1893,30 @@ class FightAdapter:
             # non-shield row; absent entirely with mech_tables=False.
             tables["spell_shield"] = table(
                 "shield_points", lambda r: r.get("shield_points", 0.0))
+            # Heuristic buff columns (`heuristic._buff_info` reads them via
+            # `tables.get`: any positive column signs the row an ally buff
+            # and prices it per kind). Presence-gated on this same flag, so
+            # a `mech_tables=False` board keeps its exact legacy key set and
+            # `spell_buff_shield` simply mirrors `spell_shield`'s amount
+            # (the heuristic prefers `spell_shield` when both are present,
+            # so the grant is never double-counted). `spell_buff_active`
+            # [1,N,S,N] is all-zero here: row-building carries no per-target
+            # already-buffed state, and the heuristic reads only `> 0` as
+            # active (anti-spam mask), so zeros are exactly absent
+            # behaviour with the column present at the contracted shape.
+            tables["spell_buff_ap"] = table(
+                "buff_ap", lambda r: r.get("buff_ap", 0.0))
+            tables["spell_buff_mp"] = table(
+                "buff_mp", lambda r: r.get("buff_mp", 0.0))
+            tables["spell_buff_power"] = table(
+                "buff_power", lambda r: r.get("buff_power", 0.0))
+            tables["spell_buff_range"] = table(
+                "buff_range", lambda r: r.get("buff_range", 0.0))
+            tables["spell_buff_resist"] = table_elem("buff_resist")
+            tables["spell_buff_shield"] = table(
+                "buff_shield", lambda r: r.get("buff_shield", 0.0))
+            tables["spell_buff_active"] = np.zeros(
+                (1, n, cfg.spells, n), dtype=np.float32)
             # Summon pool columns (`env.SUMMON_TABLES`): bodies / HP each /
             # damage each, priced in `_summon_line` from the graph grades.
             # Physics AND input off the same presence gate, like every column

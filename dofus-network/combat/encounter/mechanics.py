@@ -621,6 +621,108 @@ def shield_points_for_effects(effects, caster_level=None, caster_max_hp=None) ->
     return total
 
 
+# Buff-grant families priced into `heuristic._buff_info`'s optional columns
+# (`spell_buff_ap`/`spell_buff_mp`/`spell_buff_power`/`spell_buff_range`/
+# `spell_buff_resist`/`spell_buff_shield`, heuristic.py:30-80: any positive
+# column signs the row an ally buff). Every id is read off the shipped
+# `recon/static/raw/class_Effects.json` template + characteristic (+ the
+# `classify_effect` kind it yields):
+#   AP     111 "#1{~1~2 to }#2 AP" char1 bonus+1 (ap_gain);
+#          120 "+#1{~1~2 to }#2 AP" char0 (ap_gain via the leading '+').
+#   MP     128 "#1{~1~2 to }#2 MP" char23 bonus+1 (mp_gain);
+#           78 "+#1{~1~2 to }#2 MP" char0 (mp_gain via '+').
+#   Range  117 "#1{~1~2 to }#2 Range" char19 bonus+1 (stat_up);
+#          136 "Increases caster's range by #1{~1~2 to }#2" char19 (stat_up).
+#   Power  138 "#1{~1~2 to }#2 Power" char17 bonus+1 (stat_up): the %power
+#          characteristic (`spell_buff_power` is clipped to [0,300]% there).
+#   Resist 210 "#1{~1~2 to }#2% Earth Resistance" char33, 211 Water char35,
+#          212 Air char36, 213 Fire char34, 214 Neutral char37 (all stat_up;
+#          heuristic.py cites the Feathering 210-214 rows). 1076
+#          "#1{~1~2 to }#2% Resistance" char101 names no element, so it
+#          prices every element slot.
+# Deliberately NOT priced (0, never guessed): the negative twins (168/169
+# AP/MP, 116/135 range, 186 power, 215-219 resist% -- debuff direction, and
+# the columns are positive-grant signals), steals (84/440 AP, 77/441 MP --
+# `classify_effect`'s sign rule reads their unsigned templates as gains),
+# parries (160-163 char27/28), spell-cost/reduction scopes (285/2985,
+# 410/412 char82/83), flat resist points (240-244 char54-58 bonus+1: the
+# column is %resist, flat points are a different unit), PvP resist
+# (250-254, 260-264), power scopes (226 traps char69, 1054 spells char98,
+# 1144 weapons char103), and the characteristic-16 "Damage" family
+# (112/121/137/142/165: flat damage on the recipient's dealt damage, not
+# %power; 105/265/164 are damage-*taken* reduction, `other` in NAMED_KIND).
+BUFF_AP_EFFECTS = frozenset({111, 120})
+BUFF_MP_EFFECTS = frozenset({128, 78})
+BUFF_RANGE_EFFECTS = frozenset({117, 136})
+BUFF_POWER_EFFECTS = frozenset({138})
+# Element slot = index in ELEMENTS ("neutral", "earth", "fire", "water",
+# "air") below -- the env/heuristic resist-vector order.
+BUFF_RESIST_ELEMENT = {210: 1, 211: 3, 212: 4, 213: 2, 214: 0}
+BUFF_RESIST_ALL_EFFECT = 1076
+BUFF_EFFECT_IDS = frozenset(
+    BUFF_AP_EFFECTS | BUFF_MP_EFFECTS | BUFF_RANGE_EFFECTS | BUFF_POWER_EFFECTS
+    | set(BUFF_RESIST_ELEMENT) | {BUFF_RESIST_ALL_EFFECT})
+
+
+def buff_columns_for_effects(effects, caster_level=None,
+                             caster_max_hp=None) -> Dict[str, Any]:
+    """Buff amounts one cast grants, per heuristic column (normal effects).
+
+    Returns `buff_ap`/`buff_mp`/`buff_power`/`buff_range` scalars,
+    `buff_resist` a 5-vector in ELEMENTS order, and `buff_shield` from
+    `shield_points_for_effects` (1040 flat / 1039 %HP / 2849 %level; a %
+    family without its caster input prices 0, never a guessed unit).
+    Multiple rows of a family sum, like shield. Unknown/negative families
+    price 0 (see the set notes above).
+
+    Pricing: every priced family above is `forceMinMax` in `class_Effects`,
+    so `diceNum`/`diceSide` (raw) resp. `dice_num`/`dice_side` (jsonl) are
+    roll MIN/MAX and the EV is `_shield_base_roll`'s `value + (lo+hi)/2`
+    (`hi == lo` when the side is 0; sentinel rows `lo >= 10000` or
+    `hi >= 100000` price 0). `roll_expectation`'s NdS reading does not apply
+    to forceMinMax rows -- most shipped buffs are fixed amounts with side 0,
+    where NdS would price the common case at 0 (e.g. 111 dice 1/0 is +1 AP,
+    spell 261 level 1301).
+    """
+    out: Dict[str, Any] = {
+        "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0, "buff_range": 0.0,
+        "buff_resist": [0.0] * 5,
+        "buff_shield": shield_points_for_effects(
+            effects, caster_level, caster_max_hp),
+    }
+    for effect in effects or []:
+        eid = effect.get("effectId")
+        if eid is None:
+            eid = effect.get("effect_id")
+        eid = int(eid or -1)
+        if eid in BUFF_RESIST_ELEMENT:
+            slot = BUFF_RESIST_ELEMENT[eid]
+        elif eid == BUFF_RESIST_ALL_EFFECT:
+            slot = -1
+        elif eid in BUFF_AP_EFFECTS or eid in BUFF_MP_EFFECTS \
+                or eid in BUFF_RANGE_EFFECTS or eid in BUFF_POWER_EFFECTS:
+            slot = -2
+        else:
+            continue
+        amount = _shield_base_roll(effect)
+        if amount <= 0:
+            continue
+        if slot >= 0:
+            out["buff_resist"][slot] += amount
+        elif slot == -1:
+            for i in range(5):
+                out["buff_resist"][i] += amount
+        elif eid in BUFF_AP_EFFECTS:
+            out["buff_ap"] += amount
+        elif eid in BUFF_MP_EFFECTS:
+            out["buff_mp"] += amount
+        elif eid in BUFF_RANGE_EFFECTS:
+            out["buff_range"] += amount
+        else:
+            out["buff_power"] += amount
+    return out
+
+
 MASK_CODES = 32          # opaque target-mask categories, hashed into this many buckets
 
 
@@ -652,7 +754,9 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
     delayed = 0
     summoned: List[int] = []
     masks = []
-    for effect in _expanded_effects(level, level_resolver):
+    expanded = _expanded_effects(level, level_resolver)
+    buff = buff_columns_for_effects(expanded, caster_level, caster_max_hp)
+    for effect in expanded:
         eid = int(effect.get("effectId") or -1)
         kind = vocab[eid]
         amount, is_dice = roll_expectation(effect)
@@ -698,6 +802,13 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
         # flat rows price without ctx, %level/%HP rows need the caster inputs.
         "shield_points": shield_points_for_effects(
             level.get("effects") or [], caster_level, caster_max_hp),
+        # Heuristic buff columns (see `buff_columns_for_effects`): positive
+        # grants only, priced off the expanded normal list like the kinds
+        # above; `buff_shield` reuses the shield_points pricing on that list.
+        "buff_ap": buff["buff_ap"], "buff_mp": buff["buff_mp"],
+        "buff_power": buff["buff_power"], "buff_range": buff["buff_range"],
+        "buff_resist": list(buff["buff_resist"]),
+        "buff_shield": buff["buff_shield"],
         "element": dominant,
         "per_element": per_element,
         "kinds": kinds,
@@ -1040,7 +1151,17 @@ def mechanic_columns(level: Dict[str, Any],
            "roll_clamp": 0.0, "roll_clamp_duration": 0.0,
            "immunity_spell": 0.0, "immunity_duration": 0.0,
            "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0, "cooldown_set": -1.0}
-    for effect in _expanded_effects(level, level_resolver):
+    expanded = _expanded_effects(level, level_resolver)
+    # Heuristic buff columns (see `buff_columns_for_effects`): positive AP/
+    # MP/range/power/%resist grants off the same expanded list; the shield
+    # half reuses `shield_points_for_effects` on that list.
+    buff = buff_columns_for_effects(expanded, caster_level, caster_max_hp)
+    out.update({"buff_ap": buff["buff_ap"], "buff_mp": buff["buff_mp"],
+                "buff_power": buff["buff_power"],
+                "buff_range": buff["buff_range"],
+                "buff_resist": list(buff["buff_resist"]),
+                "buff_shield": buff["buff_shield"]})
+    for effect in expanded:
         eid = int(effect.get("effectId") or -1)
         kind = vocab.kind.get(eid) or classify_effect(
             {"id": eid, "descriptionId": "", "category": 0, "bonusType": 0,
@@ -1158,6 +1279,14 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         "roll_clamp": 0.0, "roll_clamp_duration": 0.0,
         "immunity_spell": 0.0, "immunity_duration": 0.0,
         "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0, "cooldown_set": -1.0,
+        # Heuristic buff columns off the record (`encode_level` prices them
+        # from effect ids; official-prose records carry none -> honest 0).
+        "buff_ap": float(rec.get("buff_ap") or 0.0),
+        "buff_mp": float(rec.get("buff_mp") or 0.0),
+        "buff_power": float(rec.get("buff_power") or 0.0),
+        "buff_range": float(rec.get("buff_range") or 0.0),
+        "buff_resist": [float(x) for x in (rec.get("buff_resist") or [0.0] * 5)],
+        "buff_shield": float(rec.get("buff_shield") or 0.0),
     }
     for key in TRIGGERED_STATE_KEYS:
         value = rec.get(key)
