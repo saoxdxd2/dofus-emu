@@ -107,6 +107,11 @@ class LegacyBitIdenticalTests(unittest.TestCase):
     def test_legacy_hash_unchanged(self):
         self.assertEqual(_legacy_hash(self.data), LEGACY_SHA256)
 
+    def test_explicit_boss_shuffle_off_matches_legacy_hash(self):
+        self.assertEqual(
+            _legacy_hash(build_dataset.build(8, 5, boss_shuffle=False)),
+            LEGACY_SHA256)
+
     def test_legacy_carries_no_regime_fields(self):
         for key in build_dataset.CARRIED_SPEC_KEYS:
             self.assertNotIn(key, self.data)
@@ -241,3 +246,60 @@ class GeneratePresetTests(unittest.TestCase):
             self.assertEqual(float(spec[key][0, 0]),
                              EXPECTED_REGIME[key], key)
             self.assertEqual(float(spec[key][0, 1]), 0.0, key)
+
+
+class _BossStubTouch(_StubTouch):
+    """Two-species stub: id 7 trash, id 9 boss, both at grade level 10."""
+
+    def monster_rows(self):
+        grade = {"grade": 1, "level": 10, "life_points": 100,
+                 "action_points": 6, "movement_points": 3,
+                 "neutral_res": 0, "earth_res": 0, "fire_res": 0,
+                 "water_res": 0, "air_res": 0, "fixed_res": 0,
+                 "wisdom": 33, "pa_dodge": 7, "pm_dodge": 9}
+        return [{"id": 7, "name_en": "Stub", "is_boss": False,
+                 "spells": [1], "grades": [dict(grade)]},
+                {"id": 9, "name_en": "StubBoss", "is_boss": True,
+                 "spells": [1], "grades": [dict(grade)]}]
+
+
+def _boss_slots(data):
+    slots = []
+    for row in data["boss"]:
+        hits = np.flatnonzero(row)
+        slots.append(int(hits[0]) if hits.size else -1)
+    return slots
+
+
+class BossShuffleTests(unittest.TestCase):
+    def _build(self, seed, boss_shuffle):
+        return build_dataset.build(
+            32, seed, level_min=10, level_max=10, boss_prob=1.0,
+            touch=_BossStubTouch(), boss_shuffle=boss_shuffle)
+
+    def test_build_default_is_shuffle_off(self):
+        import inspect
+        param = inspect.signature(build_dataset.build).parameters[
+            "boss_shuffle"]
+        self.assertIs(param.default, False)
+
+    def test_shuffle_off_boss_always_first_enemy_slot(self):
+        data = self._build(3, boss_shuffle=False)
+        self.assertEqual(_boss_slots(data), [1] * 32)
+        np.testing.assert_array_equal(
+            data["monster_id"][np.arange(32), 1], np.full(32, 9))
+
+    def test_shuffle_on_every_enemy_slot_occurs_and_flag_follows(self):
+        seen = set()
+        for seed in range(24):
+            data = self._build(seed, boss_shuffle=True)
+            for b, slot in enumerate(_boss_slots(data)):
+                seen.add(slot)
+                # Exactly one boss flag, on the boss species, in a slot
+                # the board actually holds.
+                self.assertEqual(int(data["boss"][b].sum()), 1)
+                self.assertEqual(int(data["monster_id"][b, slot]), 9)
+                self.assertTrue(bool(data["alive"][b, slot]))
+                self.assertGreaterEqual(int(data["group"][b]),
+                                        slot)  # allies=1: group >= offset+1
+        self.assertEqual(seen, {1, 2, 3, 4})

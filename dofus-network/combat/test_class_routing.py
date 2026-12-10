@@ -198,6 +198,8 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual("generalist", self.policy.model_source)
 
     def test_a_wider_checkpoint_is_refused(self):
+        # (67, 9) is no layout at all (boss is 67/13): the registry gate
+        # refuses it and the generalist serves, with the width recorded.
         wide = _synthetic_params(67)
         self.assertEqual((67, 9), observation_width(wide))
         with mock.patch.object(class_registry, "checkpoint_for",
@@ -205,6 +207,38 @@ class RoutingTests(unittest.TestCase):
             self.policy._route(kit_payload("iop", character=11))
         self.assertIsNone(self.policy.model_class)
         self.assertEqual("width_mismatch", self.policy.model_detail["reason"])
+        self.assertEqual((67, 9), self.policy.model_detail["width"])
+        self.assertEqual((49, 9), self.policy.model_detail["expected"])
+        self.assertEqual((49, 9), self.policy.model_detail["emitted_width"])
+        self.assertEqual("generalist", self.policy.model_detail["served_by"])
+        self.assertEqual("generalist", self.policy.model_source)
+
+    def test_a_wide_checkpoint_whose_layout_the_binding_emits_is_admitted(self):
+        # w42-serving: 69/9 (mech) and 87/13 (boss+mech) specialists are
+        # admitted because plan_value can emit exactly those layouts;
+        # the width is no longer required to equal the generalist's.
+        for enc, glob in ((69, 9), (87, 13)):
+            with self.subTest(width=(enc, glob)):
+                self.policy._models.clear()
+                self.policy._activate(None)
+                params = _synthetic_params(enc, glob)
+                with mock.patch(
+                        "combat.live_policy.load_params_config",
+                        return_value=(params, Config())):
+                    self.policy._route(kit_payload("iop", character=11))
+                self.assertEqual("iop", self.policy.model_class)
+                self.assertEqual("specialist", self.policy.model_source)
+                self.assertIs(params, self.policy.params)
+                self.policy._activate(None)
+
+    def test_an_unknown_width_checkpoint_is_refused(self):
+        params = _synthetic_params(999, 9)
+        with mock.patch("combat.live_policy.load_params_config",
+                        return_value=(params, Config())):
+            self.policy._route(kit_payload("iop", character=11))
+        self.assertIsNone(self.policy.model_class)
+        self.assertEqual("width_mismatch", self.policy.model_detail["reason"])
+        self.assertEqual((999, 9), self.policy.model_detail["width"])
         self.assertEqual("generalist", self.policy.model_source)
 
 
