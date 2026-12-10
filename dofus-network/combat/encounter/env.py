@@ -1122,12 +1122,15 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
 
 def _pool_rounds_after(old, armed, dur):
     """Rounds after arming one pool slot: max(old, dur) on an arm, verbatim
-    old otherwise -- except a negative dur (the permanent -1) which stores
-    -1 outright, so a permanent grant is never shortened to the old timer.
-    `dur` <= 0 non-negative arms floor at 1 (a 0-duration row still lasts
-    the holder's current turn boundary, the ap_mod precedent)."""
+    old otherwise -- except a permanent slot, which stores -1 outright: a
+    negative dur (the permanent -1), or a permanent old (-1) re-armed with
+    a finite dur, stays -1, so a finite grant never shortens a permanent
+    component to its own timer (max(-1, dur) would expire it). `dur` <= 0
+    non-negative arms floor at 1 (a 0-duration row still lasts the holder's
+    current turn boundary, the ap_mod precedent)."""
     return jnp.where(armed,
-                     jnp.where(dur < 0.0, -1.0, jnp.maximum(old, jnp.maximum(dur, 1.0))),
+                     jnp.where((dur < 0.0) | (old < 0.0), -1.0,
+                               jnp.maximum(old, jnp.maximum(dur, 1.0))),
                      old)
 
 

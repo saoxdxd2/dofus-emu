@@ -4873,6 +4873,123 @@ class BuffPoolEnvTests(unittest.TestCase):
                 np.testing.assert_array_equal(np.asarray(plain[key]),
                                               np.asarray(zeroed[key]), err_msg=key)
 
+    def test_pool_permanent_rearm_stays_permanent(self):
+        # A permanent (-1) pool component must survive a finite re-arm:
+        # max(-1, dur) would store the finite timer, tick it out, and zero
+        # the whole (additive) pool. Both grant orders end at rounds -1.
+        for label, dur1, dur2 in (("permanent_then_finite", -1.0, 2.0),
+                                  ("finite_then_permanent", 2.0, -1.0)):
+            with self.subTest(order=label):
+                spec, tables, cfg = self._pool_board(enemy_hp=500.0)
+                self._set(tables, "spell_ally", 0, 2, True)
+                self._set(tables, "spell_buff_power", 0, 1, 100.0)
+                self._set(tables, "spell_buff_power", 0, 2, 100.0)
+                self._set(tables, "spell_buff_duration", 0, 1, dur1)
+                self._set(tables, "spell_buff_duration", 0, 2, dur2)
+                state = initial_state(spec, tables, cfg)
+                state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0),
+                             tables, cfg)
+                self.assertEqual(100.0, self._pl(state, "power_mod"))
+                self.assertEqual(-1.0 if dur1 < 0 else 1.0,
+                                 self._pl(state, "power_rounds"))
+                state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
+                             tables, cfg)
+                state = step(state, self._acts(cfg, 2, 0, cfg.spells, 0),
+                             tables, cfg)
+                self.assertEqual(200.0, self._pl(state, "power_mod"),
+                                 "re-arm grants ADD on top of the first grant")
+                self.assertEqual(-1.0, self._pl(state, "power_rounds"),
+                                 "a permanent component keeps rounds -1")
+                # Step well past the finite duration (2): values unchanged.
+                for _ in range(2):
+                    state = step(state, self._acts(cfg, cfg.spells, 0,
+                                                   cfg.spells, 0), tables, cfg)
+                    state = step(state, self._acts(cfg, cfg.spells, 0,
+                                                   cfg.spells, 0), tables, cfg)
+                    self.assertEqual(200.0, self._pl(state, "power_mod"))
+                    self.assertEqual(-1.0, self._pl(state, "power_rounds"))
+                state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
+                             tables, cfg)
+                state = step(state, self._acts(cfg, 0, 1, cfg.spells, 0),
+                             tables, cfg)
+                self.assertEqual(200.0, self._hp(state, 1),
+                                 "100 base at still-live +200% power pays 300")
+                self.assertEqual(200.0, self._pl(state, "power_mod"))
+
+    def test_ap_mp_permanent_rearm_stays_permanent(self):
+        # ap_mod/mp_mod share mod_rounds via _pool_rounds_after (both step
+        # bodies), so the same permanent-then-finite flaw reached them:
+        # the finite re-arm must not shorten permanent AP/MP mods.
+        spec, tables, cfg = self._pool_board()
+        spec["mp_max"] = XP.asarray([[4.0, 4.0]])
+        self._set(tables, "spell_ally", 0, 2, True)
+        self._set(tables, "spell_buff_ap", 0, 1, 4.0)
+        self._set(tables, "spell_buff_ap", 0, 2, 2.0)
+        self._set(tables, "spell_buff_mp", 0, 1, 1.0)
+        self._set(tables, "spell_buff_mp", 0, 2, 1.0)
+        self._set(tables, "spell_buff_duration", 0, 1, -1.0)
+        self._set(tables, "spell_buff_duration", 0, 2, 2.0)
+        state = initial_state(spec, tables, cfg)
+        state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0), tables, cfg)
+        self.assertEqual(4.0, self._pl(state, "ap_mod"))
+        self.assertEqual(1.0, self._pl(state, "mp_mod"))
+        self.assertEqual(-1.0, self._pl(state, "mod_rounds"))
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
+                     tables, cfg)
+        state = step(state, self._acts(cfg, 2, 0, cfg.spells, 0), tables, cfg)
+        self.assertEqual(6.0, self._pl(state, "ap_mod"))
+        self.assertEqual(2.0, self._pl(state, "mp_mod"))
+        self.assertEqual(-1.0, self._pl(state, "mod_rounds"),
+                         "finite re-arm over a permanent mod keeps -1")
+        # Step past the finite duration: mods live, refill still boosted.
+        # Refill is read right after the enemy pass flips the turn back:
+        # at that boundary the holder's AP is ap_max + ap_mod (after the
+        # holder's own pass it is zeroed for the non-acting team).
+        for _ in range(2):
+            state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
+                         tables, cfg)
+            self.assertEqual(18.0, float(np.asarray(state["ap"])[0, 0]),
+                             "12 AP max + permanent +6 must refill")
+            self.assertEqual(6.0, float(np.asarray(state["mp"])[0, 0]))
+            self.assertEqual(6.0, self._pl(state, "ap_mod"))
+            self.assertEqual(2.0, self._pl(state, "mp_mod"))
+            self.assertEqual(-1.0, self._pl(state, "mod_rounds"))
+            state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
+                         tables, cfg)
+            self.assertEqual(6.0, self._pl(state, "ap_mod"))
+            self.assertEqual(2.0, self._pl(state, "mp_mod"))
+            self.assertEqual(-1.0, self._pl(state, "mod_rounds"))
+
+    def test_pool_finite_rearm_keeps_max_rounds(self):
+        # Guard pin (passes on the pre-fix formula too): finite+finite
+        # re-arms keep max(old, dur), ticked once at the casting boundary.
+        for label, dur1, dur2, want in (("long_then_short", 5.0, 2.0, 3.0),
+                                        ("short_then_long", 2.0, 5.0, 4.0)):
+            with self.subTest(order=label):
+                spec, tables, cfg = self._pool_board(enemy_hp=500.0)
+                self._set(tables, "spell_ally", 0, 2, True)
+                self._set(tables, "spell_buff_power", 0, 1, 100.0)
+                self._set(tables, "spell_buff_power", 0, 2, 100.0)
+                self._set(tables, "spell_buff_duration", 0, 1, dur1)
+                self._set(tables, "spell_buff_duration", 0, 2, dur2)
+                state = initial_state(spec, tables, cfg)
+                state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0),
+                             tables, cfg)
+                state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
+                             tables, cfg)
+                state = step(state, self._acts(cfg, 2, 0, cfg.spells, 0),
+                             tables, cfg)
+                self.assertEqual(200.0, self._pl(state, "power_mod"))
+                self.assertEqual(want, self._pl(state, "power_rounds"),
+                                 "max(old, dur) ticked once at the boundary")
+                for rounds in (want - 1.0, want - 2.0):
+                    state = step(state, self._acts(cfg, cfg.spells, 0,
+                                                   cfg.spells, 0), tables, cfg)
+                    state = step(state, self._acts(cfg, cfg.spells, 0,
+                                                   cfg.spells, 0), tables, cfg)
+                    self.assertEqual(200.0, self._pl(state, "power_mod"))
+                    self.assertEqual(rounds, self._pl(state, "power_rounds"))
+
 
 
 if __name__ == "__main__":
