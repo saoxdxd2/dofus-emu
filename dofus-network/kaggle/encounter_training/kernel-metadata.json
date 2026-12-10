@@ -5,9 +5,9 @@
   "language": "python",
   "kernel_type": "notebook",
   "is_private": true,
-  "enable_gpu": false,
+  "enable_gpu": true,
   "enable_internet": true,
-  "machine_shape": "TpuV5E8",
+  "machine_shape": "NvidiaTeslaT4",
   "dataset_sources": [
     "tajdinenizar/dofusfarm-encounters-gen"
   ],
