@@ -33,6 +33,80 @@ DEFAULT_OUT = None
 
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 
+# w42 user-declared default-stat regime: the START of the "start reducing
+# slowly" curriculum ladder (default -> max -> high -> mid -> low -> real;
+# win-gated advance lives in train.py). This is the sheet the user
+# declared, verbatim: AP12 MP6 range6 summons6 resists35% element1500
+# power150 AP-parry30 MP-parry30 AP-reduction30 MP-reduction30 wisdom150
+# crit50 crit-dmg100 vitality4500 fixed-damage150 collision50 heals50
+# lock50 dodge50. There is no push-damage stat anywhere to remove
+# (verified: no push-damage table/stat in the repo); push-vs-wall damage
+# rides the carried `collision` number below.
+#
+# Mapping onto the existing channels: vitality4500 -> hp, element1500 ->
+# the primary-element fold in `pick_loadout` (fixed value, no uniform
+# draw), power150 -> spec `power`, resists35% -> spec `res` 35 on every
+# element (fixed, not the legacy per-board rng draw), AP12/MP6 -> the
+# `ap_max`/`mp_max` caps. Everything else is CARRIED ONLY: written into
+# the spec arrays so the fields survive spec writes, with no consumer in
+# this module (downstream live_adapter/env consumption is other workers'
+# scope). `dodge50` is carried both as the generic `dodge` and as the
+# shipped grade pair `pa_dodge`/`pm_dodge` (the keys monster grades
+# carry), so a grade-real enemy and a regime player share one schema.
+# Legacy behaviour is the default: `regime=None` everywhere below, which
+# adds no spec keys and consumes no different RNG draws (proven by the
+# w42 SHA pin over build(8, 5) in test_stats_defaults42.py).
+DEFAULT_REGIME: Dict[str, float] = {
+    "ap_max": 12.0,
+    "mp_max": 6.0,
+    "range_bonus": 6.0,
+    "max_summons": 6.0,
+    "res": 35.0,
+    "element": 1500.0,
+    "power": 150.0,
+    "ap_parry": 30.0,
+    "mp_parry": 30.0,
+    "ap_reduction": 30.0,
+    "mp_reduction": 30.0,
+    "wisdom": 150.0,
+    "crit_chance": 50.0,
+    "crit_damage": 100.0,
+    "hp": 4500.0,
+    "fixed_damage": 150.0,
+    "collision": 50.0,
+    "heals": 50.0,
+    "lock": 50.0,
+    "dodge": 50.0,
+    "pa_dodge": 50.0,
+    "pm_dodge": 50.0,
+}
+
+# Spec arrays written only in regime mode (player slots read
+# DEFAULT_REGIME; enemy slots read their grade's real wisdom/pa_dodge/
+# pm_dodge where the grade ships them and 0.0 elsewhere -- the enemy
+# side stays grade-real, never regime-inflated).
+CARRIED_SPEC_KEYS = (
+    "wisdom", "pa_dodge", "pm_dodge",
+    "ap_parry", "mp_parry", "ap_reduction", "mp_reduction",
+    "lock", "dodge", "heals", "collision", "fixed_damage",
+    "max_summons", "crit_chance", "crit_damage", "range_bonus",
+)
+
+
+def _resolve_regime(regime: Any) -> Optional[Dict[str, float]]:
+    """`None` (legacy, bit-identical) | `"default"` | a partial mapping
+    merged over DEFAULT_REGIME (scalar values). Unknown names refuse."""
+    if regime is None:
+        return None
+    if isinstance(regime, str):
+        if regime == "default":
+            return dict(DEFAULT_REGIME)
+        raise ValueError(f"unknown regime {regime!r} (expected 'default')")
+    out = dict(DEFAULT_REGIME)
+    for key, value in dict(regime).items():
+        out[str(key)] = float(value)
+    return out
+
 # w35/w36 physics columns (env table families DURATION_CUT / DISPEL /
 # ROLL_CLAMP / STEAL / IMMUNITY / COOLDOWN_MOD / SELF): row keys as typed
 # by `mechanics` (`columns_from_record` / `mechanic_columns`) and
@@ -245,7 +319,7 @@ def _boosted(row: Dict[str, Any], stat: float) -> Dict[str, Any]:
 
 def pick_loadout(rows: List[Dict[str, Any]], slots: int = 4,
                  rng: Optional[np.random.Generator] = None,
-                 level: int = 60) -> List[Dict[str, Any]]:
+                 level: int = 60, regime: Any = None) -> List[Dict[str, Any]]:
     """A character build: one focused element usually, two sometimes, three rarely.
 
     Real builds put their stats into one or two elements, so the loadout is not
@@ -279,7 +353,12 @@ def pick_loadout(rows: List[Dict[str, Any]], slots: int = 4,
                            replace=False)
         focus.extend(int(e) for e in np.atleast_1d(extra))
 
-    primary_stat = 30.0 + float(rng.uniform(2.5, 4.5)) * level
+    # Regime: the primary fold is the declared fixed element1500 (no
+    # uniform draw); secondary elements keep the legacy proportional
+    # draws off that fixed primary. Legacy: the level-scaled draw.
+    resolved = _resolve_regime(regime)
+    primary_stat = (float(resolved["element"]) if resolved is not None
+                    else 30.0 + float(rng.uniform(2.5, 4.5)) * level)
     stats = {primary: primary_stat}
     for element in focus[1:]:
         stats[element] = primary_stat * float(rng.uniform(0.25, 0.50))
@@ -336,14 +415,35 @@ def enemy_loadout(level: int, slots: int = 4) -> List[Dict[str, Any]]:
     ][:slots]
 
 
-def player_stats(level: int) -> Dict[str, Any]:
+def player_stats(level: int, regime: Any = None) -> Dict[str, Any]:
     """The one place a character's numbers are defined, shared by the corpus and the planner.
 
     The generator used to write these as inline expressions; a pre-fight plan that wanted the same
     character had to duplicate them, and two copies of a stat table is how a planner starts disagreeing
     with the thing it plans for. `res` stays out: no client table gives a player's per-element
     resistance, so the corpus randomises it and the planner refuses to invent it.
+
+    `regime=None` is that legacy sheet exactly. `regime="default"` (or a
+    partial mapping merged over DEFAULT_REGIME) returns the w42 declared
+    sheet instead: vitality4500 as hp at any level, AP12/MP6 caps, power150,
+    res35 (declared, so it may be carried here -- the legacy refusal above is
+    about inventing it), the primary `element` fold value, and every carried
+    field in CARRIED_SPEC_KEYS.
     """
+    resolved = _resolve_regime(regime)
+    if resolved is not None:
+        out: Dict[str, Any] = {
+            "hp": float(resolved["hp"]),
+            "ap_max": float(resolved["ap_max"]),
+            "mp_max": float(resolved["mp_max"]),
+            "power": float(resolved["power"]),
+            "level": float(level),
+            "res": float(resolved["res"]),
+            "element": float(resolved["element"]),
+        }
+        for key in CARRIED_SPEC_KEYS:
+            out[key] = float(resolved[key])
+        return out
     hp = 60.0 + 12.0 * level
     return {
         "hp": hp,
@@ -388,14 +488,14 @@ def _fill_ally(b: int, a: int, level: int,
                slots: int, rng: np.random.Generator,
                tables: Dict[str, np.ndarray], spec: Dict[str, np.ndarray],
                stats: Dict[str, Any], meta_classes: List[str],
-               party_classes: np.ndarray) -> None:
+               party_classes: np.ndarray, regime: Any = None) -> None:
     classes = by_level[level]
     cls_name, rows = classes[int(rng.integers(len(classes)))]
     if a == 0:
         meta_classes.append(cls_name)
     else:
         party_classes[b, a] = cls_name
-    loadout = pick_loadout(rows, slots, rng, level)
+    loadout = pick_loadout(rows, slots, rng, level, regime=regime)
     for s, row in enumerate(loadout):
         tables["spell_ap"][b, a, s] = row["ap"]
         tables["spell_rmin"][b, a, s] = row["rmin"]
@@ -442,7 +542,7 @@ def _fill_ally(b: int, a: int, level: int,
     # `pstats`, not `stats`: this name shadowed the counters dict the caller passes in, so
     # the first truncated kit in the run raised KeyError and the meta's `source_stats`
     # described only the last board. The generator could not run at all until it moved.
-    pstats = player_stats(level)
+    pstats = player_stats(level, regime=regime)
     player_hp = pstats["hp"]
     spec["hp"][b, a] = player_hp
     spec["max_hp"][b, a] = player_hp
@@ -454,7 +554,18 @@ def _fill_ally(b: int, a: int, level: int,
     # The env's scalar picker applies this one number to every element, heal
     # and tick slot alike, which is exactly the pre-vector arithmetic.
     spec["power"][b, a] = pstats["power"]
-    spec["res"][b, a] = rng.integers(0, 20, size=5)
+    if regime is not None:
+        # Declared resists35%: fixed on every element, no rng draw (the
+        # draw's absence shifts later draws in regime corpora only --
+        # legacy builds keep the exact legacy draw sequence below).
+        spec["res"][b, a] = float(pstats["res"])
+        # Carried-only regime fields (see DEFAULT_REGIME): present in
+        # the spec so no downstream write drops them; nothing here
+        # consumes them yet.
+        for key in CARRIED_SPEC_KEYS:
+            spec[key][b, a] = float(pstats[key])
+    else:
+        spec["res"][b, a] = rng.integers(0, 20, size=5)
     # Scalar scratch (converted to pairwise at the end of `build`).
     spec["dist"][b, a] = rng.integers(1, 9)
     # Player initiative: no strength stat exists on this build (the focused
@@ -474,13 +585,16 @@ def build(samples: int, seed: int, max_enemies: int = 4,
           group_weights: Tuple[float, ...] = (0.25, 0.35, 0.25, 0.15),
           enemy_level_bonus: int = 4, enemy_level_low: int = -1, touch=None,
           stats: Optional[Dict[str, Any]] = None,
-          grid: bool = False) -> Dict[str, np.ndarray]:
+          grid: bool = False, regime: Any = None) -> Dict[str, np.ndarray]:
+    resolved_regime = _resolve_regime(regime)
     rng = np.random.default_rng(seed)
     stats = stats if stats is not None else {}
     stats.update({"source": "dofus touch client data tables" if touch else
                   "data/cache (community database + invented enemy loadouts)",
                   "clamped_low_hp": 0, "truncated_kits": 0, "real_kit_slots": 0,
                   "invented_slots": 0})
+    if resolved_regime is not None:
+        stats["player_regime"] = "default"
     monsters = touch.monster_rows() if touch is not None else json.loads(
         MONSTERS_PATH.read_text(encoding="utf-8"))
     monsters = [m for m in monsters if m.get("grades")]
@@ -605,6 +719,14 @@ def build(samples: int, seed: int, max_enemies: int = 4,
         "boss": np.zeros((samples, n), dtype=bool),
         "group": np.zeros((samples,), dtype=np.int32),
     }
+    # Carried regime fields: registered only in regime mode, exactly like
+    # the grid keys below, so a legacy build() keeps its pre-w42 key set
+    # bit for bit. Player slots read DEFAULT_REGIME; enemy slots keep
+    # their grade's real wisdom/pa_dodge/pm_dodge (written in the enemy
+    # loop) and 0.0 on the player-only fields.
+    if resolved_regime is not None:
+        for key in CARRIED_SPEC_KEYS:
+            spec[key] = np.zeros((samples, n), dtype=np.float32)
     meta_classes: List[str] = []
     # Only ever written into the file when a party exists: an `allies=1` corpus must come out with
     # the same key set it had before, or the parity check is a different file, not the same boards.
@@ -623,7 +745,7 @@ def build(samples: int, seed: int, max_enemies: int = 4,
             # bit-for-bit reproducible. That is the parity gate, not a nicety: a generator that
             # quietly re-rolls the solo boards invalidates every paired delta measured on them.
             _fill_ally(b, a, level, by_level, slots, rng, tables, spec, stats,
-                       meta_classes, party_classes)
+                       meta_classes, party_classes, regime=resolved_regime)
 
         # Most live encounters are the tutorial's one leader or a small group.
         # The old 50/30/15/5 mix made half the data a 1v1 the trained policy
@@ -718,6 +840,15 @@ def build(samples: int, seed: int, max_enemies: int = 4,
             spec["level"][b, slot] = glevel
             spec["monster_id"][b, slot] = int(monster.get("id") or 0)
             spec["boss"][b, slot] = bool(is_boss)
+            if resolved_regime is not None:
+                # Stop dropping the shipped grade fields: Touch and
+                # game-graph grades carry wisdom/pa_dodge/pm_dodge, the
+                # community cache ships none (0.0 there, never invented).
+                # The rest of the carried schema is player-regime only
+                # and stays 0.0 on the enemy side.
+                spec["wisdom"][b, slot] = float(grade.get("wisdom") or 0.0)
+                spec["pa_dodge"][b, slot] = float(grade.get("pa_dodge") or 0.0)
+                spec["pm_dodge"][b, slot] = float(grade.get("pm_dodge") or 0.0)
             enemy_inits.append(spec["initiative"][b, slot])
             kit = (touch.kit(int(monster.get("id") or 0), slots,
                              int(grade.get("grade") or 1)) if touch is not None else None)
@@ -799,7 +930,7 @@ def build(samples: int, seed: int, max_enemies: int = 4,
             # decide the opening turn by fiat, and a party corpus whose initiative is synthetic
             # would make every coordination gain an artifact of who acts first.
             _fill_ally(b, a, level, by_level, slots, rng, tables, spec, stats,
-                       meta_classes, party_classes)
+                       meta_classes, party_classes, regime=resolved_regime)
 
         fastest = max(enemy_inits) if enemy_inits else -1.0
         # The client gives initiative to the *side*, so with a party the opening turn is the best
@@ -880,6 +1011,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                              " it the enemy attack lines stay invented")
     parser.add_argument("--grid", action="store_true",
                         help="emit grid-mode cells+arena_id (real map arenas); default off")
+    parser.add_argument("--regime", default="", choices=["", "default"],
+                        help="player-stat regime: empty = legacy sheet (default, "
+                             "bit-identical packs); 'default' = the w42 declared "
+                             "sheet (DEFAULT_REGIME: hp4500, AP12/MP6, power150, "
+                             "res35, primary element1500 fold, carried fields)")
     args = parser.parse_args(argv)
     if args.out is None:
         parser.error("--out is required: pass an explicit output .npz path")
@@ -896,7 +1032,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                  enemy_level_bonus=args.enemy_level_bonus,
                  enemy_level_low=args.enemy_level_low, slots=args.slots,
                  allies=args.allies,
-                 touch=touch, stats=stats, grid=args.grid)
+                 touch=touch, stats=stats, grid=args.grid,
+                 regime=args.regime or None)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(args.out, **data)
     meta = {
@@ -932,6 +1069,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "player_build": "one focused element 70%, two 25%, three 5%; elemental"
                         " stat folded into the spell damage",
         "grid": bool(args.grid),
+        "regime": args.regime or "legacy",
     }
     args.out.with_suffix(".json").write_text(
         json.dumps(meta, indent=1), encoding="utf-8")
