@@ -35,6 +35,7 @@ TPU_MACHINE_SHAPE = "TpuV5E8"
 MODULES = [
     ("combat.array_backend", ROOT / "combat" / "array_backend.py"),
     ("combat.encounter.backend", ROOT / "combat" / "encounter" / "backend.py"),
+    ("combat.encounter.grid_arenas", ROOT / "combat" / "encounter" / "grid_arenas.py"),
     ("combat.encounter.env", ROOT / "combat" / "encounter" / "env.py"),
     ("combat.encounter.model", ROOT / "combat" / "encounter" / "model.py"),
     ("combat.encounter.heuristic", ROOT / "combat" / "encounter" / "heuristic.py"),
