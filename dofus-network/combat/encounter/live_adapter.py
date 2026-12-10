@@ -847,8 +847,30 @@ def _partition_damage(level_row: dict, caster_ctx=None,
     TB/TE tick creates and prices its partition here; the crit tiers
     blend from the CRIT list expanded at flag True.
     """
-    effects = _damage_effects_from(_expand_effects(
-        level_row, level_row.get("effects") or [], level_resolver))
+    maps = _partition_maps(level_row, caster_ctx, level_resolver)
+    if maps is None:
+        return None
+    instant_by, tb_by, te_by, durations = maps
+
+    def dominant(by_elem):
+        if by_elem:
+            elem = max(by_elem, key=lambda e: by_elem[e][0])
+            dmg, dmin, dmax = by_elem[elem]
+            return dmg, int(elem), dmin, dmax
+        return 0.0, 0, 0.0, 0.0
+
+    instant = dominant(instant_by)
+    tb = None
+    if tb_by is not None:
+        dmg, elem, _dmin, _dmax = dominant(tb_by)
+        tb = (dmg, elem, durations["TB"])
+    te = None
+    if te_by is not None:
+        dmg, elem, _dmin, _dmax = dominant(te_by)
+        te = (dmg, elem, durations["TE"])
+    return instant, tb, te
+
+
 def _partition_maps(level_row: dict, caster_ctx=None, level_resolver=None):
     """`(instant_by, tb_by, te_by, durations)` or `None` (stay lumped).
 
@@ -916,27 +938,6 @@ def _partition_maps(level_row: dict, caster_ctx=None, level_resolver=None):
     tb_by = price_map(parts["TB"], "TB") if parts["TB"] else None
     te_by = price_map(parts["TE"], "TE") if parts["TE"] else None
     return instant_by, tb_by, te_by, durations
-
-
-def _triggered_damage(level_row: dict, trigger: str, caster_ctx=None,
-                      level_resolver=None) -> Optional[Tuple[float, int, int]]:
-    """`(per_tick_expected_damage, element_idx, duration)` for one partition.
-
-    The level is partitioned by trigger (see `_partition_damage`): the `TB`
-    (resp. `TE`) partition prices and ticks even when an `I` partition is also
-    present, where the old pure-only detector refused the whole level. Returns
-    `None` when that partition is empty or the level falls back to lumped.
-    Pure levels give the same tuple the pure-only detector gave: the partition
-    is then every damage effect, priced by `expected_damage`'s tier rule.
-    """
-    split = _partition_damage(level_row, caster_ctx, level_resolver)
-    if split is None:
-        return None
-    if trigger == "TB":
-        return split[1]
-    if trigger == "TE":
-        return split[2]
-    return None
 
 
 def _partition_damage_by_elem(level_row: dict, caster_ctx=None, level_resolver=None):
