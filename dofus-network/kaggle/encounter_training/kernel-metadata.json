@@ -6,7 +6,6 @@
   "kernel_type": "script",
   "is_private": true,
   "enable_gpu": false,
-  "enable_tpu": true,
   "enable_internet": false,
   "machine_shape": "TpuV5E8",
   "dataset_sources": [
