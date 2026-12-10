@@ -4383,5 +4383,89 @@ class GridDynLosExactCollisionTests(unittest.TestCase):
                          "a slide that spent its push distance collided")
 
 
+class StealPayOnceTests(unittest.TestCase):
+    """Steal heal-back pays exactly ONCE per landed cast on every path.
+
+    Shipped defects pinned against here: plain steals paid 0x (the pay
+    lived inside the summons and shield blocks), a steal with both a
+    summon pool and a shield present paid 2x, the sequential and
+    boss-rules paths never paid, and the amount was priced on the spell's
+    damage element instead of the steal component's own element. Scalar
+    zero-power board: floor(40 * 1.0 * 1.0 * 0.5) = 20 heal-back per cast,
+    player at 100/200 HP -> exactly 120.
+    """
+
+    def _steal_board(self, *, rules=False, sequential=False,
+                     summons_shield=False, element=1, steal_element=4,
+                     power=None, res=None, player_hp=100.0):
+        cfg = replace(PE_CFG, sequential_casts=sequential)
+        spec, tables = pe_board(
+            [[0.0, 0.0]] if power is None else power, element=element,
+            damage=0.0, player_hp=player_hp, res=res, rules=rules, cfg=cfg)
+        sd = np.zeros((1, 2, cfg.spells), np.float32)
+        sd[0, 0, 0] = 40.0
+        tables["spell_steal_damage"] = XP.asarray(sd)
+        se = np.zeros((1, 2, cfg.spells), np.float32)
+        se[0, 0, 0] = float(steal_element)
+        tables["spell_steal_element"] = XP.asarray(se)
+        if summons_shield:
+            for key in ("spell_summon_bodies", "spell_summon_hp",
+                        "spell_summon_damage", "spell_shield"):
+                tables[key] = XP.zeros((1, 2, cfg.spells), np.float32)
+        return spec, tables, cfg
+
+    def _hp(self, state, actor):
+        return float(np.asarray(state["hp"])[0, actor])
+
+    def test_plain_steal_pays_once_team_rules_and_sequential(self):
+        for label, kw in (("team", {}), ("rules", {"rules": True}),
+                          ("sequential", {"sequential": True})):
+            with self.subTest(path=label):
+                spec, tables, cfg = self._steal_board(**kw)
+                state = step(initial_state(spec, tables, cfg),
+                             pe_act(cfg=cfg), tables, cfg)
+                self.assertEqual(120.0, self._hp(state, 0),
+                                 "one landed steal must heal the caster "
+                                 "exactly once (half of 40)")
+                self.assertEqual(200.0, self._hp(state, 1))
+
+    def test_steal_with_summons_and_shield_present_still_pays_once(self):
+        spec, tables, cfg = self._steal_board(summons_shield=True)
+        state = step(initial_state(spec, tables, cfg),
+                     pe_act(cfg=cfg), tables, cfg)
+        self.assertEqual(120.0, self._hp(state, 0),
+                         "summons+shield presence paid the heal-back twice")
+
+    def test_steal_prices_on_steal_element_not_spell_element(self):
+        # Earth spell (power x2.0, earth resist 0) stealing air (power x1.0,
+        # air resist 50): correct channel floor(40*1.0*0.5*0.5)=10 -> 110.
+        # The spell-element channel would pay floor(40*2.0*1.0*0.5)=40 -> 140.
+        res = np.zeros((1, 2, 5), np.float32)
+        res[0, 1, 4] = 50.0
+        spec, tables, cfg = self._steal_board(
+            element=1, steal_element=4, power=pe_vec(), res=res)
+        state = step(initial_state(spec, tables, cfg),
+                     pe_act(cfg=cfg), tables, cfg)
+        self.assertEqual(110.0, self._hp(state, 0))
+        self.assertEqual(200.0, self._hp(state, 1))
+
+    def test_heuristic_credits_steal_and_ap_mp_strip_as_caster_gain(self):
+        from combat.encounter.heuristic import action_values
+
+        spec, tables = board(player_hp=100.0, enemy_hp=200.0,
+                             spell_damage=10.0, spell_ap=6.0,
+                             steal_damage=40.0, steal_element=2.0,
+                             ap_delta=-2.0, mp_delta=-3.0, duration=2.0)
+        spec["max_hp"] = XP.asarray([[200.0, 200.0]])
+        spec["first_team"] = XP.asarray([0], dtype="int32")
+        state = initial_state(spec, tables, CFG)
+        value, _legal, _acting = action_values(state, tables, CFG)
+        # 10 damage + 20 steal heal-back (0.5*40, missing-HP cap 100) +
+        # 2 * (10/6) * min(2,3) AP-strip + (10/6*6) * 0.35 * min(2,2) MP-strip
+        # (distance gap 3-1=2 <= loss 3): negative deltas ADD value.
+        self.assertAlmostEqual(float(np.asarray(value)[0, 0, 0, 1]),
+                               43.6667, places=3)
+
+
 if __name__ == "__main__":
     unittest.main()

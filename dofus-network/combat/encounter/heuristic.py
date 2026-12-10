@@ -677,6 +677,62 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         real_value = jnp.where(ally_eff[:, :, :, None],
                                heal + buff_value,
                                jnp.maximum(damage, 0.0))    # [B,N,S,T]
+    # Hostile steal / AP-MP-strip credit: a landed steal heals the caster
+    # for half its post-resist damage and negative ap/mp deltas strip the
+    # target's pools for their duration -- gains to the caster's side the
+    # plain damage number never sees. Mirrors env: heal-back capped at the
+    # caster's missing HP and priced on spell_steal_element; AP loss at the
+    # target's per-AP damage rate over duration (the AP-buff formula with
+    # gain=-delta); MP loss at the unlock fraction the MP-buff formula pays.
+    _hostile = ~ally_eff[:, :, :, None]
+    _steal_credit = jnp.zeros_like(real_value)
+    if "spell_steal_damage" in tables:
+        _se = (tables["spell_steal_element"]
+               if "spell_steal_element" in tables else tables["spell_element"])
+        if state["power"].ndim == 2:
+            _spow = state["power"][:, :, None]               # [B,C,S] percent
+        else:
+            _bsz, _na, _ns = _se.shape
+            _spow = _power_row_pick(
+                jnp.repeat(state["power"].reshape(_bsz * _na, -1), _ns, axis=0),
+                _se.reshape(_bsz * _na * _ns)).reshape(_se.shape)
+        _sres = jnp.einsum("bte,bcse->bcst", state["res"], jax_one_hot(_se, 5))
+        _spost = (jnp.clip(jnp.asarray(tables["spell_steal_damage"]), 0.0, None)[:, :, :, None]
+                  * ((100.0 + _spow) / 100.0)[:, :, :, None]
+                  * (1.0 - _sres / 100.0))
+        _missing = jnp.maximum(state["max_hp"] - state["hp"], 0.0)  # [B,C]
+        _steal_credit = jnp.minimum(jnp.maximum(0.5 * _spost, 0.0),
+                                    _missing[:, :, None, None])
+    _ap_cost = tables["spell_ap"]
+    _per_ap = jnp.where(_hostile & (_ap_cost[:, :, :, None] > 0.0),
+                        damage / jnp.maximum(_ap_cost[:, :, :, None], 1.0), 0.0)
+    _tgt_per_ap = jnp.max(_per_ap, axis=(2, 3))              # [B,T]
+    _tgt_best_turn = _tgt_per_ap * state["ap_max"]           # [B,T]
+    if "spell_duration" in tables:
+        _sdur = jnp.asarray(tables["spell_duration"]).astype(jnp.float32)
+        _sdur = jnp.where(_sdur < 0.0, 6.0, jnp.clip(_sdur, 1.0, 6.0))
+    else:
+        _sdur = jnp.ones_like(_ap_cost)
+    _ap_credit = jnp.zeros_like(real_value)
+    _apd = tables.get("spell_ap_delta")
+    if _apd is not None:
+        _loss = jnp.clip(-jnp.asarray(_apd), 0.0, 12.0)     # [B,C,S]
+        _ap_credit = (_loss[:, :, :, None] * _tgt_per_ap[:, None, None, :]
+                      * jnp.minimum(_sdur[:, :, :, None], 3.0))
+        _ap_credit = jnp.minimum(_ap_credit, state["hp"][:, None, None, :] * 0.5)
+    _mp_credit = jnp.zeros_like(real_value)
+    _mpd = tables.get("spell_mp_delta")
+    if _mpd is not None:
+        _loss = jnp.clip(-jnp.asarray(_mpd), 0.0, 6.0)
+        _gap = jnp.clip(dist_summary(state, cfg) - 1.0, 0.0,
+                        float(cfg.max_dist))[:, None, None, :]
+        _mp_credit = jnp.where((_gap > 0.0) & (_gap <= _loss[:, :, :, None]),
+                               _tgt_best_turn[:, None, None, :] * 0.35
+                               * jnp.minimum(_sdur[:, :, :, None], 2.0), 0.0)
+        _mp_credit = jnp.minimum(_mp_credit,
+                                 state["hp"][:, None, None, :] * 0.5)
+    real_value = real_value + jnp.where(
+        _hostile, _steal_credit + _ap_credit + _mp_credit, 0.0)
     # An instant kill is not a large damage number: it ends an actor whatever the bar says, and an
     # opponent that ranks spells by damage alone walks past its own. Measured, not assumed: on
     # 1,024 real boss boards zeroing *every* enemy mechanic column changed not one final HP value,
