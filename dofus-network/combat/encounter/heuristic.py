@@ -193,6 +193,11 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         incoming = jnp.sum(jnp.where(opposing[:, :, :, None], turn_ev, 0.0),
                            axis=1)                       # [B,T,E]
         incoming_total = jnp.sum(incoming, axis=-1)      # [B,T]
+        # Recipient's best damaging turn: max over opposing targets of
+        # turn_ev summed over elements (one AP budget, spent once). Used
+        # to price MP/range enablement (below), mirroring the AP unlock.
+        best_turn_ev = jnp.max(
+            jnp.where(opposing, jnp.sum(turn_ev, axis=-1), 0.0), axis=2)  # [B,A]
         if "spell_duration" in tables:
             dur = tables["spell_duration"].astype(jnp.float32)
             duration = jnp.where(dur < 0.0, 6.0, jnp.clip(dur, 1.0, 6.0))
@@ -220,11 +225,23 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         buff_value = jnp.zeros_like(damage)
         resist = tables.get("spell_buff_resist")
         if resist is not None:
-            prevented = (jnp.einsum("bcse,bte->bcst",
-                                    jnp.clip(jnp.asarray(resist), 0.0, 100.0) / 100.0,
-                                    incoming)
-                         * duration[:, :, :, None])
-            prevented = jnp.minimum(prevented, state["hp"][:, None, None, :])
+            # Marginal prevention only: points of buff past the 100 cap
+            # (base+buff crossing) prevent nothing. `incoming` is
+            # post-resist, so recover per-element PRE-resist incoming
+            # and credit the marginal fraction of that -- guarding
+            # base res >= 100 (denominator would vanish; incoming is
+            # already 0 there and the marginal fraction is 0).
+            base_res = jnp.asarray(state["res"])          # [B,T,E]
+            buff_resist = jnp.clip(jnp.asarray(resist), 0.0, 100.0)  # [B,C,S,E]
+            marginal = (jnp.clip(base_res[:, None, None, :, :]
+                                 + buff_resist[:, :, :, None, :], 0.0, 100.0)
+                        - jnp.clip(base_res, 0.0, 100.0)[:, None, None, :, :]) / 100.0
+            denom = jnp.maximum(1.0 - base_res / 100.0, 1.0e-3)
+            pre_incoming = jnp.where(base_res >= 100.0, 0.0,
+                                     incoming / denom)   # [B,T,E]
+            prevented = (jnp.einsum("bcste,bte->bcst", marginal, pre_incoming)
+                         * jnp.minimum(duration[:, :, :, None], 3.0))
+            prevented = jnp.minimum(prevented, state["hp"][:, None, None, :] * 0.5)
             # Only meaningful when there is incoming damage to prevent.
             prevented = jnp.where(incoming_total[:, None, None, :] > 0.0,
                                   prevented, 0.0)
@@ -268,22 +285,27 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
             val = val + jnp.where(unlock, tgt_best_dmg * 0.35 * jnp.minimum(duration[:, :, :, None], 2.0), 0.0)
             has_dmg_line = tgt_min_ap < jnp.inf
             val = jnp.where((outgoing_total[:, None, None, :] > 0.0) | (has_dmg_line & (gain[:, :, :, None] > 0)), val, 0.0)
+            val = jnp.minimum(val, state["hp"][:, None, None, :] * 0.5)
             buff_value = buff_value + val
 
         mp_buff = tables.get("spell_buff_mp")
         if mp_buff is not None:
             gain = jnp.clip(jnp.asarray(mp_buff), 0.0, 6.0)
             # MP only valuable when out of range now but a legal hit exists within gain.
-            dist = state["dist"]
+            dist = dist_summary(state, cfg)
             # can any damaging spell of target hit an enemy if dist reduced by gain?
             # approximate: target currently out of range of its best spell
             # Use incoming_total>0 as proxy "there is a fight" and dist pressure.
             dist_gap = jnp.clip(dist[:, None, None, :] - 1.0, 0.0, float(cfg.max_dist))
             in_reach = dist_gap <= gain[:, :, :, None]
             needs_move = dist_gap > 0.0
+            # Enabled-hit EV (mirrors AP unlock 0.35): MP is worth the
+            # fraction of the hit it unlocks, not a flat rate per point.
             val = jnp.where(needs_move & in_reach,
-                            gain[:, :, :, None] * 0.5 * jnp.minimum(duration[:, :, :, None], 2.0),
+                            best_turn_ev[:, None, None, :] * 0.35
+                            * jnp.minimum(duration[:, :, :, None], 2.0),
                             0.0)
+            val = jnp.minimum(val, state["hp"][:, None, None, :] * 0.5)
             buff_value = buff_value + val
 
         power_buff = tables.get("spell_buff_power")
@@ -314,14 +336,17 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
                 val = (gain[:, :, :, None] * out_per_ap[:, None, None, :]
                        * jnp.minimum(duration[:, :, :, None], 3.0))
                 val = jnp.where(outgoing_total[:, None, None, :] > 0.0, val, 0.0)
+                val = jnp.minimum(val, state["hp"][:, None, None, :] * 0.5)
             else:
-                dist = state["dist"]
+                dist = dist_summary(state, cfg)
                 dist_gap = jnp.clip(dist[:, None, None, :] - 1.0, 0.0, float(cfg.max_dist))
                 in_reach = dist_gap <= gain[:, :, :, None]
                 needs_move = dist_gap > 0.0
                 val = jnp.where(needs_move & in_reach,
-                                gain[:, :, :, None] * 0.5 * jnp.minimum(duration[:, :, :, None], 2.0),
+                                best_turn_ev[:, None, None, :] * 0.35
+                                * jnp.minimum(duration[:, :, :, None], 2.0),
                                 0.0)
+                val = jnp.minimum(val, state["hp"][:, None, None, :] * 0.5)
             buff_value = buff_value + val
 
         range_buff = tables.get("spell_buff_range")
@@ -329,19 +354,21 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
             range_buff = tables.get("spell_range_buff")
         if range_buff is not None:
             gain = jnp.clip(jnp.asarray(range_buff), 0.0, 12.0)
-            dist = state["dist"]
+            dist = dist_summary(state, cfg)
             # Value range if it enables an attack: nearest enemy out of max range but within gain.
             # Approximate: any opposing actor exists and distance gap closable.
             enemy_alive = state["alive"] & (team[:, :, None] != team[:, None, :])
             any_enemy = jnp.any(enemy_alive, axis=2)  # [B,A]? wait shape
             # dist is [B,T] distance from team perspective? In this env dist is per-actor.
             # Use dist_gap vs gain similar to mp.
-            dist_gap = jnp.clip(state["dist"][:, None, None, :] - 1.0, 0.0, float(cfg.max_dist))
+            dist_gap = jnp.clip(dist[:, None, None, :] - 1.0, 0.0, float(cfg.max_dist))
             in_reach = dist_gap <= gain[:, :, :, None]
             needs = dist_gap > 0.0
             val = jnp.where(needs & in_reach,
-                            gain[:, :, :, None] * 0.5 * jnp.minimum(duration[:, :, :, None], 2.0),
+                            best_turn_ev[:, None, None, :] * 0.35
+                            * jnp.minimum(duration[:, :, :, None], 2.0),
                             0.0)
+            val = jnp.minimum(val, state["hp"][:, None, None, :] * 0.5)
             buff_value = buff_value + val
 
         shield = tables.get("spell_shield")
@@ -358,7 +385,7 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
 
         # Pointless / unavailable buffs score 0 and are not selectable.
         buff_value = jnp.where(usable_t, buff_value, 0.0)
-        near = 1.0 - jnp.clip(state["dist"], 0.0, float(cfg.max_dist)) / float(cfg.max_dist)
+        near = 1.0 - jnp.clip(dist_summary(state, cfg), 0.0, float(cfg.max_dist)) / float(cfg.max_dist)
         has_real_buff = buff_value > 0.0
         buff_value = jnp.where(has_real_buff,
                                buff_value + (1.0e-3 * near[:, None, None, :]
