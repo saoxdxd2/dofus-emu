@@ -12,14 +12,16 @@ from __future__ import annotations
 
 import unittest
 
-from combat.encounter.mechanics import (DAMAGE_REDUCTION_EFFECTS, EXECUTE_SPELL_EFFECTS,
-                                        KINDS, KIND_INDEX, SHIELD_EFFECTS,
-                                        MechanicVocabulary, classify_effect,
-                                        columns_from_record, crit_probability,
-                                        encode_level, encode_official,
+from combat.encounter.mechanics import (DAMAGE_REDUCTION_EFFECTS, EXECUTE_DEFERRED_EFFECTS,
+                                        EXECUTE_SPELL_EFFECTS, KINDS, KIND_INDEX,
+                                        SHIELD_EFFECTS, MechanicVocabulary,
+                                        classify_effect, columns_from_record,
+                                        crit_probability, encode_level, encode_official,
                                         lumped_damage, lumped_damage_by_elem,
                                         mechanic_columns, partition_damage,
                                         partition_damage_by_elem,
+                                        resolve_executed_effects,
+                                        resolve_executed_effects_framed,
                                         shield_points_for_effects)
 def _defn(eid, description):
     return {"id": eid, "descriptionId": description, "category": 2,
