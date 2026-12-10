@@ -58,6 +58,11 @@ GRID_ALIGN_TABLES = ("spell_cast_in_line", "spell_cast_in_diagonal",
 
 _GRID_MAX_STEPS = 16        # MP unroll cap for grid descent (mp_max <= 12 shipped)
 _GRID_MAX_PUSH = 24         # slide unroll cap for grid push/pull
+# Flat slide-collision damage: user-declared default 50 (neutral element,
+# resist/shielded like a normal hit, no caster-power scaling -- the wall does
+# the hitting). Wiring a shipped stat column in place of this constant is a
+# follow-up; until then every grid collision stop pays exactly this base.
+_GRID_COLLISION_DAMAGE = 50.0
 _POINTS_XP = jnp.asarray(_grid_arenas.POINTS)                    # [560, 2]
 _POINT_LOOKUP_XP = jnp.asarray(_grid_arenas.POINT_LOOKUP)        # [W, H]
 _POINT_MIN_XY = _grid_arenas.POINT_MIN
@@ -387,72 +392,223 @@ def _grid_recompute_dist(ctx, cell, dist, cfg):
     return jnp.where(valid, gathered, dist)
 
 
-def _grid_legality(ctx, arena, ca, cb, rmin, rmax, f):
+def _grid_fit_batch(v, shape):
+    """Fit a per-row [B] (or scalar) field to a broadcast pair shape whose
+    axis 0 is the batch axis: [B] -> [B, 1, ...] then broadcast. Pair shapes
+    are [B] at cast sites and [B, 560] over the descent candidate axis."""
+    arr = jnp.asarray(v)
+    if arr.ndim == 0:
+        return jnp.broadcast_to(arr, shape)
+    return jnp.broadcast_to(
+        arr.reshape((shape[0],) + (1,) * (len(shape) - 1)), shape)
+
+
+def _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx):
+    """Dynamic actor LoS for broadcastable (caster cell, target cell) pairs:
+    True unless a getLine segment cell (origin-exclusive, target-inclusive --
+    grid_arenas.line_cells, mirrored step for step including the diagonal
+    branch and the crossed-cell fixups) is occupied by an alive actor other than the
+    caster and the target itself. `cell`/`alive` are [B, N] occupancy at the
+    moment of the check (post-move cells at cast sites, pre-move cells of the
+    other actors during descent, whose own slot never blocks)."""
+    ca_b, cb_b = jnp.broadcast_arrays(jnp.asarray(ca), jnp.asarray(cb))
+    shape = ca_b.shape
+    batch = shape[0]
+    n = cell.shape[1]
+    xa = _POINTS_XP[jnp.clip(ca_b, 0, 559), 0].astype(jnp.float64)
+    ya = _POINTS_XP[jnp.clip(ca_b, 0, 559), 1].astype(jnp.float64)
+    xb = _POINTS_XP[jnp.clip(cb_b, 0, 559), 0].astype(jnp.float64)
+    yb = _POINTS_XP[jnp.clip(cb_b, 0, 559), 1].astype(jnp.float64)
+    sx, sy = xa + 0.5, ya + 0.5
+    cx, cy = xb + 0.5, yb + 0.5
+    dx_total, dy_total = cx - sx, cy - sy
+    diag = jnp.abs(dx_total) == jnp.abs(dy_total)
+    along_x = (~diag) & (jnp.abs(dx_total) > jnp.abs(dy_total))
+    steps = jnp.where(diag | along_x, jnp.abs(dx_total),
+                      jnp.abs(dy_total)).astype(jnp.int32)
+    safe_steps = jnp.maximum(steps, 1).astype(jnp.float64)
+    step_x = jnp.where(diag, jnp.where(cx > sx, 1.0, -1.0),
+                       jnp.where(along_x, jnp.where(cx >= sx, 1.0, -1.0),
+                                 jnp.where(cx > sx, jnp.abs(cx - sx) / safe_steps,
+                                           -jnp.abs(cx - sx) / safe_steps)))
+    step_y = jnp.where(diag, jnp.where(cy > sy, 1.0, -1.0),
+                       jnp.where(along_x,
+                                 jnp.where(cy > sy, jnp.abs(cy - sy) / safe_steps,
+                                           -jnp.abs(cy - sy) / safe_steps),
+                                 jnp.where(cy >= sy, 1.0, -1.0)))
+    tail = (1,) * (len(shape) - 1)
+    cell_a = cell.reshape((batch,) + tail + (n,))
+    alive_a = alive.reshape((batch,) + tail + (n,))
+    actor_idx = jnp.arange(n).reshape((1,) * len(shape) + (n,))
+    caster_a = _grid_fit_batch(caster_idx, shape)
+    target_a = _grid_fit_batch(target_idx, shape)
+    look_flat = _POINT_LOOKUP_XP.reshape(-1)
+
+    def _lookup(px, py):
+        ix, iy = px - _POINT_MIN_XY[0], py - _POINT_MIN_XY[1]
+        inb = ((ix >= 0) & (ix < _grid_arenas.POINT_W)
+               & (iy >= 0) & (iy < _grid_arenas.POINT_H))
+        got = jnp.take(look_flat, jnp.clip(ix * _grid_arenas.POINT_H + iy,
+                                           0, look_flat.shape[0] - 1))
+        return jnp.where(inb, got, -1)
+
+    def _occ(seg):
+        return jnp.any(alive_a & (actor_idx != caster_a[..., None])
+                       & (actor_idx != target_a[..., None])
+                       & (cell_a == seg[..., None]) & (seg[..., None] >= 0)
+                       & (cell_a >= 0), axis=-1)
+
+    pos_x, pos_y = sx, sy
+    blocked = jnp.zeros(shape, dtype=bool)
+    for k in range(_grid_arenas.LINE_MAX_STEPS):
+        active = k < steps
+        pos_across = jnp.where(along_x, pos_y, pos_x)
+        step_across = jnp.where(along_x, step_y, step_x)
+        low = jnp.floor(1e4 * pos_across + 5e3 * step_across + 0.5) / 1e4
+        high = jnp.floor(1e4 * pos_across + 1.5e4 * step_across + 0.5) / 1e4
+        crossed = jnp.floor(pos_across + step_across)
+        crossed_up = jnp.ceil(pos_across + step_across)
+        same_floor = jnp.floor(low) == jnp.floor(high)
+        same_ceil = (~same_floor) & (jnp.ceil(low) == jnp.ceil(high))
+        cell2 = jnp.zeros_like(crossed)
+        count2 = ~(same_floor | same_ceil)
+        # Kernel fixups (battle_solver getLine): same-floor starts at crossed
+        # and lifts to crossed_up on a boundary touch; same-ceil starts at
+        # crossed_up and drops to crossed on a boundary touch.
+        fix1 = same_floor & (low == crossed) & (high < crossed)
+        fix2 = same_floor & (high == crossed) & (low < crossed)
+        fix3 = same_ceil & (low == crossed_up) & (high < crossed_up)
+        fix4 = same_ceil & (high == crossed_up) & (low < crossed_up)
+        cell1 = jnp.where(same_floor & (fix1 | fix2), crossed_up,
+                          jnp.where(same_ceil,
+                                    jnp.where(fix3 | fix4, crossed, crossed_up),
+                                    crossed))
+        cell2 = jnp.where(count2, jnp.floor(high), cell2)
+        cell1v = jnp.where(count2, jnp.floor(low), cell1)
+        x_next = jnp.floor(pos_x + step_x)
+        y_next = jnp.floor(pos_y + step_y)
+        nd_x = jnp.where(along_x, x_next, cell1v)
+        nd_y = jnp.where(along_x, cell1v, y_next)
+        p1x = jnp.where(diag, x_next, nd_x).astype(jnp.int64)
+        p1y = jnp.where(diag, y_next, nd_y).astype(jnp.int64)
+        p2x = nd_x.astype(jnp.int64)
+        p2y = nd_y.astype(jnp.int64)
+        seg1 = _lookup(p1x, p1y)
+        seg2 = _lookup(p2x, p2y)
+        blocked = (blocked | (active & _occ(seg1))
+                   | (active & (~diag) & count2 & _occ(seg2)))
+        pos_x = jnp.where(active, pos_x + step_x, pos_x)
+        pos_y = jnp.where(active, pos_y + step_y, pos_y)
+    return ~blocked
+
+
+def _grid_legality(ctx, arena, ca, cb, rmin, rmax, f, cell=None, alive=None,
+                   caster_idx=None, target_idx=None):
     """Full grid cast legality for one (caster cell, target cell) pair set:
-    BFS range, static-LoS when the spell tests LoS, and line/diagonal
-    alignment on point coordinates when the spell requires it (both flags
-    set = union, matching battle_solver's range ring)."""
+    BFS range, static-LoS when the spell tests LoS, dynamic actor LoS on
+    top of it (only when occupancy is passed -- grid sites), and
+    line/diagonal alignment on point coordinates when the spell requires
+    it (both flags set = union, matching battle_solver's range ring)."""
     gd = _grid_pair(ctx, arena, ca, cb).astype(jnp.float32)
-    in_range = (gd >= rmin) & (gd <= rmax)
+    shape = gd.shape
+    in_range = ((gd >= _grid_fit_batch(rmin, shape))
+                & (gd <= _grid_fit_batch(rmax, shape)))
     xa = _POINTS_XP[jnp.clip(ca, 0, 559), 0]
     ya = _POINTS_XP[jnp.clip(ca, 0, 559), 1]
     xb = _POINTS_XP[jnp.clip(cb, 0, 559), 0]
     yb = _POINTS_XP[jnp.clip(cb, 0, 559), 1]
     on_line = (xa == xb) | (ya == yb)
     on_diag = jnp.abs(xa - xb) == jnp.abs(ya - yb)
-    req_line = f["cast_in_line"] > 0
-    req_diag = f["cast_in_diagonal"] > 0
+    req_line = _grid_fit_batch(f["cast_in_line"] > 0, shape)
+    req_diag = _grid_fit_batch(f["cast_in_diagonal"] > 0, shape)
     aligned = jnp.where(req_line & req_diag, on_line | on_diag,
                         jnp.where(req_line, on_line,
                                   jnp.where(req_diag, on_diag, True)))
     los = _grid_pair(ctx, arena, ca, cb, stack_key="lstack", default=False)
-    los_ok = jnp.where(f["test_los"] > 0, los > 0, True)
+    if cell is not None and alive is not None and caster_idx is not None \
+            and target_idx is not None:
+        dyn_ok = _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx)
+    else:
+        dyn_ok = jnp.ones(shape, dtype=bool)
+    los_ok = jnp.where(_grid_fit_batch(f["test_los"] > 0, shape),
+                       (los > 0) & dyn_ok, True)
     return in_range & aligned & los_ok
 
 
-def _grid_descent(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
-                  budget_steps, stop_at_legal, f, rmin, rmax):
-    """Greedy BFS-field walk for actor slot i. Approach steps to the valid
-    neighbour with smallest arena distance to the reference cell (a shortest
-    -path step whenever one exists); retreat maximises it. Occupied cells
-    (living actors other than the mover) are never entered, so an approach
-    stops adjacent to a living reference. `stop_at_legal` freezes a row at
-    the first fully-legal landing cell (the grid snap). Returns new cell."""
+def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
+                     budget_steps, snap, f, rmin, rmax):
+    """Exact reachable-cell search for actor slot i (replaces the greedy
+    descent + freeze). BFS over walkable unoccupied cells (living actors
+    other than the mover block cells, as in battle_solver.reachable) gives
+    every cell reachable within the MP budget at its shortest path length;
+    the chosen cell's movement spend is that path length (callers still
+    spend the whole MP bar, as before -- only the landing cell changes).
+    Scoring, minimised lexicographically:
+      snap rows (approach-to-cast) with any legal reachable cell: legal
+        cells only, then shortest path, then arena distance to the target
+        (the old greedy preference toward the target). This is the exact
+        fixed-range landing: a cell at r == band around a corner or past a
+        blocker is found even when every improving greedy step crosses the
+        exact distance at an illegal cell, and the start cell (path 0)
+        wins when the caster is already legal.
+      otherwise: the old greedy preference over the reachable set --
+        approach minimises arena distance to the reference, retreat
+        maximises it -- with shortest path as the tie-break, so a pass or
+        retreat still walks the full improving distance and a detour whose
+        first step does not improve the arena distance is no longer a
+        freeze. Returns the full cell matrix with slot i updated."""
     arena = ctx["arena"]
-    rows = jnp.arange(cell.shape[0])
-    cur_cell = cell
-    frozen = jnp.zeros((cell.shape[0],), dtype=bool)
-    for step_no in range(_GRID_MAX_STEPS):
-        cur = cur_cell[:, i]
-        p = ctx["nstack"].shape[0]
-        nflat = (jnp.clip(arena, 0, p - 1) * 560 + jnp.clip(cur, 0, 559))
-        neigh = jnp.take(ctx["nstack"].reshape(-1, 4), nflat, axis=0)  # [B,4]
-        valid = neigh >= 0
-        occ = jnp.any(alive[:, None, :] & (jnp.arange(cell.shape[1])[None, None, :] != i)
-                      & (cell[:, None, :] == neigh[:, :, None]), axis=2)
-        valid = valid & ~occ
-        arena4 = jnp.broadcast_to(arena[:, None], neigh.shape)
-        ref4 = jnp.broadcast_to(ref_cell[:, None], neigh.shape)
-        cand_d = _grid_pair(ctx, arena4, neigh, ref4).astype(jnp.float32)
-        cur_d = _grid_pair(ctx, arena, cur, ref_cell).astype(jnp.float32)
-        score_a = jnp.where(valid, cand_d, 9999.0)
-        score_r = jnp.where(valid, cand_d, -1.0)
-        best_a = jnp.argmin(score_a, axis=1)
-        best_r = jnp.argmax(score_r, axis=1)
-        best = jnp.where(approach, best_a, best_r)
-        best_d = jnp.where(approach,
-                           score_a[rows, best_a], score_r[rows, best_r])
-        improving = jnp.where(approach, best_d < cur_d, best_d > cur_d)
-        do_step = (applies & (step_no < budget_steps) & improving & ~frozen
-                   & jnp.any(valid, axis=1))
-        nxt = neigh[rows, best]
-        cur_cell = at(cur_cell)[:, i].set(
-            jnp.where(do_step, nxt, cur))
-        if stop_at_legal is not None:
-            legal_next = _grid_legality(ctx, arena, nxt, ref_cell,
-                                        rmin, rmax, f)
-            frozen = frozen | (stop_at_legal & do_step & legal_next)
-    return cur_cell
+    batch, n = cell.shape
+    rows = jnp.arange(batch)
+    cand = jnp.broadcast_to(jnp.arange(560)[None, :], (batch, 560))
+    batch_idx = jnp.broadcast_to(rows[:, None], cand.shape)
+    start = cell[:, i]
+    start_clip = jnp.clip(start, 0, 559)
+    other = alive & (jnp.arange(n)[None, :] != i) & (cell >= 0)
+    occ = jnp.any(other[:, None, :]
+                  & (cand[:, :, None] == jnp.clip(cell, 0, 559)[:, None, :]),
+                  axis=2)
+    p = ctx["nstack"].shape[0]
+    neigh = jnp.take(ctx["nstack"].reshape(-1, 4),
+                     jnp.clip(arena, 0, p - 1)[:, None] * 560 + cand, axis=0)
+    reach = jnp.full((batch, 560), 999, dtype=jnp.int32)
+    reach = at(reach)[rows, start_clip].set(
+        jnp.where(start >= 0, 0, reach[rows, start_clip]))
+    frontier = (cand == start_clip[:, None]) & (start >= 0)[:, None]
+    nb_clip = jnp.clip(neigh, 0, 559)
+    flat_idx = batch_idx[:, :, None] * 560 + nb_clip
+    for step_no in range(1, _GRID_MAX_STEPS + 1):
+        reach_nb = jnp.take(reach.reshape(-1), flat_idx)
+        occ_nb = jnp.take(occ.reshape(-1), flat_idx)
+        valid = (frontier[:, :, None] & (step_no <= budget_steps)[:, None, None]
+                 & (neigh >= 0) & ~occ_nb & (reach_nb >= 999))
+        hit = jnp.zeros((batch, 560), dtype=jnp.int32)
+        for k in range(4):
+            hit = at(hit)[batch_idx, nb_clip[:, :, k]].add(
+                valid[:, :, k].astype(jnp.int32))
+        new_frontier = hit > 0
+        reach = jnp.where(new_frontier, step_no, reach)
+        frontier = new_frontier
+    reachable = reach < 999
+    arena_b = jnp.broadcast_to(arena[:, None], cand.shape)
+    dist_ref = _grid_pair(ctx, arena_b, cand, ref_cell[:, None]).astype(jnp.int32)
+    legal = _grid_legality(ctx, arena_b, cand, ref_cell[:, None], rmin, rmax, f,
+                           cell=cell, alive=alive, caster_idx=i,
+                           target_idx=ref_idx)
+    safe_dist = jnp.clip(dist_ref, 0, 999)
+    legal_reach = reachable & legal
+    has_legal = jnp.any(legal_reach, axis=1)
+    snap_score = reach.astype(jnp.int32) * 10000 + safe_dist
+    greedy_score = jnp.where(approach[:, None],
+                             safe_dist * 100 + reach,
+                             -safe_dist * 100 + reach)
+    big = 2000000000
+    score = jnp.where((snap & has_legal)[:, None],
+                      jnp.where(legal_reach, snap_score, big),
+                      jnp.where(reachable, greedy_score, big))
+    best = jnp.argmin(score, axis=1)
+    chosen = cand[rows, best]
+    return at(cell)[:, i].set(jnp.where(applies, chosen, start))
 
 
 def _grid_move(ctx, cell, dist, i, tgt, alive, team, direction, budget,
@@ -471,26 +627,49 @@ def _grid_move(ctx, cell, dist, i, tgt, alive, team, direction, budget,
                & (direction != 0.0))
     steps = jnp.clip(jnp.floor(budget), 0, _GRID_MAX_STEPS).astype(jnp.int32)
     approach = direction < 0.0
-    # Snap: on approach-to-cast, freeze at the first landing cell that is
-    # fully legal (range+alignment+LoS) so "walk in, then cast" lands on a
-    # castable cell instead of overrunning into melee/LoS loss. If already
-    # legal at the start, don't move.
+    # Exact snap: approach-to-cast rows search every reachable cell for a
+    # fully legal landing (range band incl. fixed r == band, alignment,
+    # dynamic LoS); the start cell is in the search at path length 0, so an
+    # already-legal caster does not move. See _grid_exact_move.
     snap_legal = applies & real & ~use_ref & approach
-    cur_legal = _grid_legality(ctx, ctx["arena"], cell[:, i], ref_cell,
-                               f["rmin"], f["rmax"], f)
-    moved = _grid_descent(ctx, cell, i, ref_cell, ref_idx, alive,
-                          applies & ~(snap_legal & cur_legal),
-                          approach, steps, snap_legal, f,
-                          f["rmin"], f["rmax"])
+    moved = _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies,
+                             approach, steps, snap_legal, f,
+                             f["rmin"], f["rmax"])
     moved = jnp.where(applies[:, None], moved, cell)
     dist = _grid_recompute_dist(ctx, moved, dist, cfg)
     return moved, dist
 
 
+def _apply_grid_collision(hp, shield, res, rows, tgt, collided):
+    """Flat slide-collision damage to the pushed/slid actor, once per slide:
+    _GRID_COLLISION_DAMAGE neutral through the victim's neutral resistance
+    (floor, then the shield pool, exactly like a normal hit -- see the
+    constant's declaration for its source). `shield` is None on boards
+    without the shield table. Returns (hp, shield)."""
+    neutral_resist = _element_resist(
+        res, tgt, jnp.zeros((hp.shape[0],), dtype=jnp.int32))
+    pay = jnp.where(collided,
+                    jnp.maximum(jnp.floor(_GRID_COLLISION_DAMAGE
+                                          * (100.0 - neutral_resist) / 100.0),
+                                0.0),
+                    0.0)
+    hp = at(hp)[rows, tgt].add(-pay)
+    if shield is not None:
+        s_abs = jnp.minimum(pay, shield[rows, tgt])
+        hp = at(hp)[rows, tgt].add(s_abs)
+        shield = at(shield)[rows, tgt].set(shield[rows, tgt] - s_abs)
+    return hp, shield
+
+
 def _grid_slide(ctx, cell, i, tgt, push, landed, alive):
     """Push/pull on the arena: slide the victim cell-by-cell along the sign
     of the caster->victim point line (reversed for pull), stopping at the
-    first off-lattice, unwalkable, occupied-by-living, or caster cell."""
+    first off-lattice, unwalkable, occupied-by-living, or caster cell.
+    Returns (new cell, collided): `collided` is True exactly when the slide
+    was stopped early by such a cell before its step budget ran out (a wall,
+    a living actor, or the caster) -- the collision stop that pays
+    _apply_grid_collision. A slide that spends its whole push distance
+    does not collide, and neither does a non-landed cast."""
     rows = jnp.arange(cell.shape[0])
     arena = ctx["arena"]
     caster_cell = cell[:, i]
@@ -506,6 +685,7 @@ def _grid_slide(ctx, cell, i, tgt, push, landed, alive):
     steps = jnp.clip(jnp.floor(jnp.abs(push)), 0, _GRID_MAX_PUSH).astype(jnp.int32)
     cur = victim_cell
     curx, cury = vx, vy
+    collided = jnp.zeros((cell.shape[0],), dtype=bool)
     look_flat = _POINT_LOOKUP_XP.reshape(-1)
     for step_no in range(_GRID_MAX_PUSH):
         nx, ny = curx + dirx, cury + diry
@@ -521,10 +701,12 @@ def _grid_slide(ctx, cell, i, tgt, push, landed, alive):
                       & (cell == nxt[:, None]), axis=1)
         valid = (applies & (step_no < steps) & inb & (nxt >= 0) & walk
                  & (nxt != caster_cell) & ~occ)
+        collided = collided | (applies & (step_no < steps) & ~valid)
         cur = jnp.where(valid, nxt, cur)
         curx = jnp.where(valid, nx, curx)
         cury = jnp.where(valid, ny, cury)
-    return at(cell)[rows, tgt].set(jnp.where(applies, cur, victim_cell))
+    return (at(cell)[rows, tgt].set(jnp.where(applies, cur, victim_cell)),
+            collided)
 
 
 def _apply_push(pair, caster, tgt, push, landed, legacy, cfg):
@@ -1613,7 +1795,8 @@ def step(state: Dict[str, jax.Array],
             # never on the pairwise entry.
             tgt_cell = cell[rows, tgt]
             g_ok = _grid_legality(grid, grid["arena"], cell[:, i], tgt_cell,
-                                  f["rmin"], f["rmax"], f)
+                                  f["rmin"], f["rmax"], f, cell=cell,
+                                  alive=alive, caster_idx=i, target_idx=tgt)
             g_applies = (grid["row_valid"] & (cell[:, i] >= 0)
                          & (tgt_cell >= 0))
             range_ok = jnp.where(g_applies, g_ok, range_ok)
@@ -2029,8 +2212,12 @@ def step(state: Dict[str, jax.Array],
                 # Pushback and attraction move the target, which is what makes a spell's range
                 # window and the walk that reaches it one coupled problem instead of two.
                 if grid is not None:
-                    cell = _grid_slide(grid, cell, i, tgt, f["push"], landed, alive)
+                    cell, collided = _grid_slide(grid, cell, i, tgt, f["push"], landed, alive)
                     dist = _grid_recompute_dist(grid, cell, dist, cfg)
+                    hp, _coll_shield = _apply_grid_collision(
+                        hp, shield if has_shield else None, res, rows, tgt, collided)
+                    if has_shield:
+                        shield = _coll_shield
                 else:
                     dist = _apply_push(dist, i, tgt, f["push"], landed, dist_legacy, cfg)
                 if has_rules:
@@ -2521,7 +2708,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         if grid is not None:
             tgt_cell = cell[rows, tgt]
             g_ok = _grid_legality(grid, grid["arena"], cell[:, i], tgt_cell,
-                                  f["rmin"], f["rmax"], f)
+                                  f["rmin"], f["rmax"], f, cell=cell,
+                                  alive=alive, caster_idx=i, target_idx=tgt)
             g_applies = (grid["row_valid"] & (cell[:, i] >= 0)
                          & (tgt_cell >= 0))
             range_ok = jnp.where(g_applies, g_ok, range_ok)
@@ -2831,8 +3019,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.where(landed & (f["kill"] > 0), 0.0, hp_after))
         if "spell_push" in tables:
             if grid is not None:
-                cell = _grid_slide(grid, cell, i, tgt, f["push"], landed, alive)
+                cell, collided = _grid_slide(grid, cell, i, tgt, f["push"], landed, alive)
                 dist = _grid_recompute_dist(grid, cell, dist, cfg)
+                hp, _coll_shield = _apply_grid_collision(
+                    hp, shield if has_shield else None, res, rows, tgt, collided)
+                if has_shield:
+                    shield = _coll_shield
             else:
                 dist = _apply_push(dist, i, tgt, f["push"], landed, dist_legacy, cfg)
             if has_rules:
