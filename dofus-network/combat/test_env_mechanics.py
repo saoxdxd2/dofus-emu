@@ -4655,14 +4655,16 @@ class BuffPoolEnvTests(unittest.TestCase):
         state["range_lock_ref"] = XP.asarray([[501.0, 0.0]])
         state["range_lock_val"] = XP.asarray([[1.0, 0.0]])
         for key in ("resist_rounds", "range_rounds", "range_spell_rounds",
-                    "resist_source", "power_source", "range_source"):
+                    "resist_source", "power_source", "range_source",
+                    "range_spell_source"):
             state[key] = XP.asarray([[5.0, 5.0]])
         state = step(state, self._acts(cfg, cfg.spells, 0, 0, 0), tables, cfg)
         self.assertEqual(0.0, self._hp(state, 0))
         for key in ("power_mod", "range_mod", "range_spell_mod", "range_spell_ref",
                     "range_lock_ref", "range_lock_val", "resist_rounds",
                     "power_rounds", "range_rounds", "range_spell_rounds",
-                    "resist_source", "power_source", "range_source"):
+                    "resist_source", "power_source", "range_source",
+                    "range_spell_source"):
             self.assertEqual(0.0, self._pl(state, key), key)
         self.assertEqual(0.0, float(np.asarray(state["resist_mod"])[0, 0].sum()))
         self.assertEqual(7.0, self._pl(state, "power_mod", actor=1),
@@ -4825,6 +4827,59 @@ class BuffPoolEnvTests(unittest.TestCase):
                                  "dispel must expire the pool, not just its rounds")
                 self.assertEqual(0.0, self._pl(state, "resist_rounds"))
 
+    def test_range_spell_dispel_by_406_leaves_range_mod_and_vice_versa(self):
+        # G10: range_mod (spell 501) and range_spell_mod (spell 502) arm
+        # interleaved on slot0; each keeps its OWN source, so a 406
+        # dispel of one family expires only that family. On the shared
+        # source the second arm overwrote the first: dispelling 502
+        # collateral-cleared range_mod and missed the per-spell slot,
+        # dispelling 501 missed range_mod entirely.
+        for dispel_sid in (502.0, 501.0):
+            with self.subTest(dispel_spell=dispel_sid):
+                spec, tables, cfg = self._pool_board()
+                self._set(tables, "spell_ally", 0, 1, True)
+                self._set(tables, "spell_range_delta", 0, 1, 3.0)
+                self._set(tables, "spell_buff_duration", 0, 1, 10.0)
+                self._set(tables, "spell_ally", 0, 2, True)
+                self._set(tables, "spell_range_spell", 0, 2, 500.0)
+                self._set(tables, "spell_range_spell_delta", 0, 2, 2.0)
+                self._set(tables, "spell_buff_duration", 0, 2, 10.0)
+                dt = np.zeros((1, 2, cfg.spells), np.float32)
+                dt[0, 1, 3] = dispel_sid
+                tables["spell_dispel_spell"] = XP.asarray(dt)
+                state = initial_state(spec, tables, cfg)
+                state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0),
+                             tables, cfg)
+                self.assertEqual(501.0, self._pl(state, "range_source"))
+                state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
+                             tables, cfg)
+                state = step(state, self._acts(cfg, 2, 0, cfg.spells, 0),
+                             tables, cfg)
+                self.assertEqual(501.0, self._pl(state, "range_source"),
+                                 "per-spell arm must not overwrite range_source")
+                self.assertEqual(502.0, self._pl(state, "range_spell_source"))
+                # Acting team flipped to the enemy on the arm step: the
+                # dispel cast is the enemy's next action, no pass between.
+                state = step(state, self._acts(cfg, cfg.spells, 0, 3, 0),
+                             tables, cfg)
+                if dispel_sid == 502.0:
+                    self.assertEqual(0.0, self._pl(state, "range_spell_mod"))
+                    self.assertEqual(0.0, self._pl(state, "range_spell_ref"))
+                    self.assertEqual(0.0, self._pl(state, "range_spell_rounds"))
+                    self.assertEqual(0.0, self._pl(state, "range_spell_source"))
+                    self.assertEqual(3.0, self._pl(state, "range_mod"),
+                                     "dispelling the per-spell spell must not "
+                                     "collateral-clear range_mod")
+                    self.assertEqual(501.0, self._pl(state, "range_source"))
+                else:
+                    self.assertEqual(0.0, self._pl(state, "range_mod"))
+                    self.assertEqual(0.0, self._pl(state, "range_source"))
+                    self.assertEqual(0.0, self._pl(state, "range_rounds"))
+                    self.assertEqual(2.0, self._pl(state, "range_spell_mod"),
+                                     "dispelling the range spell must not "
+                                     "clear the per-spell slot")
+                    self.assertEqual(502.0, self._pl(state, "range_spell_source"))
+
     def test_sequential_pool_lifecycle(self):
         spec, tables, cfg = self._pool_board(sequential=True, duration=2.0)
         self._set_vec(tables, "spell_buff_resist", 0, 1, [0.0, 40.0, 0.0, 0.0, 0.0])             if False else None
@@ -4852,7 +4907,8 @@ class BuffPoolEnvTests(unittest.TestCase):
     def test_no_pool_tables_no_pool_state_and_zero_identity(self):
         spec, tables = board()
         state = initial_state(spec, tables, CFG)
-        for key in BUFF_POOL_STATE_KEYS + ("resist_source", "power_source", "range_source"):
+        for key in BUFF_POOL_STATE_KEYS + ("resist_source", "power_source",
+                                            "range_source", "range_spell_source"):
             self.assertNotIn(key, state)
         zed = dict(tables)
         zed["spell_buff_resist"] = XP.zeros((1, 2, CFG.spells, 5))
@@ -5231,6 +5287,33 @@ class TeleportCarryEnvTests(unittest.TestCase):
         self.assertEqual(-1, self._slot(state, "prev_cell", 1),
                          "following the carrier must not stamp carried prev")
 
+    def test_chain_carry_syncs_to_fixpoint_in_one_step(self):
+        # G8: slot2 rides slot1 who rides slot0. A single gather would
+        # leave slot2 on slot1's OLD cell; the fixpoint sync lands the
+        # whole chain on the carrier's new cell in the same step.
+        from combat.encounter.env import _grid_sync_carried
+        cell = XP.asarray([[10, 20, 30, 40]], dtype=np.int32)
+        carried = XP.asarray([[-1, 0, 1, 2]], dtype=np.int32)
+        got = _grid_sync_carried(cell, carried)
+        np.testing.assert_array_equal(np.asarray(got),
+                                      np.asarray([[10, 10, 10, 10]]))
+        arena, aid = self._install(999883)
+        base = 210
+        cells = [self._pt(base, 0, 0), self._pt(base, 1, 0),
+                 self._pt(base, 4, 0)]
+        spec, tables, cfg = self._board(cells, aid)
+        state = dict(initial_state(spec, tables, cfg))
+        cb = np.asarray(state["carried_by"]).copy()
+        cb[0, 1] = 0
+        cb[0, 2] = 1
+        state["carried_by"] = XP.asarray(cb)
+        state = step(state, self._acts([0, 1, 1], [3, 3, 3], [2, 0, 0]),
+                     tables, cfg)
+        self.assertNotEqual(cells[0], self._cell(state, 0))
+        self.assertEqual(self._cell(state, 0), self._cell(state, 1))
+        self.assertEqual(self._cell(state, 0), self._cell(state, 2),
+                         "carrier-of-carrier must follow in the same step")
+
     def test_carried_holder_walk_is_suppressed(self):
         arena, aid, base, cells, tables, cfg, state = self._carried_pair(999876)
         at = self._cell(state, 1)
@@ -5575,6 +5658,67 @@ class ZoneEnvTests(unittest.TestCase):
         self.assertAlmostEqual(200.0 - 15.0 - 50.0, self._hp(state, 1))
         self.assertEqual(0, self._zone_at(state, "zone_kind_cell", land))
 
+    def _seed_carried(self, state, rider, carrier):
+        st = dict(state)
+        cb = np.asarray(st["carried_by"]).copy()
+        cb[0, rider] = carrier
+        st["carried_by"] = XP.asarray(cb)
+        return st
+
+    def test_walk_carried_rider_landing_on_trap_fires_on_rider(self):
+        # G9: slot1 (enemy) rides slot0; slot0 walks onto its OWN team's
+        # trap -- the carrier does not pay, but the rider synced onto
+        # the same cell is an enemy of the owner and pays.
+        arena, aid = self._install(999918)
+        base = 210
+        cells = [self._pt(base, 0, 0), self._pt(base, 0, 0),
+                 self._pt(base, 4, 0)]
+        spec, tables, cfg = self._board(cells, aid)
+        # Real spell at slot0 with rmax 2: the walk snaps to the nearest
+        # %legal cell (2,0) -- a pass-spell approach would reference the
+        # nearest enemy, which is the rider on the carrier's own cell.
+        self._set(tables, "spell_rmax", 0, 0, 2.0)
+        land = self._pt(base, 2, 0)
+        state = initial_state(spec, tables, cfg)
+        state = self._seed_carried(state, 1, 0)
+        state = self._seed_zone(state, land, kind=1, owner=0, dmg=30.0)
+        state = step(state, self._acts([0, 1, 1], [0, 3, 3], [2, 0, 0]),
+                     tables, cfg)
+        self.assertEqual(land, self._cell(state, 0))
+        self.assertEqual(land, self._cell(state, 1),
+                         "rider follows the carrier onto the trap cell")
+        self.assertAlmostEqual(200.0, self._hp(state, 0),
+                               "carrier is on the owner's team: no pay")
+        self.assertAlmostEqual(170.0, self._hp(state, 1),
+                               "the trap fires on the rider")
+        self.assertEqual(0, self._zone_at(state, "zone_kind_cell", land))
+
+    def test_slide_carried_rider_landing_on_trap_fires_on_rider(self):
+        # G9 slide twin: slot2 pushes slot0 (team 0); slot0 carries
+        # slot1. The trap is owned by slot0's team, so the victim does
+        # not pay -- the carried rider synced to the slide landing does,
+        # before any collision damage (none here: push 2 lands clean).
+        arena, aid = self._install(999919)
+        base = 210
+        cells = [self._pt(base, 1, 0), self._pt(base, 1, 0),
+                 self._pt(base, 0, 0)]
+        spec, tables, cfg = self._board(cells, aid, first_team=1)
+        self._set(tables, "spell_push", 2, 0, 2.0)
+        land = self._pt(base, 3, 0)
+        state = initial_state(spec, tables, cfg)
+        state = self._seed_carried(state, 1, 0)
+        state = self._seed_zone(state, land, kind=1, owner=0, dmg=30.0)
+        state = step(state, self._acts([1, 1, 1], [3, 3, 0], [2, 2, 0]),
+                     tables, cfg)
+        self.assertEqual(land, self._cell(state, 0))
+        self.assertEqual(land, self._cell(state, 1),
+                         "rider follows the victim onto the trap cell")
+        self.assertAlmostEqual(200.0, self._hp(state, 0),
+                               "victim is on the owner's team: no pay")
+        self.assertAlmostEqual(170.0, self._hp(state, 1),
+                               "the trap fires on the rider")
+        self.assertEqual(0, self._zone_at(state, "zone_kind_cell", land))
+
     def test_swap_landing_on_trap_fires(self):
         arena, aid, base, cells, spec, tables, cfg = self._pair(999906)
         self._set(tables, "spell_swap", 0, 0, 1.0)
@@ -5704,6 +5848,57 @@ class ZoneEnvTests(unittest.TestCase):
                                  self._zone_at(state, "zone_kind_cell",
                                                c_other),
                                  "the other kind survives")
+
+    def test_dissipate_nonlanded_clears_nothing_and_landed_clears_cell(self):
+        # G12 pin: the dissipate gate is `landed`, not `legal` -- an
+        # ally-flagged (legal, never landed) dissipate cast leaves the
+        # target team's glyph standing; the landed hostile cast clears
+        # the whole cell (all seven zone fields, owner back to -1).
+        arena, aid, base, cells, spec, tables, cfg = self._pair(999916)
+        self._zone_spell(tables, slot=1, kind=6.0)
+        self._set(tables, "spell_ally", 0, 1, True)
+        self._set(tables, "spell_rmin", 0, 1, 0.0)
+        spot = self._pt(base, 0, 3)
+        state = initial_state(spec, tables, cfg)
+        state = self._seed_zone(state, spot, kind=2, owner=0, dmg=10.0,
+                                elem=3, spell=777, endturn=1, rounds=5)
+        state = step(state, self._acts([1, 1], [1, 3], [0, 0]), tables, cfg)
+        self.assertEqual(2, self._zone_at(state, "zone_kind_cell", spot),
+                         "a non-landed (ally) dissipate must not clear")
+        self.assertEqual(5, self._zone_at(state, "zone_rounds", spot))
+        # Landed hostile twin: target-team glyph fully cleared.
+        arena, aid, base, cells, spec, tables, cfg = self._pair(999917)
+        self._zone_spell(tables, slot=1, kind=6.0)
+        state = initial_state(spec, tables, cfg)
+        state = self._seed_zone(state, spot, kind=2, owner=1, dmg=10.0,
+                                elem=3, spell=777, endturn=1, rounds=5)
+        state = step(state, self._acts([1, 1], [1, 3], [1, 0]), tables, cfg)
+        # Ownerless cells have no team: slot1 (team 1) dissipates
+        # slot0's (team 0) glyphs -- the owner=-1 orphan must survive
+        # (without the owner>=0 term its clipped team would read slot0's).
+        arena, aid = self._install(999920)
+        cells = [self._pt(210, 0, 0), self._pt(210, 2, 0)]
+        spec, tables, cfg = self._board(cells, aid, first_team=1)
+        self._zone_spell(tables, actor=1, slot=1, kind=6.0)
+        state = initial_state(spec, tables, cfg)
+        orphan = self._pt(210, 0, 4)
+        state = self._seed_zone(state, orphan, kind=2, owner=-1, dmg=10.0,
+                                elem=3, spell=777, endturn=1, rounds=5)
+        state = self._seed_zone(state, spot, kind=2, owner=0, dmg=10.0,
+                                elem=3, spell=777, endturn=1, rounds=5)
+        state = step(state, self._acts([1, 1], [3, 1], [0, 0]), tables, cfg)
+        self.assertEqual(2, self._zone_at(state, "zone_kind_cell", orphan),
+                         "an ownerless (-1) cell has no team and never clears")
+        self.assertEqual(0, self._zone_at(state, "zone_kind_cell", spot),
+                         "slot0's glyph (target's team) clears as control")
+        self.assertEqual(0, self._zone_at(state, "zone_kind_cell", spot))
+        self.assertEqual(-1, self._zone_at(state, "zone_owner", spot))
+        self.assertEqual(0.0, self._zone_at(state, "zone_dmg", spot))
+        self.assertEqual(0, self._zone_at(state, "zone_elem", spot))
+        self.assertEqual(0, self._zone_at(state, "zone_spell", spot))
+        self.assertEqual(0, self._zone_at(state, "zone_endturn_cell", spot))
+        self.assertEqual(0, self._zone_at(state, "zone_rounds", spot),
+                         "dissipate clears the whole cell, not part of it")
 
     # -- sequential twin ---------------------------------------------------------
 

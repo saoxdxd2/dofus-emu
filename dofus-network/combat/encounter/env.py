@@ -936,10 +936,23 @@ def _grid_occupant(cell, alive, carried_by, dest, *exclude):
 
 def _grid_sync_carried(cell, carried_by):
     """Carried actors follow their carrier's cell (client setCellPosition
-    propagation): every slot with carried_by >= 0 takes its carrier's cell."""
+    propagation): every slot with carried_by >= 0 takes its carrier's cell.
+
+    G8: iterate to a fixpoint (bounded by the actor count, rows freeze
+    once their cells stop changing) -- a single gather leaves a
+    carrier-of-carrier one level behind per step, because the inner
+    carrier's own cell is only updated by this same sync."""
     rows = jnp.arange(cell.shape[0])
-    carrier_cell = cell[rows, jnp.clip(carried_by, 0, cell.shape[1] - 1)]
-    return jnp.where(carried_by >= 0, carrier_cell, cell)
+    carrier_idx = jnp.clip(carried_by, 0, cell.shape[1] - 1)
+    carried = carried_by >= 0
+    done = ~jnp.any(carried, axis=1)
+    for _ in range(cell.shape[1]):
+        carrier_cell = cell[rows, carrier_idx]
+        nxt = jnp.where(carried, carrier_cell, cell)
+        changed = jnp.any(nxt != cell, axis=1)
+        cell = jnp.where(done[:, None], cell, nxt)
+        done = done | ~changed
+    return cell
 
 
 def _grid_teleport_apply(ctx, cell, prev_cell, turn_start_cell, carried_by,
@@ -1317,7 +1330,7 @@ def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
     diss_trap = landed & grid["row_valid"] & (kind_f == 7.0)
     clear = (((diss_glyph[:, None] & (kind_c == 2))
               | (diss_trap[:, None] & (kind_c == 1)))
-             & (owner_team == tgt_team[:, None]))
+             & (owner_c >= 0) & (owner_team == tgt_team[:, None]))
     kind_c = jnp.where(clear, 0, kind_c)
     owner_c = jnp.where(clear, -1, owner_c)
     dmg_c = jnp.where(clear, 0.0, dmg_c)
@@ -1468,6 +1481,7 @@ def initial_state(spec: Dict[str, jax.Array],
         state["resist_source"] = jnp.zeros((batch, cfg.n_actors))
         state["power_source"] = jnp.zeros((batch, cfg.n_actors))
         state["range_source"] = jnp.zeros((batch, cfg.n_actors))
+        state["range_spell_source"] = jnp.zeros((batch, cfg.n_actors))
     if any(key in tables for key in LIMIT_TABLES):
         # Presence-gated like the dot/state timers: a corpus without the
         # columns has no counter arrays and plays bit-for-bit as before.
@@ -2404,6 +2418,8 @@ def step(state: Dict[str, jax.Array],
         resist_source = state.get("resist_source", jnp.zeros((batch, cfg.n_actors)))
         power_source = state.get("power_source", jnp.zeros((batch, cfg.n_actors)))
         range_source = state.get("range_source", jnp.zeros((batch, cfg.n_actors)))
+        range_spell_source = state.get(
+            "range_spell_source", jnp.zeros((batch, cfg.n_actors)))
     # Step-entry fold (SPEC s1.4): effective power/resist are snapshotted once
     # per step from the pools as they stand at entry; pools armed during this
     # step bite from the next. No pools -> the raw arrays, bit-identical.
@@ -2649,6 +2665,7 @@ def step(state: Dict[str, jax.Array],
                        & (cell[rows, i] != _old_i_cell))
             prev_cell = at(prev_cell)[rows, i].set(
                 jnp.where(_walked, _old_i_cell, prev_cell[rows, i]))
+            _pre_sync = cell
             cell = _grid_sync_carried(cell, carried_by)
             if has_zone:
                 # Trap on walk LANDING only (the mover's final cell;
@@ -2659,6 +2676,18 @@ def step(state: Dict[str, jax.Array],
                 hp, _zone_shield, zones = _zone_trap_fire(
                     hp, shield if has_shield else None, zones, i,
                     cell[:, i], _walked, team, power_eff, res_eff)
+                if has_shield:
+                    shield = _zone_shield
+                # G9: riders the sync carried onto a trap cell fire it
+                # on the RIDER (sync-delta mask, enemy-of-owner gate
+                # inside `_zone_trap_fire`, as the positional landings).
+                _rider_land = ((cell != _pre_sync)
+                               & grid["row_valid"][:, None]
+                               & (carried_by >= 0)
+                               & (jnp.arange(cell.shape[1])[None, :] != i))
+                hp, _zone_shield, zones = _zone_trap_landings(
+                    hp, shield if has_shield else None, zones, cell,
+                    _rider_land, team, power_eff, res_eff)
                 if has_shield:
                     shield = _zone_shield
                 alive = hp > 0.0
@@ -3019,8 +3048,8 @@ def step(state: Dict[str, jax.Array],
                     jnp.where(_sarm, f["range_spell"], range_spell_ref[rows, recip]))
                 range_spell_rounds = at(range_spell_rounds)[rows, recip].set(
                     _pool_rounds_after(range_spell_rounds[rows, recip], _sarm, _bdur))
-                range_source = at(range_source)[rows, recip].set(
-                    jnp.where(_sarm, cast_spell_id, range_source[rows, recip]))
+                range_spell_source = at(range_spell_source)[rows, recip].set(
+                    jnp.where(_sarm, cast_spell_id, range_spell_source[rows, recip]))
                 _tarm = landed & (f["range_steal"] > 0.0)
                 range_mod = at(range_mod)[rows, tgt].add(
                     jnp.where(_tarm, -f["range_steal"], 0.0))
@@ -3114,6 +3143,8 @@ def step(state: Dict[str, jax.Array],
                         jnp.where(_nr == 0.0, 0.0, range_spell_mod[rows, tgt]))
                     range_spell_ref = at(range_spell_ref)[rows, tgt].set(
                         jnp.where(_nr == 0.0, 0.0, range_spell_ref[rows, tgt]))
+                    range_spell_source = at(range_spell_source)[rows, tgt].set(
+                        jnp.where(_nr == 0.0, 0.0, range_spell_source[rows, tgt]))
 
                 # 406 dispel by origin spell id (STRONG, dispellable buffs only).
                 dispel_sid = jnp.where(landed, f.get("dispel_spell", jnp.zeros_like(heal)), 0.0)
@@ -3144,8 +3175,8 @@ def step(state: Dict[str, jax.Array],
                     _rv, _sv = _dispel_by_sid(range_rounds[rows, tgt], range_source[rows, tgt])
                     range_rounds = at(range_rounds)[rows, tgt].set(_rv); range_source = at(range_source)[rows, tgt].set(_sv)
                     range_mod = at(range_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_mod[rows, tgt]))
-                    _rv, _sv = _dispel_by_sid(range_spell_rounds[rows, tgt], range_source[rows, tgt])
-                    range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_rv)
+                    _rv, _sv = _dispel_by_sid(range_spell_rounds[rows, tgt], range_spell_source[rows, tgt])
+                    range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_rv); range_spell_source = at(range_spell_source)[rows, tgt].set(_sv)
                     range_spell_mod = at(range_spell_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_spell_mod[rows, tgt]))
                     range_spell_ref = at(range_spell_ref)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_spell_ref[rows, tgt]))
 
@@ -3182,6 +3213,7 @@ def step(state: Dict[str, jax.Array],
                     range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_nr)
                     range_spell_mod = at(range_spell_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_mod[rows, tgt]))
                     range_spell_ref = at(range_spell_ref)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_ref[rows, tgt]))
+                    range_spell_source = at(range_spell_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_source[rows, tgt]))
 
                 # 1035/1036/1045 cooldown mods by spell id (diceNum), amount in value.
                 mod_sid = f.get("cooldown_mod_spell", jnp.zeros_like(heal))
@@ -3238,6 +3270,7 @@ def step(state: Dict[str, jax.Array],
                              & (cell[rows, tgt] != _old_tgt_cell))
                     prev_cell = at(prev_cell)[rows, tgt].set(
                         jnp.where(_slid, _old_tgt_cell, prev_cell[rows, tgt]))
+                    _pre_sync = cell
                     cell = _grid_sync_carried(cell, carried_by)
                     dist = _grid_recompute_dist(grid, cell, dist, cfg)
                     if has_zone:
@@ -3249,6 +3282,19 @@ def step(state: Dict[str, jax.Array],
                             hp, shield if has_shield else None, zones,
                             tgt, cell[rows, tgt], _slid, team,
                             power_eff, res_eff)
+                        if has_shield:
+                            shield = _zone_shield
+                        # G9: carried riders of the victim (or other
+                        # carried slots the sync moved) fire the trap
+                        # on the RIDER, still before collision damage.
+                        _rider_land = ((cell != _pre_sync)
+                                       & grid["row_valid"][:, None]
+                                       & (carried_by >= 0)
+                                       & (jnp.arange(cell.shape[1])[None, :]
+                                          != tgt[:, None]))
+                        hp, _zone_shield, zones = _zone_trap_landings(
+                            hp, shield if has_shield else None, zones, cell,
+                            _rider_land, team, power_eff, res_eff)
                         if has_shield:
                             shield = _zone_shield
                     hp, _coll_shield = _apply_grid_collision(
@@ -3554,6 +3600,7 @@ def step(state: Dict[str, jax.Array],
         resist_source = jnp.where(_dead, 0.0, resist_source)
         power_source = jnp.where(_dead, 0.0, power_source)
         range_source = jnp.where(_dead, 0.0, range_source)
+        range_spell_source = jnp.where(_dead, 0.0, range_spell_source)
 
     team_alive = jnp.stack([
         jnp.any(alive & (team == t), axis=1) for t in range(2)
@@ -3597,8 +3644,9 @@ def step(state: Dict[str, jax.Array],
         range_spell_rounds, range_spell_mod = _pool_tick(
             range_spell_rounds, range_spell_mod, acted)
         range_spell_ref = jnp.where(range_spell_rounds == 0.0, 0.0, range_spell_ref)
-        range_source = jnp.where(
-            (range_rounds == 0.0) & (range_spell_rounds == 0.0), 0.0, range_source)
+        range_source = jnp.where(range_rounds == 0.0, 0.0, range_source)
+        range_spell_source = jnp.where(
+            range_spell_rounds == 0.0, 0.0, range_spell_source)
     ap = jnp.where(done[:, None], ap,
                    jnp.where(next_team_acts, jnp.maximum(state["ap_max"] + ap_mod, 0.0), 0.0))
     mp = jnp.where(done[:, None], mp,
@@ -3666,6 +3714,7 @@ def step(state: Dict[str, jax.Array],
         out["resist_source"] = resist_source
         out["power_source"] = power_source
         out["range_source"] = range_source
+        out["range_spell_source"] = range_spell_source
     if has_limits:
         out["cast_turn_counts"] = cast_turn_counts
         out["cast_target_counts"] = cast_target_counts
@@ -3821,6 +3870,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         resist_source = state.get("resist_source", jnp.zeros((batch, n)))
         power_source = state.get("power_source", jnp.zeros((batch, n)))
         range_source = state.get("range_source", jnp.zeros((batch, n)))
+        range_spell_source = state.get(
+            "range_spell_source", jnp.zeros((batch, n)))
     # Step-entry fold (SPEC s1.4): effective power/resist are snapshotted once
     # per step from the pools as they stand at entry; pools armed during this
     # step bite from the next. No pools -> the raw arrays, bit-identical.
@@ -3961,6 +4012,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                        & (cell[rows, i] != _old_i_cell))
             prev_cell = at(prev_cell)[rows, i].set(
                 jnp.where(_walked, _old_i_cell, prev_cell[rows, i]))
+            _pre_sync = cell
             cell = _grid_sync_carried(cell, carried_by)
             if has_zone:
                 # Trap on walk landing only (seq twin of the team
@@ -3968,6 +4020,16 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 hp, _zone_shield, zones = _zone_trap_fire(
                     hp, shield if has_shield else None, zones, i,
                     cell[:, i], _walked, team, power_eff, res_eff)
+                if has_shield:
+                    shield = _zone_shield
+                # G9 seq twin: sync-delta rider landings fire on the rider.
+                _rider_land = ((cell != _pre_sync)
+                               & grid["row_valid"][:, None]
+                               & (carried_by >= 0)
+                               & (jnp.arange(cell.shape[1])[None, :] != i))
+                hp, _zone_shield, zones = _zone_trap_landings(
+                    hp, shield if has_shield else None, zones, cell,
+                    _rider_land, team, power_eff, res_eff)
                 if has_shield:
                     shield = _zone_shield
                 alive = hp > 0.0
@@ -4247,8 +4309,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.where(_sarm, f["range_spell"], range_spell_ref[rows, recip]))
             range_spell_rounds = at(range_spell_rounds)[rows, recip].set(
                 _pool_rounds_after(range_spell_rounds[rows, recip], _sarm, _bdur))
-            range_source = at(range_source)[rows, recip].set(
-                jnp.where(_sarm, cast_spell_id, range_source[rows, recip]))
+            range_spell_source = at(range_spell_source)[rows, recip].set(
+                jnp.where(_sarm, cast_spell_id, range_spell_source[rows, recip]))
             _tarm = landed & (f["range_steal"] > 0.0)
             range_mod = at(range_mod)[rows, tgt].add(
                 jnp.where(_tarm, -f["range_steal"], 0.0))
@@ -4340,6 +4402,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     jnp.where(_nr == 0.0, 0.0, range_spell_mod[rows, tgt]))
                 range_spell_ref = at(range_spell_ref)[rows, tgt].set(
                     jnp.where(_nr == 0.0, 0.0, range_spell_ref[rows, tgt]))
+                range_spell_source = at(range_spell_source)[rows, tgt].set(
+                    jnp.where(_nr == 0.0, 0.0, range_spell_source[rows, tgt]))
 
             dispel_sid = jnp.where(landed, f.get("dispel_spell", jnp.zeros_like(heal)), 0.0)
             def _dispel_by_sid(rnds, src):
@@ -4371,8 +4435,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _rv, _sv = _dispel_by_sid(range_rounds[rows, tgt], range_source[rows, tgt])
                 range_rounds = at(range_rounds)[rows, tgt].set(_rv); range_source = at(range_source)[rows, tgt].set(_sv)
                 range_mod = at(range_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_mod[rows, tgt]))
-                _rv, _sv = _dispel_by_sid(range_spell_rounds[rows, tgt], range_source[rows, tgt])
-                range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_rv)
+                _rv, _sv = _dispel_by_sid(range_spell_rounds[rows, tgt], range_spell_source[rows, tgt])
+                range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_rv); range_spell_source = at(range_spell_source)[rows, tgt].set(_sv)
                 range_spell_mod = at(range_spell_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_spell_mod[rows, tgt]))
                 range_spell_ref = at(range_spell_ref)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_spell_ref[rows, tgt]))
 
@@ -4410,6 +4474,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_nr)
                 range_spell_mod = at(range_spell_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_mod[rows, tgt]))
                 range_spell_ref = at(range_spell_ref)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_ref[rows, tgt]))
+                range_spell_source = at(range_spell_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_source[rows, tgt]))
 
             mod_sid = f.get("cooldown_mod_spell", jnp.zeros_like(heal))
             mod_amt = f.get("cooldown_mod", jnp.zeros_like(heal))
@@ -4451,6 +4516,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                          & (cell[rows, tgt] != _old_tgt_cell))
                 prev_cell = at(prev_cell)[rows, tgt].set(
                     jnp.where(_slid, _old_tgt_cell, prev_cell[rows, tgt]))
+                _pre_sync = cell
                 cell = _grid_sync_carried(cell, carried_by)
                 dist = _grid_recompute_dist(grid, cell, dist, cfg)
                 if has_zone:
@@ -4458,6 +4524,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     hp, _zone_shield, zones = _zone_trap_fire(
                         hp, shield if has_shield else None, zones, tgt,
                         cell[rows, tgt], _slid, team, power_eff, res_eff)
+                    if has_shield:
+                        shield = _zone_shield
+                    # G9 seq twin: sync-delta rider landings, before collision.
+                    _rider_land = ((cell != _pre_sync)
+                                   & grid["row_valid"][:, None]
+                                   & (carried_by >= 0)
+                                   & (jnp.arange(cell.shape[1])[None, :]
+                                      != tgt[:, None]))
+                    hp, _zone_shield, zones = _zone_trap_landings(
+                        hp, shield if has_shield else None, zones, cell,
+                        _rider_land, team, power_eff, res_eff)
                     if has_shield:
                         shield = _zone_shield
                 hp, _coll_shield = _apply_grid_collision(
@@ -4754,6 +4831,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         resist_source = jnp.where(_dead, 0.0, resist_source)
         power_source = jnp.where(_dead, 0.0, power_source)
         range_source = jnp.where(_dead, 0.0, range_source)
+        range_spell_source = jnp.where(_dead, 0.0, range_spell_source)
     acted = (team == acting[:, None])
     _pb = flip[:, None] & acted
     # ap/mp expiry keeps its legacy pre-decrement timing on the >=0 domain
@@ -4775,8 +4853,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         range_spell_rounds, range_spell_mod = _pool_tick(
             range_spell_rounds, range_spell_mod, _pb)
         range_spell_ref = jnp.where(range_spell_rounds == 0.0, 0.0, range_spell_ref)
-        range_source = jnp.where(
-            (range_rounds == 0.0) & (range_spell_rounds == 0.0), 0.0, range_source)
+        range_source = jnp.where(range_rounds == 0.0, 0.0, range_source)
+        range_spell_source = jnp.where(
+            range_spell_rounds == 0.0, 0.0, range_spell_source)
     next_acting = jnp.where(flip, 1 - acting, acting)
     next_team_acts = (team == next_acting[:, None]) & alive
     ap = jnp.where(flip[:, None] & next_team_acts,
@@ -4863,6 +4942,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["resist_source"] = resist_source
         out["power_source"] = power_source
         out["range_source"] = range_source
+        out["range_spell_source"] = range_spell_source
     if has_limits:
         out["cast_turn_counts"] = cast_turn_counts
         out["cast_target_counts"] = cast_target_counts
