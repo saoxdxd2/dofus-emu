@@ -35,8 +35,11 @@ from combat.encounter import env as enc_env  # noqa: E402
 from combat.encounter.env import Config  # noqa: E402
 from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
                                         EXECUTE_SPELL_EFFECTS,
+                                        RANGE_EFFECT_IDS,
                                         SHIELD_EFFECTS,
                                         buff_columns_for_effects,
+                                        range_can_boost_of,
+                                        range_columns_for_effects,
                                         resolve_executed_effects,
                                         resolve_executed_effects_framed,
                                         shield_points_for_effects)  # noqa: E402
@@ -81,6 +84,7 @@ MONSTERS_FULL_PATH = ROOT / "data" / "cache" / "monsters_full.json"
 
 _RAW_TRIGGERS = None  # (normal, crit) level_id -> [triggers per effect], lazily loaded once
 _RAW_INTERVALS = None  # level_id -> minCastInterval, lazily loaded once
+_RAW_RANGE_BOOST = None  # level_id -> rangeCanBeBoosted, lazily loaded once
 
 
 def _raw_level_trigger_tables():
@@ -259,6 +263,33 @@ def _raw_level_intervals() -> Dict[int, int]:
     return _RAW_INTERVALS
 
 
+def _raw_level_range_boost() -> Dict[int, bool]:
+    """`level_id -> rangeCanBeBoosted` from the shipped `class_SpellLevels`.
+
+    Same bridge as `_raw_level_intervals`: `data/game_graph/spells.jsonl`
+    has no `range_can_boost` column, so `load_graph` backfills it by level
+    id. A missing raw level (or a missing file) degrades to True --
+    ungated, exactly the pre-column pricing -- while a shipped False is
+    carried verbatim and gates the caster range delta at row-build (see
+    `mechanics.range_columns_for_effects`).
+    """
+    global _RAW_RANGE_BOOST
+    if _RAW_RANGE_BOOST is None:
+        raw_path = ROOT.parent / "recon" / "static" / "raw" / "class_SpellLevels.json"
+        boosts: Dict[int, bool] = {}
+        if raw_path.is_file():
+            raw = json.loads(raw_path.read_text(encoding="utf-8", errors="replace"))
+            for key, lv in raw.items():
+                if not isinstance(lv, dict) or "rangeCanBeBoosted" not in lv:
+                    continue
+                try:
+                    boosts[int(key)] = bool(lv.get("rangeCanBeBoosted"))
+                except (TypeError, ValueError):
+                    continue
+        _RAW_RANGE_BOOST = boosts
+    return _RAW_RANGE_BOOST
+
+
 def cellpoint(cell: int) -> Tuple[int, int]:
     t = cell % 14 - cell // 28
     return (t + 19, t + cell // 14)
@@ -333,6 +364,12 @@ def load_graph(monsters_full_path=None):
                 # table is absent -- the pre-column behaviour).
                 lv["min_cast_interval"] = _raw_level_intervals().get(
                     int(lv["level_id"]), 0)
+            if "range_can_boost" not in lv:
+                # Same raw bridge: the checked-in graph predates the
+                # column, so backfill it by level id (True/ungated when
+                # the raw table carries no row -- the pre-column behaviour).
+                lv["range_can_boost"] = _raw_level_range_boost().get(
+                    int(lv["level_id"]), True)
             levels[lv["level_id"]] = {**lv, "spell_id": sp["spell_id"]}
             spell_of_level[lv["level_id"]] = sp["spell_id"]
     monsters = {json.loads(l)["monster_id"]: json.loads(l)
@@ -1241,10 +1278,13 @@ _SUMMON_IDS = {181, 1011, 1008}
 # set) and priced buff grants (`mechanics.BUFF_EFFECT_IDS`: AP/MP/range/
 # power/%resist) compete for kit slots like summons: a priced shield/buff
 # is a real cast, not a zero row. Retention only -- ranking stays
-# damage/heal-first.
+# damage/heal-first. The range-modifier family (`mechanics.RANGE_EFFECT_IDS`:
+# caster ±117/136/116/135, per-spell 281/294, steal 320, toggles 282/2995)
+# joins on the same terms: retention is by effect id, so a gated-to-zero
+# caster delta still retains its row labelled unpriced.
 _CONDITION_IDS = (_KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS
                   | _TIMER_DISPEL_CLAMP_IDS | set(SHIELD_EFFECTS)
-                  | set(BUFF_EFFECT_IDS))
+                  | set(BUFF_EFFECT_IDS) | set(RANGE_EFFECT_IDS))
 # State identity by effect id, not by kind: 950's `value` is the state id it
 # adds and 951's `value` the id it removes. 952 ("#3 state deactivated", a
 # notification -- see mechanics.NAMED_KIND) carries neither.
@@ -1324,6 +1364,10 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
     overwriting its one slot the same way). `state_add_duration` is the 950
     row's own duration verbatim, -1 included, never the mechanic-max above.
     Carrying a state gives no damage rank: `_rank_damage` is untouched.
+    The range family rides the same dict (`range_delta` gated on this
+    level's `range_can_boost`, `range_spell_delta`/`range_spell`,
+    `range_steal`, `range_lock`/`range_lock_spell` ungated -- see
+    `mechanics.range_columns_for_effects`).
     With `level_resolver`, 792/1160 riders inline first, so an executed
     level's kill/push/ap/mp/state columns price on the parent row. State
     attribution is lumped (see `_expanded_level_row`): a 792 exec-caster
@@ -1343,14 +1387,24 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "duration_cut": 0.0, "dispel_spell": 0.0, "dispel_all": 0.0,
            "roll_clamp": 0.0, "roll_clamp_duration": 0.0,
            "immunity_spell": 0.0, "immunity_duration": 0.0,
-           "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0, "cooldown_set": -1.0}
+           "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0, "cooldown_set": -1.0,
+           "range_delta": 0.0, "range_spell_delta": 0.0, "range_spell": 0.0,
+           "range_steal": 0.0, "range_lock": 0.0, "range_lock_spell": 0.0}
     expanded = _expand_effects(level_row, level_row.get("effects") or [],
                                level_resolver)
+    # Range-modifier family (see `mechanics.range_columns_for_effects`):
+    # caster delta gated on THIS level's explicit range_can_boost (backfilled
+    # by `load_graph`; absent on a synthetic row prices ungated), per-spell
+    # delta / steal / lock toggles ungated. Exec-carried range rows lump
+    # onto the parent (the summon attribution residual).
+    _range_boost = range_can_boost_of(level_row)
+    out.update(range_columns_for_effects(expanded, _range_boost))
     # Heuristic buff columns (see `mechanics.buff_columns_for_effects`):
     # positive AP/MP/range/power/%resist grants off the same expanded list;
     # `buff_shield` rides the expanded shield pricing, `shield_points` above
     # keeps its pre-existing parent-list pricing untouched.
-    buff = buff_columns_for_effects(expanded, caster_level, caster_max_hp)
+    buff = buff_columns_for_effects(expanded, caster_level, caster_max_hp,
+                                    range_can_boost=_range_boost)
     out.update({"buff_ap": buff["buff_ap"], "buff_mp": buff["buff_mp"],
                 "buff_power": buff["buff_power"],
                 "buff_range": buff["buff_range"],
@@ -1526,6 +1580,45 @@ def _apply_buff_columns(row: dict, mech: dict) -> dict:
     return row
 
 
+def _apply_range_columns(row: dict, level_row: dict, mech: dict) -> dict:
+    """Copy the range-modifier amounts + the boostability carriage onto a
+    build row, in place.
+
+    Callers gate this on `mech_tables=True` only, exactly like the buff
+    keys: off, rows carry no range keys and stay bit-identical. Amounts
+    ride `mech` (priced by `mechanics.range_columns_for_effects` in
+    `mechanic_columns_jsonl`, caster delta already gated there on this
+    level's explicit `range_can_boost`); `range_can_boost` itself is
+    row carriage only (1.0 unless the level explicitly carries False --
+    `load_graph` backfills shipped levels from the raw class table, the
+    `touch_source` slot rows carry the same float) with no table this
+    wave: the env range pool that would consume it is follow-up work.
+
+    Ally flip mirrors `_apply_buff_columns`: a pure row (no damage/heal)
+    whose range effect lands caster-side becomes ally -- shipped masks
+    are caster-side for the positive/per-spell/toggle families (117 `a`,
+    281/294/282 `C`, 2995 `a,A`), so the env offers the cast on the
+    caster's own side. A pure steal (320, mask `A`) and a negative caster
+    delta (116, mask `A`) never flip: their amounts stay signed/unsigned
+    on a hostile row. Residual: mask is not carried per-effect, so a
+    hypothetical enemy-targeted 294 would misflip -- no shipped row
+    targets one (2737 mask `C`).
+    """
+    row["range_delta"] = float(mech.get("range_delta", 0.0) or 0.0)
+    row["range_spell_delta"] = float(mech.get("range_spell_delta", 0.0) or 0.0)
+    row["range_spell"] = float(mech.get("range_spell", 0.0) or 0.0)
+    row["range_steal"] = float(mech.get("range_steal", 0.0) or 0.0)
+    row["range_lock"] = float(mech.get("range_lock", 0.0) or 0.0)
+    row["range_lock_spell"] = float(mech.get("range_lock_spell", 0.0) or 0.0)
+    row["range_can_boost"] = 0.0 if range_can_boost_of(level_row) is False \
+        else 1.0
+    if (row["range_delta"] > 0 or row["range_spell_delta"] != 0
+            or row["range_lock"] != 0) \
+            and row.get("damage", 0.0) == 0 and row.get("heal", 0.0) == 0:
+        row["ally"] = True
+    return row
+
+
 def _pick_level(levels: Dict[int, dict], spell_id: int, ref_level: int) -> Optional[dict]:
     """The level `_rows_for_spell_ids` casts for `spell_id` at `ref_level`.
 
@@ -1682,6 +1775,12 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_self_damage", "self_damage"),
     ("spell_self_damage_elem", "self_damage_elem"),
     ("spell_self_heal", "self_heal"),
+    ("spell_range_delta", "range_delta"),
+    ("spell_range_spell_delta", "range_spell_delta"),
+    ("spell_range_spell", "range_spell"),
+    ("spell_range_steal", "range_steal"),
+    ("spell_range_lock", "range_lock"),
+    ("spell_range_lock_spell", "range_lock_spell"),
 )
 
 #: Per-element `[B, N, S, 5]` twin of `MECH_TABLE_ROW_KEYS`, same contract.
@@ -2073,6 +2172,7 @@ class FightAdapter:
                 _apply_state_columns(row, mech)
                 _apply_shield_columns(row, mech)
                 _apply_buff_columns(row, mech)
+                _apply_range_columns(row, lv, mech)
                 _apply_limit_columns(row, lv)
                 _apply_family_columns(row, lv, mech, caster_ctx)
                 _apply_self_columns(row, lvx, caster_ctx)
@@ -2167,6 +2267,7 @@ class FightAdapter:
                             _apply_state_columns(row, mech)
                             _apply_shield_columns(row, mech)
                             _apply_buff_columns(row, mech)
+                            _apply_range_columns(row, lv, mech)
                             _apply_limit_columns(row, lv)
                             _apply_family_columns(row, lv, mech, crit_ctx)
                             _apply_self_columns(row, lvx, crit_ctx)
@@ -2392,6 +2493,34 @@ class FightAdapter:
                 "self_damage_elem", lambda r: float(r.get("self_damage_elem", 0)))
             tables["spell_self_heal"] = table(
                 "self_heal", lambda r: r.get("self_heal", 0.0))
+            # Range-modifier family (physics-only like the columns above:
+            # the env range pool consuming them is follow-up work, so
+            # `observe` never emits them and width is unchanged).
+            # Presence-gated on this same flag: with `mech_tables=False`
+            # none of the six keys exist and the fight is bit-identical.
+            # Shapes follow the spell-keyed conventions: three signed
+            # `[B,N,S]` amounts (`spell_range_delta` caster ±117/136/
+            # 116/135 gated on the row level's range_can_boost,
+            # `spell_range_spell_delta` per-spell ±281/294, unsigned
+            # `spell_range_steal` 320 EV), the signed lock flag
+            # `spell_range_lock` (+1 = 2995 non-modifiable, -1 = 282
+            # modifiable, 0 = none, the roll_clamp shape), and the two
+            # referenced-spell scalars `spell_range_spell` /
+            # `spell_range_lock_spell` (0 = none, the immunity_spell /
+            # dispel_spell shape). `range_can_boost` carriage stays on
+            # the row only -- no table this wave.
+            tables["spell_range_delta"] = table(
+                "range_delta", lambda r: r.get("range_delta", 0.0))
+            tables["spell_range_spell_delta"] = table(
+                "range_spell_delta", lambda r: r.get("range_spell_delta", 0.0))
+            tables["spell_range_spell"] = table(
+                "range_spell", lambda r: r.get("range_spell", 0.0))
+            tables["spell_range_steal"] = table(
+                "range_steal", lambda r: r.get("range_steal", 0.0))
+            tables["spell_range_lock"] = table(
+                "range_lock", lambda r: r.get("range_lock", 0.0))
+            tables["spell_range_lock_spell"] = table(
+                "range_lock_spell", lambda r: r.get("range_lock_spell", 0.0))
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
         for _ai, _rows in slots.items():
             for _si, _r in enumerate(_rows):

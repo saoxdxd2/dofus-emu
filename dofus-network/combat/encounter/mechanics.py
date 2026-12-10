@@ -97,6 +97,25 @@ NAMED_KIND = {
     # image (steals borrow `damage` because env applies their damage half;
     # no existing kind applies a shield pool).
     1039: "other", 1040: "other", 2849: "other",
+    # Range-modifier family (amounts ride the explicit RANGE_* sets below,
+    # checked before any fallthrough by the adapters -- the shield
+    # precedent): 281 "Increases the range of the spell #1 by #3" and 294
+    # "Reduces #1's range by #3" are spell-scoped deltas keyed by the
+    # spell id in `diceNum` with the flat delta in `value`; 320 "Steals
+    # #1{~1~2 to }#2 range" is a forceMinMax steal amount; 282 "#1's range
+    # becomes modifiable" / 2995 "Makes the #1 spell's range
+    # non-modifiable" are boostability toggles keyed by the spell id in
+    # `diceNum`. All five fall through to `other` today (category 3/0,
+    # characteristic 0), settled here so no future wording rule re-types
+    # them. 135 "Reduces caster's range by #1{~1~2 to }#2" (characteristic
+    # 19, operator "-", bonusType 0) fell through to `stat_up` because the
+    # sign rule reads its unsigned template as a gain -- the steal-shape
+    # error -- so it is `other` here with its signed amount in the
+    # explicit caster-delta set below. 116 ("-#1... Range", bonusType -1)
+    # and 117/136 (bonusType +1) keep their correct `stat_down`/`stat_up`
+    # kinds; their range amounts ride the same explicit sets.
+    281: "other", 294: "other", 320: "other", 282: "other", 2995: "other",
+    135: "other",
 }
 # 406 is the spell-scoped sibling of 132: its shipped template is "Removes the
 # effects of #3" and the client's `dispelSpell` removes every buff whose
@@ -663,9 +682,157 @@ BUFF_EFFECT_IDS = frozenset(
     BUFF_AP_EFFECTS | BUFF_MP_EFFECTS | BUFF_RANGE_EFFECTS | BUFF_POWER_EFFECTS
     | set(BUFF_RESIST_ELEMENT) | {BUFF_RESIST_ALL_EFFECT})
 
+# Range-modifier family beyond the positive 117/136 buff pair above. Every
+# id is read off the shipped `class_Effects` template + operator (+ the
+# `classify_effect` kind it yields, now settled in NAMED_KIND):
+#   Caster delta  117 "#1{~1~2 to }#2 Range" char19 bonus+1 (stat_up);
+#                  136 "Increases caster's range by #1{~1~2 to }#2" char19
+#                  (stat_up); 116 "-#1{~1~2 to -}#2 Range" char19 bonus-1
+#                  (stat_down); 135 "Reduces caster's range by
+#                  #1{~1~2 to }#2" char19 operator "-" (other, see
+#                  NAMED_KIND). All four are `forceMinMax`: `dice_num`/
+#                  `dice_side` are roll MIN/MAX, EV via `_shield_base_roll`
+#                  exactly like the buff pricing. 135 ships 0 rows in the
+#                  raw/jsonl tables today; the id rides the set so a Touch
+#                  row carrying it prices negative instead of `stat_up`.
+#   Per-spell     281 "Increases the range of the spell #1 by #3" (14
+#                  shipped spells; `diceNum` = referenced spell id,
+#                  `value` = flat delta, `diceSide` 0 -- NOT a roll, so
+#                  `_shield_base_roll` must never price it: it would add
+#                  the spell id); 294 "Reduces #1's range by #3" (spell
+#                  2737 only, same payload shape).
+#   Steal         320 "Steals #1{~1~2 to }#2 range", forceMinMax (122
+#                  shipped instances, enemy mask): the amount moves from
+#                  the victim to the caster.
+#   Lock toggles  282 "#1's range becomes modifiable" (`diceNum` =
+#                  referenced spell, shipped once: spell 9649 -> 9657);
+#                  2995 "Makes the #1 spell's range non-modifiable"
+#                  (shipped once: spell 10551 -> 51). Both payloads are
+#                  the referenced spell id in `diceNum`.
+RANGE_CASTER_UP_EFFECTS = BUFF_RANGE_EFFECTS            # 117, 136
+RANGE_CASTER_DOWN_EFFECTS = frozenset({116, 135})
+RANGE_CASTER_EFFECTS = RANGE_CASTER_UP_EFFECTS | RANGE_CASTER_DOWN_EFFECTS
+RANGE_SPELL_UP_EFFECT = 281
+RANGE_SPELL_DOWN_EFFECT = 294
+RANGE_SPELL_EFFECTS = frozenset({RANGE_SPELL_UP_EFFECT, RANGE_SPELL_DOWN_EFFECT})
+RANGE_STEAL_EFFECT = 320
+RANGE_MODIFIABLE_EFFECT = 282        # referenced spell becomes boostable
+RANGE_NONMODIFIABLE_EFFECT = 2995    # referenced spell becomes locked
+RANGE_LOCK_EFFECTS = frozenset({RANGE_MODIFIABLE_EFFECT,
+                                RANGE_NONMODIFIABLE_EFFECT})
+RANGE_EFFECT_IDS = frozenset(
+    RANGE_CASTER_EFFECTS | RANGE_SPELL_EFFECTS | RANGE_LOCK_EFFECTS
+    | {RANGE_STEAL_EFFECT})
+
+
+def range_can_boost_of(level: Dict[str, Any]) -> Optional[bool]:
+    """Per-level `rangeCanBeBoosted` gate: True/False when a level row
+    carries it (raw `rangeCanBeBoosted` or graph `range_can_boost`), else
+    None (unknown/ungated). Only an explicit False gates pricing; an
+    absent field -- every pre-backfill graph row and every synthetic row
+    built before this wave -- prices exactly as before, so carriage is
+    opt-in by data, never a silent zero."""
+    if not isinstance(level, dict):
+        return None
+    for key in ("range_can_boost", "rangeCanBeBoosted"):
+        if key in level and level[key] is not None:
+            val = level[key]
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                return val.strip().lower() in ("1", "true", "yes")
+            try:
+                return bool(int(val))
+            except (TypeError, ValueError, OverflowError):
+                return None
+    return None
+
+
+def range_columns_for_effects(effects,
+                              range_can_boost: Optional[bool] = None
+                              ) -> Dict[str, float]:
+    """Range-modifier amounts one cast carries (normal effects, either key
+    convention). Returns:
+
+    `range_delta`        signed caster-range delta: 117/136 positive,
+                         116/135 negative, each the forceMinMax EV
+                         (`_shield_base_roll`: `value + (lo+hi)/2`, sentinel
+                         rows 0). GATED: when `range_can_boost is False`
+                         this prices 0 -- the shipped pin is spell 505's
+                         136 row (level rangeCanBeBoosted False). The gate
+                         keys on the CARRIER level row handed in here,
+                         the only level a row-build prices against.
+    `range_spell_delta`  signed delta on ONE referenced spell (281 +, 294
+                         -): `diceNum`/`dice_num` is the spell id, `value`
+                         the flat magnitude (abs), `diceSide` ignored.
+                         NOT gated by the carrier level's flag: shipped
+                         pairings are explicit spell-scoped overrides of
+                         non-boostable spells (2736/2737 -> 2734, all three
+                         levels rangeCanBeBoosted False; the same shape
+                         links most 281 carriers to False referenced
+                         spells), and 282 exists precisely to flip a
+                         False spell's boostability -- gating the explicit
+                         delta on the static flag would price the shipped
+                         family at ~0. One scalar slot: a second row for
+                         the same spell accumulates, a row for a different
+                         spell overwrites (last wins, the immunity/
+                         dispel-spell precedent; shipped residual: spell
+                         10239 carries two different referenced spells).
+    `range_spell`        that referenced spell id (0 = none).
+    `range_steal`        320 forceMinMax EV, unsigned (rows sum). NOT
+                         gated: a steal moves range by the victim's own
+                         pool, not by the carrier level's boostability.
+    `range_lock`         boostability toggle on the referenced spell:
+                         +1 = 2995 non-modifiable, -1 = 282 modifiable,
+                         0 = none (the roll_clamp signed-flag shape).
+                         Last row wins. NOT gated -- the toggle IS the
+                         gate state, so pricing it 0 on a False level
+                         would erase spell 9649's only unlock row.
+    `range_lock_spell`   the toggle's referenced spell id (0 = none).
+    """
+    out: Dict[str, float] = {
+        "range_delta": 0.0, "range_spell_delta": 0.0, "range_spell": 0.0,
+        "range_steal": 0.0, "range_lock": 0.0, "range_lock_spell": 0.0}
+    gated = range_can_boost is False
+    for effect in effects or []:
+        if not isinstance(effect, dict):
+            continue
+        eid = _int_field(effect, "effectId", "effect_id", default=-1)
+        if eid in RANGE_CASTER_EFFECTS:
+            if gated:
+                continue
+            amount = _shield_base_roll(effect)
+            if amount <= 0:
+                continue
+            out["range_delta"] += amount if eid in RANGE_CASTER_UP_EFFECTS \
+                else -amount
+        elif eid in RANGE_SPELL_EFFECTS:
+            ref = _int_field(effect, "diceNum", "dice_num")
+            if not ref:
+                continue
+            amount = abs(float(effect.get("value") or 0.0))
+            delta = amount if eid == RANGE_SPELL_UP_EFFECT else -amount
+            if out["range_spell"] == float(ref):
+                out["range_spell_delta"] += delta
+            else:
+                out["range_spell"] = float(ref)
+                out["range_spell_delta"] = delta
+        elif eid == RANGE_STEAL_EFFECT:
+            amount = _shield_base_roll(effect)
+            if amount > 0:
+                out["range_steal"] += amount
+        elif eid in RANGE_LOCK_EFFECTS:
+            ref = _int_field(effect, "diceNum", "dice_num")
+            out["range_lock"] = 1.0 if eid == RANGE_NONMODIFIABLE_EFFECT \
+                else -1.0
+            out["range_lock_spell"] = float(ref)
+    return out
+
 
 def buff_columns_for_effects(effects, caster_level=None,
-                             caster_max_hp=None) -> Dict[str, Any]:
+                             caster_max_hp=None,
+                             range_can_boost: Optional[bool] = None
+                             ) -> Dict[str, Any]:
     """Buff amounts one cast grants, per heuristic column (normal effects).
 
     Returns `buff_ap`/`buff_mp`/`buff_power`/`buff_range` scalars,
@@ -673,7 +840,9 @@ def buff_columns_for_effects(effects, caster_level=None,
     `shield_points_for_effects` (1040 flat / 1039 %HP / 2849 %level; a %
     family without its caster input prices 0, never a guessed unit).
     Multiple rows of a family sum, like shield. Unknown/negative families
-    price 0 (see the set notes above).
+    price 0 (see the set notes above). `range_can_boost=False` (explicit
+    only; absent prices as before) gates the range family to 0, mirroring
+    `range_columns_for_effects`' caster-delta gate.
 
     Pricing: every priced family above is `forceMinMax` in `class_Effects`,
     so `diceNum`/`diceSide` (raw) resp. `dice_num`/`dice_side` (jsonl) are
@@ -717,6 +886,13 @@ def buff_columns_for_effects(effects, caster_level=None,
         elif eid in BUFF_MP_EFFECTS:
             out["buff_mp"] += amount
         elif eid in BUFF_RANGE_EFFECTS:
+            # The range gate (see `range_columns_for_effects`): buff_range
+            # is the positive half of the same caster delta, so an explicit
+            # False level prices both at 0 rather than dead-signalling one
+            # through the heuristic while pricing the other into the
+            # physics table. Absent/True keeps the pre-existing price.
+            if range_can_boost is False:
+                continue
             out["buff_range"] += amount
         else:
             out["buff_power"] += amount
@@ -1150,12 +1326,21 @@ def mechanic_columns(level: Dict[str, Any],
            "duration_cut": 0.0, "dispel_spell": 0.0, "dispel_all": 0.0,
            "roll_clamp": 0.0, "roll_clamp_duration": 0.0,
            "immunity_spell": 0.0, "immunity_duration": 0.0,
-           "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0, "cooldown_set": -1.0}
+           "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0, "cooldown_set": -1.0,
+           "range_delta": 0.0, "range_spell_delta": 0.0, "range_spell": 0.0,
+           "range_steal": 0.0, "range_lock": 0.0, "range_lock_spell": 0.0}
     expanded = _expanded_effects(level, level_resolver)
+    # Range-modifier family (see `range_columns_for_effects`): caster delta
+    # gated on this level's explicit rangeCanBeBoosted, per-spell delta /
+    # steal / lock toggles ungated. Exec-carried range rows lump onto the
+    # parent level (the summon attribution residual).
+    _range_boost = range_can_boost_of(level)
+    out.update(range_columns_for_effects(expanded, _range_boost))
     # Heuristic buff columns (see `buff_columns_for_effects`): positive AP/
     # MP/range/power/%resist grants off the same expanded list; the shield
     # half reuses `shield_points_for_effects` on that list.
-    buff = buff_columns_for_effects(expanded, caster_level, caster_max_hp)
+    buff = buff_columns_for_effects(expanded, caster_level, caster_max_hp,
+                                    range_can_boost=_range_boost)
     out.update({"buff_ap": buff["buff_ap"], "buff_mp": buff["buff_mp"],
                 "buff_power": buff["buff_power"],
                 "buff_range": buff["buff_range"],
@@ -1279,6 +1464,15 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         "roll_clamp": 0.0, "roll_clamp_duration": 0.0,
         "immunity_spell": 0.0, "immunity_duration": 0.0,
         "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0, "cooldown_set": -1.0,
+        # Range-modifier family off the record (effect-id pricing lives in
+        # `range_columns_for_effects`; a prose/level record carrying the
+        # keys wins, anything else reads honest 0 -- the family defaults).
+        "range_delta": float(rec.get("range_delta") or 0.0),
+        "range_spell_delta": float(rec.get("range_spell_delta") or 0.0),
+        "range_spell": float(rec.get("range_spell") or 0.0),
+        "range_steal": float(rec.get("range_steal") or 0.0),
+        "range_lock": float(rec.get("range_lock") or 0.0),
+        "range_lock_spell": float(rec.get("range_lock_spell") or 0.0),
         # Heuristic buff columns off the record (`encode_level` prices them
         # from effect ids; official-prose records carry none -> honest 0).
         "buff_ap": float(rec.get("buff_ap") or 0.0),
