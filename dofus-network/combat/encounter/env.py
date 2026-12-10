@@ -1686,6 +1686,13 @@ def step(state: Dict[str, jax.Array],
                 tgt_power, jnp.full((batch,), _HEAL_POWER_INDEX, dtype=jnp.int32))
             self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_heal_power) / 100.0)
 
+        # Failsafe latch (mirror of the sequential actor_done guard): an
+        # illegal first repetition ends this actor's casting for the turn;
+        # the per-actor loop then advances exactly as it does for a pass.
+        # Bit-identical on every path it touches: range/team are fixed
+        # before the loop and AP/limits only tighten between repetitions,
+        # so a latched repetition was already a no-op.
+        cast_blocked = jnp.zeros((batch,), dtype=bool)
         for _ in range(cfg.casts_per_turn):
             tgt_alive = _gather_target(alive, tgt)
             legal = (real & (ap[:, i] >= f["ap"]) & tgt_alive
@@ -1705,6 +1712,8 @@ def step(state: Dict[str, jax.Array],
                 # AP spent) rather than AP-spend-then-fizzle; AP-spend unknown.
                 immune_match = (immunity_rounds[rows, tgt] > 0.0) & (immunity_spell_id[rows, tgt] == cast_spell_id) & (cast_spell_id >= 0.0)
                 legal = legal & ~immune_match
+            legal = legal & ~cast_blocked
+            cast_blocked = cast_blocked | (real & ~legal)
             landed = legal & ~f["ally"]
             if has_rules:
                 # The rule path recomputes the damage per repetition: a strip applied by the
@@ -2864,8 +2873,20 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         min_ap = jnp.min(tables["spell_ap"][:, i, :], axis=1)
         pass_done = act & is_pass & (moved_before | ~want_move)
         auto_done = act & ~is_pass & (ap[:, i] < min_ap)
+        # Illegal-cast failsafe: the stall signature is an env-illegal cast
+        # attempted after the walk with AP untouched since refill (no legal
+        # cast has landed this turn) -- re-presenting it loops forever
+        # because the mask-off cast spends no AP and never sets actor_done.
+        # End the actor's turn exactly as a pass does (AP spend already 0:
+        # `legal` gated the deduction above). A mask-off cast after a
+        # successful cast (ap below refill) stays a no-op, so the actor can
+        # still retarget or pass, as the cast-limit pins require.
+        refill = jnp.maximum(state["ap_max"][:, i] + ap_mod[:, i], 0.0)
+        illegal_done = (act & ~is_pass & ~legal & moved_before
+                        & (ap[:, i] >= refill - 1e-6))
         actor_done = at(actor_done)[:, i].set(
-            jnp.where(pass_done | auto_done, True, actor_done[:, i]))
+            jnp.where(pass_done | auto_done | illegal_done, True,
+                      actor_done[:, i]))
 
     cur_done = _gather_target(actor_done, turn_pos) | ~_gather_target(alive, turn_pos)
     slots = jnp.arange(n)[None, :]
@@ -3045,7 +3066,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     next_round = state["round"] + (flip & (acting == 1)).astype(jnp.int32)
     team_alive = jnp.stack([
         jnp.any(alive & (team == t), axis=1) for t in range(2)], axis=1)
-    terminal = (~team_alive[:, 0]) | (~team_alive[:, 1]) \
+    # A board already done stays terminal: without this, frozen steps at a
+    # round-cap draw (flip False while frozen) recomputed winner=-1 and
+    # overwrote the draw, so finished fights read as unfinished.
+    terminal = state["done"] | (~team_alive[:, 0]) | (~team_alive[:, 1]) \
         | (flip & (next_round >= cfg.max_rounds))
     both_dead = (~team_alive[:, 0]) & (~team_alive[:, 1])
     winner = jnp.where(

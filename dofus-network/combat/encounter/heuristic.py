@@ -22,9 +22,10 @@ from typing import Dict
 # invisible because the training box always has jax.
 from combat.encounter.backend import XP as jnp, at, jax
 
-from combat.encounter.env import (Config, _HEAL_POWER_INDEX, _as_pairwise,
-                                  _dist_legacy, _power_row_pick, _vec_or_scalar,
-                                  action_masks, dist_summary)
+from combat.encounter.env import (Config, LIMIT_TABLES, _HEAL_POWER_INDEX,
+                                  _as_pairwise, _dist_legacy, _grid_ctx,
+                                  _grid_pair_matrix, _power_row_pick,
+                                  _vec_or_scalar, action_masks, dist_summary)
 
 
 def _buff_info(tables: Dict[str, jax.Array]):
@@ -414,7 +415,7 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         # The env mask keys ally-ness off `spell_ally`, so a buff row the
         # adapter shipped ally=False is offered only on enemies. Rebuild
         # its target legality the ally way (same team incl. self, alive,
-        # AP affordable, range ignored -- env's own ally branch), for
+        # AP affordable, env range rule below -- not range-ignored), for
         # buff slots only; every other slot keeps the env mask verbatim.
         act_corr = acting_actor
         if getattr(cfg, "sequential_casts", False) and "turn_pos" in state:
@@ -422,11 +423,84 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
                 jnp.arange(cfg.n_actors)[None, :] == state["turn_pos"][:, None])
             if "actor_done" in state:
                 act_corr = act_corr & ~state["actor_done"]
+        # Env range rule for ally casts, mirrored from action_masks/step
+        # (`range_ok`): pairwise distance inside [rmin, rmax] over the
+        # MP-reachable interval (the walk+snap in step lands on a reachable
+        # legal distance, so current-distance-only would wrongly reject
+        # casts the env accepts after walking), with the ally+dist_legacy
+        # bypass and the vector self-pair pinned at 0. Grid boards read
+        # arena BFS distance in place of the pairwise entry, exactly as
+        # action_masks does; alignment/LoS stay step-enforced there (the
+        # sequential failsafe ends the turn if one slips through). Without
+        # this intersection the rebuild above admitted ally casts the env
+        # rejects on range (e.g. rmax=0 rows), and the illegal retry never
+        # terminated the actor's turn.
+        _pair = _as_pairwise(state["dist"])                  # [B,N,T]
+        _legacy = _dist_legacy(state)                        # [B]
+        _gctx = _grid_ctx(state)
+        if _gctx is not None:
+            _raw = _grid_pair_matrix(_gctx, _gctx["cell"])
+            _valid = (_gctx["row_valid"][:, None, None]
+                      & (_gctx["cell"][:, :, None] >= 0)
+                      & (_gctx["cell"][:, None, :] >= 0))
+            _pair = jnp.where(_valid, _raw, _pair)
+        _reach_lo = jnp.maximum(_pair - state["mp"][:, :, None], 1.0)
+        _reach_hi = jnp.minimum(_pair + state["mp"][:, :, None],
+                                float(cfg.max_dist))
+        _self_vec = (jnp.eye(cfg.n_actors, dtype=bool)[None, :, :]
+                     & ~_legacy[:, None, None])
+        _reach_lo = jnp.where(_self_vec, _pair, _reach_lo)
+        _reach_hi = jnp.where(_self_vec, _pair, _reach_hi)
+        _in_range = ((_reach_lo[:, :, None, :]
+                      <= tables["spell_rmax"][:, :, :, None])
+                     & (tables["spell_rmin"][:, :, :, None]
+                        <= _reach_hi[:, :, None, :]))       # [B,N,S,T]
+        _range_ok = jnp.where(
+            ally_eff[:, :, :, None] & _legacy[:, None, None, None],
+            jnp.ones_like(_in_range), _in_range)
         buff_legal = (act_corr[:, :, None, None]
                       & (state["ap"][:, :, None, None]
                          >= tables["spell_ap"][:, :, :, None])
                       & (team[:, :, None, None] == team[:, None, None, :])
-                      & state["alive"][:, None, None, :])
+                      & state["alive"][:, None, None, :]
+                      & _range_ok)
+        # Cast limits, mirrored from action_masks (per-turn/per-fight caps,
+        # cooldown counters, per-target cap): the rebuild above otherwise
+        # re-offers a capped buff every micro-step, and each retry is a
+        # no-op in env (measured: self-buff lands once, arms its cooldown,
+        # then loops at the leftover AP for the rest of the scan).
+        if any(_k in tables for _k in LIMIT_TABLES):
+            _bsz = state["hp"].shape[0]
+            _sdim = tables["spell_ap"].shape[2]
+            _cturn = state.get("cast_turn_counts",
+                               jnp.zeros((_bsz, cfg.n_actors, _sdim)))
+            _cfight = state.get("cast_fight_counts",
+                                jnp.zeros((_bsz, cfg.n_actors, _sdim)))
+            _ctarget = state.get(
+                "cast_target_counts",
+                jnp.zeros((_bsz, cfg.n_actors, _sdim, cfg.n_actors)))
+            if "cast_cooldowns" in state:
+                _cd = state["cast_cooldowns"]
+            elif "spell_initial_cooldown" in tables:
+                _cd = jnp.maximum(
+                    jnp.asarray(tables["spell_initial_cooldown"],
+                                dtype=jnp.float32), 0.0)
+            else:
+                _cd = jnp.zeros((_bsz, cfg.n_actors, _sdim))
+            _lim_ok = (_cd[:, :, :_sdim] <= 0.0)[:, :, :, None]
+            if "spell_max_cast_turn" in tables:
+                _lim = tables["spell_max_cast_turn"]
+                _lim_ok = _lim_ok & ((_lim <= 0.0)
+                                     | (_cturn < _lim))[:, :, :, None]
+            if "spell_max_cast_fight" in tables:
+                _lim = tables["spell_max_cast_fight"]
+                _lim_ok = _lim_ok & ((_lim <= 0.0)
+                                     | (_cfight < _lim))[:, :, :, None]
+            if "spell_max_cast_target" in tables:
+                _lim = tables["spell_max_cast_target"]
+                _lim_ok = _lim_ok & ((_lim[:, :, :, None] <= 0.0)
+                                     | (_ctarget < _lim[:, :, :, None]))
+            buff_legal = buff_legal & _lim_ok
         full_buff = jnp.zeros(legal.shape[:3], dtype=bool)
         full_buff = at(full_buff)[:, :, :cfg.spells].set(is_buff)
         full_legal = jnp.zeros(legal.shape, dtype=bool)

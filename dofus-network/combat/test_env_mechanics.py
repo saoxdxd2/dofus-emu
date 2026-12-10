@@ -4040,5 +4040,128 @@ class BuffHeuristicTests(unittest.TestCase):
         self.assertEqual(1, int(np.asarray(actions["spell"])[0, 1]))
 
 
+class IllegalCastTurnFailsafeTests(unittest.TestCase):
+    """An env-illegal ally cast must end the actor's turn, not stall it.
+
+    Bossdiag root cause #1: the heuristic's rebuilt buff legality admitted
+    ally casts the env rejects (pairwise range, e.g. rmax=0 rows); the
+    mask-off cast spent no AP and was not a pass, so one actor retried the
+    same cast for the rest of the 480-step scan. Pins: sequential advances
+    (actor_done set, turn_pos moves on, AP spend 0) after the walk-first
+    presentation, the team path advances past the actor in the same step,
+    and the heuristic rebuild mirrors the env range rule (legacy bypass
+    and MP-reachable casts preserved).
+    """
+
+    def _board(self, sequential=True, rmax0=0.0, mp0=3.0, legacy=False):
+        cfg = Config(allies=2, enemies=1, spells=2, max_rounds=8, max_dist=12,
+                     casts_per_turn=2, sequential_casts=sequential)
+        dist = ([[3.0, 3.0, 3.0]] if legacy else
+                [[[0.0, 10.0, 3.0], [10.0, 0.0, 3.0], [3.0, 3.0, 0.0]]])
+        spec = {
+            "hp": XP.asarray([[100.0, 100.0, 200.0]]),
+            "max_hp": XP.asarray([[100.0, 100.0, 200.0]]),
+            "ap_max": XP.asarray([[6.0, 6.0, 6.0]]),
+            "mp_max": XP.asarray([[mp0, 3.0, 3.0]]),
+            "power": XP.asarray([[0.0, 0.0, 0.0]]),
+            "res": XP.zeros((1, 3, 5)),
+            "dist": XP.asarray(dist, dtype=np.float32),
+            "initiative": XP.asarray([[3.0, 2.0, 1.0]]),
+            "alive": XP.asarray([[True, True, True]]),
+            "first_team": XP.asarray([0], dtype="int32"),
+        }
+
+        def col(rows, dtype=np.float32):
+            return XP.asarray(np.array([rows], dtype=dtype))
+
+        tables = {
+            "spell_ap": col([[2.0, 99.0]] * 3),
+            "spell_rmin": col([[1.0, 1.0]] * 3),
+            "spell_rmax": col([[rmax0, 6.0], [6.0, 6.0], [6.0, 6.0]]),
+            "spell_damage": col([[0.0, 0.0], [10.0, 0.0], [10.0, 0.0]]),
+            "spell_heal": col([[10.0, 0.0], [0.0, 0.0], [0.0, 0.0]]),
+            "spell_element": col([[0, 0], [1, 0], [1, 0]], np.int32),
+            "spell_ally": col([[True, False], [False, False],
+                               [False, False]], bool),
+        }
+        buff = np.zeros((1, 3, 2, 5), np.float32)
+        buff[0, 0, 0, 1] = 5.0                  # earth resist, actor 0 slot 0
+        tables["spell_buff_resist"] = XP.asarray(buff)
+        return spec, tables, cfg
+
+    @staticmethod
+    def _acts(per):
+        return {"move": XP.asarray([[p[0] for p in per]], dtype="int32"),
+                "spell": XP.asarray([[p[1] for p in per]], dtype="int32"),
+                "target": XP.asarray([[p[2] for p in per]], dtype="int32")}
+
+    def test_illegal_ally_cast_advances_turn_sequential(self):
+        _pass = (1, 2, 0)
+        spec, tables, cfg = self._board(sequential=True)
+        state = initial_state(spec, tables, cfg)
+        illegal = self._acts([(1, 0, 1), _pass, _pass])   # ally heal, rmax 0
+        state = step(state, illegal, tables, cfg)         # walk-first step
+        self.assertEqual(0, int(np.asarray(state["turn_pos"])[0]))
+        state = step(state, illegal, tables, cfg)         # identical retry
+        self.assertTrue(bool(np.asarray(state["actor_done"])[0, 0]),
+                        "illegal cast never ended the actor's turn (stall)")
+        self.assertEqual(1, int(np.asarray(state["turn_pos"])[0]))
+        self.assertEqual(100.0, float(np.asarray(state["hp"])[0, 1]),
+                         "out-of-range ally heal landed")
+        self.assertEqual(6.0, float(np.asarray(state["ap"])[0, 0]),
+                         "illegal cast spent AP")
+        # The next actor is reached and acts normally.
+        state = step(state, self._acts([_pass, (1, 0, 2), _pass]), tables, cfg)
+        self.assertEqual(190.0, float(np.asarray(state["hp"])[0, 2]))
+
+    def test_illegal_ally_cast_advances_turn_team(self):
+        _pass = (1, 2, 0)
+        spec, tables, cfg = self._board(sequential=False)
+        state = initial_state(spec, tables, cfg)
+        state = step(state, self._acts([(1, 0, 1), (1, 0, 2), _pass]),
+                     tables, cfg)
+        self.assertEqual(100.0, float(np.asarray(state["hp"])[0, 1]),
+                         "out-of-range ally heal landed")
+        self.assertEqual(180.0, float(np.asarray(state["hp"])[0, 2]),
+                         "second actor did not act past the illegal cast")
+        self.assertEqual(1, int(np.asarray(state["acting_team"])[0]),
+                         "team turn did not flip after the illegal cast")
+
+    def test_round_cap_draw_winner_survives_frozen_steps(self):
+        # Sequential terminal at the round cap is flip-gated; on frozen
+        # steps flip is False, and the recomputed winner overwrote the
+        # draw with -1, so finished cap-draw fights read as unfinished.
+        spec, tables, cfg = self._board(sequential=True)
+        cfg = replace(cfg, max_rounds=1)
+        state = initial_state(spec, tables, cfg)
+        all_pass = self._acts([(1, 2, 0)] * 3)
+        for _ in range(3):
+            state = step(state, all_pass, tables, cfg)
+        self.assertTrue(bool(np.asarray(state["done"])[0]))
+        self.assertEqual(2, int(np.asarray(state["winner"])[0]))
+        state = step(state, all_pass, tables, cfg)        # frozen step
+        self.assertEqual(2, int(np.asarray(state["winner"])[0]),
+                         "round-cap draw winner lost on a frozen step")
+
+    def test_buff_legality_mirrors_env_range(self):
+        from combat.encounter.heuristic import action_values
+
+        # Pairwise board, rmax=0 ally buff at distance 10: env rejects it.
+        spec, tables, cfg = self._board()
+        _v, legal, _a = action_values(initial_state(spec, tables, cfg),
+                                      tables, cfg)
+        self.assertFalse(bool(np.asarray(legal)[0, 0, 0, 1]))
+        # Legacy scalar board: the ally range bypass still applies.
+        spec, tables, cfg = self._board(legacy=True)
+        _v, legal, _a = action_values(initial_state(spec, tables, cfg),
+                                      tables, cfg)
+        self.assertTrue(bool(np.asarray(legal)[0, 0, 0, 1]))
+        # Pairwise but MP-reachable (walk+snap lands in range): preserved.
+        spec, tables, cfg = self._board(rmax0=6.0, mp0=6.0)
+        _v, legal, _a = action_values(initial_state(spec, tables, cfg),
+                                      tables, cfg)
+        self.assertTrue(bool(np.asarray(legal)[0, 0, 0, 1]))
+
+
 if __name__ == "__main__":
     unittest.main()
