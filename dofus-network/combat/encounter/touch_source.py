@@ -23,6 +23,7 @@ from combat.encounter.mechanics import (EXECUTE_SPELL_EFFECTS, NAMED_KIND,
                                         MechanicVocabulary,
                                         has_triggered_damage, lumped_damage,
                                         mechanic_columns, partition_damage,
+                                        partition_damage_by_elem,
                                         resolve_executed_effects)
 from combat.encounter.mechanics import (NAMED_KIND, STEAL_ELEMENTS,
                                         MechanicVocabulary, mechanic_columns)
@@ -351,7 +352,6 @@ class TouchData:
             caster_level=(caster_level if caster_level is not None
                           else level.get("minPlayerLevel")),
             caster_max_hp=caster_max_hp)
-        columns = mechanic_columns(level, getattr(self, "vocab", None))
         # Steal / HoT halves priced apart above (instant steal EV + element,
         # TB/TE heal ticks); `mechanic_columns` now also carries the
         # duration-cut / dispel / roll-clamp / immunity / cooldown-mod
@@ -385,6 +385,13 @@ class TouchData:
         # column to retain it by). Tick/state values themselves ride in
         # `columns` from `mechanic_columns`.
         split = partition_damage(level)
+        # Per-element tick vectors for the pure-tick element override below,
+        # from the same partition's by-element twin (identical guards and
+        # pricing as `split`): a refused partition (lumped fallback) reads
+        # zero here and its element rides `triggered_element` instead.
+        vec_split = partition_damage_by_elem(level)
+        tick_elem = {"TB": list(vec_split[1][0]) if vec_split and vec_split[1] else [0.0] * 5,
+                     "TE": list(vec_split[2][0]) if vec_split and vec_split[2] else [0.0] * 5}
         tick = (split[1] or split[2]) if split else None
         triggered_element = None
         if split is not None and tick:
@@ -456,7 +463,10 @@ class TouchData:
                 # half to the caster.
                 "ally": (heal > damage) or bool(summoned)
                         or (columns.get("shield_points", 0.0) > 0
-                            and damage == 0.0 and heal == 0.0),
+                            and damage == 0.0 and heal == 0.0)
+                        or (damage == 0.0
+                            and (columns["triggered_start_of_turn_heal"] > 0
+                                 or columns["triggered_end_of_turn_heal"] > 0)),
                 # Shipped cast limits, carried verbatim off the Touch level
                 # (`spelllevels_fr` camelCase, the same fields the graph
                 # snake_cases); pricing/selection above is untouched. 0 --
@@ -469,12 +479,10 @@ class TouchData:
                 "initial_cooldown": float(level.get("initialCooldown") or 0),
                 "global_cooldown": float(level.get("globalCooldown") or 0),
                 "min_cast_interval": float(level.get("minCastInterval") or 0),
-                # A pure heal-over-time spell has no instant heal line (timed
-                # rows are skipped above) but is still an ally cast: it lands
-                # on the ally it then ticks on.
-                "ally": (heal > damage) or bool(summoned)
-                        or (damage == 0.0 and (columns["triggered_start_of_turn_heal"] > 0
-                                               or columns["triggered_end_of_turn_heal"] > 0)),
+                # The heal-over-time ally clause rides the `ally` entry above:
+                # a pure HoT spell has no instant heal line (timed rows are
+                # skipped above) but is still an ally cast -- it lands on the
+                # ally it then ticks on.
                 **columns}
 
     def spec(self, monster_id: int, grade_index: int = 0) -> Optional[Dict[str, Any]]:
