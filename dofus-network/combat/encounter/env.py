@@ -67,6 +67,93 @@ _POINTS_XP = jnp.asarray(_grid_arenas.POINTS)                    # [560, 2]
 _POINT_LOOKUP_XP = jnp.asarray(_grid_arenas.POINT_LOOKUP)        # [W, H]
 _POINT_MIN_XY = _grid_arenas.POINT_MIN
 
+# Dest-cell raw-index semantics (S5 STEP-0 decision, option (b)
+# relative-offset decode): the 560 dest logits are NOT absolute cell
+# ids. `observe` carries no cell/coordinate/arena feature (actor head
+# `observe` below: same/alive/hp/ap/mp ratios, the nearest-enemy
+# distance scalar, initiative, power/resist; spell feats; side-mean
+# globals), so an absolute-id head is provably blind -- two boards
+# with identical obs but actors translated on different arenas share
+# one distribution over ids meaning different cells (w49-nnmore
+# SPEC SS2.1). Raw index k instead denotes the point-space
+# displacement `_DEST_OFFSETS_XP[k] = POINTS[k] - POINTS[272]` from the
+# ACTING actor's cell (272 is the lattice point (16,16), the centre of
+# the 33x34 point bbox): the same logit always means the same (dx, dy),
+# wherever the actor stands. Coverage measured on the full lattice:
+# every actor can name 140-560 dest cells (median 306) and every cell
+# within Manhattan 3 of the actor is representable; far-corner cells
+# outside the displacement set are mask-excluded, never mis-decoded.
+# Trajectories and `factor_logp` store the raw index (the logit axis);
+# mask/`step`/heuristic decode it at the env boundary. The obs-block
+# alternative (option (c), own-cell xy features) is the deferred S6
+# follow-up: it needs layout-width machinery in plan_value/live_policy
+# outside this slice. `_DEST_RAW_LUT` inverts displacement -> raw.
+_DEST_CENTER_CELL = 272
+_DEST_OFFSETS_XP = _POINTS_XP - _POINTS_XP[_DEST_CENTER_CELL]    # [560, 2]
+_off_list = [(int(x) - int(_grid_arenas.POINTS[_DEST_CENTER_CELL][0]),
+              int(y) - int(_grid_arenas.POINTS[_DEST_CENTER_CELL][1]))
+             for x, y in _grid_arenas.POINTS.tolist()]
+_DEST_DX_MIN = min(o[0] for o in _off_list)
+_DEST_DY_MIN = min(o[1] for o in _off_list)
+_DEST_OFF_W = max(o[0] for o in _off_list) - _DEST_DX_MIN + 1
+_DEST_OFF_H = max(o[1] for o in _off_list) - _DEST_DY_MIN + 1
+_lut_list = [[-1] * _DEST_OFF_H for _ in range(_DEST_OFF_W)]
+for _k, (_dx, _dy) in enumerate(_off_list):
+    _lut_list[_dx - _DEST_DX_MIN][_dy - _DEST_DY_MIN] = _k
+_DEST_RAW_LUT_XP = jnp.asarray(_lut_list, dtype=jnp.int32)       # [W', H']
+del _off_list, _lut_list, _k, _dx, _dy
+_DEST_SAMPLE_FOLD = 7919   # fold_in salt for dest draws (legacy stream untouched)
+
+
+def _dest_abs_table(cell):
+    """Absolute cell per raw dest index for actor cell(s) `cell` [...].
+
+    Returns int32 [..., 560]: actor point + displacement(raw), looked
+    up on the lattice; -1 where the target point is off-lattice or the
+    actor cell is invalid (< 0)."""
+    cell_b = jnp.asarray(cell).astype(jnp.int32)
+    clip = jnp.clip(cell_b, 0, 559)
+    px = _POINTS_XP[clip, 0]
+    py = _POINTS_XP[clip, 1]
+    tx = px[..., None] + _DEST_OFFSETS_XP[:, 0]
+    ty = py[..., None] + _DEST_OFFSETS_XP[:, 1]
+    ix, iy = tx - _POINT_MIN_XY[0], ty - _POINT_MIN_XY[1]
+    inb = ((ix >= 0) & (ix < _grid_arenas.POINT_W)
+           & (iy >= 0) & (iy < _grid_arenas.POINT_H)
+           & (cell_b[..., None] >= 0))
+    look_flat = _POINT_LOOKUP_XP.reshape(-1)
+    dest = jnp.take(look_flat, jnp.clip(ix * _grid_arenas.POINT_H + iy,
+                                        0, look_flat.shape[0] - 1))
+    return jnp.where(inb, dest, -1).astype(jnp.int32)
+
+
+def _dest_abs_from_raw(cell_i, raw):
+    """[B] actor cells + [B] raw dest indices -> absolute cells [B]
+    (-1 for an out-of-range raw index)."""
+    raw_i = jnp.asarray(raw).astype(jnp.int32)
+    tab = _dest_abs_table(cell_i)
+    got = jnp.take_along_axis(tab, jnp.clip(raw_i, 0, 559)[:, None],
+                              axis=1)[:, 0]
+    return jnp.where((raw_i >= 0) & (raw_i < 560), got, -1).astype(jnp.int32)
+
+
+def _dest_raw_from_abs(actor_cell, abs_cell):
+    """Broadcastable actor/abs cells -> raw dest index naming the
+    displacement actor->abs, or -1 when that displacement is not in
+    the 560-offset set (or either cell is invalid)."""
+    a = jnp.asarray(actor_cell).astype(jnp.int32)
+    b = jnp.asarray(abs_cell).astype(jnp.int32)
+    ca, cb = jnp.clip(a, 0, 559), jnp.clip(b, 0, 559)
+    dx = _POINTS_XP[cb, 0] - _POINTS_XP[ca, 0]
+    dy = _POINTS_XP[cb, 1] - _POINTS_XP[ca, 1]
+    ix, iy = dx - _DEST_DX_MIN, dy - _DEST_DY_MIN
+    inb = ((ix >= 0) & (ix < _DEST_OFF_W) & (iy >= 0) & (iy < _DEST_OFF_H)
+           & (a >= 0) & (b >= 0))
+    look_flat = _DEST_RAW_LUT_XP.reshape(-1)
+    raw = jnp.take(look_flat, jnp.clip(ix * _DEST_OFF_H + iy,
+                                       0, look_flat.shape[0] - 1))
+    return jnp.where(inb, raw, -1).astype(jnp.int32)
+
 
 @dataclass(frozen=True)
 class Config:
@@ -79,6 +166,14 @@ class Config:
     moves: int = 3
     sequential_casts: bool = False
     stochastic_damage: bool = False
+    # Dest-cell decode (S5): when True, `action_masks` carries a
+    # `"dest"` mask, `step` consumes actions["dest"] (raw relative
+    # offsets, see `_DEST_CENTER_CELL`) for grid move landings,
+    # teleport-kind1/throw landings and zone centers, and samplers
+    # emit it. Default False keeps every legacy dict and draw
+    # bit-identical; a dest action handed in under this flag off is
+    # ignored by `step`.
+    dest_cell: bool = False
 
     @property
     def n_actors(self) -> int:
@@ -576,7 +671,8 @@ def _grid_legality(ctx, arena, ca, cb, rmin, rmax, f, cell=None, alive=None,
 
 
 def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
-                     budget_steps, snap, f, rmin, rmax, carried_by=None):
+                     budget_steps, snap, f, rmin, rmax, carried_by=None,
+                     dest_cell=None, dest_on=None):
     """Exact reachable-cell search for actor slot i (replaces the greedy
     descent + freeze). BFS over walkable unoccupied cells (living actors
     other than the mover block cells, as in battle_solver.reachable) gives
@@ -652,15 +748,38 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
                       jnp.where(reachable, greedy_score, big))
     best = jnp.argmin(score, axis=1)
     chosen = cand[rows, best]
+    if dest_cell is not None:
+        # S5 dest landing: the NN's chosen cell wins whenever the BFS
+        # above reached it within budget through walkable unoccupied
+        # cells (`reach < 999` is exactly that set, budget-bounded).
+        # `dest_on` is the caller's gate (acting, not carried, on a
+        # grid row, dest valid and != start). Rows whose dest is out
+        # of reach keep the plain legacy gate below (`applies` is the
+        # unmodified legacy direction gate): an unreachable dest on a
+        # hold row must stay put, not take a scored walk.
+        reach_dest = jnp.take_along_axis(
+            reach, jnp.clip(dest_cell, 0, 559)[:, None], axis=1)[:, 0]
+        ok = dest_on & (dest_cell >= 0) & (reach_dest < 999)
+        chosen = jnp.where(ok, dest_cell, chosen)
+        applies = applies | ok
     return at(cell)[:, i].set(jnp.where(applies, chosen, start))
 
 
 def _grid_move(ctx, cell, dist, i, tgt, alive, team, direction, budget,
-               act, real, use_ref, f, cfg, carried_by=None):
+               act, real, use_ref, f, cfg, carried_by=None, dest_cell=None):
     """One grid walk (wave-1 movement rule): cells move on the arena graph,
     then every grid row's pairwise matrix is re-gathered from cells -- no
     delta maintenance in grid mode. Destination-cell move actions are
-    wave 2; the move head (-1/0/+1) is unchanged."""
+    wave 2; the move head (-1/0/+1) is unchanged.
+
+    S5: `dest_cell` is the actor's ABSOLUTE destination cell decoded
+    from the raw dest action against the pre-walk cell (callers own
+    the relative->absolute translation). When it is valid, != the
+    start cell and BFS-reachable within budget, the walk lands there
+    exactly (move head direction ignored on those rows); every other
+    row takes the legacy scored landing bit for bit. dest == start
+    reads as "no destination instruction" so hold/heuristic rows keep
+    the legacy direction walk."""
     rows = jnp.arange(cell.shape[0])
     enemy = alive & (team != team[:, i][:, None])
     masked = jnp.where(enemy, dist[:, i, :], 1.0e9)
@@ -669,6 +788,13 @@ def _grid_move(ctx, cell, dist, i, tgt, alive, team, direction, budget,
     ref_cell = cell[rows, ref_idx]
     applies = (ctx["row_valid"] & act & (cell[:, i] >= 0) & (ref_cell >= 0)
                & (direction != 0.0))
+    dest_on = None
+    if dest_cell is not None:
+        # Gate only; the walk gate itself stays the legacy `applies`
+        # plus (inside `_grid_exact_move`) dest rows whose dest the
+        # BFS actually reached -- see there.
+        dest_on = (ctx["row_valid"] & act & (cell[:, i] >= 0)
+                   & (dest_cell >= 0) & (dest_cell != cell[:, i]))
     steps = jnp.clip(jnp.floor(budget), 0, _GRID_MAX_STEPS).astype(jnp.int32)
     approach = direction < 0.0
     # Exact snap: approach-to-cast rows search every reachable cell for a
@@ -678,8 +804,13 @@ def _grid_move(ctx, cell, dist, i, tgt, alive, team, direction, budget,
     snap_legal = applies & real & ~use_ref & approach
     moved = _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies,
                              approach, steps, snap_legal, f,
-                             f["rmin"], f["rmax"], carried_by=carried_by)
-    moved = jnp.where(applies[:, None], moved, cell)
+                             f["rmin"], f["rmax"], carried_by=carried_by,
+                             dest_cell=dest_cell, dest_on=dest_on)
+    # `_grid_exact_move` already returned the start cell on rows where
+    # neither the legacy gate nor a reached dest applied, so admitting
+    # dest_on rows here cannot resurrect a scored walk.
+    applies_out = applies if dest_on is None else (applies | dest_on)
+    moved = jnp.where(applies_out[:, None], moved, cell)
     dist = _grid_recompute_dist(ctx, moved, dist, cfg)
     return moved, dist
 
@@ -1114,7 +1245,7 @@ def _zone_trap_landings(hp, shield, zones, cell, landing_mask, team,
 
 
 def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
-                     res_eff, rows, i, tgt, f, landed):
+                     res_eff, rows, i, tgt, f, landed, dest_row=None):
     """One landed cast's zone arms, after push/teleport positional
     application: spawn (kinds 1/2), dissipate (kinds 6/7); bomb
     kinds 3/4/5 are a documented no-op in v1 (their rows carry
@@ -1132,6 +1263,12 @@ def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
     kind_c, owner_c, dmg_c, elem_c, spell_c, endturn_c, rounds_c = zones
     kind_f = f["zone_kind"]
     center = cell[rows, tgt]
+    if dest_row is not None:
+        # S5: the dest action names the placement center when it is a
+        # lattice walkable cell; anything else (absent carried as the
+        # caller's -1, unwalkable) keeps the S4 target-cell center.
+        _d = dest_row.astype(jnp.int32)
+        center = jnp.where(_grid_walkable_dest(grid, _d), _d, center)
     spawn_on = (landed & grid["row_valid"] & (center >= 0)
                 & ((kind_f == 1.0) | (kind_f == 2.0)))
     cand = jnp.arange(_ZONE_CELLS)[None, :]
@@ -2395,9 +2532,13 @@ def step(state: Dict[str, jax.Array],
     move = actions["move"].astype(jnp.int32)
     spell = actions["spell"].astype(jnp.int32)
     target = actions["target"].astype(jnp.int32)
-    # S5 dest head, read defensively: absent today, so kind1 no-ops and
-    # throw drops in place until the dual-decode lands.
+    # S5 dest head, raw relative offsets (see `_DEST_CENTER_CELL`).
+    # Consumed only behind `cfg.dest_cell`: an absent dest (legacy /
+    # empirical rows) keeps the S3 no-op kind1 and legacy walk, and a
+    # dest handed in under the flag off is ignored bit for bit.
     dest_row_all = actions.get("dest")
+    _dest_on_cfg = bool(getattr(cfg, "dest_cell", False)) \
+        and dest_row_all is not None
 
     # Slot order is the initiative order after sorting in the dataset builder.
     # A simple sequential loop is enough: each actor reads the state left by
@@ -2485,6 +2626,12 @@ def step(state: Dict[str, jax.Array],
         landed_tgt = jnp.where(snap, jnp.clip(walked, land_lo, land_hi), walked)
         delta = jnp.where(act, jnp.where(use_ref, walked_ref - ref_dist,
                                          landed_tgt - pair_tgt), 0.0)
+        # S5: decode this actor's dest against its PRE-WALK cell once;
+        # walk landing, teleport-kind1/throw and zone center all read
+        # the same absolute target this step.
+        _dest_abs_i = (_dest_abs_from_raw(cell[:, i],
+                                          dest_row_all[rows, i])
+                       if (_dest_on_cfg and grid is not None) else None)
         if grid is not None:
             # Grid rows walk cells on the arena graph and re-gather dist;
             # fallback rows keep the pairwise delta path (delta above).
@@ -2495,7 +2642,8 @@ def step(state: Dict[str, jax.Array],
             _walk_act = act & (carried_by[:, i] < 0)
             new_cell, grid_dist = _grid_move(
                 grid, cell, dist, i, tgt, alive, team, direction, budget,
-                _walk_act, real, use_ref, f, cfg, carried_by=carried_by)
+                _walk_act, real, use_ref, f, cfg, carried_by=carried_by,
+                dest_cell=_dest_abs_i)
             cell = jnp.where(grid["row_valid"][:, None], new_cell, cell)
             _walked = (grid["row_valid"] & _walk_act
                        & (cell[rows, i] != _old_i_cell))
@@ -3129,8 +3277,9 @@ def step(state: Dict[str, jax.Array],
             if has_teleport and grid is not None:
                 # Positional block (team): after push application, before
                 # the ap-delta anchor; gate is `legal`, not `landed`.
-                _dest_row = (dest_row_all[rows, i]
-                             if dest_row_all is not None else None)
+                # S5: `_dest_abs_i` is already absolute (decoded pre-walk
+                # above); absent dest keeps the S3 None no-op.
+                _dest_row = _dest_abs_i
                 _cell_pre_pos = cell
                 (cell, prev_cell, turn_start_cell,
                  carried_by, _pos_moved) = _grid_teleport_apply(
@@ -3156,7 +3305,7 @@ def step(state: Dict[str, jax.Array],
                 hp, _zone_shield, zones = _zone_cast_apply(
                     grid, zones, cell, hp,
                     shield if has_shield else None, team, power_eff,
-                    res_eff, rows, i, tgt, f, landed)
+                    res_eff, rows, i, tgt, f, landed, dest_row=_dest_abs_i)
                 if has_shield:
                     shield = _zone_shield
             if ("spell_ap_delta" in tables or "spell_mp_delta" in tables
@@ -3742,7 +3891,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     move_a = actions["move"].astype(jnp.int32)
     spell_a = actions["spell"].astype(jnp.int32)
     target_a = actions["target"].astype(jnp.int32)
-    dest_row_all = actions.get("dest")  # S5 head; absent -> kind1/throw v1
+    dest_row_all = actions.get("dest")  # S5 raw offsets; cfg-gated below
+    _dest_on_cfg = bool(getattr(cfg, "dest_cell", False)) \
+        and dest_row_all is not None
     still_running = ~state["done"]
 
     for i in range(n):
@@ -3791,6 +3942,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         delta = jnp.where(act & do_walk,
                           jnp.where(use_ref, walked_ref - ref_dist,
                                     landed_tgt - pair_tgt), 0.0)
+        # S5 (seq twin): decode dest against the pre-walk cell once.
+        _dest_abs_i = (_dest_abs_from_raw(cell[:, i],
+                                          dest_row_all[rows, i])
+                       if (_dest_on_cfg and grid is not None) else None)
         if grid is not None:
             # Carried holders do not walk (team twin); a landed walk stamps
             # prev_cell with the pre-walk cell, carried actors follow.
@@ -3799,7 +3954,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             new_cell, grid_dist = _grid_move(
                 grid, cell, dist, i, tgt, alive, team, direction, budget,
                 _walk_act, _walk_act & ~is_pass,
-                use_ref, f, cfg, carried_by=carried_by)
+                use_ref, f, cfg, carried_by=carried_by,
+                dest_cell=_dest_abs_i)
             cell = jnp.where(grid["row_valid"][:, None], new_cell, cell)
             _walked = (grid["row_valid"] & _walk_act
                        & (cell[rows, i] != _old_i_cell))
@@ -4329,8 +4485,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         if has_teleport and grid is not None:
             # Positional block (sequential twin): after push application,
             # before the ap-delta anchor; gate is `legal`, not `landed`.
-            _dest_row = (dest_row_all[rows, i]
-                         if dest_row_all is not None else None)
+            _dest_row = _dest_abs_i
             _cell_pre_pos = cell
             (cell, prev_cell, turn_start_cell,
              carried_by, _pos_moved) = _grid_teleport_apply(
@@ -4349,7 +4504,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         if has_zone and grid is not None:
             hp, _zone_shield, zones = _zone_cast_apply(
                 grid, zones, cell, hp, shield if has_shield else None,
-                team, power_eff, res_eff, rows, i, tgt, f, landed)
+                team, power_eff, res_eff, rows, i, tgt, f, landed,
+                dest_row=_dest_abs_i)
             if has_shield:
                 shield = _zone_shield
         if ("spell_ap_delta" in tables or "spell_mp_delta" in tables
@@ -4935,6 +5091,47 @@ def observe(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
     return obs, glob, attn_mask
 
 
+def _dest_mask(state, tables, cfg, act, ctx):
+    """Legal raw dest indices [B, N, 560] for the S5 dest head.
+
+    A raw index is legal when its decoded absolute cell (actor point
+    + displacement, else -1) is on-lattice, walkable in the row's
+    arena, not occupied by a living non-carried actor other than the
+    mover, and reachable: arena BFS distance from the actor's cell
+    within its MP (walk reach), or -- when the actor's kit carries a
+    teleport-kind1 spell -- any such cell (teleport reach; per-spell
+    range/AP stay step-enforced, the mask is per-actor like the move
+    head). Non-grid rows get an all-False mask: dest sampling there
+    is uniform noise `step` ignores, and the dest logp is the
+    constant -log(560) with zero gradient (pairwise inert)."""
+    batch, n = act.shape
+    if ctx is None:
+        return jnp.zeros((batch, n, 560), dtype=bool)
+    own = ctx["cell"]
+    abs_tab = _dest_abs_table(own)                              # [B,N,560]
+    p = ctx["wstack"].shape[0]
+    arena_b = jnp.broadcast_to(ctx["arena"][:, None, None], abs_tab.shape)
+    walk = jnp.take(ctx["wstack"].reshape(-1),
+                    jnp.clip(arena_b, 0, p - 1) * 560
+                    + jnp.clip(abs_tab, 0, 559)).astype(bool)
+    carried = state.get("carried_by",
+                        jnp.full((batch, n), -1, dtype=jnp.int32))
+    occ_src = state["alive"] & (carried < 0)                    # [B,N] movers' blockers
+    idx = jnp.arange(n)
+    occ = jnp.any(occ_src[:, None, None, :]
+                  & (abs_tab[..., None] == own[:, None, None, :])
+                  & (idx[None, :, None, None] != idx[None, None, None, :]),
+                  axis=-1)
+    dists = _grid_pair(ctx, arena_b, own[:, :, None], abs_tab)
+    walk_reach = (dists < 999) & (dists <= jnp.floor(state["mp"])[:, :, None])
+    tp_reach = jnp.zeros((batch, n), dtype=bool)
+    if "spell_teleport_kind" in tables:
+        tp_reach = jnp.any(tables["spell_teleport_kind"] == 1.0, axis=2)
+    return (ctx["row_valid"][:, None, None] & act[:, :, None]
+            & (abs_tab >= 0) & walk & ~occ
+            & (walk_reach | tp_reach[:, :, None]))
+
+
 def action_masks(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
                  cfg: Config) -> Dict[str, jax.Array]:
     """Legal (move, spell, target-per-spell) actions for every actor.
@@ -5063,12 +5260,18 @@ def action_masks(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
     spell_mask = at(spell_mask)[:, :, pass_index].set(act)
     target_mask = at(target_mask)[:, :, pass_index, 0].set(act)
 
-    return {
+    masks_out = {
         "move": move_mask,
         "spell": spell_mask,
         "target": target_mask,
         "actor": act,
     }
+    if getattr(cfg, "dest_cell", False):
+        # S5: gated on the cfg flag only -- flag off keeps the legacy
+        # dict bit-identical (SPEC SS5.1). Grid awareness lives inside
+        # `_dest_mask` (no grid ctx -> all-False inert mask).
+        masks_out["dest"] = _dest_mask(state, tables, cfg, act, _gctx)
+    return masks_out
 
 
 def terminal_reward(winner: jax.Array, acting_team: jax.Array) -> jax.Array:
@@ -5105,7 +5308,21 @@ def sample_actions(key: jax.Array,
     logp = _action_logp(move_logits, spell_logits, target_logits,
                         {"move": move, "spell": spell, "target": target},
                         cfg)
-    return {"move": move, "spell": spell, "target": target, "logp": logp}
+    out = {"move": move, "spell": spell, "target": target, "logp": logp}
+    if "dest" in logits and "dest" in masks:
+        # S5: parallel dest categorical (raw offsets), drawn from a
+        # fold-in substream so the legacy split(key, 3) draws above --
+        # hence move/spell/target on any seed -- are bit-identical
+        # with or without the dest head. Logp mirrors
+        # `model.factor_logp`'s dest term exactly.
+        dest_logits = jnp.where(masks["dest"], logits["dest"], neg)
+        dest = jax.random.categorical(
+            jax.random.fold_in(key, _DEST_SAMPLE_FOLD), dest_logits)
+        dest_lp = jnp.take_along_axis(
+            log_softmax(dest_logits, axis=-1), dest[..., None], axis=-1)[..., 0]
+        out["logp"] = logp + dest_lp
+        out["dest"] = dest
+    return out
 
 
 def sample_random_actions(key: jax.Array, masks: Dict[str, jax.Array],
@@ -5119,7 +5336,12 @@ def sample_random_actions(key: jax.Array, masks: Dict[str, jax.Array],
         masks["target"], spell[..., None, None], axis=2)[:, :, 0, :]
     target = jax.random.categorical(k_target, jnp.where(chosen_mask, 0.0, neg))
     target = jnp.where(spell < cfg.spells, target, 0)
-    return {"move": move, "spell": spell, "target": target}
+    out = {"move": move, "spell": spell, "target": target}
+    if "dest" in masks:
+        out["dest"] = jax.random.categorical(
+            jax.random.fold_in(key, _DEST_SAMPLE_FOLD),
+            jnp.where(masks["dest"], 0.0, neg))
+    return out
 
 
 def _action_logp(move_logits: jax.Array, spell_logits: jax.Array,

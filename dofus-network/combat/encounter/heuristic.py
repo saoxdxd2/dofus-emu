@@ -23,7 +23,8 @@ from typing import Dict
 from combat.encounter.backend import XP as jnp, at, jax
 
 from combat.encounter.env import (Config, LIMIT_TABLES, _HEAL_POWER_INDEX,
-                                  _as_pairwise, _dist_legacy, _grid_ctx,
+                                  _as_pairwise, _dest_raw_from_abs,
+                                  _dist_legacy, _grid_ctx, _grid_pair,
                                   _grid_pair_matrix, _power_row_pick,
                                   _vec_or_scalar, action_masks, dist_summary)
 
@@ -1006,9 +1007,65 @@ def heuristic_actions(state: Dict[str, jax.Array],
     away = 4 if cfg.n_moves == 5 else 2
     move = jnp.where(delta < 0, 0, jnp.where(delta > 0, away, 1))
     move = jnp.where(acting_actor & (has_real | jnp.any(candidate, axis=2)), move, 1)
-    return {"move": move.astype(jnp.int32),
-            "spell": jnp.where(acting_actor, spell, cfg.spells).astype(jnp.int32),
-            "target": jnp.where(acting_actor, target, 0).astype(jnp.int32)}
+    out = {"move": move.astype(jnp.int32),
+           "spell": jnp.where(acting_actor, spell, cfg.spells).astype(jnp.int32),
+           "target": jnp.where(acting_actor, target, 0).astype(jnp.int32)}
+    if getattr(cfg, "dest_cell", False):
+        # S5 dual-decode: in dest mode the heuristic names a raw dest
+        # consistent with its chosen spell (kind1: nearest walkable
+        # unoccupied cell to the target, solver precedent; zone kinds
+        # 1/2: the target cell; anything else: its own cell, which
+        # `step` reads as no destination instruction so the legacy
+        # direction walk above is preserved). Emitted only on grid
+        # rows behind the cfg flag; legacy return is untouched.
+        _ctx = _grid_ctx(state)
+        if _ctx is not None:
+            out["dest"] = _heuristic_dest(state, tables, cfg, _ctx,
+                                          spell, target)
+    return out
+
+
+def _heuristic_dest(state, tables, cfg, ctx, spell, target):
+    """Raw dest indices [B, N] for `heuristic_actions`' chosen actions."""
+    batch, n = state["team"].shape
+    rows = jnp.arange(batch)[:, None]
+    own = ctx["cell"]                                       # [B, N]
+    tgt_cell = own[rows, target]                            # [B, N]
+    slot = jnp.clip(spell, 0, cfg.spells - 1)
+    real = spell < cfg.spells
+    def _chosen(key):
+        if key not in tables:
+            return jnp.zeros((batch, n))
+        return jnp.take_along_axis(tables[key], slot[..., None],
+                                   axis=2)[..., 0]
+    kind1 = real & (_chosen("spell_teleport_kind") == 1.0)
+    _zk = _chosen("spell_zone_kind")
+    zone = real & ((_zk == 1.0) | (_zk == 2.0))
+    cand = jnp.arange(560)[None, None, :]                   # [1,1,560]
+    arena_b = jnp.broadcast_to(ctx["arena"][:, None, None],
+                               (batch, n, 560))
+    cand_b = jnp.broadcast_to(cand, (batch, n, 560))
+    d_tc = _grid_pair(ctx, arena_b, cand_b, tgt_cell[:, :, None])
+    p = ctx["wstack"].shape[0]
+    walk = jnp.take(ctx["wstack"].reshape(-1),
+                    jnp.clip(arena_b, 0, p - 1) * 560 + cand_b).astype(bool)
+    carried = state.get("carried_by",
+                        jnp.full((batch, n), -1, dtype=jnp.int32))
+    occ_src = state["alive"] & (carried < 0)
+    idx = jnp.arange(n)
+    occ = jnp.any(occ_src[:, None, None, :]
+                  & (ctx["cell"][:, None, None, :] == cand_b[..., None])
+                  & (idx[None, :, None, None] != idx[None, None, None, :]),
+                  axis=-1)
+    score = jnp.where(ctx["row_valid"][:, None, None] & walk & ~occ
+                      & (d_tc < 999), d_tc, 9999.0)
+    near_tgt = jnp.argmin(score, axis=2).astype(jnp.int32)
+    intended = own
+    intended = jnp.where(zone, tgt_cell, intended)
+    intended = jnp.where(kind1, near_tgt, intended)
+    raw = _dest_raw_from_abs(own, intended)
+    own_raw = _dest_raw_from_abs(own, own)
+    return jnp.where(raw >= 0, raw, own_raw).astype(jnp.int32)
 
 
 def jax_one_hot(values: jax.Array, depth: int) -> jax.Array:

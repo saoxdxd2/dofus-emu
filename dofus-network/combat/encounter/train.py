@@ -40,8 +40,9 @@ except ImportError:  # the installed interpreter has no jax (see combat/encounte
 
 from combat.encounter import model
 from combat.encounter.env import (MECH_TABLES, RULE_KINDS, SUMMON_TABLES,
-                                  Config, action_masks, initial_state, observe,
-                                  sample_actions, sample_random_actions, step,
+                                  Config, _dest_raw_from_abs, action_masks,
+                                  initial_state, observe, sample_actions,
+                                  sample_random_actions, step,
                                   terminal_reward)
 
 
@@ -139,7 +140,9 @@ def _policy_logits(params, obs, glob, amask, state, cfg):
     `t_bias`, same `value_readout`); keep the two in sync if the heads change.
     """
     if not (getattr(cfg, "sequential_casts", False) and "turn_pos" in state):
-        return model.forward(params, obs, glob, amask)
+        return model.forward(
+            params, obs, glob, amask,
+            dest_cell=bool(getattr(cfg, "dest_cell", False)))
     actors, glob_token = model.trunk(params, obs, glob, amask)
     hidden = params["enc1"][0].shape[1]
     count = jnp.maximum(jnp.sum(amask, axis=1, keepdims=True), 1.0)
@@ -166,7 +169,39 @@ def _policy_logits(params, obs, glob, amask, state, cfg):
                       dtype=spell_row.dtype).at[rows, idx].set(spell_row)
     target = jnp.zeros((batch, n_actors) + target_row.shape[1:],
                        dtype=target_row.dtype).at[rows, idx].set(target_row)
-    return {"move": move, "spell": spell, "target": target, "value": value}
+    out = {"move": move, "spell": spell, "target": target, "value": value}
+    _dest_head = model.dest_head(params) \
+        if bool(getattr(cfg, "dest_cell", False)) else None
+    if _dest_head is not None:
+        # S5 dest row (seq-sliced twin of the plain forward): only the
+        # acting token's dest logits are computed, zero-padded back to
+        # [B, N, 560] like the other heads; non-acting rows are masked
+        # illegal downstream, exactly as move/spell padding is.
+        _dw, _db = _dest_head
+        dest_row = act @ _dw + _db                                # [B, 560]
+        out["dest"] = jnp.zeros(
+            (batch, n_actors, dest_row.shape[-1]),
+            dtype=dest_row.dtype).at[rows, idx].set(dest_row)
+    return out
+
+
+def _ensure_dest_head(params, cfg, seed: int):
+    """Default-fill the dest head on a pre-S5 (legacy) param tree.
+
+    Behind `cfg.dest_cell`, a resumed legacy checkpoint has no `dest`
+    entry: graft a fresh head from a DEDICATED key (never the training
+    stream, so the run's RNG sequence is unchanged) and leave every
+    legacy array untouched. No-op when the flag is off or the head is
+    already present. `model.init_params` draws the head itself on a
+    fresh run, so this only fires on warmstart resumes."""
+    if not bool(getattr(cfg, "dest_cell", False)):
+        return params
+    if model.dest_head(params) is not None:
+        return params
+    hidden = int(params["enc1"][0].shape[1])
+    graft = model.dense(jax.random.PRNGKey(int(seed) + 777), hidden,
+                        model.DEST_CELLS)
+    return {**params, "dest": graft}
 
 
 def _tree_zeros(params) -> Any:
@@ -762,6 +797,12 @@ def _opponent_actions(state, tables, cfg, opponent: str,
         has = tables["emp_has_kit"]
         blended = {k: jnp.where(has, emp[k], heur[k])
                    for k in ("move", "spell", "target")}
+        if "dest" in heur:
+            # S5 dual-decode: the empirical opponent carries no dest
+            # (absent -> legacy move path in `step`); kit rows ride
+            # the heuristic dest (own-cell/no-op off kind1/zone rows),
+            # non-kit rows are the heuristic's own.
+            blended["dest"] = heur["dest"]
         return blended, state["acting_team"] == 0
     if masks is None:
         masks = action_masks(state, tables, cfg)
@@ -787,6 +828,7 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             logits = _policy_logits(params, obs, glob, amask, state, cfg)
             acts = sample_actions(k1, logits, masks, cfg)
             policy_logp = acts["logp"]
+            _policy_dest = acts.get("dest")
             own = jnp.ones_like(state["done"])
             if opponent != "self":
                 other, _ = _opponent_actions(state, tables, cfg, opponent, k2,
@@ -796,6 +838,21 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
                 use_other = state["acting_team"] == 1
                 acts = {k: jnp.where(use_other[:, None], other[k], acts[k])
                         for k in ("move", "spell", "target")}
+                if _policy_dest is not None:
+                    # S5: opponent rows never inherit the policy's dest
+                    # (and vice versa). A dest-less opponent (legacy
+                    # heuristic off-grid, empirical rows) decodes to
+                    # its own cell -- `step` reads that as no
+                    # destination instruction, i.e. the legacy move.
+                    if "dest" in other:
+                        _other_dest = other["dest"]
+                    else:
+                        _cell = state.get(
+                            "cell",
+                            jnp.full_like(state["team"], -1))
+                        _other_dest = _dest_raw_from_abs(_cell, _cell)
+                    acts = {**acts, "dest": jnp.where(
+                        use_other[:, None], _other_dest, _policy_dest)}
                 own = ~use_other
             out = {
                 "obs": obs, "glob": glob, "amask": amask,
@@ -806,6 +863,11 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
                 "move_mask": masks["move"], "spell_mask": masks["spell"],
                 "target_mask": masks["target"], "actor_mask": masks["actor"],
             }
+            if "dest" in acts:
+                # Key names are load-bearing: `prepare_batch` flattens
+                # ndim-3 `dest` and `_mask`-suffixed `dest_mask`.
+                out["dest"] = acts["dest"]
+                out["dest_mask"] = masks["dest"]
             state = step(state, acts, tables, cfg, key=k2)
             return (state, k2), out
         return body
@@ -949,7 +1011,10 @@ def _make_eval_body_fn(cfg: Config, opponent: str, player: str, blind: tuple):
                 chosen = sample_random_actions(k1, masks, cfg)
             else:
                 logits = _policy_logits(params, obs, glob, amask, state, cfg)
-                chosen = (model.greedy_actions(logits, masks, cfg) if player == "greedy"
+                _use_dest = (bool(getattr(cfg, "dest_cell", False))
+                             and "dest" in masks and "dest" in logits)
+                chosen = (model.greedy_actions(logits, masks, cfg,
+                                               dest_cell=_use_dest) if player == "greedy"
                           else sample_actions(k1, logits, masks, cfg))
             if opponent == "random":
                 other = sample_random_actions(k2, masks, cfg)
@@ -962,6 +1027,15 @@ def _make_eval_body_fn(cfg: Config, opponent: str, player: str, blind: tuple):
                 use_other = state["acting_team"] == 1
                 acts = {k: jnp.where(use_other[:, None], other[k], chosen[k])
                         for k in ("move", "spell", "target")}
+                if "dest" in chosen and "dest" in other:
+                    acts = {**acts, "dest": jnp.where(
+                        use_other[:, None], other["dest"], chosen["dest"])}
+                elif "dest" in chosen:
+                    _cell = state.get("cell",
+                                      jnp.full_like(state["team"], -1))
+                    acts = {**acts, "dest": jnp.where(
+                        use_other[:, None],
+                        _dest_raw_from_abs(_cell, _cell), chosen["dest"])}
             else:
                 acts = chosen
             state = step(state, acts, tables, cfg, key=k2)
@@ -1155,13 +1229,24 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
 
 def make_loss(cfg: Config, ent_coef: float = 0.01):
     def loss_fn(params, batch):
+        # S5: the dest factor joins only when cfg asks AND the batch
+        # carries a stored dest/dest_mask AND params carry the head --
+        # a legacy batch (or legacy params) scores the byte-identical
+        # legacy loss, so resumed pre-S5 trajectories train clean.
+        use_dest = (bool(getattr(cfg, "dest_cell", False))
+                    and "dest" in batch and "dest_mask" in batch
+                    and model.dest_head(params) is not None)
         logits = model.forward(params, batch["obs"], batch["glob"],
-                               batch["amask"])
+                               batch["amask"], dest_cell=use_dest)
         actions = {"move": batch["move"], "spell": batch["spell"],
                    "target": batch["target"]}
         masks = {"move": batch["move_mask"], "spell": batch["spell_mask"],
                  "target": batch["target_mask"]}
-        logp, ent = model.factor_logp(logits, masks, actions, cfg)
+        if use_dest:
+            actions["dest"] = batch["dest"]
+            masks["dest"] = batch["dest_mask"]
+        logp, ent = model.factor_logp(logits, masks, actions, cfg,
+                                      dest_cell=use_dest)
         valid = batch["valid"].astype(jnp.float32)
         adv = batch["ret"] - batch["value"]
         count = jnp.maximum(jnp.sum(valid), 1.0)
@@ -1213,7 +1298,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     cfg = Config(allies=args.allies, enemies=args.enemies,
                  max_rounds=args.max_rounds, spells=args.spells,
                  sequential_casts=bool(getattr(args, "sequential", False)),
-                 stochastic_damage=bool(getattr(args, "stochastic_damage", False)))
+                 stochastic_damage=bool(getattr(args, "stochastic_damage", False)),
+                 dest_cell=bool(getattr(args, "dest_cell", False)))
     length = 2 * cfg.max_rounds
     if cfg.sequential_casts:
         # Worst-case micro-steps to the round cap: per round, both teams'
@@ -1305,6 +1391,9 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             print(f"[init] padded observation {got_feat}->{want_feat} (enc1), "
                   f"{got_glob}->{want_glob} (glob)")
         params = jax.tree_util.tree_map(jnp.asarray, init_payload["params"])
+        # S5: a legacy warmstart under --dest-cell default-fills the
+        # dest head (dedicated key); a dest checkpoint keeps its head.
+        params = _ensure_dest_head(params, cfg, args.seed)
         print(f"initialised from {args.init}")
     opt = adam_init(params)
 
@@ -1415,6 +1504,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             "layers": len(params["blocks"]),
             "feat_dim": int(obs0.shape[-1]),
             "global_dim": int(glob0.shape[-1]),
+            "dest_cell": bool(getattr(cfg, "dest_cell", False)),
             "samples": int(state0["hp"].shape[0]),
             "metrics": metrics,
             "baseline": baseline_row,
@@ -1697,6 +1787,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "last partial per-device slice is dropped and logged)")
     p.add_argument("--sequential", action="store_true",
                    help="sequential-cast micro-step turns (env flag; rollout length scales up)")
+    p.add_argument("--dest-cell", action="store_true",
+                   help="dest-cell head + decode (grid specs only; "
+                        "inert on pairwise corpora)")
     p.add_argument("--stochastic-damage", action="store_true",
                    help="sample dice damage in step (needs spell_dmg_min/max tables)")
     p.add_argument("--max-rounds", type=int, default=24)
