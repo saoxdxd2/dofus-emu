@@ -244,7 +244,7 @@ def load_encounters(path: Path, samples: Optional[int] = None
     return tables, spec
 
 
-def _emp_has_kit(monster_ids, kits_mat) -> np.ndarray:
+def _emp_has_kit(monster_ids, kits_mat, spell_ids=None) -> np.ndarray:
     """Host-side per-actor empirical-kit presence, shape of `monster_ids`.
 
     True only where the actor is a real monster (`monster_id > 0`), its id is
@@ -252,15 +252,33 @@ def _emp_has_kit(monster_ids, kits_mat) -> np.ndarray:
     mass. Player slots (id 0), unknown ids and zero rows are all False, which
     is what routes those actors to the heuristic opponent in the empirical
     blend -- an unknown monster must fall back, never crash the gather.
+
+    When `spell_ids` (the same `[..., S]` table `empirical_actions` gathers
+    by) is given, row mass alone is not enough: at least one spell offered to
+    that actor must carry kit mass for its monster. A kit row disjoint from
+    the offered spells (Hell Mina 4318: kit 7488-7498 vs corpus 9253/9255/
+    9279) would otherwise make every offered spell `log(1e-9)` lose to the
+    pass logit, degenerating to a pass-only opponent instead of the
+    heuristic fallback. `train()` precomputes this once at kits-load, so the
+    overlap gather here is host-side `[..., S]` once per run, never per step.
+    Without `spell_ids` the legacy row-mass semantics apply unchanged.
     """
     mids = np.asarray(monster_ids)
     rows = np.asarray(kits_mat)
-    if rows.ndim != 2 or rows.shape[0] == 0:
+    if rows.ndim != 2 or rows.shape[0] == 0 or rows.shape[1] == 0:
         return np.zeros(mids.shape, dtype=bool)
-    row_has = rows.sum(axis=1) > 0
     in_range = (mids > 0) & (mids < rows.shape[0])
     clipped = np.clip(mids, 0, rows.shape[0] - 1)
-    return in_range & row_has[clipped]
+    if spell_ids is None:
+        row_has = rows.sum(axis=1) > 0
+        return in_range & row_has[clipped]
+    sids = np.asarray(spell_ids)
+    if sids.ndim != mids.ndim + 1 or sids.shape[:-1] != mids.shape:
+        return np.zeros(mids.shape, dtype=bool)
+    in_cols = (sids >= 0) & (sids < rows.shape[1])
+    clipped_sids = np.clip(sids, 0, rows.shape[1] - 1)
+    overlap = (rows[clipped[..., None], clipped_sids] > 0) & in_cols
+    return in_range & overlap.any(axis=-1)
 
 
 STOCHASTIC_TABLES = ("spell_dmg_min", "spell_dmg_max")
@@ -737,7 +755,8 @@ def _opponent_actions(state, tables, cfg, opponent: str,
 
     The empirical opponent blends per actor on the host-computed
     `emp_has_kit` table `train()` injects (real monster id present in the
-    kits matrix with a nonzero row): actors with a kit play
+    kits matrix with a nonzero row overlapping its offered spells): actors
+    with a usable kit play
     `opponent_empirical.empirical_actions`, everyone else -- player slots,
     unknown ids, corpora without the column, a missing kits file -- plays
     the heuristic. The presence checks are dict-shape only, so under jit
@@ -1254,7 +1273,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             opponent = "heuristic"
         else:
             kits_mat = _load_empirical_kits(kits_path)
-            emp_has = _emp_has_kit(np.asarray(tables["monster_id"]), kits_mat)
+            emp_has = _emp_has_kit(np.asarray(tables["monster_id"]), kits_mat,
+                                   np.asarray(tables["spell_ids"]))
             tables["emp_has_kit"] = jnp.asarray(emp_has)
             print(f"[empirical] kits {kits_path} shape={tuple(kits_mat.shape)} "
                   f"actors_with_kit={int(emp_has.sum())}/{emp_has.size}")
