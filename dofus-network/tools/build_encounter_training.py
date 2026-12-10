@@ -217,7 +217,7 @@ def _find_class_npzs() -> list:
     return out
 
 
-TIERS = ("max", "high", "mid", "low", "real")
+TIERS = ("default", "max", "high", "mid", "low", "real")
 
 
 def _find_ladder_npzs() -> dict:
