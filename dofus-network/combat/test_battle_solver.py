@@ -1507,6 +1507,14 @@ class ZoneExpansionTests(unittest.TestCase):
         self.assertNotIn(center, ring)
         self.assertEqual(zone_cells(center, center, None, 2), (center,))
         self.assertEqual(zone_cells(center, center, "P", 2), (center,))
+        # I is unbounded in the client; documented fallback is C to size.
+        self.assertEqual(zone_cells(300, 300, "I", 2),
+                         zone_cells(300, 300, "C", 2))
+        self.assertEqual(len(zone_cells(300, 300, "I", 2)), 13)
+        # Word form carries D semantics (no client geometry), not a cross.
+        self.assertEqual(zone_cells(center, center, "chessboard", 2),
+                         (center,))
+        self.assertEqual(zone_cells(center, center, "D", 2), (center,))
 
     def test_line_zone_runs_from_the_caster_through_the_target(self):
         east = zone_cells(cell(20, 22), cell(22, 22), "L", 2)
