@@ -252,7 +252,10 @@ def main() -> int:
     # Ladder semantics (w46): STAY on a tier and retry, warm-starting each
     # attempt from that tier's best checkpoint, until `all_mobs_beaten`;
     # only then advance to the harder tier. 48 iters/attempt amortizes the
-    # ~140s baseline/eval overhead (eval-every stays 10). 30 attempts is a
+    # ~140s baseline/eval overhead (eval-every 20 since w47: eval overhead
+    # halved, best_iter granularity coarser; patience-evals counts evals,
+    # so its bail window widens to ~60 iters and the 48-iter attempt plus
+    # max-minutes bound it instead). 30 attempts is a
     # safety cap only: on exhaustion the tier logs STUCK-CAP and advances
     # (explicit deviation below) instead of abandoning the ladder.
     iters = 2 if smoke else int(os.environ.get("DOFUS_TIER_ITERS", "48"))
@@ -289,7 +292,7 @@ def main() -> int:
                         # +-15% win per iter (enutrof collapse at iter 6);
                         # higher entropy weight counters cast-rate collapse.
                         "--epochs", "2", "--ent-coef", "0.02",
-                        "--minibatch", "8192", "--eval-every", "10",
+                        "--minibatch", "16384", "--eval-every", "20",
                         "--save-every", "20", "--opponent", "heuristic",
                         "--report-json", str(report_path),
                         # Conditioned stops: end a tier the moment every mob
@@ -388,7 +391,7 @@ def main() -> int:
                     "--samples", "64" if smoke else "512",
                     "--iters", "2" if smoke else os.environ.get("DOFUS_BOSS_ITERS", "48"),
                     "--epochs", "2", "--ent-coef", "0.02",
-                    "--minibatch", "8192", "--eval-every", "10",
+                    "--minibatch", "16384", "--eval-every", "20",
                     "--save-every", "20", "--opponent", "heuristic",
                     "--report-json", str(report_path),
                     # Conditioned stops. NOT `--stop-all-mobs-beaten`: that gate checks
