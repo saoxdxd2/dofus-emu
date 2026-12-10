@@ -308,8 +308,10 @@ def _load_names_to_ids(monsters, path=None) -> Dict[str, List[int]]:
     One bucket per distinct `name_fr`/`name_en`/`name_es` string, ids sorted
     ascending and filtered to ids present in the monsters graph (`monsters`).
     This is only a fallback: `load_graph`'s English `name_to_id` is consulted
-    first, so a name resolving there today keeps the exact same id. A missing
-    or malformed cache degrades to `{}` (English-only behaviour), never raises.
+    first, so a name resolving there keeps its id -- unless the incumbent has
+    no grade at the actor's hp and a fallback candidate does (see
+    `resolve_monster_id`). A missing or malformed cache degrades to `{}`
+    (English-only behaviour), never raises.
     """
     try:
         resolved = Path(path) if path is not None else MONSTERS_FULL_PATH
@@ -391,24 +393,44 @@ def resolve_monster_id(name, hp, name_to_id, names_to_ids, monsters) -> Optional
     The shared logic behind `FightAdapter.resolve_actor`, usable without a
     `Config` or adapter instance (the offline kit tools call it directly
     with the maps returned by `load_graph`): the English dataset map
-    (`name_to_id`, last-row-wins) is consulted first, so every name resolving
-    there keeps its exact current id. Only on a miss does the fr/en/es
-    multimap (`names_to_ids`) apply. With multiple fallback candidates the
-    winner is the one whose closest graph grade `life_points` is nearest
-    `hp` (the `grade_for_hp` notion), ties to the lowest id; a single
-    candidate ignores `hp`, and `hp=None` picks the lowest candidate id.
+    (`name_to_id`, last-row-wins) is consulted first. One exception: when
+    the incumbent has no grade with `life_points == hp` but a fr/en/es
+    multimap (`names_to_ids`) candidate does, that candidate wins (lowest
+    id on a tie) -- the last-row-wins incumbent is a collision artifact,
+    e.g. "Count Harebourg" -> 4468 (all grades 6000) hiding 3416 (grade 1
+    13000). `hp=None` never overrides: the incumbent is returned as-is.
+    Only on a miss in the English map does the multimap apply outright.
+    `hp=0` likewise never overrides (see below).
+    With multiple fallback candidates the winner is the one whose closest
+    graph grade `life_points` is nearest `hp` (the `grade_for_hp` notion),
+    ties to the lowest id; a single candidate ignores `hp`, and `hp=None`
+    picks the lowest candidate id.
 
-    `hp=0` is not `hp=None`: it picks the candidate whose closest grade is
-    nearest 0 (e.g. "Arakne" -> 246, whose grades start at 29, over 52,
-    whose start at 480). Callers with no per-actor hp in scope (the kit
-    tools) pass 0, matching `FightAdapter.build`'s `actor.get("hp") or 0`.
+    `hp=0` is not `hp=None` on the fallback path: it picks the candidate
+    whose closest grade is nearest 0 (e.g. "Arakne" -> 246, whose grades
+    start at 29, over 52, whose start at 480). Callers with no per-actor
+    hp in scope (the kit tools) pass 0, matching `FightAdapter.build`'s
+    `actor.get("hp") or 0`, so 0 is the no-hp sentinel there, not a
+    sighting at 0 lp: it never triggers the exact-hp override above.
     """
     if not name:
         return None
     mid = (name_to_id or {}).get(name)
-    if mid is not None:
-        return mid
     candidates = (names_to_ids or {}).get(name) or []
+    if mid is not None:
+        if not hp:
+            # hp=None / hp=0 (no-hp sentinel): incumbent as-is, no override.
+            return mid
+
+        def has_exact_grade(candidate) -> bool:
+            grades = ((monsters or {}).get(candidate) or {}).get("grades") or []
+            return any(isinstance(g, dict) and g.get("life_points") == hp
+                       for g in grades)
+
+        if has_exact_grade(mid):
+            return mid
+        exact = [c for c in candidates if c != mid and has_exact_grade(c)]
+        return min(exact) if exact else mid
     if not candidates:
         return None
     if len(candidates) == 1 or hp is None:
@@ -2686,13 +2708,15 @@ class FightAdapter:
         """Monster id for an actor display name, or `None` if unresolved.
 
         The English dataset map (`name_to_id`, last-row-wins) is consulted
-        first, so every name resolving today keeps its current id. Only on a
-        miss does the fr/en/es multimap (`names_to_ids`, loaded once in
-        `__init__`) apply. With multiple fallback candidates the winner is
-        the one whose closest graph grade `life_points` is nearest `hp`
-        (the `grade_for_hp` notion), ties to the lowest id; a single
-        candidate ignores `hp`. Delegates to the module-level
-        `resolve_monster_id`, which the offline kit tools share.
+        first, with one exception: an incumbent with no grade at `hp`
+        yields to a fr/en/es multimap candidate with an exact-hp grade
+        (see `resolve_monster_id`). Only on a miss does the multimap
+        (`names_to_ids`, loaded once in `__init__`) apply outright. With
+        multiple fallback candidates the winner is the one whose closest
+        graph grade `life_points` is nearest `hp` (the `grade_for_hp`
+        notion), ties to the lowest id; a single candidate ignores `hp`.
+        Delegates to the module-level `resolve_monster_id`, which the
+        offline kit tools share.
         """
         return resolve_monster_id(name, hp, self.name_to_id,
                                   self.names_to_ids, self.monsters)
@@ -3203,7 +3227,10 @@ class FightAdapter:
                 grade = grade_for_hp((mon or {}).get("grades") or [], actor.get("hp") or 0)
                 grades_used[actor.get("name")] = {"monster_id": mid, "grade": grade.get("grade"),
                                                   "level": grade.get("level")}
-                max_hp[0, idx] = grade.get("life_points") or actor.get("hp") or 1
+                # Invariant: max_hp never below current hp, even when the
+                # resolved grade's life_points sits below the actor hp.
+                max_hp[0, idx] = max(grade.get("life_points") or actor.get("hp") or 0,
+                                     actor.get("hp") or 0) or 1
                 res[0, idx] = [grade.get("neutral_res") or 0, grade.get("earth_res") or 0,
                                grade.get("fire_res") or 0, grade.get("water_res") or 0,
                                grade.get("air_res") or 0]
