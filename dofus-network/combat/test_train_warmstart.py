@@ -520,6 +520,8 @@ class LoadEncountersTest(unittest.TestCase):
         "rule_p1": np.full((2, 3), 0.5, dtype=np.float32),
         "rule_p2": np.zeros((2, 3), dtype=np.float32),
         "rule_p3": np.zeros((2, 3), dtype=np.float32),
+        "cell": np.array([[10, 11, 12], [10, 13, 14]], dtype=np.int32),
+        "arena_id": np.array([[7, 7, 7], [9, 9, 9]], dtype=np.int32),
     }
 
     def _write(self, arrays):
@@ -537,12 +539,24 @@ class LoadEncountersTest(unittest.TestCase):
         np.testing.assert_array_equal(np.asarray(spec["rule_kind"]),
                                       self.spec["rule_kind"])
 
+    def test_cell_and_arena_id_pass_through(self):
+        # Grid packs (destcell prerequisite slice a): SPEC_KEYS must keep
+        # cell/arena_id so they survive load_encounters into spec.
+        path = self._write({**self.tables, **self.spec})
+        _, spec = train.load_encounters(path)
+        for key in ("cell", "arena_id"):
+            self.assertIn(key, spec)
+            np.testing.assert_array_equal(np.asarray(spec[key]), self.spec[key])
+
     def test_absent_columns_stay_absent(self):
         arrays = {**self.tables, **{k: v for k, v in self.spec.items()
-                                    if not k.startswith("rule_")}}
+                                    if not k.startswith("rule_")
+                                    and k not in ("cell", "arena_id")}}
         path = self._write(arrays)
         _, spec = train.load_encounters(path)
         self.assertFalse([k for k in spec if k.startswith("rule_")])
+        self.assertNotIn("cell", spec)
+        self.assertNotIn("arena_id", spec)
         self.assertIn("monster_id", spec)
 
 
@@ -654,6 +668,16 @@ class TpuBundleMetadataTest(unittest.TestCase):
         self.assertIn("if True:", entry)
         gpu_entry = builder._render_entry({"x": "e30="}, tpu=False)
         self.assertIn("if False:", gpu_entry)
+
+    def test_builder_bundles_empirical_and_boss_uses_it(self):
+        builder = self._builder()
+        self.assertIn("combat.encounter.opponent_empirical",
+                      [name for name, _path in builder.MODULES])
+        entry = builder._render_entry({"x": "e30="}, tpu=False)
+        self.assertIn("def _find_kits():", entry)
+        self.assertEqual(entry.count('"--opponent", "empirical"'), 1)
+        self.assertEqual(entry.count('"--opponent", "heuristic"'), 1)
+        self.assertIn('"--empirical-kits", str(_kits)', entry)
 
 
 @unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
@@ -771,6 +795,127 @@ class PmapChunkedRolloutTest(unittest.TestCase):
             else:
                 np.testing.assert_allclose(got[valid], want[valid],
                                            rtol=1e-5, atol=1e-6, err_msg=k)
+
+
+class EmpiricalKitPresenceTest(unittest.TestCase):
+    """`_emp_has_kit`: the host blend mask for the empirical opponent.
+
+    True only for a real monster id inside the kits matrix whose row carries
+    mass. Player slots (0), a zero row, an out-of-range id and a negative id
+    all route to the heuristic -- unknown monsters fall back, never crash.
+    """
+
+    def test_emp_has_kit_rows(self):
+        kits = np.zeros((4, 3), dtype=np.float32)
+        kits[2, 0] = 1.0
+        mids = np.array([[0, 1, 2, 3, 999, -5]], dtype=np.int32)
+        want = np.array([[False, False, True, False, False, False]])
+        np.testing.assert_array_equal(train._emp_has_kit(mids, kits), want)
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class EmpiricalOpponentTest(unittest.TestCase):
+    """`_opponent_actions(opponent="empirical")` blends per actor on
+    `tables["emp_has_kit"]`: kit actors play empirical_actions, everyone
+    else (mid=0 players, unknown ids, missing kits) plays the heuristic."""
+
+    def _board(self, monster_id, emp_has_kit):
+        import jax.numpy as jnp
+
+        B, N, S = 1, 2, 2
+        tables = {k: np.zeros((B, N, S), dtype=np.float32)
+                  for k in train.TABLE_KEYS}
+        tables["spell_ap"][:] = 1.0
+        tables["spell_damage"][:] = 10.0
+        tables["spell_rmax"][:] = 9.0
+        tables["spell_ally"] = np.zeros((B, N, S), dtype=bool)
+        tables["spell_element"] = np.zeros((B, N, S), dtype=np.int32)
+        tables["spell_ids"] = np.array([[[11, 12], [21, 22]]], dtype=np.int32)
+        tables["monster_id"] = np.asarray(monster_id, dtype=np.int32)
+        tables["emp_has_kit"] = np.asarray(emp_has_kit, dtype=bool)
+        spec = {
+            "hp": np.full((B, N), 6.0, dtype=np.float32),
+            "max_hp": np.full((B, N), 6.0, dtype=np.float32),
+            "ap_max": np.full((B, N), 3.0, dtype=np.float32),
+            "mp_max": np.full((B, N), 3.0, dtype=np.float32),
+            "power": np.zeros((B, N), dtype=np.float32),
+            "res": np.zeros((B, N, 5), dtype=np.float32),
+            "dist": np.ones((B, N), dtype=np.float32),
+            "initiative": np.ones((B, N), dtype=np.float32),
+            "alive": np.ones((B, N), dtype=bool),
+            "first_team": np.zeros((B,), dtype=np.int32),
+        }
+        tables_j = {k: jnp.asarray(v) for k, v in tables.items()}
+        spec_j = {k: jnp.asarray(v) for k, v in spec.items()}
+        cfg = env.Config(allies=1, enemies=1, spells=2, max_rounds=4)
+        state = env.initial_state(spec_j, tables_j, cfg)
+        kits = np.zeros((4, 32), dtype=np.float32)
+        kits[2, 21] = 0.9
+        kits[2, 22] = 0.1
+        return state, tables_j, cfg, jnp.asarray(kits)
+
+    def _assert_actions_equal(self, got, want):
+        for k in ("move", "spell", "target"):
+            np.testing.assert_array_equal(np.asarray(got[k]), np.asarray(want[k]))
+
+    def test_unknown_mid_and_missing_kits_use_heuristic(self):
+        import jax
+        from combat.encounter.heuristic import heuristic_actions
+
+        # Player slot mid=0 and an out-of-kits-range enemy id, both flagged
+        # no-kit: every actor must match the heuristic exactly.
+        state, tables, cfg, kits = self._board([[0, 999]], [[False, False]])
+        key = jax.random.PRNGKey(3)
+        want = heuristic_actions(state, tables, cfg)
+        got, _mask = train._opponent_actions(
+            state, tables, cfg, "empirical", key, kits_mat=kits)
+        self._assert_actions_equal(got, want)
+        # Missing kits matrix: same heuristic fallback, never a crash.
+        got_none, _ = train._opponent_actions(
+            state, tables, cfg, "empirical", key, kits_mat=None)
+        self._assert_actions_equal(got_none, want)
+
+    def test_actor_with_kit_uses_empirical_else_heuristic(self):
+        import jax
+        from combat.encounter.heuristic import heuristic_actions
+
+        state, tables, cfg, kits = self._board([[0, 2]], [[False, True]])
+        key = jax.random.PRNGKey(5)
+        got, _mask = train._opponent_actions(
+            state, tables, cfg, "empirical", key, kits_mat=kits)
+        heur = heuristic_actions(state, tables, cfg)
+        # The blend's empirical leg is train's per-board-mapped wrapper
+        # (see _empirical_actions); compare against that, same key.
+        emp = train._empirical_actions(state, tables, cfg, key, kits)
+        for k in ("move", "spell", "target"):
+            np.testing.assert_array_equal(
+                np.asarray(got[k])[:, 1], np.asarray(emp[k])[:, 1])
+            np.testing.assert_array_equal(
+                np.asarray(got[k])[:, 0], np.asarray(heur[k])[:, 0])
+
+    def test_make_rollout_empirical_no_kits_matches_heuristic(self):
+        import jax
+        import jax.numpy as jnp
+        from combat.encounter import model
+
+        state, tables, cfg, kits = self._board([[0, 999]], [[False, False]])
+        # Widen to the 2-board shape the rollout tests use.
+        tables = {k: jnp.concatenate([v, v], axis=0) for k, v in tables.items()}
+        state = jax.tree_util.tree_map(
+            lambda x: jnp.concatenate([x, x], axis=0), state)
+        obs0, glob0, _ = env.observe(state, tables, cfg)
+        params = model.init_params(jax.random.PRNGKey(0), obs0.shape[-1],
+                                   glob0.shape[-1], cfg, hidden=8, layers=0)
+        key = jax.random.PRNGKey(7)
+        emp_chunked = train.make_rollout(
+            cfg, 9, opponent="empirical", kits_mat=kits)[1]
+        heur_chunked = train.make_rollout(cfg, 9, opponent="heuristic")[1]
+        traj_emp = emp_chunked(params, state, tables, key)
+        traj_heur = heur_chunked(params, state, tables, key)
+        for k in ("winner", "move", "spell", "target"):
+            np.testing.assert_array_equal(
+                np.asarray(traj_emp[k]), np.asarray(traj_heur[k]), err_msg=k)
 
 
 if __name__ == "__main__":

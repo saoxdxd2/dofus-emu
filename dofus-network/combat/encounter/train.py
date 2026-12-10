@@ -68,6 +68,52 @@ def _heuristic_precompute(tables):
     return precompute_tables(tables)
 
 
+def _empirical_actions(state, tables, cfg, key, kits_mat,
+                       deterministic: bool = False):
+    """Per-monster empirical opponent actions, imported where it is used.
+
+    Lazily imported for the same reason as `_heuristic_actions` above:
+    `opponent_empirical.py` imports jax at module scope, and this module has
+    to stay loadable on the numpy-only interpreter.
+
+    Run board-by-board (a scan over single-board slices): the shipped
+    `empirical_actions` computes its fallback target as
+    `where(tm[B,N,N], zeros_like(hp)[B,N], -1)`, which only broadcasts for
+    B == 1 and misaligns (64,5,5) vs (64,5) on a real batch -- measured on
+    the boss smoke. Keeping the batch axis (unlike a vmap, which env ops
+    such as `action_masks`' `acting[:, None]` cannot survive) leaves every
+    board's arithmetic identical and that module untouched; `key` is split
+    per board so the categorical draws stay independent. Follow-up: the
+    one-line upstream fix (`zeros_like(hp)` -> scalar `0.0` in
+    opponent_empirical) makes the direct batched call work and this scan
+    can go.
+    """
+    from combat.encounter.opponent_empirical import empirical_actions
+    batch = int(state["hp"].shape[0])
+    keys = jax.random.split(key, batch)
+
+    def _one(b, k):
+        s = jax.tree_util.tree_map(
+            lambda x: jax.lax.dynamic_slice_in_dim(x, b, 1, axis=0), state)
+        t = jax.tree_util.tree_map(
+            lambda x: jax.lax.dynamic_slice_in_dim(x, b, 1, axis=0), tables)
+        out = empirical_actions(s, t, cfg, k, kits_mat,
+                                deterministic=deterministic)
+        return {kk: vv[0] for kk, vv in out.items()}
+
+    def _body(_, b):
+        return None, _one(b, keys[b])
+
+    _, stacked = jax.lax.scan(_body, None, jnp.arange(batch))
+    return stacked
+
+
+def _load_empirical_kits(path):
+    """`opponent_empirical.load_empirical(path)`, lazily imported like the above."""
+    from combat.encounter.opponent_empirical import load_empirical
+    return load_empirical(path)
+
+
 def _policy_logits(params, obs, glob, amask, state, cfg):
     """`model.forward` with the action heads sliced to the acting actor.
 
@@ -149,9 +195,16 @@ SPEC_KEYS = ("hp", "max_hp", "ap_max", "mp_max", "power", "res", "dist",
              "boss", "group",
              # Boss-rule columns (notes/boss_rules_contract.md). Optional: a corpus without
              # them passes nothing through, exactly as before.
-             "rule_kind", "rule_p1", "rule_p2", "rule_p3")
+             "rule_kind", "rule_p1", "rule_p2", "rule_p3",
+             # Grid columns (destcell prerequisite slice a). Optional like the
+             # rule columns: a pack that carries actor cell/arena threads them
+             # into spec for later grid threading; packs without them load
+             # exactly as before.
+             "cell", "arena_id")
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_OUT = REPO_ROOT / "models" / "encounter_selfplay.pkl"
+DEFAULT_EMPIRICAL_KITS = (REPO_ROOT / "data" / "game_graph"
+                          / "enemy_kits_empirical.json")
 
 
 def table_keys(data) -> Tuple[str, ...]:
@@ -184,6 +237,25 @@ def load_encounters(path: Path, samples: Optional[int] = None
     spec = {k: jnp.asarray(data[k][start:start + take])
             for k in SPEC_KEYS if k in data}
     return tables, spec
+
+
+def _emp_has_kit(monster_ids, kits_mat) -> np.ndarray:
+    """Host-side per-actor empirical-kit presence, shape of `monster_ids`.
+
+    True only where the actor is a real monster (`monster_id > 0`), its id is
+    inside the kits matrix, and that monster's kit row carries probability
+    mass. Player slots (id 0), unknown ids and zero rows are all False, which
+    is what routes those actors to the heuristic opponent in the empirical
+    blend -- an unknown monster must fall back, never crash the gather.
+    """
+    mids = np.asarray(monster_ids)
+    rows = np.asarray(kits_mat)
+    if rows.ndim != 2 or rows.shape[0] == 0:
+        return np.zeros(mids.shape, dtype=bool)
+    row_has = rows.sum(axis=1) > 0
+    in_range = (mids > 0) & (mids < rows.shape[0])
+    clipped = np.clip(mids, 0, rows.shape[0] - 1)
+    return in_range & row_has[clipped]
 
 
 STOCHASTIC_TABLES = ("spell_dmg_min", "spell_dmg_max")
@@ -651,12 +723,21 @@ def _slice_pmap_minibatch(batch: Dict[str, Any], start: int,
 
 def _opponent_actions(state, tables, cfg, opponent: str,
                       key: jax.Array, masks=None,
-                      precomputed=None) -> Tuple[Dict[str, jax.Array], jax.Array]:
+                      precomputed=None, kits_mat=None) -> Tuple[Dict[str, jax.Array], jax.Array]:
     """Actions for the monster side, and a mask of steps the policy owns.
 
     `masks` is the caller's already-computed `action_masks` for this state:
     the rollout body computes it for the policy anyway, so the heuristic and
     random opponents reuse it instead of recomputing it per micro-step.
+
+    The empirical opponent blends per actor on the host-computed
+    `emp_has_kit` table `train()` injects (real monster id present in the
+    kits matrix with a nonzero row): actors with a kit play
+    `opponent_empirical.empirical_actions`, everyone else -- player slots,
+    unknown ids, corpora without the column, a missing kits file -- plays
+    the heuristic. The presence checks are dict-shape only, so under jit
+    tracing an unusable empirical setup resolves to heuristic at trace time
+    instead of crashing a gather inside the scan.
     """
     if opponent == "self":
         return None, jnp.ones_like(state["done"])
@@ -664,12 +745,26 @@ def _opponent_actions(state, tables, cfg, opponent: str,
         return (_heuristic_actions(state, tables, cfg, masks=masks,
                                    precomputed=precomputed),
                 state["acting_team"] == 0)
+    if opponent == "empirical":
+        if (kits_mat is None or "monster_id" not in tables
+                or "spell_ids" not in tables or "emp_has_kit" not in tables):
+            return (_heuristic_actions(state, tables, cfg, masks=masks,
+                                       precomputed=precomputed),
+                    state["acting_team"] == 0)
+        emp = _empirical_actions(state, tables, cfg, key, kits_mat)
+        heur = _heuristic_actions(state, tables, cfg, masks=masks,
+                                  precomputed=precomputed)
+        has = tables["emp_has_kit"]
+        blended = {k: jnp.where(has, emp[k], heur[k])
+                   for k in ("move", "spell", "target")}
+        return blended, state["acting_team"] == 0
     if masks is None:
         masks = action_masks(state, tables, cfg)
     return sample_random_actions(key, masks, cfg), state["acting_team"] == 0
 
 
-def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple = ()):
+def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple = (),
+                 kits_mat=None):
     # Acting-actor slicing (w47): in sequential mode the policy heads and the
     # heuristic's mask/buff recomputation are sliced to the acting actor (see
     # `_policy_logits`); `observe`, the transformer trunk and `env.step` stay
@@ -691,7 +786,8 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             if opponent != "self":
                 other, _ = _opponent_actions(state, tables, cfg, opponent, k2,
                                              masks=masks,
-                                             precomputed=precomputed)
+                                             precomputed=precomputed,
+                                             kits_mat=kits_mat)
                 use_other = state["acting_team"] == 1
                 acts = {k: jnp.where(use_other[:, None], other[k], acts[k])
                         for k in ("move", "spell", "target")}
@@ -710,7 +806,10 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         return body
 
     def rollout(params, state0, tables, key):
-        pre = _heuristic_precompute(tables) if opponent == "heuristic" else None
+        # The empirical opponent's fallback leg is the heuristic, so it
+        # shares the per-tables precompute bundle.
+        pre = (_heuristic_precompute(tables)
+               if opponent in ("heuristic", "empirical") else None)
         (state, _), out = jax.lax.scan(body_fn(params, tables, pre),
                                        (state0, key), None, length=length)
         out["winner"] = state["winner"]
@@ -723,7 +822,8 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         # Outside the scan: the heuristic bundle is a function of the tables
         # only, so under the chunk jit/pmap it is computed once per chunk
         # invocation instead of once per micro-step inside the scan body.
-        pre = _heuristic_precompute(tables) if opponent == "heuristic" else None
+        pre = (_heuristic_precompute(tables)
+               if opponent in ("heuristic", "empirical") else None)
         (state, key), out = jax.lax.scan(body_fn(params, tables, pre),
                                          (state, key), None, length=n)
         return state, key, out
@@ -1043,6 +1143,39 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         # that OOM'd the 24.5GiB gather at batch 1024).
         length = length * cfg.n_actors * 2
     tables, spec = load_encounters(Path(args.data), args.samples)
+    # Empirical opponent setup (training rollouts only; eval/best-iter stay
+    # heuristic-driven below so checkpoints remain comparable across runs).
+    # `opponent_empirical.empirical_actions` gathers kits by
+    # `tables["monster_id"]` x `tables["spell_ids"]`, so inject monster_id
+    # from spec (zeros if the corpus carries none) plus the host-computed
+    # per-actor `emp_has_kit` blend mask. A missing kits file -- or a corpus
+    # with no spell_ids to gather by -- warns and falls back to the
+    # heuristic opponent instead of failing the run.
+    opponent = args.opponent
+    kits_mat = None
+    if opponent == "empirical":
+        kits_path = Path(getattr(args, "empirical_kits", None)
+                         or DEFAULT_EMPIRICAL_KITS)
+        if "monster_id" in spec:
+            tables["monster_id"] = spec["monster_id"]
+        else:
+            tables["monster_id"] = jnp.zeros(spec["hp"].shape, dtype=jnp.int32)
+        if not kits_path.is_file():
+            tables["emp_has_kit"] = jnp.zeros(spec["hp"].shape, dtype=bool)
+            print(f"[empirical] kits file not found at {kits_path}; "
+                  "falling back to heuristic opponent")
+            opponent = "heuristic"
+        elif "spell_ids" not in tables:
+            tables["emp_has_kit"] = jnp.zeros(spec["hp"].shape, dtype=bool)
+            print("[empirical] corpus carries no spell_ids; "
+                  "falling back to heuristic opponent")
+            opponent = "heuristic"
+        else:
+            kits_mat = _load_empirical_kits(kits_path)
+            emp_has = _emp_has_kit(np.asarray(tables["monster_id"]), kits_mat)
+            tables["emp_has_kit"] = jnp.asarray(emp_has)
+            print(f"[empirical] kits {kits_path} shape={tuple(kits_mat.shape)} "
+                  f"actors_with_kit={int(emp_has.sum())}/{emp_has.size}")
     require_stochastic_tables(tables, cfg, source=str(args.data))
     slots = int(spec["hp"].shape[1])
     if slots != cfg.n_actors:
@@ -1108,7 +1241,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
 
     loss_fn = make_loss(cfg, ent_coef=getattr(args, "ent_coef", 0.01))
     rollout_fn, chunked_rollout, pmap_chunked_rollout = make_rollout(
-        cfg, length, opponent=args.opponent, blind=blind)
+        cfg, length, opponent=opponent, blind=blind, kits_mat=kits_mat)
     eval_random = make_eval_rollout(cfg, length, opponent="random", blind=blind)
     eval_heur = make_eval_rollout(cfg, length, opponent="heuristic", blind=blind)
     # Eval rollouts stay unsharded single-device jits over the full corpus
@@ -1473,9 +1606,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "alone: mechanics, summons, pool. This is the input-ablation arm: "
                         "zeroing the table columns instead changes the fight itself, because "
                         "`step` spends them and the scripted opponent prices an instant kill")
-    p.add_argument("--opponent", choices=("heuristic", "random", "self"),
+    p.add_argument("--opponent", choices=("heuristic", "random", "self", "empirical"),
                    default="heuristic",
-                   help="monster side during training; self = both sides learned")
+                   help="monster side during training; self = both sides learned; "
+                        "empirical = per-monster empirical kits where known, "
+                        "heuristic elsewhere (eval stays heuristic)")
+    p.add_argument("--empirical-kits", default=str(DEFAULT_EMPIRICAL_KITS),
+                   help="enemy_kits_empirical.json for --opponent empirical "
+                        "(missing file warns and falls back to heuristic)")
     p.add_argument("--init", default=None, help="params pickle to resume from")
     return p
 
