@@ -296,6 +296,19 @@ def _pack_row_source(k, spec, tables, cfg):
     return src[0]
 
 
+def _sample_grid_cells(arena, count, rng):
+    """`count` spawn cells from `arena` for a `--grid` board.
+
+    `grid_arenas.sample_spawn_cells` expects a numpy Generator (that is
+    what build_dataset passes); this module's rng is a `random.Random`,
+    so derive a seeded Generator from it. Grid boards only -- the
+    non-grid path never reaches here, so legacy packs are unchanged.
+    """
+    from combat.encounter import grid_arenas as _ga
+    return _ga.sample_spawn_cells(
+        arena, count, np.random.default_rng(rng.getrandbits(64)))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         epilog="Player-stat ladder (--stats-preset), slow-reduce order: "
@@ -582,7 +595,7 @@ def main() -> int:
                 _pool = _ga.arena_pool()
                 _grid_map = int(_pool[int(rng.randrange(len(_pool)))])
                 _arena = _ga.get_arena(_grid_map, with_los=True)
-                _cells = _ga.sample_spawn_cells(_arena, 1 + cfg.enemies, rng)
+                _cells = _sample_grid_cells(_arena, 1 + cfg.enemies, rng)
                 pcell = int(_cells[0])
             else:
                 pcell = rng.randrange(560)
@@ -641,6 +654,21 @@ def main() -> int:
                 levels.append(int(mg.get("level") or 0))
                 mids.append(int(mate_id))
                 bosses.append(bool(mate.get("is_boss") or mate.get("is_mini_boss")))
+            if len(fighters) > 2:
+                # w44 boss shuffle, mirroring build_dataset.boss_shuffle
+                # (w43): the boss sat in the first enemy slot on every
+                # board, which teaches boss==slot1. Draw its slot
+                # uniformly over the enemy slots on this board and move
+                # the boss fighter there; fighters/levels/mids/bosses
+                # move together, so the adapter spec, the boss flag and
+                # the rule columns (computed from mids below) all follow
+                # the drawn slot. The draw lives only on this boss-pack
+                # path -- none when no boss is placed, and none for a
+                # solo boss (no placement choice) -- so non-boss
+                # generation stays bit-identical.
+                _boss_pos = rng.randrange(1, len(fighters))
+                for _lst in (fighters, levels, mids, bosses):
+                    _lst.insert(_boss_pos, _lst.pop(1))
             spec, tables, _slots, _grades = adapter.build(
                 fighters, player_spells, pins={}, map_id=_grid_map)
             if args.stats_preset:
@@ -690,7 +718,7 @@ def main() -> int:
             _pool = _ga.arena_pool()
             _grid_map = int(_pool[int(rng.randrange(len(_pool)))])
             _arena = _ga.get_arena(_grid_map, with_los=True)
-            _cells = _ga.sample_spawn_cells(_arena, 1 + len(chosen), rng)
+            _cells = _sample_grid_cells(_arena, 1 + len(chosen), rng)
             pcell = int(_cells[0])
         else:
             pcell = rng.randrange(560)

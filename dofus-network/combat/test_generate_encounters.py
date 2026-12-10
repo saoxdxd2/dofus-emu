@@ -111,6 +111,17 @@ def _generate(out: Path, class_name: str, samples: int, mech: bool,
         return {k: data[k] for k in data.files}
 
 
+def _generate_boss(out: Path, samples: int = 16, seed: int = 11) -> dict:
+    """A Feca boss pack as staged: max tier, mech tables, grid arenas."""
+    cmd = [sys.executable, str(GENERATOR), "--samples", str(samples),
+           "--seed", str(seed), "--class-name", "Feca",
+           "--stats-preset", "max", "--mech-tables", "--grid",
+           "--boss-pack", "--out", str(out)]
+    subprocess.run(cmd, cwd=str(DN), check=True, capture_output=True, text=True)
+    with np.load(out) as data:
+        return {k: data[k] for k in data.files}
+
+
 def _first_team_matches_initiative(pack: dict) -> bool:
     """first_team is the higher-initiative side (ties to the player)."""
     inits, groups, mids = pack["initiative"], pack["group"], pack["monster_id"]
@@ -296,6 +307,71 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
         self.assertEqual(sorted(self.sram_mech_a), sorted(self.sram_mech_b))
         for key in self.sram_mech_a:
             np.testing.assert_array_equal(self.sram_mech_a[key], self.sram_mech_b[key])
+
+
+class BossShufflePackTests(unittest.TestCase):
+    """w44: the boss-pack path mirrors build_dataset.boss_shuffle (w43).
+
+    The placed boss used to sit in the first enemy slot on every board
+    (`boss == slot1`). The shuffle draws its slot uniformly over the
+    enemy slots on the board; the boss flag, monster id and rule
+    columns follow the drawn slot. Pinned on a seeded Feca boss pack
+    (16 boards at seed 11 carry a rule slot in every enemy slot).
+    Non-boss generation is untouched (no draw on that path), pinned by
+    the legacy key-set and same-seed tests above.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not (GG / "spawn_pools.jsonl").is_file() or not GG.joinpath("live_fights").is_dir():
+            raise unittest.SkipTest("game-graph data not present")
+        cls.tmp = tempfile.TemporaryDirectory(prefix="w44_boss_")
+        cls.pack = _generate_boss(Path(cls.tmp.name) / "feca_boss.npz")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_boss_rule_slots_are_distributed_over_enemy_slots(self):
+        slots = set()
+        for row in self.pack["rule_kind"]:
+            hits = np.flatnonzero(row)
+            if hits.size:
+                slots.add(int(hits[0]))
+        self.assertEqual({1, 2, 3, 4}, slots)
+
+    def test_boss_flag_and_rule_follow_the_drawn_slot(self):
+        pack = self.pack
+        self.assertTrue(bool(pack["boss_pack"]))
+        for b in range(pack["hp"].shape[0]):
+            for slot in np.flatnonzero(pack["rule_kind"][b]):
+                slot = int(slot)
+                self.assertTrue(bool(pack["boss"][b, slot]),
+                                f"row {b}: rule boss at slot {slot} lacks boss flag")
+                self.assertNotEqual(0, int(pack["monster_id"][b, slot]))
+                self.assertTrue(bool(pack["alive"][b, slot]))
+                self.assertGreaterEqual(int(pack["group"][b]), slot)
+
+    def test_boss_pack_carries_mech_physics_buff_and_rule_columns(self):
+        pack = self.pack
+        cfg = Config()
+        b = pack["hp"].shape[0]
+        for col in GENERATED_MECH_COLUMNS:
+            self.assertIn(col, pack, col)
+            if col == "spell_buff_active":
+                want = (b, cfg.n_actors, cfg.spells, cfg.n_actors)
+            elif col in VECTOR_COLUMNS:
+                want = (b, cfg.n_actors, cfg.spells, 5)
+            else:
+                want = (b, cfg.n_actors, cfg.spells)
+            self.assertEqual(want, pack[col].shape, col)
+        for col in ("rule_kind", "rule_p1", "rule_p2", "rule_p3"):
+            self.assertIn(col, pack, col)
+            self.assertEqual((b, cfg.n_actors), pack[col].shape, col)
+        # Staged boss CLI: the max tier sheet on the player slot.
+        np.testing.assert_array_equal(pack["power"][:, 0], 150.0)
+        np.testing.assert_array_equal(
+            pack["res"][:, 0, :], np.full((b, 5), 30.0, dtype=np.float32))
 
 
 def _generate_build(out: Path, build: str, element: str = "", samples: int = 8) -> dict:
