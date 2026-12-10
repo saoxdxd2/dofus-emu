@@ -115,15 +115,25 @@ def sees_through(flags: np.ndarray) -> np.ndarray:
 
 # --------------------------------------------------------------------------
 # Map loading. data/maps is gitignored, so a linked worktree has no copy:
-# search the canonical dir, $DOFUS_MAPS_DIR, the main checkout (two parents
-# above a .worktrees/<id> worktree root), and the asset-cache map dump.
+# search $DOFUS_MAPS_DIR, the tracked vendored arena pool
+# (data/arena_pool: exactly POOL_IDS, so a clean checkout can build every
+# pool arena), the canonical dir, the main checkout (two parents above a
+# .worktrees/<id> worktree root), and the asset-cache map dump. Vendored
+# sits after the env override but before every fallback: pool maps resolve
+# deterministically from the checkout, and non-pool ids still fall through
+# to the legacy dirs when absent from the vendored dir.
 # --------------------------------------------------------------------------
+
+ARENA_POOL_DIR: Path = (Path(__file__).resolve().parents[2]
+                        / "data" / "arena_pool")
+
 
 def _maps_dirs() -> List[Path]:
     dirs: List[Path] = []
     env_dir = os.environ.get("DOFUS_MAPS_DIR")
     if env_dir:
         dirs.append(Path(env_dir))
+    dirs.append(ARENA_POOL_DIR)
     here = Path(__file__).resolve()
     network_root = here.parents[2]                       # .../dofus-network
     dirs.append(network_root / "data" / "maps")
