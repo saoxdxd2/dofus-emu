@@ -14,6 +14,17 @@ cap. This harness removes all three:
 * outcomes are win / loss / undecided-at-cap, reported separately, plus rounds,
   HP differential and per-monster coverage (the ladder's actual gate metric).
 
+Widths: `env.observe` is presence-gated (mech/summon table blocks, the rule
+block, the summon pool globals, the power vector), so one pack emits a
+different observation width per checkpoint layout -- 49/9 shipped-legacy,
+69/9 mech, 81/13 mech+summon, 87/13 boss+mech, 99/17 boss+mech+summon at
+4 spells. Each policy therefore observes through its own view (the blocks it
+never trained on dropped) while `step`, `action_masks` and the heuristic
+opponent keep the full pack tables: same boards, same physics, each policy's
+own obs layout. A checkpoint whose required blocks the pack does not carry
+(e.g. an 81-wide policy on a legacy pack) is refused via
+`class_registry.admit_for_width` instead of crashing the first matmul.
+
 Sampling arms use one numpy Generator seeded per (board, arm), shared across
 policies: common random numbers, so a sampled comparison is paired too.
 
@@ -38,7 +49,10 @@ import numpy as np
 
 from combat.encounter.backend import XP
 from combat.encounter.checkpoint import load_params_config
-from combat.encounter.env import Config, action_masks, initial_state, observe, step
+from combat.encounter.class_registry import (admit_for_width, layout_for_width,
+                                             observation_width)
+from combat.encounter.env import (MECH_TABLES, SUMMON_TABLES, Config, action_masks,
+                                  initial_state, observe, step)
 from combat.encounter.heuristic import heuristic_actions
 from combat.encounter.model import forward, greedy_actions
 
@@ -62,6 +76,70 @@ def load_boards(path: Path, boards: int):
     spec = {k: XP.asarray(data[k][:take]) for k in SPEC_KEYS if k in data.files}
     monster_ids = np.asarray(data["monster_id"][:take])
     return spec, tables, monster_ids
+
+
+def policy_view(params, spec, tables, cfg):
+    """`(view_tables, layout, detail)` admitting `params` over this pack.
+
+    The layout is the checkpoint's declared `(feat, glob)` width resolved at
+    the pack's spell-slot count. The view drops exactly the optional blocks
+    the layout does not carry (mech/summon table columns here; rule/pool
+    state keys in `_view_state`), so `observe(state_view, view_tables)` emits
+    the checkpoint's own width from the same state `step` advances with the
+    full tables. Admitted iff the emitted view dims equal the declared dims
+    -- i.e. iff the pack carries every block the checkpoint requires.
+    Anything else raises ValueError with the registry detail: scoring a
+    different observation than the trained one is the failure the gate
+    exists to prevent, and a crashed matmul is a worse refusal than a named
+    one.
+    """
+    spells = int(np.asarray(tables["spell_damage"]).shape[-1]) \
+        if "spell_damage" in tables else int(cfg.spells)
+    width = observation_width(params)
+    layout = layout_for_width(width, spells=spells)
+    if layout is None:
+        raise ValueError(
+            f"checkpoint width {width} matches no observation layout at "
+            f"spells={spells}")
+    rules, mech, summons, powervec = (bool(v) for v in layout)
+    view_tables = dict(tables)
+    if not mech:
+        for key in MECH_TABLES:
+            view_tables.pop(key, None)
+    if not summons:
+        for key in SUMMON_TABLES:
+            view_tables.pop(key, None)
+    spec_keys = {k for k in spec if rules or k != "rule_kind"}
+    power_ndim = 2
+    if "power" in spec:
+        power_ndim = int(np.asarray(spec["power"]).ndim)
+    if powervec:
+        # A scalar power board broadcast to the vector the layout emits is
+        # exact (scalar power applies to every element); the reverse --
+        # inventing one scalar from five -- is not, and admission refuses it.
+        power_ndim = 3
+    admitted, detail = admit_for_width(width, view_tables.keys(), spec_keys,
+                                       spells=spells, power_ndim=power_ndim)
+    if not admitted:
+        raise ValueError(
+            f"checkpoint width {width} refused over this pack: {detail}")
+    return view_tables, layout, detail
+
+
+def _view_state(state, layout):
+    """`state` as `observe` should see it for `layout`; `step` keeps the real one."""
+    rules, _mech, summons, powervec = (bool(v) for v in layout)
+    drop = set()
+    if not rules:
+        drop |= {"rule_kind", "rule_window", "rule_progress",
+                 "rule_p1", "rule_p2", "rule_p3"}
+    if not summons:
+        drop |= {"pool_hp", "pool_dmg"}
+    view = {k: v for k, v in state.items() if k not in drop}
+    if powervec and int(np.asarray(view["power"]).ndim) == 2:
+        power = np.asarray(view["power"])[..., None]
+        view["power"] = XP.asarray(np.repeat(power, 5, axis=-1))
+    return view
 
 
 def _categorical(logit, mask, rng):
@@ -97,11 +175,12 @@ def rollout(params, spec, tables, cfg, opponent, arm, seed, steps):
     """One policy as the player (team 0) against a fixed opponent. Returns per-board facts."""
     boards = int(np.asarray(spec["hp"]).shape[0])
     rng = np.random.default_rng(seed)
+    view_tables, layout, _detail = policy_view(params, spec, tables, cfg)
     state = initial_state(spec, tables, cfg)
     for _ in range(steps):
         if bool(np.asarray(state["done"]).all()):
             break
-        obs, glob, attention = observe(state, tables, cfg)
+        obs, glob, attention = observe(_view_state(state, layout), view_tables, cfg)
         masks = action_masks(state, tables, cfg)
         logits = forward(params, obs, glob, attention)
         if arm == "greedy":
@@ -131,10 +210,30 @@ def rollout(params, spec, tables, cfg, opponent, arm, seed, steps):
         "player_hp_frac": player_frac,
         "enemy_hp_frac": enemy_frac,
         "boards": boards,
+        "obs_width": list(observation_width(params)),
+        "layout": [bool(v) for v in layout],
     }
 
 
-def summarize(result, monster_ids):
+def _outcome_rates(winner):
+    """Boards + win/loss/undecided rates for one subset of boards (0 when empty)."""
+    size = int(np.asarray(winner).size)
+    if size == 0:
+        return {"boards": 0, "win": 0.0, "loss": 0.0, "undecided": 0.0}
+    win = (winner == 0)
+    loss = (winner == 1)
+    return {
+        "boards": size,
+        "win": float(win.mean()),
+        "loss": float(loss.mean()),
+        "undecided": float((~win).mean() - loss.mean()),
+        "win_count": int(win.sum()),
+        "loss_count": int(loss.sum()),
+        "undecided_count": int((~win & ~loss).sum()),
+    }
+
+
+def summarize(result, monster_ids, boss=None):
     winner = result["winner"]
     summary = {
         "boards": int(winner.size),
@@ -146,16 +245,35 @@ def summarize(result, monster_ids):
         "mean_hp_differential": float((result["player_hp_frac"] - result["enemy_hp_frac"]).mean()),
     }
     beaten, present = set(), set()
-    for row, win in zip(monster_ids, winner):
+    per_monster_rows = {}
+    for row_idx, (row, win) in enumerate(zip(monster_ids, winner)):
         for mid in np.unique(row[1:]):
             if mid <= 0:
                 continue
             present.add(int(mid))
+            per_monster_rows.setdefault(int(mid), []).append(row_idx)
             if win == 0:
                 beaten.add(int(mid))
     summary["mobs_present"] = len(present)
     summary["mobs_beaten"] = len(beaten)
     summary["mobs_never_beaten"] = sorted(present - beaten)
+    # Per-monster (per enemy species on the board) and boss/non-boss splits,
+    # board-paired exactly like the headline rates: a board counts once for
+    # each distinct enemy it carries, and once in its boss class.
+    summary["per_monster"] = {
+        str(mid): _outcome_rates(winner[np.asarray(rows, dtype=int)])
+        for mid, rows in sorted(per_monster_rows.items())
+    }
+    if boss is not None:
+        boss_board = np.asarray(boss).astype(bool).any(axis=1)
+    else:
+        boss_board = np.zeros(int(winner.size), dtype=bool)
+    summary["boss_boards"] = _outcome_rates(winner[boss_board])
+    summary["nonboss_boards"] = _outcome_rates(winner[~boss_board])
+    if "obs_width" in result:
+        summary["obs_width"] = list(result["obs_width"])
+    if "layout" in result:
+        summary["layout"] = list(result["layout"])
     return summary
 
 
@@ -207,13 +325,18 @@ def main():
             name, path = item.split("=", 1)
             params, saved_cfg = load_params_config(Path(path))
             params = as_xp(params)
+            try:
+                _view, layout, _admission = policy_view(params, spec, tables, cfg)
+            except ValueError as exc:
+                raise SystemExit(f"policy {name} ({path}) refused: {exc}") from exc
             started = time.time()
             result = rollout(params, spec, tables, cfg, args.opponent, arm,
                              seed=args.seed + i, steps=steps)
             results[name] = result
             report["arms"].setdefault(arm, {})[name] = {
                 "checkpoint": path, "seconds": round(time.time() - started, 1),
-                **summarize(result, monster_ids)}
+                "admitted_layout": [bool(v) for v in layout],
+                **summarize(result, monster_ids, boss=spec.get("boss"))}
             print(f"[{arm}] {name}: {json.dumps(report['arms'][arm][name])[:240]}", flush=True)
         reference = args.policy[0].split("=", 1)[0]
         for name in results:
