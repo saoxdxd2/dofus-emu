@@ -26,6 +26,7 @@ from combat.battle_solver import (
     cell_point,
     line_points,
     self_check,
+    zone_cells,
 )
 
 MAP_FIXTURE = Path(__file__).resolve().parents[1] / "data" / "maps" / "100139008.json"
@@ -1455,6 +1456,146 @@ class KillPricingTests(unittest.TestCase):
         plans = solver.plan_candidates(board, 3)
         self.assertIn(4, plans[0].kills,
                       "the next board with the same monster prices the kill")
+
+
+class ZoneExpansionTests(unittest.TestCase):
+    """zone_shape/zone_size are expanded (client getSpellEffectZone ports),
+    not parsed-and-dropped: a circle aimed at one enemy also lands on the
+    enemy standing next to it. Zoned-off spells keep single-target pricing.
+    """
+
+    def _board(self, zone_shape, zone_size):
+        burst = live_spell(id=500, name="Burst", ap_cost=3, min_range=1,
+                           max_range=6, effects=(LiveEffect(97, 50, 50),),
+                           zone_size=zone_size, zone_shape=zone_shape)
+        return board_with(
+            cell(19, 20), cell(23, 20), spells=[burst], my_ap=6,
+            foe_hp=200, foe_max_hp=200,
+            extra_fighters=[
+                fighter(3, "Foe2", cell(24, 20), "enemy", hp=200, max_hp=200),
+                fighter(4, "Foe3", cell(26, 20), "enemy", hp=200, max_hp=200),
+            ])
+
+    def test_circle_zone_hits_the_neighbour_too(self):
+        plan = BattleSolver(max_actions=1).plan_turn(
+            self._board("circle", 1))
+        self.assertEqual(plan.expected_damage, 100.0)
+        self.assertEqual(plan.final_hp[2], 150)
+        self.assertEqual(plan.final_hp[3], 150)
+        self.assertEqual(plan.final_hp[4], 200)
+
+    def test_client_code_and_word_agree(self):
+        by_word = BattleSolver(max_actions=1).plan_turn(
+            self._board("circle", 1))
+        by_code = BattleSolver(max_actions=1).plan_turn(
+            self._board("C", 1))
+        self.assertEqual(by_word.expected_damage, by_code.expected_damage)
+        self.assertEqual(by_word.final_hp, by_code.final_hp)
+
+    def test_no_zone_stays_single_target(self):
+        plan = BattleSolver(max_actions=1).plan_turn(self._board(None, None))
+        self.assertEqual(plan.expected_damage, 50.0)
+        self.assertEqual(plan.final_hp[3], 200)
+
+    def test_zone_geometry_ports(self):
+        center = cell(22, 22)
+        self.assertEqual(len(zone_cells(center, center, "C", 1)), 5)
+        self.assertEqual(len(zone_cells(center, center, "C", 2)), 13)
+        self.assertEqual(len(zone_cells(center, center, "X", 2)), 9)
+        ring = zone_cells(center, center, "O", 1)
+        self.assertEqual(len(ring), 4)
+        self.assertNotIn(center, ring)
+        self.assertEqual(zone_cells(center, center, None, 2), (center,))
+        self.assertEqual(zone_cells(center, center, "P", 2), (center,))
+
+    def test_line_zone_runs_from_the_caster_through_the_target(self):
+        east = zone_cells(cell(20, 22), cell(22, 22), "L", 2)
+        self.assertIn(cell(23, 22), east)
+        self.assertIn(cell(24, 22), east)
+        self.assertNotIn(cell(21, 22), east)
+
+
+class GlyphTrapSplitTests(unittest.TestCase):
+    """Glyphs (401/402) are not traps: the client splits TRIGGER_TRAP (306)
+    from TRIGGER_GLYPH (307) and 402 is an end-turn glyph. A placed glyph
+    ticks outside this one-turn planner; only traps fire on cell entry.
+    """
+
+    def test_traps_at_and_glyphs_at_are_disjoint(self):
+        trap = BoardMark(mark_id=1, mark_type="trap", cell=cell(21, 20),
+                         radius=0, owner_id=1, team="player", spell_id=80,
+                         effects=(LiveEffect(97, 50, 50),))
+        glyph = BoardMark(mark_id=2, mark_type="glyph", cell=cell(21, 20),
+                          radius=0, owner_id=1, team="player", spell_id=20,
+                          effects=(LiveEffect(401, 25, 25),))
+        marks = BoardMarks((trap, glyph))
+        self.assertEqual([m.mark_id for m in marks.traps_at(cell(21, 20))], [1])
+        self.assertEqual([m.mark_id for m in marks.glyphs_at(cell(21, 20))], [2])
+
+    def test_trap_chain_consumes_only_the_trap(self):
+        trap = BoardMark(mark_id=1, mark_type="trap", cell=cell(21, 20),
+                         radius=0, owner_id=1, team="player", spell_id=80,
+                         effects=(LiveEffect(97, 50, 50),))
+        glyph = BoardMark(mark_id=2, mark_type="glyph", cell=cell(21, 20),
+                          radius=0, owner_id=1, team="player", spell_id=20,
+                          effects=(LiveEffect(401, 25, 25),))
+        board = board_with(cell(19, 20), cell(25, 20))
+        _, dmg, _, _, remaining, _ = BattleSolver()._simulate_trap_chain(
+            board=board, fighter=board.fighters[1],
+            target_cell=cell(21, 20), entry_from_cell=cell(20, 20),
+            marks=BoardMarks((trap, glyph)),
+            character=board.character_stats(), blocked=frozenset(),
+            max_depth=8)
+        self.assertGreaterEqual(dmg, 40.0)
+        self.assertEqual([m.mark_id for m in remaining.marks], [2])
+
+    def test_a_placed_glyph_does_not_fire_this_turn(self):
+        glyph = live_spell(id=20, name="Aggressive Glyph", ap_cost=3,
+                           min_range=1, max_range=5, zone_size=1,
+                           zone_shape="circle",
+                           effects=(LiveEffect(401, 25, 25),))
+        board = board_with(cell(20, 20), cell(22, 20), spells=[glyph],
+                           my_ap=6)
+        plans = BattleSolver().plan_candidates(board, 6)
+        placed = [p for p in plans if p.actions and p.actions[0].spell_id == 20]
+        self.assertTrue(placed, "a castable glyph must be a candidate")
+        self.assertEqual(placed[0].actions[0].damage, 0.0)
+        self.assertEqual(placed[0].bucket, "setup")
+
+
+class ThrowRetentionTests(unittest.TestCase):
+    """Effect 51 (ACTION_THROW_CARRIED_CHARACTER) is carry-family: mapped,
+    retained by name in the plan notes, and still never planned.
+    """
+
+    def test_effect_51_maps_to_throw(self):
+        self.assertEqual(LiveEffect(51, 1, 1).kind, "throw")
+        spell = live_spell(id=600, name="Throw Test", ap_cost=2,
+                           effects=(LiveEffect(51, 1, 1),))
+        self.assertTrue(spell.is_throw)
+        self.assertTrue(spell.is_carry_family)
+        self.assertFalse(spell.has_mechanic)
+
+    def test_a_pure_throw_is_retained_not_planned(self):
+        spell = live_spell(id=600, name="Throw Test", ap_cost=2,
+                           min_range=1, max_range=4,
+                           effects=(LiveEffect(51, 1, 1),))
+        board = board_with(cell(20, 20), cell(24, 20), spells=[spell], my_ap=6)
+        plan = BattleSolver(max_actions=1).plan_turn(board)
+        self.assertFalse([a for a in plan.actions if a.spell_id == 600])
+        self.assertTrue(any("Throw Test" in note and "carry/throw" in note
+                            for note in plan.notes))
+
+    def test_throw_on_a_damage_spell_still_plans_the_damage(self):
+        spell = live_spell(id=601, name="Hit and Throw", ap_cost=3,
+                           min_range=1, max_range=4,
+                           effects=(LiveEffect(97, 40, 40),
+                                    LiveEffect(51, 1, 1)))
+        self.assertTrue(spell.is_carry_family)
+        board = board_with(cell(20, 20), cell(23, 20), spells=[spell], my_ap=6)
+        plan = BattleSolver(max_actions=1).plan_turn(board)
+        self.assertEqual(plan.actions[0].spell_id, 601)
+        self.assertGreaterEqual(plan.expected_damage, 40.0)
 
 
 if __name__ == "__main__":

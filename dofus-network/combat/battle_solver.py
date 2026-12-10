@@ -21,11 +21,14 @@ heal. Effect rolls follow the client's ``getMinMaxDamageFromRawEffect``:
 Positional mechanics use the same live effect ids: teleport (4) is planned as
 an alternate cast origin, push (5) and pull (6) move the target along the line
 from the caster, AP/MP loss (101/133/168, 169) is scored as denied enemy
-economy and AP/MP gain (111/120, 128) extends this turn's budget. Traps,
-glyphs, swap, carry, states and area zones are still not planned: a spell that
-only has those effects is reported in ``notes`` instead of being treated as a
-no-op. The executor must still validate every chosen action against the client
-and re-plan on disagreement.
+economy and AP/MP gain (111/120, 128) extends this turn's budget. Traps
+trigger on cell entry and chain; glyphs (401/402) are placed as glyph marks
+and tick at a turn boundary outside this planner. Area shapes
+(``zone_shape``/``zone_size``) are expanded over the aimed cell's zone.
+Swap, carry/throw (50/51) and states are still not planned: a spell that
+only has those effects is classified and reported in ``notes`` instead of
+being treated as a no-op or dropped as unknown. The executor must still
+validate every chosen action against the client and re-plan on disagreement.
 """
 
 from __future__ import annotations
@@ -96,6 +99,11 @@ UTILITY_EFFECT_KINDS = {
     6: "pull",
     8: "swap",
     50: "carry",
+    # Client action table: ACTION_THROW_CARRIED_CHARACTER = 51, the throw half
+    # of the carry pair (50 = ACTION_CARRY_CHARACTER). Retained as
+    # carry-family for classification/notes; neither is in
+    # PLANNED_MECHANIC_KINDS, so neither is planned (see LiveSpell.is_throw).
+    51: "throw",
     84: "ap_steal",
     101: "ap_loss",
     102: "ap_use",
@@ -582,6 +590,207 @@ class CellMap:
 
 
 # ---------------------------------------------------------------------------
+# spell area zones (client `getSpellEffectZone` ports)
+# ---------------------------------------------------------------------------
+#
+# The page payload carries a spell-level ``zone_shape``/``zone_size`` pair
+# (read off the client spell object) that the solver parsed and then ignored:
+# every cast was priced as a single-target hit on the aimed fighter. The
+# shapes below are the client's EFFECT_SHAPES codes (module 496 of the
+# 1.74.9 bundle: C=circle, L=line, X=cross, V=cone, O=ring, T=tarea,
+# G=square, U=halfcircle, Q=crossVoid, D=chessboard, \"-\"=diagonal), and the
+# per-shape point generators are literal ports of the bundle functions
+# ``n`` (diamond), ``o`` (cross), ``a`` (diagonals), ``r`` (star), ``s``/``d``
+# (square / hollow square), ``c`` (cone), ``l`` (halfcircle), ``u`` (line),
+# ``p`` (ring = diamond ring), ``f`` (T/diagonal) and ``m`` (rectangle).
+# Directional shapes take their direction from caster -> target exactly as
+# `getSpellEffectZone` computes it (per-axis signs of the map-point delta).
+# Shapes the client maps to no geometry (0, P, A, a, D, Z, \";\", l) and the
+# unbounded \"I\" (diamond to radius 39) fall back as documented at
+# ``_zone_shape_code`` / ``zone_cells``. The payload carries no zone
+# min-size, efficiency or width, so min size defaults to 0 (1 for the
+# centerless Q/#) and R (rectangle) falls back to a line; zone LOS is not
+# applied to spillover cells. unverified: rectangle width/min-width and
+# centerless min-size from the live payload -- check with a board whose
+# spell carries zone_shape/zone_size plus the client effect rawZone string.
+
+_ZONE_GEOMETRY_CODES = frozenset("XLTC OVGWUQ#*+-/R".replace(" ", ""))
+_ZONE_ALIASES = {
+    "circle": "C", "diamond": "C",
+    "cross": "X",
+    "line": "L",
+    "cone": "V",
+    "ring": "O",
+    "square": "G",
+    "tarea": "T", "t-area": "T",
+    "halfcircle": "U", "half-circle": "U", "half_circle": "U",
+    "crossvoid": "Q", "cross-void": "Q",
+    "plus": "+",
+    "star": "*",
+    "chessboard": "X",  # client z-table has no D geometry (null); cross fallback
+    "diagonal": "-",
+    "rectangle": "R",
+}
+
+
+def _zone_shape_code(shape: Any) -> Optional[str]:
+    """Normalize a payload zone shape to a client EFFECT_SHAPES code.
+
+    Accepts the one-letter client codes (\"C\", \"L\", ...), a code with a
+    size suffix (\"C2\"), and the English names the page/tests use
+    (\"circle\"). Anything else -- None, 0, \"P\"/\"A\"/\"D\" (no client
+    geometry), or an unknown word -- is None, meaning single-target.
+    """
+    if shape is None:
+        return None
+    s = str(shape).strip()
+    if not s:
+        return None
+    alias = _ZONE_ALIASES.get(s.lower())
+    if alias is not None:
+        return alias
+    if s in _ZONE_GEOMETRY_CODES:
+        return s
+    if s[0] in _ZONE_GEOMETRY_CODES and all(
+            ch.isdigit() or ch in ",|" for ch in s[1:]):
+        return s[0]
+    return None
+
+
+def zone_cells(caster_cell: int, target_cell: int, shape: Any,
+               size: Optional[int], min_size: int = 0) -> Tuple[int, ...]:
+    """Cells a zoned spell aimed at ``target_cell`` from ``caster_cell`` hits.
+
+    Port of the client's ``getSpellEffectZone`` point generators. Returns
+    deduplicated cell ids in sorted order; walkability filtering is the
+    caller's job (the client filters ``(cell.l & 5) == 1`` there, which is
+    ``CellMap.walkable``). A shape with no geometry, or ``size`` None,
+    yields just the target cell -- the single-target behaviour the solver
+    had before zones were expanded.
+    """
+    code = _zone_shape_code(shape)
+    if code is None or size is None:
+        return (target_cell,)
+    hi = int(size)
+    if hi < 0:
+        return (target_cell,)
+    lo = max(0, int(min_size))
+    if code in ("Q", "#"):
+        lo = max(lo, 1)
+    ex, ey = cell_point(target_cell)
+    ox, oy = cell_point(caster_cell)
+    dx = 0 if ex == ox else (1 if ex > ox else -1)
+    dy = 0 if ey == oy else (1 if ey > oy else -1)
+    pts: List[Tuple[int, int]] = []
+
+    def diamond(lo_: int, hi_: int) -> None:  # client fn n (C)
+        if lo_ == 0:
+            pts.append((ex, ey))
+        for a in range(lo_ or 1, hi_ + 1):
+            for r in range(a + 1):
+                s = a - r
+                pts.append((ex + r, ey - s))
+                pts.append((ex + s, ey + r))
+                pts.append((ex - r, ey + s))
+                pts.append((ex - s, ey - r))
+
+    def cross(lo_: int, hi_: int) -> None:  # client fn o (X)
+        if lo_ == 0:
+            pts.append((ex, ey))
+        for a in range(lo_ or 1, hi_ + 1):
+            pts.append((ex - a, ey))
+            pts.append((ex + a, ey))
+            pts.append((ex, ey - a))
+            pts.append((ex, ey + a))
+
+    def diagonals(lo_: int, hi_: int) -> None:  # client fn a (+)
+        if lo_ == 0:
+            pts.append((ex, ey))
+        for a in range(lo_ or 1, hi_ + 1):
+            pts.append((ex - a, ey - a))
+            pts.append((ex - a, ey + a))
+            pts.append((ex + a, ey - a))
+            pts.append((ex + a, ey + a))
+
+    if code == "C" or code == "I":  # I is unbounded in the client; C to size
+        diamond(lo, hi)
+    elif code == "O":
+        diamond(hi, hi)
+    elif code == "X" or code == "Q":
+        cross(lo, hi)
+    elif code == "+" or code == "#":
+        diagonals(lo, hi)
+    elif code == "*":
+        cross(lo, hi)
+        diagonals(lo, hi)
+    elif code == "G":  # client fn s: rings only, never the center
+        for a in range(lo or 1, hi + 1):
+            pts.append((ex - a, ey))
+            pts.append((ex + a, ey))
+            pts.append((ex, ey - a))
+            pts.append((ex, ey + a))
+            pts.append((ex - a, ey - a))
+            pts.append((ex - a, ey + a))
+            pts.append((ex + a, ey - a))
+            pts.append((ex + a, ey + a))
+            for r in range(1, a):
+                pts.append((ex + a, ey + r))
+                pts.append((ex + a, ey - r))
+                pts.append((ex - a, ey + r))
+                pts.append((ex - a, ey - r))
+                pts.append((ex + r, ey + a))
+                pts.append((ex - r, ey + a))
+                pts.append((ex + r, ey - a))
+                pts.append((ex - r, ey - a))
+    elif code == "W":  # client fn d
+        for a in range(lo or 1, hi + 1):
+            pts.append((ex - a, ey))
+            pts.append((ex + a, ey))
+            pts.append((ex, ey - a))
+            pts.append((ex, ey + a))
+            for r in range(1, a):
+                pts.append((ex + a, ey + r))
+                pts.append((ex + a, ey - r))
+                pts.append((ex - a, ey + r))
+                pts.append((ex - a, ey - r))
+                pts.append((ex + r, ey + a))
+                pts.append((ex - r, ey + a))
+                pts.append((ex + r, ey - a))
+                pts.append((ex - r, ey - a))
+    elif code == "V":  # client fn c (cone)
+        for s in range(lo, hi + 1):
+            cx, cy = ex + s * dx, ey + s * dy
+            pts.append((cx, cy))
+            for d in range(1, s + 1):
+                pts.append((cx + d * dy, cy - d * dx))
+                pts.append((cx - d * dy, cy + d * dx))
+    elif code == "U":  # client fn l (halfcircle, behind the aim point)
+        if lo == 0:
+            pts.append((ex, ey))
+        for s in range(lo or 1, hi + 1):
+            bx, by = ex - s * dx, ey - s * dy
+            pts.append((bx + s * dy, by - s * dx))
+            pts.append((bx - s * dy, by + s * dx))
+    elif code == "L" or code == "/" or code == "R":  # R: no width in payload
+        for s in range(lo, hi + 1):
+            pts.append((ex + dx * s, ey + dy * s))
+    elif code == "T" or code == "-":  # client fn f
+        if lo == 0:
+            pts.append((ex, ey))
+        for s in range(lo or 1, hi + 1):
+            pts.append((ex + dy * s, ey - dx * s))
+            pts.append((ex - dy * s, ey + dx * s))
+    else:  # pragma: no cover - _zone_shape_code already filtered
+        return (target_cell,)
+    out = set()
+    for px, py in pts:
+        cell = _POINTS.get((px, py))
+        if cell is not None:
+            out.add(cell)
+    return tuple(sorted(out))
+
+
+# ---------------------------------------------------------------------------
 # board parsing
 # ---------------------------------------------------------------------------
 
@@ -685,6 +894,31 @@ class LiveSpell:
             or "glyphe" in name_l
             or any(e.effect_id in (401, 402) or e.kind == "glyph" for e in self.effects)
         )
+
+    @cached_property
+    def is_throw(self) -> bool:
+        """Effect 51, ACTION_THROW_CARRIED_CHARACTER (client action table)."""
+        return any(e.effect_id == 51 or e.kind == "throw" for e in self.effects)
+
+    @cached_property
+    def is_carry_family(self) -> bool:
+        """Carry (50) or throw (51): retained as a family, never planned.
+
+        Both stay out of PLANNED_MECHANIC_KINDS, so a pure throw/carry spell
+        is reported in the plan notes instead of being templated; a throw
+        riding on a damage spell is planned for its damage only.
+        """
+        return any(
+            e.effect_id in (50, 51) or e.kind in ("carry", "throw")
+            for e in self.effects
+        )
+
+    @cached_property
+    def zone_code(self) -> Optional[str]:
+        """Normalized client zone-shape code, or None for single-target."""
+        if self.zone_size is None:
+            return None
+        return _zone_shape_code(self.zone_shape)
     @cached_property
     def damage_effects(self) -> Tuple[LiveEffect, ...]:
         return tuple(self._effect_lines(("damage", "steal")))
@@ -978,10 +1212,28 @@ class BoardMarks:
         return tuple(m for m in self.marks if m.mark_type == "glyph")
 
     def traps_at(self, cell: int, cells_map: Optional[Any] = None) -> List[BoardMark]:
-        """Traps whose trigger zone covers `cell`."""
+        """Traps whose trigger zone covers `cell` (cell-entry marks only)."""
+        return self._marks_at("trap", cell, cells_map)
+
+    def glyphs_at(self, cell: int, cells_map: Optional[Any] = None) -> List[BoardMark]:
+        """Glyphs whose zone covers `cell`.
+
+        Glyphs are not cell-entry triggers: the client splits
+        ACTION_FIGHT_TRIGGER_TRAP (306) from ACTION_FIGHT_TRIGGER_GLYPH
+        (307), and 402 is ADD_GLYPH_CASTING_SPELL_ENDTURN -- a glyph ticks
+        for whoever stands in it at a turn boundary, which is outside this
+        one-turn planner. The exact tick moment (start of the occupant's
+        turn vs end of the caster's, 401 vs 402) is server-side;
+        unverified: tick timing -- check against a recorded fight's
+        GameActionFightTriggerGlyphTrapMessage stream.
+        """
+        return self._marks_at("glyph", cell, cells_map)
+
+    def _marks_at(self, mark_type: str, cell: int,
+                  cells_map: Optional[Any] = None) -> List[BoardMark]:
         out = []
         for mark in self.marks:
-            if mark.mark_type != "trap":
+            if mark.mark_type != mark_type:
                 continue
             if mark.radius <= 0:
                 if mark.cell == cell:
@@ -1695,7 +1947,12 @@ class _CastTemplate:
     move_target: Optional[int] = None
     moved: int = 0
     is_trap_placement: bool = False
+    is_glyph_placement: bool = False
     is_summon: bool = False
+    # Per-fighter (damage, healing, ap_loss, mp_loss) for every fighter the
+    # spell's AoE zone covers, primary included. Empty for single-target
+    # spells, which keep the legacy primary-only accounting bit-identical.
+    zone_hits: Tuple[Tuple[int, float, float, int, int], ...] = ()
 
 
 @dataclass(slots=True)
@@ -2372,6 +2629,14 @@ class BattleSolver:
                           and not s.has_mechanic})
         if skipped:
             notes.append("not modelled yet (buff/utility/area only): " + ", ".join(skipped))
+        # Carry/throw (50/51) are classified and retained by name, never
+        # planned: a throw needs a carried fighter's state, which no board
+        # field carries. They are not dropped as unknown effects.
+        carry_family = sorted({s.name or str(s.id) for s in board.spells
+                               if s.is_carry_family})
+        if carry_family:
+            notes.append("carry/throw retained, not planned: "
+                         + ", ".join(carry_family))
         blocked = sorted({s.name or str(s.id) for s in board.spells if not s.castable})
         if blocked:
             notes.append("client marks as not castable: " + ", ".join(blocked))
@@ -2546,7 +2811,7 @@ class BattleSolver:
                     for index, (cell, mp_cost) in enumerate(walked.items()):
                         for template in templates(cell):
                             key = (template.spell.id,
-                                   template.target_cell if (template.is_trap_placement or template.is_summon)
+                                   template.target_cell if (template.is_trap_placement or template.is_glyph_placement or template.is_summon)
                                    else template.target_id)
                             bucket = by_cast.get(key)
                             if bucket is None:
@@ -2596,7 +2861,7 @@ class BattleSolver:
                     if not (enemy_ids <= walked_targets
                             and fighter_spells <= walked_spells):
                         covered = {(template.spell.id,
-                                    template.target_cell if (template.is_trap_placement or template.is_summon)
+                                    template.target_cell if (template.is_trap_placement or template.is_glyph_placement or template.is_summon)
                                     else template.target_id)
                                    for _mp, _idx, _cell, template, _tele
                                    in representatives}
@@ -2608,7 +2873,7 @@ class BattleSolver:
                                 continue
                             for template in templates(dest):
                                 key = (template.spell.id,
-                                       template.target_cell if (template.is_trap_placement or template.is_summon)
+                                       template.target_cell if (template.is_trap_placement or template.is_glyph_placement or template.is_summon)
                                        else template.target_id)
                                 if key in covered:
                                     continue
@@ -2646,7 +2911,7 @@ class BattleSolver:
                             spell.casts_this_turn
                             + node.spell_uses.get(spell.id, 0)) > 0):
                         continue
-                    key_uses = (spell.id, template.target_cell if (template.is_trap_placement or template.is_summon) else template.target_id)
+                    key_uses = (spell.id, template.target_cell if (template.is_trap_placement or template.is_glyph_placement or template.is_summon) else template.target_id)
                     if spell.max_cast_per_target is not None and (
                             node.target_uses.get(key_uses, 0)
                             >= spell.max_cast_per_target):
@@ -2682,7 +2947,7 @@ class BattleSolver:
                             walk_ap_loss = w_ap
                             walk_mp_loss = w_mp
 
-                    if template.is_trap_placement:
+                    if template.is_trap_placement or template.is_glyph_placement:
                         target_cell = template.target_cell
                         push_r = 0
                         for e in spell.effects:
@@ -2690,9 +2955,14 @@ class BattleSolver:
                                 push_r += int(round((e.min_roll + e.max_roll) / 2.0))
                             elif e.kind in ("pull", "pulled"):
                                 push_r -= int(round((e.min_roll + e.max_roll) / 2.0))
+                        is_glyph_mark = (
+                            template.is_glyph_placement or spell.is_glyph)
                         placed_mark = BoardMark(
                             mark_id=-(len(node.actions) + 1),
-                            mark_type="trap",
+                            # Glyphs keep their own mark type: they tick at a
+                            # turn boundary for whoever stands in the zone,
+                            # they do not fire on cell entry like a trap.
+                            mark_type="glyph" if is_glyph_mark else "trap",
                             cell=target_cell,
                             radius=spell.zone_size or 0,
                             owner_id=me.id,
@@ -2702,7 +2972,11 @@ class BattleSolver:
                             push_distance=push_r,
                             duration=1,
                         )
-                        triggered_enemy = next((
+                        # Only a trap can trigger this turn, by an enemy
+                        # entering/standing on it. A glyph placed this turn
+                        # is priced by its traffic utility (template.utility
+                        # in the untriggered leg below) and ticks later.
+                        triggered_enemy = None if is_glyph_mark else next((
                             f for f in board.fighters
                             if f.alive and f.team != "player" and board.cells.distance(target_cell, f.cell) <= placed_mark.radius
                         ), None)
@@ -2798,35 +3072,96 @@ class BattleSolver:
                                             blocked=occupied,
                                             max_depth=8,
                                         )
-                        total_cast_damage = template.damage + chain_damage
-                        dealt = min(total_cast_damage, target_hp)
-                        kill = total_cast_damage >= target_hp
-                        direct_gain = 0.0
-                        if template.healing != 0.0:
-                            direct_gain = min(
-                                template.healing,
-                                max(0, template.target_max_hp - target_hp
-                                    - node.healed_by_target.get(
-                                        template.target_id, 0)),
-                            )
-                        steal_gain = 0.0
-                        if template.steal_heal > 0:
-                            steal_gain = min(
-                                template.steal_heal,
-                                max(0, me.max_hp - me.hp
-                                    - node.healed_by_target.get(me.id, 0)),
-                            )
-                        gained = direct_gain + steal_gain
-                        base_score = dealt + (KILL_BONUS * template.target_max_hp if kill else 0.0)
-                        base_score += HEAL_WEIGHT * gained + template.utility
-                        base_score += AP_DENIAL_WEIGHT * chain_ap_l + MP_DENIAL_WEIGHT * chain_mp_l
-                        if total_cast_damage > 0:
+                        if template.zone_hits:
+                            # AoE accounting: every fighter in the zone takes
+                            # its templated hit; the primary additionally
+                            # takes any trap-chain damage from being moved.
+                            # template.utility carries the primary's denial;
+                            # secondary denial is priced here.
+                            zone_fighters = {f.id: f for f in board.fighters}
                             new_hp = dict(node.hp)
-                            new_hp[template.target_id] = max(0, target_hp - int(round(total_cast_damage)))
+                            dealt = 0.0
+                            zone_kills: List[int] = []
+                            kill_bonus = 0.0
+                            sec_ap_loss = 0
+                            sec_mp_loss = 0
+                            direct_gain = 0.0
+                            for fid, z_dmg, z_heal, z_ap, z_mp in template.zone_hits:
+                                f_hp = node.hp.get(fid, 0)
+                                if f_hp <= 0:
+                                    continue
+                                if z_dmg > 0:
+                                    eff = z_dmg + (chain_damage
+                                                   if fid == template.target_id
+                                                   else 0.0)
+                                    dealt += min(eff, f_hp)
+                                    new_hp[fid] = max(
+                                        0, f_hp - int(round(eff)))
+                                    if eff >= f_hp:
+                                        zone_kills.append(fid)
+                                        zf = zone_fighters.get(fid)
+                                        kill_bonus += KILL_BONUS * (
+                                            self._priced_max_hp(zf)
+                                            if zf is not None
+                                            else template.target_max_hp)
+                                    if fid != template.target_id:
+                                        sec_ap_loss += z_ap
+                                        sec_mp_loss += z_mp
+                                elif z_heal > 0:
+                                    if fid == template.target_id:
+                                        z_max = template.target_max_hp
+                                    else:
+                                        zf = zone_fighters.get(fid)
+                                        z_max = (self._priced_max_hp(zf)
+                                                 if zf is not None else f_hp)
+                                    direct_gain += min(
+                                        z_heal,
+                                        max(0, z_max - f_hp
+                                            - node.healed_by_target.get(fid, 0)))
+                            kill = bool(zone_kills)
+                            kills = node.kills + zone_kills
+                            steal_gain = 0.0
+                            if template.steal_heal > 0:
+                                steal_gain = min(
+                                    template.steal_heal,
+                                    max(0, me.max_hp - me.hp
+                                        - node.healed_by_target.get(me.id, 0)),
+                                )
+                            gained = direct_gain + steal_gain
+                            base_score = dealt + kill_bonus
+                            base_score += HEAL_WEIGHT * gained + template.utility
+                            base_score += AP_DENIAL_WEIGHT * (chain_ap_l + sec_ap_loss)
+                            base_score += MP_DENIAL_WEIGHT * (chain_mp_l + sec_mp_loss)
                         else:
-                            new_hp = node.hp
-                        kills = (node.kills if not kill
-                                 else node.kills + [template.target_id])
+                            total_cast_damage = template.damage + chain_damage
+                            dealt = min(total_cast_damage, target_hp)
+                            kill = total_cast_damage >= target_hp
+                            direct_gain = 0.0
+                            if template.healing != 0.0:
+                                direct_gain = min(
+                                    template.healing,
+                                    max(0, template.target_max_hp - target_hp
+                                        - node.healed_by_target.get(
+                                            template.target_id, 0)),
+                                )
+                            steal_gain = 0.0
+                            if template.steal_heal > 0:
+                                steal_gain = min(
+                                    template.steal_heal,
+                                    max(0, me.max_hp - me.hp
+                                        - node.healed_by_target.get(me.id, 0)),
+                                )
+                            gained = direct_gain + steal_gain
+                            base_score = dealt + (KILL_BONUS * template.target_max_hp if kill else 0.0)
+                            base_score += HEAL_WEIGHT * gained + template.utility
+                            base_score += AP_DENIAL_WEIGHT * chain_ap_l + MP_DENIAL_WEIGHT * chain_mp_l
+                            if total_cast_damage > 0:
+                                new_hp = dict(node.hp)
+                                new_hp[template.target_id] = max(0, target_hp - int(round(total_cast_damage)))
+                            else:
+                                new_hp = node.hp
+                            kills = (node.kills if not kill
+                                     else node.kills + [template.target_id])
                         action = PlannedAction(
                             kind="cast", spell_id=spell.id, spell_name=spell.name,
                             from_cell=cast_cell,
@@ -3384,12 +3719,21 @@ class BattleSolver:
                     else:
                         placement = _trade_module().free_placements(board, chosen_trap_cells)
                     for c in chosen_trap_cells:
+                        # Glyph and trap placements share the candidate
+                        # cells and the traffic price, but not the trigger:
+                        # a trap fires on cell entry (the trap chain), a
+                        # glyph ticks at a turn boundary for whoever stands
+                        # in it (client 306 TRIGGER_TRAP vs 307
+                        # TRIGGER_GLYPH; 402 is ..._ENDTURN). The expansion
+                        # keeps them apart by this flag.
                         out.append(_CastTemplate(
                             spell=spell, target_id=0, target_cell=c,
                             damage=0.0, healing=0.0, steal_heal=0.0,
                             target_max_hp=1, damage_int=0,
                             utility=placement.get(c, 1.0), move_target=None,
-                            moved=0, is_trap_placement=True,
+                            moved=0,
+                            is_trap_placement=not spell.is_glyph,
+                            is_glyph_placement=spell.is_glyph,
                         ))
                 continue
             if spell.is_summon:
@@ -3614,7 +3958,70 @@ class BattleSolver:
                             utility += PUSH_WEIGHT * (moved + 0.5 * unrecovered)
                         elif melee:
                             utility += PUSH_WEIGHT * moved
-                if damage <= 0 and healing <= 0 and utility <= 0:
+                # AoE expansion: a zoned spell aimed here also lands on every
+                # other fighter standing in the zone (client
+                # getSpellEffectZone). Secondary enemies are priced with the
+                # same damage estimate as a primary cast on them; secondary
+                # allies get the heal estimate. Friendly fire damage and
+                # push/pull on secondaries are not modelled. Single-target
+                # spells (no zone code/size) keep zone_hits empty and the
+                # legacy accounting below untouched.
+                zone_hits: Tuple[Tuple[int, float, float, int, int], ...] = ()
+                if spell.zone_code is not None and (has_damage or has_heal):
+                    zone_set = {
+                        zc for zc in zone_cells(
+                            cell, target.cell, spell.zone_code, spell.zone_size)
+                        if cells.walkable(zc)
+                    }
+                    affected = [f for f in targets
+                                if f.alive and f.cell in zone_set]
+                    if len(affected) > 1 or (
+                            affected and affected[0].id != target.id):
+                        hits = []
+                        for other in affected:
+                            if other.id == target.id:
+                                hits.append((other.id, damage, healing,
+                                             target_ap_loss, target_mp_loss))
+                                continue
+                            o_enemy = other.team != "player" and other.id != my_id
+                            if o_enemy and has_damage:
+                                key_o = (spell.id, other.id, "damage")
+                                if estimate_cache is not None \
+                                        and key_o in estimate_cache:
+                                    res_o = estimate_cache[key_o]
+                                else:
+                                    res_o = self._damage_result(
+                                        board, spell, character, other)
+                                    if estimate_cache is not None:
+                                        estimate_cache[key_o] = res_o
+                                o_dmg = res_o.expected_value if res_o else 0.0
+                                if o_dmg <= 0:
+                                    continue
+                                o_cap_ap = other.ap if other.ap > 0 \
+                                    else max(0, other.max_ap)
+                                o_cap_mp = other.mp if other.mp > 0 \
+                                    else max(0, other.max_mp)
+                                hits.append((other.id, o_dmg, 0.0,
+                                             min(ap_loss, o_cap_ap),
+                                             min(mp_loss, o_cap_mp)))
+                            elif not o_enemy and has_heal:
+                                key_h = (spell.id, other.id, "heal")
+                                if estimate_cache is not None \
+                                        and key_h in estimate_cache:
+                                    res_h = estimate_cache[key_h]
+                                else:
+                                    res_h = self._estimate(
+                                        board, spell, character, other, "heal")
+                                    if estimate_cache is not None:
+                                        estimate_cache[key_h] = res_h
+                                o_heal = res_h.expected_value if res_h else 0.0
+                                if o_heal <= 0:
+                                    continue
+                                hits.append((other.id, 0.0, o_heal, 0, 0))
+                        if any(h[0] != target.id for h in hits):
+                            zone_hits = tuple(hits)
+                if damage <= 0 and healing <= 0 and utility <= 0 \
+                        and not zone_hits:
                     continue
                 if needs_taken and target.cell not in occupied:
                     continue
@@ -3626,6 +4033,7 @@ class BattleSolver:
                     ap_gain=target_ap_gain, mp_gain=target_mp_gain,
                     ap_loss=target_ap_loss, mp_loss=target_mp_loss,
                     utility=utility, move_target=move_target, moved=moved,
+                    zone_hits=zone_hits,
                 ))
         return out
 
@@ -3726,3 +4134,13 @@ def self_check() -> None:
         raise RuntimeError("fight movement must be cardinal, one MP per step")
     if not ELEMENT_BY_EFFECT or 100 not in ELEMENT_BY_EFFECT:
         raise RuntimeError("damage effect table is incomplete")
+    # Zone ports: diamond size 1 is the aimed cell plus its ring (5 cells),
+    # a ring has no center, and an unknown shape stays single-target.
+    if len(zone_cells(300, 300, "C", 1)) != 5:
+        raise RuntimeError("circle zone size 1 must have 5 cells")
+    if len(zone_cells(300, 300, "circle", 2)) != 13:
+        raise RuntimeError("circle zone size 2 must have 13 cells")
+    if 300 in zone_cells(300, 300, "O", 1) or len(zone_cells(300, 300, "O", 1)) != 4:
+        raise RuntimeError("ring zone must exclude the center")
+    if zone_cells(300, 300, None, 2) != (300,):
+        raise RuntimeError("zoneless spells must stay single-target")
