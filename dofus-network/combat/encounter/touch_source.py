@@ -20,7 +20,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from combat.battle_solver import ELEMENT_BY_EFFECT, HEAL_EFFECT_IDS
 from combat.encounter.mechanics import (EXECUTE_SPELL_EFFECTS,
-                                        RANGE_EFFECT_IDS, NAMED_KIND,
+                                        RANGE_EFFECT_IDS,
+                                        TELEZONE_EFFECT_IDS, NAMED_KIND,
                                         MechanicVocabulary,
                                         has_triggered_damage, lumped_damage,
                                         mechanic_columns, partition_damage,
@@ -58,6 +59,20 @@ MECHANIC_BY_EFFECT = {
     402: "glyph", 1103: "push", 3029: "pull",
     1106: "teleport", 1105: "teleport", 1100: "teleport", 1099: "teleport",
     2949: "teleport",
+    # Teleport/zone family completion (mechanics.TELEZONE_EFFECT_IDS):
+    # throw 51 mirrors carry 50; bomb activate 1009 and the signed bomb
+    # counts 1190/1191 share the `bomb` label (count sign rides the
+    # `bomb_count` column); triggers 1025/1026 and dissipates
+    # 2018/2019 (glyph/trap distinguished in `zone_kind`, lumped here
+    # like the 400 trap in `glyph` above); aura ids (odd, defined --
+    # see mechanics). All are Touch-local labels: the shared vocabulary
+    # types every one of these `other` except teleport/swap/glyph.
+    51: "throw", 1009: "bomb", 1190: "bomb", 1191: "bomb",
+    1025: "trigger_trap", 1026: "trigger_glyph",
+    2018: "dissipate", 2019: "dissipate",
+    3055: "aura", 3057: "aura", 3059: "aura", 3061: "aura", 3063: "aura",
+    3065: "aura", 3067: "aura", 3069: "aura", 3073: "aura", 3075: "aura",
+    3079: "aura",
 }
 # The environment cannot spawn an actor, place a glyph or hold a state yet
 # (`battle_solver`: "Traps, glyphs, swap, carry, states and area zones are still not
@@ -67,7 +82,8 @@ MECHANIC_BY_EFFECT = {
 # cast lands, so a retained teleport-only spell is labelled unmodelled exactly
 # like glyph/swap/carry rather than reading as a modelled zero-damage hit.
 UNMODELLED = frozenset({"invoke", "glyph", "state_add", "state_remove", "swap",
-                        "carry", "teleport"})
+                        "carry", "teleport", "throw", "bomb", "trigger_trap",
+                        "trigger_glyph", "dissipate", "aura"})
 LETHAL = 9999.0          # retired: an instakill is the `kill` column now, see TouchData.slot
 FEATURE_DAMAGE_CEILING = 301.0   # env.py observes log1p(damage)/log(301)
 
@@ -413,7 +429,8 @@ class TouchData:
             damage = lumped[0]
             if lumped[0] > 0:
                 triggered_element = lumped[1]
-        # Positional kinds (glyph/trap 400/401/1091, teleport 4, swap 8, carry 50)
+        # Positional kinds (glyph/trap 400/401/1091/402, teleport 4 + variants,
+        # swap 8, carry 50, throw 51, bomb ops, triggers, dissipate, aura)
         # retain the slot too, via this module's own effect-id map: they get no
         # damage/heal line and no env physics (scalar-dist obs cannot express a
         # position or a zone), but the spell occupies its kit slot labelled
@@ -435,18 +452,32 @@ class TouchData:
                                                   # steal half alone is a cast).
                                                   "steal_damage",
                                                   "range_delta", "range_spell_delta",
-                                                  "range_steal", "range_lock"))
+                                                  "range_steal", "range_lock",
+                                                  "teleport_kind", "swap", "carry",
+                                                  "throw", "zone_kind", "aura"))
                         # Range retention is also by effect id, like the
                         # live `_CONDITION_IDS` retention: a caster-delta
                         # row gated to 0 by this level's rangeCanBeBoosted
                         # (shipped 136 rows all carry it False) still
                         # occupies its kit slot labelled unpriced instead
-                        # of vanishing with its delta.
+                        # of vanishing with its delta. The telezone family
+                        # retains the same way (`TELEZONE_EFFECT_IDS`):
+                        # a pure throw (51), bomb activate (1009), trigger
+                        # (1025/1026), dissipate (2018/2019) or aura row
+                        # has no damage/heal line and no Touch mechanic
+                        # label above beyond the rows just added, and its
+                        # `zone_damage` prices 0 on this NdS path (no
+                        # resolver -- kind/radius/ref/`bomb_count` still
+                        # ride `**columns`), so id retention is what keeps
+                        # it labelled-unpriced instead of dropped.
                         or bool({int(e.get("effectId") or e.get("effect_id") or -1)
                                  for e in (level.get("effects") or [])
-                                 if isinstance(e, dict)} & RANGE_EFFECT_IDS)
+                                 if isinstance(e, dict)}
+                                & (RANGE_EFFECT_IDS | TELEZONE_EFFECT_IDS))
                         or bool(summoned)
-                        or bool(mechanics & {"glyph", "teleport", "swap", "carry"})
+                        or bool(mechanics & {"glyph", "teleport", "swap", "carry",
+                                             "throw", "bomb", "trigger_trap",
+                                             "trigger_glyph", "dissipate", "aura"})
                         or bool(columns.get("triggered_start_of_turn")
                                 or columns.get("triggered_end_of_turn"))
                         or bool(columns.get("state_add") or columns.get("state_remove"))

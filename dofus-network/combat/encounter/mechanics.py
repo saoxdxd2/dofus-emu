@@ -125,6 +125,37 @@ NAMED_KIND = {
     # kinds; their range amounts ride the same explicit sets.
     281: "other", 294: "other", 320: "other", 282: "other", 2995: "other",
     135: "other",
+    # Teleport/swap/carry/throw/zone family (amounts ride the explicit
+    # TELEZONE_* sets below, checked before any fallthrough by the
+    # adapters -- the shield/range precedent; KINDS width is a checkpoint
+    # contract, so no new kind is widened in for carry/throw/trap/bomb/
+    # aura/dissipate). Teleport and swap keep their existing `teleport`/
+    # `swap` kinds (4/1106/1105/1100/1099/2949, 8 above) and the trap 400
+    # keeps its historical KINDS lump `glyph` (401/402/1091 alongside it):
+    # the physics table's `spell_zone_kind` code distinguishes trap (1)
+    # from glyph (2), and retyping 400 here would silently move every
+    # glyph-retention consumer. 50 "Carries the target" / 51 "Throws the
+    # target" fall through to `other` today (category 0, characteristic
+    # 0); settled here so they can never be re-typed by wording. Bomb ops
+    # 1009 "Activate a bomb", 1025 "Trigger traps", 1026 "Trigger
+    # glyphs" likewise fall through to `other`. 1190 "+#1 bombs" /
+    # 1191 "-#1 bombs" (characteristic 93, operator +/-) fall through to
+    # `stat_up`/`stat_down` -- the 135 range error, a bomb count typed as
+    # a stat -- so both are settled `other` with the signed count in the
+    # explicit bomb-count pricing below. Dissipate 2018 (glyphs) / 2019
+    # (traps) fall through to `other` as well.
+    50: "other", 51: "other", 1009: "other", 1025: "other", 1026: "other",
+    1190: "other", 1191: "other", 2018: "other", 2019: "other",
+    # Aura ops (even ids 3056/3058/... carry no `class_Effects` row and
+    # ship 0 levels; 3071 is an unrelated category-3 row): every defined
+    # aura id falls through to `other` today. Emission is deferred (see
+    # the TELEZONE block -- aura casts ship their own damage lines and
+    # the aura spawn/area/effects riders do not fit the one-slot zone
+    # shape), but the settlement + retention id set keep a pure aura row
+    # from being re-typed or dropped.
+    3055: "other", 3057: "other", 3059: "other", 3061: "other",
+    3063: "other", 3065: "other", 3067: "other", 3069: "other",
+    3073: "other", 3075: "other", 3079: "other",
 }
 # 406 is the spell-scoped sibling of 132: its shipped template is "Removes the
 # effects of #3" and the client's `dispelSpell` removes every buff whose
@@ -838,6 +869,223 @@ def range_columns_for_effects(effects,
     return out
 
 
+# Teleport / swap / carry / throw / zone-spawn family. Every id is read
+# off the shipped `class_Effects` template (+ the `classify_effect` kind
+# it yields, settled in NAMED_KIND above):
+#   Teleport  4 "Teleports to the targeted cell" (319 shipped levels;
+#             `diceNum` = 1..6 payload, 63 sentinel on 20 rows, carried
+#             verbatim as the ref); 1106 "Symmetric teleportation
+#             relative to the target", 1105 "...to the other side of the
+#             caster", 1100 "...to previous position" (`diceNum` 0/1
+#             switch flag shipped), 1099 "...to the cell where they
+#             started their turn", 2949 "Teleports to a specific cell"
+#             (the cell rides the `;NNN` zone string, `diceNum` 0).
+#             Union over the six ids: 252 spells / 578 levels shipped.
+#   Swap      8 "Switches positions" (151 spells; no payload).
+#   Carry     50 "Carries the target" (4 spells), throw 51 "Throws the
+#             target" (6 spells); no payload.
+#   Trap      400 "Sets a grade #2 trap" (85 spells): `diceNum` =
+#             referenced payload spell id, `diceSide` = 1-based grade
+#             rank into that spell's level list, `value` = colour code.
+#   Glyph     401/402 "Sets a grade #2 glyph", 1091 "Places a grade #2
+#             Glyph" (121/51/112 spells): same payload shape as 400.
+#   Bomb ops  1009 "Activate a bomb" (target mask names the bomb
+#             fighters, e.g. `F3112`: no dice, no ref spell), 1190
+#             "+#1{~1~2 to }#2 bombs" / 1191 "-#1... bombs" (forceMinMax
+#             signed bomb COUNT in the dice, never damage), 1025
+#             "Trigger traps", 1026 "Trigger glyphs".
+#   Dissipate 2018 "Dissipate the target's glyphs", 2019 "...traps".
+#   Aura      3055/3057 spawn, 3059 area, 3061 size, 3063 element, 3065
+#             release/recall, 3067 reset, 3069 trigger, 3073 repel-out,
+#             3075 attract-to, 3079 remove (only the odd ids have
+#             `class_Effects` rows; `diceNum`/`diceSide`/`value` are
+#             aura id / size / colour payloads, not rolls).
+# KINDS labels stay as they are: teleport/swap/glyph keep their entries,
+# 400 stays in the `glyph` lump, and carry/throw/bomb/trigger/dissipate/
+# aura settle as `other` (see NAMED_KIND). The distinctions this wave
+# adds live in the physics-only `telezone_columns_for_effects` codes:
+#   `teleport_kind` 0 none, 1 dest-cell (4), 2 symmetric (1106),
+#             3 other-side (1105), 4 previous-position (1100),
+#             5 turn-start (1099), 6 specific-cell (2949); last row wins.
+#   `teleport_ref`  that row's payload verbatim: `diceNum` for
+#             4/1100/others (all shipped 0 except 4's 1..6/63 and
+#             1100's 0/1), the `;NNN` cell for 2949. NOT a spell id --
+#             no teleport effect references a spell -- shaped like
+#             `range_spell` only in being the second scalar of the pair.
+#   `zone_kind`   0 none, 1 trap (400), 2 glyph (401/402/1091),
+#             3 bomb (1009/1190/1191), 4 trigger-traps (1025),
+#             5 trigger-glyphs (1026), 6 dissipate-glyphs (2018),
+#             7 dissipate-traps (2019); last row wins (one slot).
+#   `zone_spell`  trap/glyph referenced payload spell id (`diceNum`),
+#             0 for the bomb/trigger/dissipate kinds and for none.
+#   `zone_damage` trap/glyph payload pricing: the referenced spell's
+#             level at the row's grade rank (`diceSide`, clamped),
+#             exec-inline expanded, priced dominant-element EV by the
+#             shared damage port (`_price_damage_rows` over
+#             `_damage_rows`). Rows SUM (spell 13 lv61 places three
+#             glyphs; the slot prices every spawn the cast places).
+#             0 when no resolver is handed in (the Touch NdS convention
+#             must never feed the min/max port -- touch rows price kind/
+#             radius/ref only) and for bomb/trigger/dissipate kinds,
+#             which carry no dice of their own this wave.
+#   `aura`        1.0 when any aura id rides the cast. Row carriage
+#             only: no emission table this wave. Aura does not fit the
+#             zone shape -- a spawn is a multi-effect rider (3055/3057
+#             + 3059 area + the cast's own damage/shield lines, e.g.
+#             shipped spells 13579/13683) whose size/element/effects
+#             ops (3061/3063/3077-family) mutate it later; pricing one
+#             scalar kind/radius/damage now would freeze the spawn
+#             snapshot as if it were the aura. DEFERRED to the wave
+#             that applies zones in env, which owns the aura entity.
+TELEPORT_KIND_BY_EFFECT = {
+    4: 1.0,        # to the targeted cell
+    1106: 2.0,     # symmetric relative to the target
+    1105: 3.0,     # to the other side of the caster
+    1100: 4.0,     # to previous position
+    1099: 5.0,     # to the turn-start cell
+    2949: 6.0,     # to a specific cell (`;NNN` zone)
+}
+TELEPORT_EFFECTS = frozenset(TELEPORT_KIND_BY_EFFECT)
+SWAP_EFFECT = 8
+CARRY_EFFECT = 50
+THROW_EFFECT = 51
+TRAP_EFFECT = 400
+GLYPH_EFFECTS = frozenset({401, 402, 1091})
+ZONE_SPAWN_EFFECTS = frozenset({TRAP_EFFECT} | GLYPH_EFFECTS)
+BOMB_ACTIVATE_EFFECT = 1009
+BOMB_ADD_EFFECT = 1190
+BOMB_REMOVE_EFFECT = 1191
+TRIGGER_TRAP_EFFECT = 1025
+TRIGGER_GLYPH_EFFECT = 1026
+DISSIPATE_GLYPH_EFFECT = 2018
+DISSIPATE_TRAP_EFFECT = 2019
+ZONE_KIND_BY_EFFECT = {
+    400: 1.0, 401: 2.0, 402: 2.0, 1091: 2.0,
+    1009: 3.0, 1190: 3.0, 1191: 3.0,
+    1025: 4.0, 1026: 5.0, 2018: 6.0, 2019: 7.0,
+}
+AURA_EFFECTS = frozenset({
+    3055, 3057, 3059, 3061, 3063, 3065, 3067, 3069, 3073, 3075, 3079})
+TELEZONE_EFFECT_IDS = frozenset(
+    TELEPORT_EFFECTS | {SWAP_EFFECT, CARRY_EFFECT, THROW_EFFECT}
+    | set(ZONE_KIND_BY_EFFECT) | AURA_EFFECTS)
+
+_ZONE_CELL = re.compile(r"^;(\d+)")
+_ZONE_SIZE = re.compile(r"\d+")
+
+
+def _zone_string(effect: Dict[str, Any]) -> str:
+    """Effect zone verbatim: jsonl `zone`, raw D2O `rawZone` (Touch rows
+    carry neither -- zone reads empty, radius 0)."""
+    for key in ("zone", "rawZone"):
+        val = (effect or {}).get(key)
+        if val is not None:
+            return str(val)
+    return ""
+
+
+def zone_radius_of(effect: Dict[str, Any]) -> float:
+    """Zone size token of one effect row, verbatim-first-integer.
+
+    The zone alphabet (`C3,0,0`, `X1,1`, `P`, `;345`, ...) is the
+    client's private notation with no published decode (see the module
+    header), so this inventories only what is unambiguous: a `;NNN`
+    specific-cell zone and the `P` point carry radius 0; a sized shape
+    carries its FIRST integer token verbatim (`C3,0,0` -> 3, `X1,1` ->
+    1, sentinels such as 60/61/63 carried as shipped -- inventing a
+    cap or a shape-size table would be a guessed decode); a bare shape
+    letter (`X`, `C`, `G`...) carries 1, the size-1 default every
+    shipped bare-shape row shares with its `X1`-spelled sibling; an
+    empty zone carries 0. Env decode of shape geometry is the
+    zone-apply wave's work, not this inventory's.
+    """
+    zone = _zone_string(effect).strip()
+    if not zone or zone.startswith(";") or zone == "P":
+        return 0.0
+    match = _ZONE_SIZE.search(zone[1:] if len(zone) > 1 else "")
+    if match:
+        return float(int(match.group(0)))
+    return 1.0 if zone[0].isalpha() and zone[0].isupper() else 0.0
+
+
+def _teleport_ref_of(effect: Dict[str, Any], eid: int) -> float:
+    """Teleport payload verbatim: the `;NNN` cell for 2949 (its
+    specific cell rides the zone string), else `diceNum`/`dice_num`
+    (4's 1..6/63, 1100's 0/1 switch flag, 0 everywhere else shipped)."""
+    if eid == 2949:
+        match = _ZONE_CELL.match(_zone_string(effect).strip())
+        if match:
+            return float(int(match.group(1)))
+    return float(_int_field(effect, "diceNum", "dice_num"))
+
+
+def _zone_payload_damage(ref_spell: int, grade: int, level_resolver: Any) -> float:
+    """Dominant-element EV of one trap/glyph payload: the referenced
+    spell's level at 1-based grade rank `grade` (clamped into the
+    list, `diceSide` 0 reads rank 1), tier-selected by the client rule,
+    exec-inline expanded, then priced by the shared damage port.
+    No resolver (or an unknown ref) prices 0 -- never a guessed die:
+    the Touch NdS rows must not feed the min/max port (see the port
+    header below)."""
+    if level_resolver is None or not ref_spell:
+        return 0.0
+    levels = _resolver_levels(level_resolver, int(ref_spell))
+    if not levels:
+        return 0.0
+    rank = min(max(int(grade or 1), 1), len(levels))
+    selected, _flag = _select_tier_effects(levels[rank - 1], False)
+    expanded, _skipped = resolve_executed_effects(
+        selected, level_resolver, parent_spell_id=int(ref_spell),
+        parent_level_id=levels[rank - 1].get("level_id")
+        if levels[rank - 1].get("level_id") is not None
+        else levels[rank - 1].get("id"))
+    return _price_damage_rows(_damage_rows({"effects": expanded}))[0]
+
+
+def telezone_columns_for_effects(effects,
+                                 level_resolver: Any = None) -> Dict[str, float]:
+    """Teleport/swap/carry/throw/zone amounts one cast carries (normal
+    effects, either key convention). See the TELEZONE block above for
+    the code tables. One scalar teleport slot and one scalar zone slot
+    (last row wins for kind/ref/radius/spell, the state/lock precedent);
+    `zone_damage` and the signed `bomb_count` SUM over their rows."""
+    out: Dict[str, float] = {
+        "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
+        "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
+        "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
+        "aura": 0.0}
+    for effect in effects or []:
+        if not isinstance(effect, dict):
+            continue
+        eid = _int_field(effect, "effectId", "effect_id", default=-1)
+        if eid in TELEPORT_KIND_BY_EFFECT:
+            out["teleport_kind"] = TELEPORT_KIND_BY_EFFECT[eid]
+            out["teleport_ref"] = _teleport_ref_of(effect, eid)
+        elif eid == SWAP_EFFECT:
+            out["swap"] = 1.0
+        elif eid == CARRY_EFFECT:
+            out["carry"] = 1.0
+        elif eid == THROW_EFFECT:
+            out["throw"] = 1.0
+        elif eid in ZONE_KIND_BY_EFFECT:
+            out["zone_kind"] = ZONE_KIND_BY_EFFECT[eid]
+            out["zone_radius"] = zone_radius_of(effect)
+            ref = _int_field(effect, "diceNum", "dice_num")
+            out["zone_spell"] = float(ref) if eid in ZONE_SPAWN_EFFECTS \
+                else 0.0
+            if eid in ZONE_SPAWN_EFFECTS:
+                grade = _int_field(effect, "diceSide", "dice_side")
+                out["zone_damage"] += _zone_payload_damage(
+                    ref, grade, level_resolver)
+            if eid in (BOMB_ADD_EFFECT, BOMB_REMOVE_EFFECT):
+                amount = _shield_base_roll(effect)
+                out["bomb_count"] += amount if eid == BOMB_ADD_EFFECT \
+                    else -amount
+        elif eid in AURA_EFFECTS:
+            out["aura"] = 1.0
+    return out
+
+
 def buff_columns_for_effects(effects, caster_level=None,
                              caster_max_hp=None,
                              range_can_boost: Optional[bool] = None
@@ -1337,7 +1585,11 @@ def mechanic_columns(level: Dict[str, Any],
            "immunity_spell": 0.0, "immunity_duration": 0.0,
            "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0, "cooldown_set": -1.0,
            "range_delta": 0.0, "range_spell_delta": 0.0, "range_spell": 0.0,
-           "range_steal": 0.0, "range_lock": 0.0, "range_lock_spell": 0.0}
+           "range_steal": 0.0, "range_lock": 0.0, "range_lock_spell": 0.0,
+           "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
+           "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
+           "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
+           "aura": 0.0}
     expanded = _expanded_effects(level, level_resolver)
     # Range-modifier family (see `range_columns_for_effects`): caster delta
     # gated on this level's explicit rangeCanBeBoosted, per-spell delta /
@@ -1345,6 +1597,14 @@ def mechanic_columns(level: Dict[str, Any],
     # parent level (the summon attribution residual).
     _range_boost = range_can_boost_of(level)
     out.update(range_columns_for_effects(expanded, _range_boost))
+    # Teleport/swap/carry/throw/zone family (see
+    # `telezone_columns_for_effects`): kind/ref/radius/spell priced off
+    # the expanded list; trap/glyph payload damage resolves through
+    # the same `level_resolver` (absent -- the Touch call passes none
+    # -- payload damage prices 0, kind/radius/ref still ride).
+    # Exec-carried telezone rows lump onto the parent level (the
+    # summon/range attribution residual).
+    out.update(telezone_columns_for_effects(expanded, level_resolver))
     # Heuristic buff columns (see `buff_columns_for_effects`): positive AP/
     # MP/range/power/%resist grants off the same expanded list; the shield
     # half reuses `shield_points_for_effects` on that list.
@@ -1482,6 +1742,20 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         "range_steal": float(rec.get("range_steal") or 0.0),
         "range_lock": float(rec.get("range_lock") or 0.0),
         "range_lock_spell": float(rec.get("range_lock_spell") or 0.0),
+        # Teleport/zone family off the record (same honest-zero rule as
+        # range: a prose/level record carrying the keys wins, anything
+        # else reads the family defaults).
+        "teleport_kind": float(rec.get("teleport_kind") or 0.0),
+        "teleport_ref": float(rec.get("teleport_ref") or 0.0),
+        "swap": float(rec.get("swap") or 0.0),
+        "carry": float(rec.get("carry") or 0.0),
+        "throw": float(rec.get("throw") or 0.0),
+        "zone_kind": float(rec.get("zone_kind") or 0.0),
+        "zone_radius": float(rec.get("zone_radius") or 0.0),
+        "zone_damage": float(rec.get("zone_damage") or 0.0),
+        "zone_spell": float(rec.get("zone_spell") or 0.0),
+        "bomb_count": float(rec.get("bomb_count") or 0.0),
+        "aura": float(rec.get("aura") or 0.0),
         # Heuristic buff columns off the record (`encode_level` prices them
         # from effect ids; official-prose records carry none -> honest 0).
         "buff_ap": float(rec.get("buff_ap") or 0.0),

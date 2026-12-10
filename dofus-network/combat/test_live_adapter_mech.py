@@ -144,6 +144,11 @@ class MechanicColumnsJsonlTests(unittest.TestCase):
                           "range_delta": 0.0, "range_spell_delta": 0.0,
                           "range_spell": 0.0, "range_steal": 0.0,
                           "range_lock": 0.0, "range_lock_spell": 0.0,
+                          "teleport_kind": 0.0, "teleport_ref": 0.0,
+                          "swap": 0.0, "carry": 0.0, "throw": 0.0,
+                          "zone_kind": 0.0, "zone_radius": 0.0,
+                          "zone_damage": 0.0, "zone_spell": 0.0,
+                          "bomb_count": 0.0, "aura": 0.0,
                           "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0,
                           "buff_range": 0.0, "buff_resist": [0.0] * 5,
                           "buff_shield": 0.0}, got)
@@ -941,6 +946,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "range_spell": 0.0, "range_steal": 0.0,
               "range_lock": 0.0, "range_lock_spell": 0.0,
               "range_can_boost": 0.0,
+              "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
+              "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
+              "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
+              "bomb_count": 0.0, "aura": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -977,6 +986,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "range_spell": 0.0, "range_steal": 0.0,
               "range_lock": 0.0, "range_lock_spell": 0.0,
               "range_can_boost": 0.0,
+              "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
+              "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
+              "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
+              "bomb_count": 0.0, "aura": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -1014,6 +1027,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "range_spell": 0.0, "range_steal": 0.0,
               "range_lock": 0.0, "range_lock_spell": 0.0,
               "range_can_boost": 0.0,
+              "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
+              "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
+              "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
+              "bomb_count": 0.0, "aura": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -1052,6 +1069,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "range_spell": 0.0, "range_steal": 0.0,
               "range_lock": 0.0, "range_lock_spell": 0.0,
               "range_can_boost": 0.0,
+              "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
+              "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
+              "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
+              "bomb_count": 0.0, "aura": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -1089,6 +1110,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "range_spell": 0.0, "range_steal": 0.0,
               "range_lock": 0.0, "range_lock_spell": 0.0,
               "range_can_boost": 0.0,
+              "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
+              "carry": 0.0, "throw": 0.0, "zone_kind": 0.0,
+              "zone_radius": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
+              "bomb_count": 0.0, "aura": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -1850,15 +1875,20 @@ class PositionalConditionRetentionTests(unittest.TestCase):
 
     def test_carry_is_not_a_live_condition_kind(self):
         # Carry (50) types as "other" in the shipped vocabulary and has no
-        # mechanics.KINDS entry by design (a new kind would widen features);
-        # its retention lives only in touch_source's own id map.
+        # mechanics.KINDS entry by design (a new kind would widen features),
+        # so it is never a condition KIND -- but since w49-telezones its
+        # live retention is by effect id (`TELEZONE_EFFECT_IDS` in
+        # `_CONDITION_IDS`, the shield/range shape), exactly like
+        # touch_source's own id map. The label stays honest: kind `other`,
+        # pricing in the physics-only `carry` column.
         self.assertEqual("other", self.vocab.kind.get(50))
         self.assertNotIn("carry", KINDS)
         self.assertNotIn("carry", _CONDITION_KINDS)
-        # Synthetic (labelled): a carry-only level is not a live condition.
+        # Synthetic (labelled): a carry-only level IS a live condition
+        # now, retained by id with no damage/heal line.
         level = {"effects": [{"effect_id": 50, "dice_num": 0, "dice_side": 0,
                               "value": 0, "duration": 0}]}
-        self.assertFalse(_spell_conditions(level, self.vocab))
+        self.assertTrue(_spell_conditions(level, self.vocab))
 
     def test_mech_tables_rows_unchanged_apart_from_tick_and_state_keys(self):
         # Documented ordering effect, nothing else: per-spell row values are
@@ -1893,6 +1923,9 @@ class PositionalConditionRetentionTests(unittest.TestCase):
                  "range_delta", "range_spell_delta", "range_spell",
                  "range_steal", "range_lock", "range_lock_spell",
                  "range_can_boost",
+                 "teleport_kind", "teleport_ref", "swap", "carry",
+                 "throw", "zone_kind", "zone_radius", "zone_damage",
+                 "zone_spell", "bomb_count", "aura",
                  "self_damage", "self_damage_elem", "self_heal",
                  "state_add_self_id", "state_add_self_duration",
                  "state_remove_self_id",
@@ -2122,6 +2155,9 @@ class SummonEmissionTests(unittest.TestCase):
                  "range_delta", "range_spell_delta", "range_spell",
                  "range_steal", "range_lock", "range_lock_spell",
                  "range_can_boost",
+                 "teleport_kind", "teleport_ref", "swap", "carry",
+                 "throw", "zone_kind", "zone_radius", "zone_damage",
+                 "zone_spell", "bomb_count", "aura",
                          "self_damage", "self_damage_elem", "self_heal",
                          "state_add_self_id", "state_add_self_duration",
                          "state_remove_self_id",
@@ -3958,6 +3994,329 @@ class RangeModifierTests(unittest.TestCase):
         for key in ("range_delta", "range_spell_delta", "range_spell",
                     "range_steal", "range_lock", "range_lock_spell",
                     "range_can_boost"):
+            self.assertNotIn(key, row)
+
+
+TELEZONE_TABLES = ("spell_teleport_kind", "spell_teleport_ref",
+                   "spell_swap", "spell_carry", "spell_throw",
+                   "spell_zone_kind", "spell_zone_radius",
+                   "spell_zone_damage", "spell_zone_spell")
+
+
+class TelezoneTests(unittest.TestCase):
+    """w49-telezones: teleport/swap/carry/throw/zone pricing + gated emission.
+
+    Shipped witnesses (spells.jsonl / class_Effects): teleport 4 spell 11
+    lv51 (dice 3); 1106 spell 2077 lv11471; 1105 spell 2082 lv11501;
+    1100 spell 3161 lv19696; 1099 spell 3160 lv19690 (pure); 2949 spell
+    7526 lv37537 (zone `;345`); swap 8 spell 319 lv1591; carry 50 +
+    throw 51 spell 6991 lv30826; throw-only spell 3149 lv19640; trap 400
+    spell 65 lv321 (-> payload 4156 grade 1, zone `X`); glyph 401 spell
+    298 lv1486 (-> 294 grade 1, zone `C3,0,0`); glyph 402 spell 476
+    lv2378 (-> 349 grade 4); glyph 1091 spell 13 lv61 (three spawns,
+    payloads 8255/8257/8259 grade 1); bomb 1009 spell 2778 lv18159;
+    bomb-count 1190 spell 4348 lv22431 (dice 17), 1191 spell 4403
+    lv22505 (pure, dice 1); trigger-traps 1025 spell 2816 lv18438
+    (pure); dissipate-glyphs 2018 spell 422 lv2108; aura spell 13579
+    lv44383 (3057+3059 over its own damage/shield lines). Synthetic
+    rows are labelled where used.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adapter = FightAdapter(Config())
+        cls.vocab = _mechanic_vocab()
+        # staticmethod: a bare function class attribute would bind `self`
+        # on access and arrive at resolvers as a spurious first argument.
+        cls.resolver = staticmethod(_level_resolver_for(cls.adapter.levels))
+
+    def cols(self, spell_id, level_id=None, resolver=False):
+        lv = self.adapter.levels[level_id] if level_id else \
+            level_for(self.adapter, spell_id)
+        self.assertIsNotNone(lv, f"spell {spell_id} not in shipped table")
+        res = self.resolver if resolver else None
+        return lv, mechanic_columns_jsonl(lv, self.vocab, level_resolver=res)
+
+    def single_tables(self, spell_id, mech_tables=True):
+        adapter = FightAdapter(Config(spells=1, enemies=0),
+                               mech_tables=mech_tables)
+        lv = level_for(adapter, spell_id)
+        self.assertIsNotNone(lv, f"spell {spell_id} not in shipped table")
+        sp = {"id": spell_id, "spell_level_id": lv["level_id"],
+              "ap_cost": lv.get("ap_cost"), "min_range": lv.get("min_range"),
+              "range": lv.get("range")}
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        _spec, tables, slots, _grades = adapter.build(
+            fighters, [sp], pins={0: [spell_id]})
+        self.assertEqual([spell_id], slots[0])
+        return adapter, tables, lv
+
+    def synthetic(self, effects):
+        # Labelled synthetic: bare effect rows through the jsonl pricer.
+        return mechanic_columns_jsonl({"effects": effects}, self.vocab)
+
+    # -- classification ----------------------------------------------------
+    def test_telezone_family_kinds_are_settled(self):
+        for eid in (50, 51, 1009, 1025, 1026, 1190, 1191, 2018, 2019,
+                    3055, 3057, 3059, 3061, 3063, 3065, 3067, 3069,
+                    3073, 3075, 3079):
+            self.assertEqual("other", self.vocab.kind[eid], eid)
+        # Existing labels kept: 400 stays in the KINDS glyph lump (the
+        # zone_kind code separates trap from glyph), teleport/swap keep
+        # theirs.
+        for eid in (400, 401, 402, 1091):
+            self.assertEqual("glyph", self.vocab.kind[eid], eid)
+        for eid in (4, 1106, 1105, 1100, 1099, 2949):
+            self.assertEqual("teleport", self.vocab.kind[eid], eid)
+        self.assertEqual("swap", self.vocab.kind[8])
+        # No KINDS widening: the new distinctions ride physics codes.
+        for name in ("carry", "throw", "trap", "bomb", "aura", "dissipate"):
+            self.assertNotIn(name, KINDS)
+
+    # -- teleport variants --------------------------------------------------
+    def test_teleport_variant_kinds_and_refs(self):
+        for sid, lid, kind, ref in ((11, 51, 1.0, 3.0),
+                                    (2077, 11471, 2.0, 0.0),
+                                    (2082, 11501, 3.0, 0.0),
+                                    (3161, 19696, 4.0, 0.0),
+                                    (3160, 19690, 5.0, 0.0),
+                                    (7526, 37537, 6.0, 345.0)):
+            with self.subTest(spell_id=sid):
+                _lv, got = self.cols(sid, lid)
+                self.assertEqual(kind, got["teleport_kind"])
+                self.assertEqual(ref, got["teleport_ref"])
+                self.assertEqual(0.0, got["swap"])
+
+    def test_teleport_synthetic_refs(self):
+        # Labelled synthetic: 4's dice payload verbatim (incl. the
+        # shipped 63 sentinel), 2949's `;NNN` cell over its dice follies.
+        got = self.synthetic([{"effect_id": 4, "dice_num": 63, "dice_side": 0,
+                               "value": 0, "duration": 0, "zone": "P"}])
+        self.assertEqual((1.0, 63.0), (got["teleport_kind"], got["teleport_ref"]))
+        got = self.synthetic([{"effect_id": 2949, "dice_num": 0, "dice_side": 0,
+                               "value": 0, "duration": 0, "zone": ";345"}])
+        self.assertEqual((6.0, 345.0), (got["teleport_kind"], got["teleport_ref"]))
+
+    def test_teleport_emission_tables(self):
+        _adapter, tables, _lv = self.single_tables(3160)
+        self.assertEqual(5.0, float(tables["spell_teleport_kind"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_teleport_ref"][0, 0, 0]))
+        _adapter, tables, _lv = self.single_tables(11)
+        self.assertEqual(1.0, float(tables["spell_teleport_kind"][0, 0, 0]))
+        self.assertEqual(3.0, float(tables["spell_teleport_ref"][0, 0, 0]))
+        # Spell 11 lv51 also carries 1026 (trigger glyphs): the zone
+        # slot prices it independently of the teleport slot.
+        self.assertEqual(5.0, float(tables["spell_zone_kind"][0, 0, 0]))
+
+    # -- swap / carry / throw ----------------------------------------------
+    def test_swap_carry_throw_flags(self):
+        _lv, got = self.cols(319, 1591)
+        self.assertEqual(1.0, got["swap"])
+        _lv, got = self.cols(6991, 30826)
+        self.assertEqual(1.0, got["carry"])
+        self.assertEqual(1.0, got["throw"])
+        _lv, got = self.cols(3149, 19640)
+        self.assertEqual(1.0, got["throw"])
+        self.assertEqual(0.0, got["carry"])
+
+    def test_throw_emission_and_retention(self):
+        _adapter, tables, _lv = self.single_tables(3149)
+        self.assertEqual(1.0, float(tables["spell_throw"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_carry"][0, 0, 0]))
+        # Labelled synthetic: pure throw/carry levels retain by id.
+        for eid in (51, 50):
+            level = {"effects": [{"effect_id": eid, "dice_num": 0,
+                                  "dice_side": 0, "value": 0, "duration": 0}]}
+            self.assertTrue(_spell_conditions(level, self.vocab), eid)
+
+    def test_swap_emission(self):
+        _adapter, tables, _lv = self.single_tables(319)
+        self.assertEqual(1.0, float(tables["spell_swap"][0, 0, 0]))
+
+    # -- trap / glyph spawn pricing -----------------------------------------
+    def test_trap_400_payload_damage(self):
+        # Payload spell 4156 grade 1 (lv21834): fire dice 13-15 and
+        # 15-17, dominant tier 16 -- the 1160 exec rider inlines no
+        # further damage line; zone `X` is the bare-shape size 1.
+        _lv, got = self.cols(65, 321, resolver=True)
+        self.assertEqual(1.0, got["zone_kind"])
+        self.assertEqual(1.0, got["zone_radius"])
+        self.assertEqual(4156.0, got["zone_spell"])
+        self.assertEqual(16.0, got["zone_damage"])
+        # Without a resolver the spawn still prices kind/radius/ref,
+        # damage 0 (the no-guessed-die rule).
+        _lv, got = self.cols(65, 321)
+        self.assertEqual(0.0, got["zone_damage"])
+        self.assertEqual(4156.0, got["zone_spell"])
+
+    def test_glyph_payloads_price_through_grade_rank(self):
+        # 401 spell 298 -> 294 grade 1 lv1466: neutral 26-50, EV 38.
+        _lv, got = self.cols(298, 1486, resolver=True)
+        self.assertEqual((2.0, 3.0, 294.0, 38.0),
+                         (got["zone_kind"], got["zone_radius"],
+                          got["zone_spell"], got["zone_damage"]))
+        # 402 spell 476 lv2378 -> 349 grade 4 (dice_side 4): rank-4
+        # payload level prices 15.5 dominant EV.
+        _lv, got = self.cols(476, 2378, resolver=True)
+        self.assertEqual((2.0, 349.0, 15.5),
+                         (got["zone_kind"], got["zone_spell"],
+                          got["zone_damage"]))
+        # 1091 spell 13 lv61 places three glyphs: kind/ref/radius are
+        # the last row's slot (8259, zone `P`), damage sums the three
+        # payloads (non-damage 1172/753 lines price 0).
+        _lv, got = self.cols(13, 61, resolver=True)
+        self.assertEqual((2.0, 0.0, 8259.0, 0.0),
+                         (got["zone_kind"], got["zone_radius"],
+                          got["zone_spell"], got["zone_damage"]))
+
+    def test_zone_emission_tables(self):
+        _adapter, tables, _lv = self.single_tables(65)
+        self.assertEqual(1.0, float(tables["spell_zone_kind"][0, 0, 0]))
+        self.assertEqual(1.0, float(tables["spell_zone_radius"][0, 0, 0]))
+        self.assertEqual(16.0, float(tables["spell_zone_damage"][0, 0, 0]))
+        self.assertEqual(4156.0, float(tables["spell_zone_spell"][0, 0, 0]))
+        _adapter, tables, _lv = self.single_tables(298)
+        self.assertEqual(2.0, float(tables["spell_zone_kind"][0, 0, 0]))
+        self.assertEqual(3.0, float(tables["spell_zone_radius"][0, 0, 0]))
+        self.assertEqual(38.0, float(tables["spell_zone_damage"][0, 0, 0]))
+        self.assertEqual(294.0, float(tables["spell_zone_spell"][0, 0, 0]))
+
+    def test_zone_radius_first_token_rule(self):
+        # Labelled synthetic zone strings (mechanics.zone_radius_of):
+        # sized shapes carry their first integer verbatim, bare shapes
+        # 1, point/specific-cell/empty 0. No decode is invented.
+        from combat.encounter.mechanics import zone_radius_of
+        for zone, want in (("C3,0,0", 3.0), ("X1,1", 1.0), ("P", 0.0),
+                           (";345", 0.0), ("X", 1.0), ("C", 1.0),
+                           ("C63", 63.0), ("", 0.0), ("C2,2", 2.0)):
+            self.assertEqual(want, zone_radius_of({"zone": zone}), zone)
+        # Raw D2O spelling rides `rawZone`.
+        self.assertEqual(3.0, zone_radius_of({"rawZone": "C3,0,0"}))
+
+    # -- bomb ops / triggers / dissipate -------------------------------------
+    def test_bomb_ops_pricing(self):
+        _lv, got = self.cols(2778, 18159)
+        self.assertEqual(3.0, got["zone_kind"])     # 1009 activate
+        self.assertEqual(0.0, got["zone_spell"])
+        self.assertEqual(0.0, got["zone_damage"])
+        _lv, got = self.cols(4348, 22431)
+        self.assertEqual(3.0, got["zone_kind"])     # 1190
+        self.assertEqual(17.0, got["bomb_count"])
+        _lv, got = self.cols(4403, 22505)
+        self.assertEqual(3.0, got["zone_kind"])     # 1191
+        self.assertEqual(-1.0, got["bomb_count"])
+        # Labelled synthetic forceMinMax count EV: dice 3-5 signed.
+        got = self.synthetic([{"effect_id": 1191, "dice_num": 3,
+                               "dice_side": 5, "value": 0, "duration": -1}])
+        self.assertEqual(-4.0, got["bomb_count"])
+
+    def test_trigger_and_dissipate_kinds(self):
+        _lv, got = self.cols(2816, 18438)
+        self.assertEqual((4.0, 2.0), (got["zone_kind"], got["zone_radius"]))
+        _adapter, tables, _lv = self.single_tables(2816)
+        self.assertEqual(4.0, float(tables["spell_zone_kind"][0, 0, 0]))
+        _lv, got = self.cols(422, 2108)
+        self.assertEqual(6.0, got["zone_kind"])     # 2018 dissipate glyphs
+        # Labelled synthetic: shipped 2019 (spell 12615 lv43064) rides
+        # beside a 1091 spawn, whose last-wins slot prices glyph -- the
+        # dissipate code prices on the 2019 row alone.
+        got = self.synthetic([{"effect_id": 2019, "dice_num": 0,
+                               "dice_side": 0, "value": 0, "duration": 0,
+                               "zone": "P"}])
+        self.assertEqual(7.0, got["zone_kind"])
+        got = self.synthetic([{"effect_id": 1026, "dice_num": 0,
+                               "dice_side": 0, "value": 0, "duration": 0,
+                               "zone": "P"}])
+        self.assertEqual(5.0, got["zone_kind"])
+
+    # -- aura: settled + retained, emission deferred -------------------------
+    def test_aura_flag_row_only_no_table(self):
+        _lv, got = self.cols(13579, 44383)
+        self.assertEqual(1.0, got["aura"])
+        self.assertEqual(0.0, got["zone_kind"])
+        _adapter, tables, _lv = self.single_tables(13579)
+        self.assertNotIn("spell_aura", tables)
+        self.assertNotIn("spell_bomb_count", tables)
+        for key in TELEZONE_TABLES:
+            self.assertIn(key, tables)
+            self.assertEqual(0.0, float(tables[key][0, 0, 0]), key)
+        # Row carriage survives on the priced row (no table this wave).
+        on = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
+        rows = {r["spell_id"]: r for r in
+                on._rows_for_spell_ids([13579, 4403], 1)}
+        self.assertEqual(1.0, rows[13579]["aura"])
+        self.assertEqual(-1.0, rows[4403]["bomb_count"])
+        self.assertEqual(3.0, rows[4403]["zone_kind"])
+
+    # -- touch retention ------------------------------------------------------
+    def test_touch_slot_retains_telezone_only_rows(self):
+        # Labelled synthetic Touch rows (raw camelCase, constructor-less
+        # instance -- the suite's slot() purity pattern). Pure
+        # throw/bomb/dissipate/aura casts carry no damage/heal line:
+        # retained labelled unpriced instead of dropped.
+        from combat.encounter.touch_source import TouchData
+        data = TouchData.__new__(TouchData)
+        data.monsters = {}
+
+        def lvl(eid, dice_num=0, dice_side=0, value=0):
+            return {"spellId": 999, "apCost": 3, "minRange": 0, "range": 0,
+                    "minPlayerLevel": 1,
+                    "effects": [{"effectId": eid, "diceNum": dice_num,
+                                 "diceSide": dice_side, "value": value,
+                                 "duration": 0, "targetMask": "a,A",
+                                 "triggers": "I"}]}
+
+        row = data.slot(lvl(51))
+        self.assertIsNotNone(row)
+        self.assertEqual(1.0, row["throw"])
+        self.assertIn("throw", row["mechanics"])
+        self.assertIn("throw", row["unmodelled"])
+
+        row = data.slot(lvl(1009))
+        self.assertIsNotNone(row)
+        self.assertEqual(3.0, row["zone_kind"])
+        self.assertIn("bomb", row["unmodelled"])
+
+        row = data.slot(lvl(2019))
+        self.assertIsNotNone(row)
+        self.assertEqual(7.0, row["zone_kind"])
+
+        row = data.slot(lvl(3057, dice_num=4, dice_side=5, value=6682469))
+        self.assertIsNotNone(row)
+        self.assertEqual(1.0, row["aura"])
+
+        row = data.slot(lvl(1191, dice_num=1))
+        self.assertIsNotNone(row)
+        self.assertEqual(-1.0, row["bomb_count"])
+
+        # Glyph spawn on the Touch NdS path: kind/ref ride, payload
+        # damage prices 0 (no resolver -- NdS must not feed the port).
+        row = data.slot(lvl(401, dice_num=294, dice_side=1, value=16777215))
+        self.assertIsNotNone(row)
+        self.assertEqual(2.0, row["zone_kind"])
+        self.assertEqual(294.0, row["zone_spell"])
+        self.assertEqual(0.0, row["zone_damage"])
+
+    # -- legacy: mech_tables=False bit-identical -----------------------------
+    def test_mech_tables_false_omits_telezone_tables(self):
+        _adapter, off, _lv = self.single_tables(65, mech_tables=False)
+        _adapter, on, _lv = self.single_tables(65, mech_tables=True)
+        for key in TELEZONE_TABLES:
+            self.assertNotIn(key, off)
+            self.assertIn(key, on)
+        # No ally flip in this family (masks land both sides), so every
+        # legacy key -- ally included -- is identical on/off.
+        for key, value in off.items():
+            self.assertEqual(value.tolist(), on[key].tolist(), key)
+
+    def test_mech_tables_false_rows_carry_no_telezone_keys(self):
+        off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+        row = {r["spell_id"]: r
+               for r in off._rows_for_spell_ids([65, 3160, 3149], 1)}[65]
+        for key in ("teleport_kind", "teleport_ref", "swap", "carry",
+                    "throw", "zone_kind", "zone_radius", "zone_damage",
+                    "zone_spell", "bomb_count", "aura"):
             self.assertNotIn(key, row)
 
 

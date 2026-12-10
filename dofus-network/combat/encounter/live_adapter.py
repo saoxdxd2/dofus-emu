@@ -37,12 +37,14 @@ from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
                                         EXECUTE_SPELL_EFFECTS,
                                         RANGE_EFFECT_IDS,
                                         SHIELD_EFFECTS,
+                                        TELEZONE_EFFECT_IDS,
                                         buff_columns_for_effects,
                                         range_can_boost_of,
                                         range_columns_for_effects,
                                         resolve_executed_effects,
                                         resolve_executed_effects_framed,
-                                        shield_points_for_effects)  # noqa: E402
+                                        shield_points_for_effects,
+                                        telezone_columns_for_effects)  # noqa: E402
 
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 # effect_id -> element index, per combat/duel.py EFFECT_BY_ELEMENT order
@@ -1359,10 +1361,18 @@ _SUMMON_IDS = {181, 1011, 1008}
 # damage/heal-first. The range-modifier family (`mechanics.RANGE_EFFECT_IDS`:
 # caster ±117/136/116/135, per-spell 281/294, steal 320, toggles 282/2995)
 # joins on the same terms: retention is by effect id, so a gated-to-zero
-# caster delta still retains its row labelled unpriced.
+# caster delta still retains its row labelled unpriced. The
+# teleport/swap/carry/throw/zone family (`mechanics.TELEZONE_EFFECT_IDS`:
+# teleport 4/1106/1105/1100/1099/2949, swap 8, carry 50, throw 51, trap
+# 400, glyphs 401/402/1091, bomb ops 1009/1190/1191, triggers
+# 1025/1026, dissipate 2018/2019, aura ids) joins on the same terms --
+# carry in particular was live-retention-excluded until this wave (see
+# the positional note below): it has no KINDS entry, so its row now
+# retains by effect id alone, labelled unpriced in the feature vocab.
 _CONDITION_IDS = (_KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS
                   | _TIMER_DISPEL_CLAMP_IDS | set(SHIELD_EFFECTS)
-                  | set(BUFF_EFFECT_IDS) | set(RANGE_EFFECT_IDS))
+                  | set(BUFF_EFFECT_IDS) | set(RANGE_EFFECT_IDS)
+                  | set(TELEZONE_EFFECT_IDS))
 # State identity by effect id, not by kind: 950's `value` is the state id it
 # adds and 951's `value` the id it removes. 952 ("#3 state deactivated", a
 # notification -- see mechanics.NAMED_KIND) carries neither.
@@ -1370,13 +1380,15 @@ _STATE_ADD_IDS = {950}
 _STATE_REMOVE_IDS = {951}
 
 
-# Positional kinds compete for kit slots on retention alone: glyph (400/401/1091),
-# teleport (4) and swap (8) already exist in `mechanics.KINDS`, but the env's
-# scalar-distance physics cannot express positions/zones, so a retained
-# positional spell carries zero damage/heal rows and gains no new table --
-# condition ranking is its only effect. Carry (50) is deliberately absent: it
-# has no KINDS entry (adding one would widen features), so live retention for
-# carry stays with `touch_source`'s own id map only.
+# Positional kinds compete for kit slots: glyph (400/401/1091), teleport
+# (4 and variants) and swap (8) already exist in `mechanics.KINDS`. Their
+# retention was ranking-only; since this wave they also price into the
+# presence-gated telezone tables (`spell_teleport_kind`/... -- pricing +
+# emission only, the env scalar-distance physics still cannot express
+# positions/zones, so nothing applies them in `env.step` yet). Carry (50)
+# has no KINDS entry (adding one would widen features) and types `other`
+# in the vocabulary, so its live retention is by effect id
+# (`TELEZONE_EFFECT_IDS` above), never by kind -- the shield/range shape.
 _CONDITION_KINDS = {"kill", "push", "pull", "summon", "ap_gain", "ap_loss",
                      "mp_gain", "mp_loss", "glyph", "teleport", "swap"}
 
@@ -1437,7 +1449,8 @@ def _mechanic_vocab():
 
 def mechanic_columns_jsonl(level_row: dict, vocab=None,
                            level_resolver=None, caster_level=None,
-                           caster_max_hp=None) -> Dict[str, float]:
+                           caster_max_hp=None,
+                           zone_level_resolver=None) -> Dict[str, float]:
     """kill/push/ap_delta/mp_delta/duration for one `spells.jsonl` level.
 
     Same five physics columns `mechanic_columns` produces for raw D2O; only the
@@ -1453,7 +1466,16 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
     The range family rides the same dict (`range_delta` gated on this
     level's `range_can_boost`, `range_spell_delta`/`range_spell`,
     `range_steal`, `range_lock`/`range_lock_spell` ungated -- see
-    `mechanics.range_columns_for_effects`).
+    `mechanics.range_columns_for_effects`). The teleport/zone family
+    rides it too (`teleport_kind`/`teleport_ref`, `swap`, `carry`,
+    `throw`, `zone_kind`/`zone_radius`/`zone_damage`/`zone_spell`,
+    row-only `bomb_count`/`aura` -- see
+    `mechanics.telezone_columns_for_effects`); trap/glyph payload
+    damage resolves through `zone_level_resolver` when handed one
+    (the row builders pass the levels-table resolver there, separate
+    from `level_resolver` because their rows arrive exec-expanded and
+    re-expanding them here would double-count every rider), else
+    through `level_resolver`, else payload damage prices 0.
     With `level_resolver`, 792/1160 riders inline first, so an executed
     level's kill/push/ap/mp/state columns price on the parent row. State
     attribution is lumped (see `_expanded_level_row`): a 792 exec-caster
@@ -1475,7 +1497,11 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "immunity_spell": 0.0, "immunity_duration": 0.0,
            "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0, "cooldown_set": -1.0,
            "range_delta": 0.0, "range_spell_delta": 0.0, "range_spell": 0.0,
-           "range_steal": 0.0, "range_lock": 0.0, "range_lock_spell": 0.0}
+           "range_steal": 0.0, "range_lock": 0.0, "range_lock_spell": 0.0,
+           "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
+           "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
+           "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
+           "aura": 0.0}
     expanded = _expand_effects(level_row, level_row.get("effects") or [],
                                level_resolver)
     # Range-modifier family (see `mechanics.range_columns_for_effects`):
@@ -1485,6 +1511,14 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
     # onto the parent (the summon attribution residual).
     _range_boost = range_can_boost_of(level_row)
     out.update(range_columns_for_effects(expanded, _range_boost))
+    # Teleport/zone family (see `mechanics.telezone_columns_for_effects`):
+    # kind/ref/radius/spell off the expanded list; trap/glyph payload
+    # damage resolves via `zone_level_resolver` (row builders) or
+    # `level_resolver` (direct callers), else prices 0. Exec-carried
+    # telezone rows lump onto the parent (the range residual).
+    _zone_resolver = zone_level_resolver if zone_level_resolver is not None \
+        else level_resolver
+    out.update(telezone_columns_for_effects(expanded, _zone_resolver))
     # Heuristic buff columns (see `mechanics.buff_columns_for_effects`):
     # positive AP/MP/range/power/%resist grants off the same expanded list;
     # `buff_shield` rides the expanded shield pricing, `shield_points` above
@@ -1705,6 +1739,36 @@ def _apply_range_columns(row: dict, level_row: dict, mech: dict) -> dict:
     return row
 
 
+def _apply_telezone_columns(row: dict, mech: dict) -> dict:
+    """Copy the teleport/swap/carry/throw/zone amounts onto a build row.
+
+    Callers gate this on `mech_tables=True` only, exactly like the range
+    keys: off, rows carry no telezone keys and stay bit-identical.
+    Amounts ride `mech` (priced by
+    `mechanics.telezone_columns_for_effects` in
+    `mechanic_columns_jsonl`, trap/glyph payload damage resolved there
+    through the levels resolver). `bomb_count` (signed 1190/1191 count)
+    and `aura` (1.0 aura rider present) are row carriage only -- no
+    emission table this wave (see the tables block): the env bomb/aura
+    entities that would consume them are follow-up work. No ally flip:
+    teleport/swap/zone masks land on both sides (`a,A` shipped for the
+    teleport variants and 400), so the row keeps `spell_row_from_level`'s
+    hostile flag exactly as the pre-wave positional rows did.
+    """
+    row["teleport_kind"] = float(mech.get("teleport_kind", 0.0) or 0.0)
+    row["teleport_ref"] = float(mech.get("teleport_ref", 0.0) or 0.0)
+    row["swap"] = float(mech.get("swap", 0.0) or 0.0)
+    row["carry"] = float(mech.get("carry", 0.0) or 0.0)
+    row["throw"] = float(mech.get("throw", 0.0) or 0.0)
+    row["zone_kind"] = float(mech.get("zone_kind", 0.0) or 0.0)
+    row["zone_radius"] = float(mech.get("zone_radius", 0.0) or 0.0)
+    row["zone_damage"] = float(mech.get("zone_damage", 0.0) or 0.0)
+    row["zone_spell"] = float(mech.get("zone_spell", 0.0) or 0.0)
+    row["bomb_count"] = float(mech.get("bomb_count", 0.0) or 0.0)
+    row["aura"] = float(mech.get("aura", 0.0) or 0.0)
+    return row
+
+
 def _pick_level(levels: Dict[int, dict], spell_id: int, ref_level: int) -> Optional[dict]:
     """The level `_rows_for_spell_ids` casts for `spell_id` at `ref_level`.
 
@@ -1867,6 +1931,15 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_range_steal", "range_steal"),
     ("spell_range_lock", "range_lock"),
     ("spell_range_lock_spell", "range_lock_spell"),
+    ("spell_teleport_kind", "teleport_kind"),
+    ("spell_teleport_ref", "teleport_ref"),
+    ("spell_swap", "swap"),
+    ("spell_carry", "carry"),
+    ("spell_throw", "throw"),
+    ("spell_zone_kind", "zone_kind"),
+    ("spell_zone_radius", "zone_radius"),
+    ("spell_zone_damage", "zone_damage"),
+    ("spell_zone_spell", "zone_spell"),
 )
 
 #: Per-element `[B, N, S, 5]` twin of `MECH_TABLE_ROW_KEYS`, same contract.
@@ -2644,7 +2717,8 @@ class FightAdapter:
             row = spell_row_from_level(lvx, caster_ctx)
             mech = mechanic_columns_jsonl(lvx, vocab,
                                           caster_level=ref_level,
-                                          caster_max_hp=caster_max_hp)
+                                          caster_max_hp=caster_max_hp,
+                                          zone_level_resolver=level_resolver)
             row.update({"kill": mech["kill"], "push": mech["push"],
                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
                         "duration": mech["duration"]})
@@ -2657,6 +2731,7 @@ class FightAdapter:
                 _apply_shield_columns(row, mech)
                 _apply_buff_columns(row, mech)
                 _apply_range_columns(row, lv, mech)
+                _apply_telezone_columns(row, mech)
                 _apply_limit_columns(row, lv)
                 _apply_family_columns(row, lv, mech, caster_ctx)
                 _apply_self_columns(row, lvx, caster_ctx)
@@ -2741,7 +2816,8 @@ class FightAdapter:
                             mech = mechanic_columns_jsonl(
                                 lvx, _mechanic_vocab(),
                                 caster_level=_shield_level,
-                                caster_max_hp=float(actor.get("hp") or 0))
+                                caster_max_hp=float(actor.get("hp") or 0),
+                                zone_level_resolver=level_resolver)
                             row.update({"kill": mech["kill"], "push": mech["push"],
                                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
                                         "duration": mech["duration"]})
@@ -2752,6 +2828,7 @@ class FightAdapter:
                             _apply_shield_columns(row, mech)
                             _apply_buff_columns(row, mech)
                             _apply_range_columns(row, lv, mech)
+                            _apply_telezone_columns(row, mech)
                             _apply_limit_columns(row, lv)
                             _apply_family_columns(row, lv, mech, crit_ctx)
                             _apply_self_columns(row, lvx, crit_ctx)
@@ -3005,6 +3082,50 @@ class FightAdapter:
                 "range_lock", lambda r: r.get("range_lock", 0.0))
             tables["spell_range_lock_spell"] = table(
                 "range_lock_spell", lambda r: r.get("range_lock_spell", 0.0))
+            # Teleport/swap/carry/throw/zone family (physics-only like
+            # the columns above: the env position/zone application
+            # consuming them is follow-up work, so `observe` never emits
+            # them and width is unchanged). Presence-gated on this same
+            # flag: with `mech_tables=False` none of the nine keys exist
+            # and the fight is bit-identical. Shapes follow the
+            # spell-keyed conventions: `spell_teleport_kind` is the
+            # variant code (1 dest-cell 4, 2 symmetric 1106, 3
+            # other-side 1105, 4 prev-pos 1100, 5 turn-start 1099,
+            # 6 specific-cell 2949, 0 none; last row wins) with its
+            # payload scalar `spell_teleport_ref` (dice payload verbatim
+            # -- NOT a spell id, no teleport effect references one --
+            # except 2949 whose cell rides the `;NNN` zone), the three
+            # presence flags `spell_swap`/`spell_carry`/`spell_throw`,
+            # and the zone triple-plus-ref: `spell_zone_kind` (1 trap
+            # 400, 2 glyph 401/402/1091, 3 bomb 1009/1190/1191,
+            # 4 trigger-traps 1025, 5 trigger-glyphs 1026,
+            # 6 dissipate-glyphs 2018, 7 dissipate-traps 2019),
+            # `spell_zone_radius` (first size token of the zone string,
+            # verbatim -- see `mechanics.zone_radius_of`), unsigned
+            # `spell_zone_damage` (trap/glyph payload EV resolved at
+            # row-build through the levels resolver, rows sum), and
+            # `spell_zone_spell` (the payload spell id, 0 = none, the
+            # range_spell shape). `bomb_count`/`aura` carriage stays on
+            # the row only -- no tables this wave (aura emission was
+            # assessed and deferred: see `mechanics` TELEZONE block).
+            tables["spell_teleport_kind"] = table(
+                "teleport_kind", lambda r: r.get("teleport_kind", 0.0))
+            tables["spell_teleport_ref"] = table(
+                "teleport_ref", lambda r: r.get("teleport_ref", 0.0))
+            tables["spell_swap"] = table(
+                "swap", lambda r: r.get("swap", 0.0))
+            tables["spell_carry"] = table(
+                "carry", lambda r: r.get("carry", 0.0))
+            tables["spell_throw"] = table(
+                "throw", lambda r: r.get("throw", 0.0))
+            tables["spell_zone_kind"] = table(
+                "zone_kind", lambda r: r.get("zone_kind", 0.0))
+            tables["spell_zone_radius"] = table(
+                "zone_radius", lambda r: r.get("zone_radius", 0.0))
+            tables["spell_zone_damage"] = table(
+                "zone_damage", lambda r: r.get("zone_damage", 0.0))
+            tables["spell_zone_spell"] = table(
+                "zone_spell", lambda r: r.get("zone_spell", 0.0))
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
         for _ai, _rows in slots.items():
             for _si, _r in enumerate(_rows):
