@@ -2174,8 +2174,14 @@ def step(state: Dict[str, jax.Array],
         clamp_max_rounds = jnp.where(incoming & (clamp_max_rounds > 0.0), clamp_max_rounds - 1.0, clamp_max_rounds)
         immunity_rounds = jnp.where(incoming & (immunity_rounds > 0.0), immunity_rounds - 1.0, immunity_rounds)
         immunity_spell_id = jnp.where(immunity_rounds > 0.0, immunity_spell_id, 0.0)
-        dec_cd = incoming[:, :, None] & (cast_cooldowns > 0.0)
-        cast_cooldowns = jnp.where(dec_cd, cast_cooldowns - 1.0, cast_cooldowns)
+        # Cooldowns spend one turn per caster turn start exactly once: when
+        # the limit tables are present `_limits_at_boundary` below owns that
+        # decrement (with its cast_seen first-turn guard), so ticking again
+        # here would spend two turns at one boundary (interval 2 expiring
+        # after a single enemy turn). Timer-only boards keep this tick.
+        if not has_limits:
+            dec_cd = incoming[:, :, None] & (cast_cooldowns > 0.0)
+            cast_cooldowns = jnp.where(dec_cd, cast_cooldowns - 1.0, cast_cooldowns)
 
     hp = jnp.clip(hp, 0.0, max_hp)
     alive = hp > 0.0
