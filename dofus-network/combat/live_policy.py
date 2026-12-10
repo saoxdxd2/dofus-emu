@@ -35,9 +35,9 @@ from combat.encounter.checkpoint import load_params_config
 from combat.encounter.env import action_masks, initial_state, observe
 from combat.observation import live_view
 from combat.grid_infer import rank_plans as grid_rank_plans
-from combat.plan_value import (board_encounter, _allocate_encounter,
-                               _empty_spell_row, _player_spell_rows,
-                               LEGACY_LAYOUT)
+from combat.plan_value import (board_encounter, reset_spawn_hp_tracking,
+                               _allocate_encounter, _empty_spell_row,
+                               _player_spell_rows, LEGACY_LAYOUT)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CHECKPOINT = Path(os.environ.get("DOFUS_ENCOUNTER_CHECKPOINT",
@@ -138,6 +138,13 @@ class LivePolicy:
                        else max(2, int(beam_width)))
         # Set per request from the observation contract; False until then.
         self._value_ready = False
+        # Per-fight first-seen enemy HP (`spawn_hp` in matcher profiles).
+        # `decide` reparses a fresh Board per poll, so plan_value's
+        # board-stash fallback resets every poll and spawn_hp would degrade
+        # to that poll's current hp; this one caller-held dict is the durable
+        # home across polls. Identity/reset rule: `_spawn_hp_tracker`.
+        self._spawn_hp_by_id: Dict[Any, float] = {}
+        self._spawn_hp_identity: Optional[Tuple[Any, Any, Any]] = None
         # The state/masks/observation/value path is pure JAX. Compiling the
         # bundle once removes the per-turn eager dispatch overhead; the board
         # values still enter as traced arrays, so nothing about the instance is
@@ -703,6 +710,55 @@ class LivePolicy:
         return {"asked": int(getattr(self, "_vc_asked", 0)),
                 "fired": int(getattr(self, "_vc_fired", 0))}
 
+    def _spawn_hp_tracker(self, board: Board) -> Dict[Any, float]:
+        """The caller-held spawn_hp dict for this board, reset per fight.
+
+        Reset-boundary choice, using the signal this class already tracks:
+        `_turn_key` keys held plans by (fight_id, round, my_id), so fight
+        identity here is (my_id, fight_id) -- a published fight_id (truthy;
+        0 is the warmup/unpublished sentinel) plus the acting character, so
+        one brain serving several characters never carries one character's
+        sightings into another's fight. The dict is cleared in place
+        (`reset_spawn_hp_tracking`), never replaced, so references already
+        handed to plan_value stay the live tracker.
+
+        When the payload publishes no fight_id, identity falls back to the
+        acting character plus round regression: rounds are monotone within
+        a fight and restart at the next one, so a round below the last seen
+        round for the same actor starts a new fight. With neither signal
+        (no fight_id, no round) the dict persists for the session -- the
+        documented residual, degrading to session-first-seen hp rather than
+        inventing a boundary.
+
+        Recording itself stays in plan_value: this only syncs identity; the
+        sightings land when the returned dict is threaded into
+        `board_encounter`/`rank_plans`.
+        """
+        tracker = getattr(self, "_spawn_hp_by_id", None)
+        if not isinstance(tracker, dict):
+            tracker = {}
+            self._spawn_hp_by_id = tracker
+        actor = board.my_id
+        fight_id = board.fight_id or None
+        round_now = board.round
+        identity = getattr(self, "_spawn_hp_identity", None)
+        if identity is not None:
+            prev_actor, prev_fight, prev_round = identity
+            changed = actor != prev_actor or fight_id != prev_fight
+            if not changed and fight_id is None and prev_fight is None \
+                    and round_now is not None and prev_round is not None:
+                try:
+                    changed = int(round_now) < int(prev_round)
+                except (TypeError, ValueError):
+                    changed = False
+            if changed:
+                reset_spawn_hp_tracking(spawn_hp_by_id=tracker)
+        self._spawn_hp_identity = (
+            actor, fight_id,
+            round_now if round_now is not None else (
+                identity[2] if identity is not None else None))
+        return tracker
+
     def _value_choice(self, board: Board,
                       plans: Sequence[TurnPlan]) -> Optional[TurnPlan]:
         """The realization the trained critic expects to win.
@@ -722,7 +778,9 @@ class LivePolicy:
         try:
             from combat.plan_value import rank_plans
 
-            ranked = rank_plans(self.params, board, plans, self.cfg)
+            ranked = rank_plans(
+                self.params, board, plans, self.cfg,
+                spawn_hp_by_id=self._spawn_hp_tracker(board))
         except Exception:  # noqa: BLE001 - a ranker failure must not cost the turn
             return None
         picked = ranked[0][1] if ranked else None
@@ -1285,6 +1343,10 @@ class LivePolicy:
                 "reason": f"binding_error:{type(exc).__name__}: {exc}",
                 "latency_ms": round((time.perf_counter() - started) * 1000.0, 1),
             }
+        # Sync the per-fight spawn_hp tracker to this poll (`_spawn_hp_tracker`
+        # owns the reset rule). Sightings are recorded by plan_value when the
+        # tracker is threaded into board_encounter/rank_plans below.
+        self._spawn_hp_tracker(board)
         base: Dict[str, Any] = {
             "checkpoint": str(self.checkpoint),
             "model": {"class": self.model_class or "generalist",
@@ -1337,7 +1399,8 @@ class LivePolicy:
                 obs_width = None
             tables, spec = board_encounter(
                 board, plan, self.cfg, first_team=0, player_rows=player_rows,
-                as_jax=False, obs_width=obs_width)
+                as_jax=False, obs_width=obs_width,
+                spawn_hp_by_id=self._spawn_hp_tracker(board))
             logits, masks = self._bundle(
                 self.params, spec, tables,
                 float(max(0, board.my_ap)), float(max(0, board.my_mp)),

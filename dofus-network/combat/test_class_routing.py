@@ -242,5 +242,211 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual("generalist", self.policy.model_source)
 
 
+def _spawn_poll_payload(*, enemy_hp, fight_id=77, publish_fight=True,
+                        round_=3, my_id=1, enemy_id=42) -> dict:
+    """One live poll in the warmup payload's shape, foe max_hp unpublished."""
+    payload = {
+        "in_fight": True, "in_preparation": False, "is_my_turn": True,
+        "my_id": my_id, "my_cell": 100, "map_id": 1, "round": round_,
+        "cells": [3] * 560,
+        "my_stats": {"strength": 100, "intelligence": 0, "chance": 0,
+                     "agility": 0, "power": 0, "damage": 0,
+                     "critical_hit": 0, "heals": 0},
+        "spells": [{"id": 1, "name": "warmup", "ap_cost": 2,
+                    "min_range": 1, "range": 4, "requires_los": True,
+                    "castable": True, "casts_this_turn": 0,
+                    "max_cast_per_turn": 2, "max_cast_per_target": 2,
+                    "effects": [{"effect_id": 100, "dice_num": 5,
+                                 "dice_side": 5}],
+                    "critical_effects": []}],
+        "fighters": [
+            {"id": my_id, "name": "me", "cell": 100, "team": "player",
+             "is_me": True, "alive": True, "hp": 500, "max_hp": 500,
+             "ap": 6, "max_ap": 6, "mp": 3, "max_mp": 3, "level": 10,
+             "spells": []},
+            {"id": enemy_id, "name": "foe", "cell": 101, "team": "enemy",
+             "is_me": False, "alive": True, "hp": enemy_hp, "level": 5,
+             "spells": [{"id": 2, "name": "bite", "ap_cost": 2,
+                         "min_range": 1, "range": 2, "requires_los": True,
+                         "effects": [{"effect_id": 97, "dice_num": 3,
+                                      "dice_side": 3}],
+                         "critical_effects": []}]},
+        ],
+    }
+    if publish_fight:
+        payload["fight_id"] = fight_id
+    return payload
+
+
+class SpawnHpTrackingTests(unittest.TestCase):
+    """Persistent spawn_hp through live_policy across fresh-Board polls.
+
+    `decide` reparses a Board per poll, so plan_value's board-stash fallback
+    would reset every poll and `spawn_hp` (sent only when max_hp is absent)
+    would degrade to that poll's current hp. The policy now holds one dict
+    per fight and threads it into every board_encounter/rank_plans call;
+    these tests pin first-seen survival across polls (captured at the
+    matcher profile and at both plan_value call sites) and reset on fight
+    change. Hermetic like RoutingTests: synthetic 49/9 params, no checkpoint
+    on disk read.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        patcher = mock.patch("combat.live_policy.load_params_config",
+                             side_effect=_synthetic_load)
+        patcher.start()
+        cls.addClassCleanup(patcher.stop)
+        from combat.live_policy import LivePolicy
+        cls.policy = LivePolicy()
+
+    def setUp(self):
+        self.policy._by_character.clear()
+        tracker = getattr(self.policy, "_spawn_hp_by_id", None)
+        if isinstance(tracker, dict):
+            tracker.clear()
+        self.policy._spawn_hp_identity = None
+        self.policy._value_ready = False
+        self.policy._activate(None)
+
+    def _board(self, **kwargs):
+        from combat.battle_solver import Board
+        return Board.from_fight_state(_spawn_poll_payload(**kwargs))
+
+    def test_first_seen_hp_reaches_the_matcher_profile_on_both_polls(self):
+        from combat.encounter import live_adapter
+        from combat.plan_value import _boss_columns, normalize_layout
+
+        seen_profiles = []
+        trackers = []
+
+        def fake_boss_spec_columns(casts, profiles, _n, _private):
+            seen_profiles.append(
+                {slot: dict(profile) for slot, profile in profiles.items()})
+            return {}
+
+        cfg = self.policy.cfg
+        layout = normalize_layout((69, 9))  # mech: a non-legacy profile send
+        with mock.patch.object(live_adapter, "boss_spec_columns",
+                               fake_boss_spec_columns):
+            for hp in (1000, 350):  # same actor id, hp drops between polls
+                board = self._board(enemy_hp=hp)
+                tracker = self.policy._spawn_hp_tracker(board)
+                trackers.append(tracker)
+                _boss_columns(board, cfg, layout, spawn_hp_by_id=tracker)
+        self.assertIs(trackers[0], trackers[1])
+        self.assertIs(trackers[0], self.policy._spawn_hp_by_id)
+        self.assertEqual({42: 1000.0}, self.policy._spawn_hp_by_id)
+        # The profile handed to the matcher keeps the FIRST hp on poll 2,
+        # and still sends no max_hp (unpublished suppresses it byte-for-byte).
+        self.assertEqual([1000.0, 1000.0],
+                         [seen[1]["spawn_hp"] for seen in seen_profiles])
+        for seen in seen_profiles:
+            self.assertNotIn("max_hp", seen[1])
+
+    def test_value_choice_threads_the_tracker_into_rank_plans(self):
+        from combat import plan_value
+
+        self.policy._value_ready = True
+        seen = []
+
+        def fake_rank_plans(_params, board, plans, cfg=None, **kwargs):
+            seen.append(kwargs.get("spawn_hp_by_id"))
+            # What the real rank_plans does first (even at legacy layout):
+            # record this board's sightings into the threaded tracker.
+            plan_value._record_board_spawn_hp(
+                board, cfg, kwargs.get("spawn_hp_by_id"))
+            return [(0.5, plans[0])]
+
+        with mock.patch.object(plan_value, "rank_plans", fake_rank_plans):
+            for hp in (1000, 350):
+                board = self._board(enemy_hp=hp)
+                plan = self.policy._current_plan(board)
+                picked = self.policy._value_choice(board, [plan, plan])
+                self.assertIs(plan, picked)
+        self.assertEqual(2, len(seen))
+        self.assertIs(seen[0], seen[1])
+        self.assertIs(seen[0], self.policy._spawn_hp_by_id)
+        self.assertEqual({42: 1000.0}, self.policy._spawn_hp_by_id)
+
+    def test_decide_threads_the_tracker_into_board_encounter(self):
+        from combat import plan_value
+        from combat.live_policy import LivePolicy
+
+        seen = []
+
+        def fake_board_encounter(board, _plan, cfg, **kwargs):
+            seen.append(kwargs.get("spawn_hp_by_id"))
+            plan_value._record_board_spawn_hp(
+                board, cfg, kwargs.get("spawn_hp_by_id"))
+            return {}, {}
+
+        policy = self.policy
+        saved = {name: policy.__dict__.get(name)
+                 for name in ("_bundle", "_choose", "_realize")}
+
+        def restore():
+            for name, value in saved.items():
+                if value is None:
+                    policy.__dict__.pop(name, None)
+                else:
+                    policy.__dict__[name] = value
+
+        self.addCleanup(restore)
+        policy._bundle = lambda *args, **kwargs: ({}, {})
+        policy._choose = lambda _logits, _masks: (1, 0, 0, 0.5, 0.0)
+        policy._realize = lambda *_args: ({"type": "pass"}, False, "stub")
+        with mock.patch("combat.live_policy.board_encounter",
+                        fake_board_encounter), \
+                mock.patch.object(LivePolicy, "_solver_first",
+                                  lambda *_args: False):
+            for hp in (1000, 350):
+                result = policy.decide(_spawn_poll_payload(enemy_hp=hp))
+                self.assertTrue(result["ok"], result)
+        self.assertEqual(2, len(seen))
+        self.assertIs(seen[0], seen[1])
+        self.assertIs(seen[0], policy._spawn_hp_by_id)
+        self.assertEqual({42: 1000.0}, policy._spawn_hp_by_id)
+
+    def test_tracker_resets_when_the_fight_id_changes(self):
+        from combat.plan_value import _record_board_spawn_hp
+
+        cfg = self.policy.cfg
+        first = self._board(enemy_hp=1000, fight_id=77)
+        tracker = self.policy._spawn_hp_tracker(first)
+        _record_board_spawn_hp(first, cfg, tracker)
+        self.assertEqual({42: 1000.0}, tracker)
+
+        second = self._board(enemy_hp=640, fight_id=88)
+        same = self.policy._spawn_hp_tracker(second)
+        self.assertIs(tracker, same)  # one dict per session, cleared in place
+        self.assertEqual({}, same)
+        _record_board_spawn_hp(second, cfg, same)
+        self.assertEqual({42: 640.0}, same)
+
+    def test_tracker_resets_on_round_regression_without_a_fight_id(self):
+        # fight_id 0 is the unpublished sentinel (see _spawn_hp_tracker):
+        # the boundary falls back to the actor plus round regression.
+        from combat.plan_value import _record_board_spawn_hp
+
+        cfg = self.policy.cfg
+        tracker = None
+        for round_, hp, expected in ((3, 1000, 1000.0), (4, 700, 1000.0),
+                                     (1, 500, 500.0)):
+            board = self._board(enemy_hp=hp, fight_id=0, round_=round_)
+            current = self.policy._spawn_hp_tracker(board)
+            if tracker is not None:
+                self.assertIs(tracker, current)
+            tracker = current
+            _record_board_spawn_hp(board, cfg, tracker)
+            self.assertEqual({42: expected}, tracker)
+        # A different acting character on the same brain resets too, even
+        # with no fight signal: ids must not leak across characters.
+        board = self._board(enemy_hp=300, fight_id=0, round_=1, my_id=9)
+        current = self.policy._spawn_hp_tracker(board)
+        self.assertIs(tracker, current)
+        self.assertEqual({}, current)
+
+
 if __name__ == "__main__":
     unittest.main()
