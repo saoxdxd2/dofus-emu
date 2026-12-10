@@ -1,6 +1,6 @@
 """Build smoothed per-monster spell-choice distributions from harvests.
 
-Observed casts come from data/game_graph/live_fights/*.json (bridge rings)
+Observed casts come from data/game_graph/live_fights*/fight_*.json (bridge rings)
 and /tmp/opencode/fight_capture.jsonl segments carrying fighter tables.
 Static kits + races come from data/game_graph/monsters.jsonl.
 Output: data/game_graph/enemy_kits_empirical.json (runtime probs for
@@ -53,7 +53,13 @@ def collect_observed():
     name_to_id, names_to_ids, monsters = load_name_maps()
     observed: dict[int, Counter] = defaultdict(Counter)
 
-    for path in sorted((GG / "live_fights").glob("fight_*.json")):
+    # Both harvest dirs count; dedupe by fight filename so a fight mirrored
+    # into both dirs is harvested once, not double-counted.
+    fight_paths = {}
+    for live_dir in ("live_fights", "live_fights2"):
+        for path in sorted((GG / live_dir).glob("fight_*.json")):
+            fight_paths.setdefault(path.name, path)
+    for path in (fight_paths[name] for name in sorted(fight_paths)):
         rec = json.loads(path.read_text(encoding="utf-8"))
         id2name = {}
         player_ids = set()
