@@ -38,6 +38,14 @@ def _buff_info(tables: Dict[str, jax.Array]):
       - `spell_buff_mp` [B,N,S] flat MP granted.
       - `spell_buff_power` [B,N,S] percent damage/power granted.
       - `spell_shield` [B,N,S] flat shield/DR granted (HP-equivalent).
+      - `spell_range_delta` [B,N,S] positive caster-range delta and
+        `spell_range_spell_delta` [B,N,S] per-spell delta (either sign)
+        and `spell_range_lock` [B,N,S] boostability toggle: the range
+        family `live_adapter._apply_range_columns` flips pure rows to
+        ally, so they are buff signals here too. `spell_range_steal`
+        is NOT a buff signal (steals are enemy-targeted, no ally flip
+        at the adapter; valuing a steal needs a victim range pool the
+        env does not carry yet -- see `_effective_rmax`).
 
     `live_adapter.spell_row_from_level` sets `ally = dmg == 0 and heal > 0`, so a
     pure buff row can ship damage 0 / heal 0 / ally False and the env mask offers
@@ -59,6 +67,21 @@ def _buff_info(tables: Dict[str, jax.Array]):
         col = tables.get(key)
         if col is not None:
             signals.append(jnp.asarray(col) > 0.0)
+    # Range-modifier family (spell_range_* tables, live_adapter
+    # MECH_TABLE_ROW_KEYS): positive caster delta, any-signed per-spell
+    # delta and the lock toggle mirror the adapter's pure-row ally flip
+    # (`_apply_range_columns`). Valuation credits only the positive
+    # parts (below); a negative/toggle-only row prices 0 here and is
+    # marked unusable downstream, exactly like a pointless buff.
+    _rd = tables.get("spell_range_delta")
+    if _rd is not None:
+        signals.append(jnp.asarray(_rd) > 0.0)
+    _psd = tables.get("spell_range_spell_delta")
+    if _psd is not None:
+        signals.append(jnp.asarray(_psd) != 0.0)
+    _lock = tables.get("spell_range_lock")
+    if _lock is not None:
+        signals.append(jnp.asarray(_lock) != 0.0)
     for key in ("spell_ap_delta", "spell_mp_delta"):
         col = tables.get(key)
         if col is not None:
@@ -79,6 +102,118 @@ def _buff_info(tables: Dict[str, jax.Array]):
         dmg_like = dmg_like | (jnp.sum(jnp.abs(jnp.asarray(vec)), axis=-1) > 0.0)
     is_buff = is_buff & ~dmg_like
     return is_buff, ally | is_buff
+
+
+def _per_spell_range_delta(tables: Dict[str, jax.Array]):
+    """Per-spell range delta resolved onto the spell it MODIFIES: [B,N,S].
+
+    Semantics verified in `mechanics.range_columns_for_effects` (281 + /
+    294 -, `value` flat magnitude, `diceNum` = referenced spell id): the
+    emitted `spell_range_spell_delta` sits on the CARRIER row and
+    `spell_range_spell` carries the referenced id (0 = none), so the
+    delta for slot S is the sum over carrier slots C of this actor with
+    `spell_range_spell == spell_ids[S]`. Cross-row resolution needs the
+    `spell_ids` table (live_adapter always stages it); without it (or
+    without the ref table) the ref cannot be resolved to a slot and the
+    delta is attributed to the carrier row itself -- the synthetic-table
+    convention, documented here rather than silently dropped. A carrier
+    whose ref is its own id matches itself under either reading.
+    """
+    psd = jnp.asarray(tables["spell_range_spell_delta"])     # [B,N,S]
+    ref = tables.get("spell_range_spell")
+    ids = tables.get("spell_ids")
+    if (ref is None or ids is None or jnp.asarray(ids).shape != psd.shape
+            or jnp.asarray(ref).shape != psd.shape):
+        return psd
+    ref = jnp.asarray(ref)
+    ids = jnp.asarray(ids)
+    match = (ids[:, :, :, None] == ref[:, :, None, :]) & (ref[:, :, None, :] != 0.0)
+    return jnp.sum(jnp.where(match, psd[:, :, None, :], 0.0), axis=-1)
+
+
+def _effective_rmax(tables: Dict[str, jax.Array]):
+    """Effective max range [B,N,S], or None when no range table rides.
+
+    Presence-gated on `spell_range_spell_delta` (the per-spell family):
+    `eff_rmax = max(spell_rmax + per-spell delta, spell_rmin)` -- pack
+    range plus the resolved per-spell delta, floored at min range so a
+    large negative delta (294) collapses the window to the minimum
+    instead of inverting it. Absent table => None and every consumer
+    uses raw `spell_rmax`, bit-identical to the pre-wave heuristic.
+
+    The caster delta (`spell_range_delta`, 117/136 +, 116/135 -) is
+    deliberately NOT folded in here: it is a pool grant landing AFTER
+    the carrier cast (on the caster's later spells), not a change to
+    any slot's own cast range, and no range-pool state rides `state`
+    yet. It is valued where it belongs -- as enabled-hit buff EV in
+    `action_values` (positive part only, mirroring `spell_buff_range`
+    which prices the same 117/136 rows). Its gate is likewise already
+    consumed at pricing: `mechanics.range_columns_for_effects` prices
+    the carrier delta 0 when the level's explicit `range_can_boost`
+    is False, and NO `range_can_boost` table exists (row carriage only,
+    live_adapter tables block) -- so the emitted amount IS the ungated
+    signal and this module never re-derives the gate. `spell_range_`
+    `steal` (320, unsigned) and `spell_range_lock` (signed toggle) are
+    likewise not folded in: both mutate a range pool/lock state the
+    env wave owns; here the lock only mirrors the adapter ally flip
+    in `_buff_info`.
+    """
+    if tables.get("spell_range_spell_delta") is None:
+        return None
+    rmax = jnp.asarray(tables["spell_rmax"])
+    rmin = jnp.asarray(tables["spell_rmin"])
+    return jnp.maximum(rmax + _per_spell_range_delta(tables), rmin)
+
+
+def _zone_credit(tables: Dict[str, jax.Array]):
+    """Zone placement credit [B,N,S], or None when no zone table rides.
+
+    Consumes `spell_zone_damage` (trap/glyph payload EV, rows summed at
+    pricing), gated on `spell_zone_kind`: 1 trap / 2 glyph are the spawn
+    kinds and separate cleanly (`mechanics.ZONE_KIND_BY_EFFECT`), so
+    only kinds 1-2 credit -- bomb/trigger/dissipate kinds (3-7) and
+    kind 0 credit 0 even if summed damage leaked onto the row (the
+    one-slot kind is last-row-wins while damage sums). With no kind
+    table at all, positive damage alone is treated as a spawn.
+
+    Valuation rule (mechanics-neutral, no env zone semantics assumed):
+    credit = zone_damage * 1/(1 + min(radius, 6)) * (0.5 if trap else 1)
+    on enemy-targeted rows only. `spell_zone_radius` is the zone size
+    token verbatim (first integer of the undecoded zone string; point
+    zones price 0): the 1/(1+r) factor is the coarse expected-
+    occupancy discount -- a point placement on the targeted enemy
+    credits in full, each extra radius step spreads the same payload
+    over more cells. The discount saturates at r=6 (sentinel size
+    tokens such as 60/61/63 ride verbatim in the table and must not
+    crater a placement to zero on a guessed decode). The trap factor
+    is the one-shot entry trigger: a trap pays once, when entered,
+    and may never be entered; a glyph (kind 2) pays its occupants,
+    so it credits at the full discounted payload. No caster power or
+    target resistance is applied: `zone_damage` is already the payload
+    dominant-element EV and no payload element rides the zone tables.
+    Teleport/swap/carry/throw tables are NOT consumed here (deferred
+    to the env wave that owns their execution semantics).
+    """
+    zd = tables.get("spell_zone_damage")
+    if zd is None:
+        return None
+    zd = jnp.clip(jnp.asarray(zd), 0.0, None)
+    kind = tables.get("spell_zone_kind")
+    if kind is not None:
+        kind = jnp.asarray(kind)
+        spawn = (kind == 1.0) | (kind == 2.0)
+        trap = kind == 1.0
+    else:
+        spawn = jnp.ones_like(zd, dtype=bool)
+        trap = jnp.zeros_like(zd, dtype=bool)
+    radius = tables.get("spell_zone_radius")
+    if radius is not None:
+        radius = jnp.minimum(jnp.clip(jnp.asarray(radius), 0.0, None), 6.0)
+    else:
+        radius = jnp.zeros_like(zd)
+    factor = (1.0 / (1.0 + radius)) * jnp.where(trap, 0.5, 1.0)
+    ally = jnp.asarray(tables["spell_ally"]).astype(bool)
+    return jnp.where(spawn & ~ally, zd * factor, 0.0)
 
 
 def precompute_tables(tables: Dict[str, jax.Array]) -> Dict[str, object]:
@@ -103,6 +238,16 @@ def precompute_tables(tables: Dict[str, jax.Array]) -> Dict[str, object]:
     if "spell_duration" in tables:
         dur = tables["spell_duration"].astype(jnp.float32)
         pre["duration"] = jnp.where(dur < 0.0, 6.0, jnp.clip(dur, 1.0, 6.0))
+    # Range/zone tables are pure functions of `tables` (never of state),
+    # so they precompute like the buff columns above; absent tables
+    # stage nothing and consumers fall back to the raw spell_rmax /
+    # zero credit, bit-identical to the pre-wave behaviour.
+    _eff_rmax = _effective_rmax(tables)
+    if _eff_rmax is not None:
+        pre["eff_rmax"] = _eff_rmax
+    _zone = _zone_credit(tables)
+    if _zone is not None:
+        pre["zone_credit"] = _zone
     return pre
 
 
@@ -147,6 +292,17 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
     pre, buff_info, masks = _resolve_precomputed(precomputed, buff_info, masks)
     if masks is None:
         masks = action_masks(state, tables, cfg)
+    # Effective range / zone credit for this table set (see
+    # `_effective_rmax` / `_zone_credit`); precomputed entries win,
+    # inline computation is the same pure function of `tables`. Both
+    # are None when their tables are absent, leaving every consumer
+    # on the legacy raw-range / zero-credit path.
+    eff_rmax = pre.get("eff_rmax") if pre is not None else None
+    if eff_rmax is None:
+        eff_rmax = _effective_rmax(tables)
+    zone_credit = pre.get("zone_credit") if pre is not None else None
+    if zone_credit is None:
+        zone_credit = _zone_credit(tables)
     team = state["team"]
     acting = state["acting_team"][:, None]
     acting_actor = state["alive"] & (team == acting)
@@ -417,6 +573,18 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         range_buff = tables.get("spell_buff_range")
         if range_buff is None:
             range_buff = tables.get("spell_range_buff")
+        if range_buff is None:
+            # Caster range delta as the range grant (same 117/136 rows
+            # priced into `spell_range_delta`): the emitted amount is
+            # already gated at pricing -- mechanics prices it 0 on an
+            # explicit range_can_boost False and no gate table exists
+            # -- so a positive emitted delta is exactly "ungated".
+            # The clip below keeps only the positive part; tables
+            # carrying BOTH spell_buff_range and spell_range_delta
+            # (live_adapter packs) take the buff_range branch above
+            # and never double-count. Negative deltas (116/135) price
+            # gain 0 here: reducing own range is never cast for value.
+            range_buff = tables.get("spell_range_delta")
         if range_buff is not None:
             gain = jnp.clip(jnp.asarray(range_buff), 0.0, 12.0)
             dist = dist_summary(state, cfg)
@@ -435,6 +603,53 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
                             0.0)
             val = jnp.minimum(val, state["hp"][:, None, None, :] * 0.5)
             buff_value = buff_value + val
+
+        # Per-spell range carrier (281/294): the cast grants the delta
+        # to ONE referenced spell of the caster's own kit, so the
+        # credit lands on the caster itself (self-target only below),
+        # sized by that referenced spell's best post-resist damage --
+        # the same enabled-hit fraction as the range block above
+        # (0.35 x EV x min(duration, 2), capped at half the caster's
+        # HP), gated on the caster actually being out of reach but
+        # within the granted delta. Positive deltas only: a negative
+        # carrier (294) shrinks its own kit and prices 0 (unusable,
+        # never cast for value). Without spell_ids/ref carriage the
+        # referenced spell cannot be identified; the caster's best
+        # damaging slot stands in (same fallback as
+        # `_per_spell_range_delta`), never a guessed spell.
+        _psd = tables.get("spell_range_spell_delta")
+        if _psd is not None:
+            _gain = jnp.clip(jnp.asarray(_psd), 0.0, 12.0)
+            _slot_best = jnp.max(jnp.where(
+                ~ally_eff[:, :, :, None], jnp.maximum(damage, 0.0), 0.0),
+                axis=3)                                    # [B,C,S]
+            _ids = tables.get("spell_ids")
+            _ref = tables.get("spell_range_spell")
+            if (_ids is not None and _ref is not None
+                    and jnp.asarray(_ids).shape == _slot_best.shape
+                    and jnp.asarray(_ref).shape == _slot_best.shape):
+                _match = ((jnp.asarray(_ids)[:, :, :, None]
+                           == jnp.asarray(_ref)[:, :, None, :])
+                          & (jnp.asarray(_ref)[:, :, None, :] != 0.0))
+                _ref_best = jnp.max(jnp.where(
+                    _match, _slot_best[:, :, :, None], 0.0), axis=2)
+                _has_ref = jnp.any(_match, axis=2)         # [B,C,carrier]
+            else:
+                _ref_best = jnp.max(_slot_best, axis=2)[:, :, None]
+                _ref_best = jnp.broadcast_to(
+                    _ref_best, _slot_best.shape)
+                _has_ref = jnp.ones_like(_slot_best, dtype=bool)
+            _dist_c = dist_summary(state, cfg)             # [B,C]
+            _gap_c = jnp.clip(_dist_c - 1.0, 0.0, float(cfg.max_dist))
+            _enabled = ((_gain > 0.0) & _has_ref
+                        & (_gap_c[:, :, None] > 0.0)
+                        & (_gap_c[:, :, None] <= _gain))
+            _val = jnp.where(
+                _enabled,
+                0.35 * _ref_best * jnp.minimum(duration, 2.0), 0.0)
+            _val = jnp.minimum(_val, state["hp"][:, :, None] * 0.5)
+            _self = jnp.eye(cfg.n_actors, dtype=_val.dtype)[None, :, None, :]
+            buff_value = buff_value + _val[:, :, :, None] * _self
 
         shield = tables.get("spell_shield")
         if shield is None:
@@ -474,6 +689,16 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
                      & state["alive"][:, None, :])            # [B,N,T]
         real_value = real_value + (1.0e6 * kill.astype(real_value.dtype)[:, :, :, None]
                                    * removable[:, :, None, :])
+    if zone_credit is not None:
+        # Glyph/trap placement credit (see `_zone_credit` for the
+        # rule): the payload EV is target-independent at pricing, so
+        # it broadcasts over targets and only opposing living targets
+        # collect it; the env legality mask below still gates who can
+        # be targeted at all. All-zero zone tables add exactly 0.
+        _enemy_tgt = ((team[:, :, None] != team[:, None, :])
+                      & state["alive"][:, None, :])          # [B,N,T]
+        real_value = real_value + (zone_credit[:, :, :, None]
+                                   * _enemy_tgt[:, :, None, :])
     legal = masks["target"]
     if is_buff is not None:
         # The env mask keys ally-ness off `spell_ally`, so a buff row the
@@ -515,8 +740,14 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
                      & ~_legacy[:, None, None])
         _reach_lo = jnp.where(_self_vec, _pair, _reach_lo)
         _reach_hi = jnp.where(_self_vec, _pair, _reach_hi)
+        # Effective max range (pack rmax + resolved per-spell delta,
+        # floored at rmin; raw rmax when no range table rides): the
+        # mirror must admit exactly the casts the priced range window
+        # admits, or a delta-extended buff is rebuilt illegal here
+        # while the env walk+snap would land it.
+        _rmax_src = eff_rmax if eff_rmax is not None else tables["spell_rmax"]
         _in_range = ((_reach_lo[:, :, None, :]
-                      <= tables["spell_rmax"][:, :, :, None])
+                      <= _rmax_src[:, :, :, None])
                      & (tables["spell_rmin"][:, :, :, None]
                         <= _reach_hi[:, :, None, :]))       # [B,N,S,T]
         _range_ok = jnp.where(
@@ -669,7 +900,16 @@ def heuristic_actions(state: Dict[str, jax.Array],
     # the move below on vector boards.
     dist = dist_summary(state, cfg)[..., None]
     rmin = jnp.maximum(tables["spell_rmin"], 1)
-    rmax = jnp.minimum(tables["spell_rmax"], cfg.max_dist)
+    # Walk pricing against the effective range window (pack rmax +
+    # resolved per-spell delta, floored at rmin): a delta-extended
+    # spell needs no approach the raw window would demand, and a
+    # delta-shrunk one needs more. Raw rmax when no range table rides
+    # (bit-identical legacy movement).
+    _eff_move = pre.get("eff_rmax") if pre is not None else None
+    if _eff_move is None:
+        _eff_move = _effective_rmax(tables)
+    _rmax_move = _eff_move if _eff_move is not None else tables["spell_rmax"]
+    rmax = jnp.minimum(_rmax_move, cfg.max_dist)
     gap = jnp.clip(dist, rmin, rmax) - dist
     # If no spell can land this turn, pass while walking toward the closest
     # affordable enemy spell's range. Padding has no legal range on the board.
@@ -693,7 +933,7 @@ def heuristic_actions(state: Dict[str, jax.Array],
     pair = _as_pairwise(state["dist"])
     pair_chosen = jnp.take_along_axis(pair, target[:, :, None], axis=2)[:, :, 0]
     rmin_chosen = jnp.take_along_axis(tables["spell_rmin"], destination, axis=2)[:, :, 0]
-    rmax_chosen = jnp.take_along_axis(tables["spell_rmax"], destination, axis=2)[:, :, 0]
+    rmax_chosen = jnp.take_along_axis(_rmax_move, destination, axis=2)[:, :, 0]
     ally_chosen = jnp.take_along_axis(
         ally_eff, destination, axis=2)[:, :, 0]
     pair_gap = (jnp.clip(pair_chosen, rmin_chosen,
