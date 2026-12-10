@@ -295,6 +295,50 @@ def _resists(fighter: Fighter) -> List[float]:
     return [float(fighter._percent(name)) for name in ELEMENTS]
 
 
+def _matcher_positive(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _published_resists(fighter: Fighter) -> Optional[List[Optional[float]]]:
+    """Matcher resist vector from published `resist_percent` only.
+
+    The presence signal is the tuple/dict itself, never its values: shipped
+    grades include all-zero resist vectors (3009 of 14203 grades in
+    `monsters.jsonl`), so a published all-zero tuple is a real constraint
+    while an empty one is unpublished. Unpublished elements stay None
+    (unconstrained) under `monster_match` semantics; `_resists` above
+    remains the numeric observation-spec fill.
+    """
+    raw = getattr(fighter, "resist_percent", ()) or ()
+    items = raw.items() if isinstance(raw, dict) else raw
+    vec: List[Optional[float]] = [None] * len(ELEMENTS)
+    published = False
+    try:
+        iterator = iter(items)
+    except TypeError:
+        return None
+    for item in iterator:
+        try:
+            name, value = item
+        except (TypeError, ValueError):
+            continue
+        idx = ELEMENT_INDEX.get(str(name).strip().lower())
+        if idx is None or value is None or isinstance(value, bool):
+            continue
+        try:
+            vec[idx] = float(value)
+        except (TypeError, ValueError):
+            continue
+        published = True
+    return vec if published else None
+
+
 def _distance(board: Board, first: int, second: int) -> float:
     return float(max(1, board.cells.distance(first, second)))
 
@@ -480,16 +524,55 @@ def _boss_columns(board: Board, cfg: Config, layout
             profiles: Dict[int, Any] = {}
             for slot in missing:
                 fighter = enemies[slot - 1]
-                casts[slot] = [{"spell_id": int(s.id)}
-                               for s in getattr(fighter, "spells", ()) or ()]
-                profiles[slot] = {
-                    "max_hp": float(fighter.max_hp or 0),
-                    "level": float(fighter.level or 0),
-                    "res": _resists(fighter),
-                    "ap_max": float(fighter.max_ap or fighter.ap or 0),
-                    "mp_max": float(fighter.max_mp or fighter.mp or 0),
-                    "name": fighter.name,
-                }
+                # Casts from the payload-published spell-id list when it
+                # carries any (`Board._fighter` derives `spell_ids` from
+                # the parsed descriptors when the payload publishes no
+                # list, so the descriptor pass serves directly-built
+                # fighters whose `spell_ids` is still empty).
+                spell_ids: List[int] = []
+                for value in getattr(fighter, "spell_ids", ()) or ():
+                    if value is None or isinstance(value, bool):
+                        continue
+                    try:
+                        spell_ids.append(int(value))
+                    except (TypeError, ValueError):
+                        continue
+                if spell_ids:
+                    casts[slot] = [{"spell_id": sid} for sid in spell_ids]
+                else:
+                    casts[slot] = [{"spell_id": int(s.id)}
+                                   for s in getattr(fighter, "spells", ())
+                                   or ()]
+                # Omit absent fields entirely: `monster_match` treats
+                # every present field as an exact (tolerance-0) grade
+                # constraint, so sentinels (max_hp=0 for a payload that
+                # omits enemy max_hp, all-zero unpublished resists,
+                # current ap/mp) zeroed the candidate set. Only maxima
+                # actually published, when > 0, constrain; dodges stay
+                # None when unpublished, so a published 0 still sends.
+                profile: Dict[str, Any] = {}
+                number = _matcher_positive(getattr(fighter, "max_hp", None))
+                if number is not None:
+                    profile["max_hp"] = number
+                number = _matcher_positive(getattr(fighter, "level", None))
+                if number is not None:
+                    profile["level"] = number
+                res = _published_resists(fighter)
+                if res is not None:
+                    profile["res"] = res
+                number = _matcher_positive(getattr(fighter, "max_ap", None))
+                if number is not None:
+                    profile["ap_max"] = number
+                number = _matcher_positive(getattr(fighter, "max_mp", None))
+                if number is not None:
+                    profile["mp_max"] = number
+                if getattr(fighter, "ap_dodge", None) is not None:
+                    profile["ap_dodge"] = fighter.ap_dodge
+                if getattr(fighter, "mp_dodge", None) is not None:
+                    profile["mp_dodge"] = fighter.mp_dodge
+                if getattr(fighter, "name", None):
+                    profile["name"] = fighter.name
+                profiles[slot] = profile
             try:
                 frag = boss_spec_columns(casts, profiles, n, None)
             except Exception:  # noqa: BLE001 - unresolved, never a crash
