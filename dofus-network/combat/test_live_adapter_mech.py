@@ -19,6 +19,7 @@ import numpy as np
 
 from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
                                            FightAdapter, _CONDITION_KINDS,
+                                           _apply_family_columns,
                                            _apply_limit_columns,
                                            _apply_state_columns,
                                            _apply_triggered_split,
@@ -28,15 +29,18 @@ from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
                                            _level_resolver_for, _levels_by_spell,
                                            _mechanic_vocab, _partition_damage,
                                            _partition_damage_by_elem,
-                                           _spell_conditions, expected_damage,
+                                           _spell_conditions, _steal_component,
+                                           expected_damage,
                                            expected_damage_by_elem,
                                            manhattan, mechanic_columns_jsonl, replay_segment,
                                            spell_row_from_level,
                                            triggered_end_of_turn,
                                            triggered_start_of_turn)
 from combat.encounter.env import Config, action_masks, initial_state, step
-from combat.encounter.mechanics import (KINDS, lumped_damage, lumped_damage_by_elem,
-                                        partition_damage, partition_damage_by_elem,
+from combat.encounter.mechanics import (KINDS, MechanicVocabulary,
+                                        lumped_damage, lumped_damage_by_elem,
+                                        mechanic_columns, partition_damage,
+                                        partition_damage_by_elem,
                                         resolve_executed_effects,
                                         EXECUTE_SPELL_EFFECTS)
 from combat.encounter.env import Config
@@ -47,8 +51,8 @@ PUSH_SPELL = 63       # push id 5
 PULL_SPELL = 288
 AP_LOSS_SPELL = 203   # ap_loss id 101
 MP_LOSS_SPELL = 244   # mp_loss id 127
-AP_GAIN_SPELL = 577   # ap_gain id 84 (+ ap_gain; avoid other conditions)
-MP_GAIN_SPELL = 194   # mp_gain id 77 (+ others; check individual keys)
+AP_STEAL_SPELL = 577  # AP steal id 84, level 3654 dice 2-4 -> ap_delta -3
+MP_STEAL_SPELL = 194  # MP steal id 77, level 966 dice 1-1 -> mp_delta -1
 POISON_SPELL = 66     # Sram "Poison insidieux" / "Insidious Poison"
 POISON_LEVEL = 326    # effect 98, triggers TB, duration 2, dice 3-4
 POISONING_SPELL = 219  # second shipped TB vector
@@ -181,11 +185,13 @@ class FightAdapterMechEmissionTests(unittest.TestCase):
     def test_mp_spell_244_emits_player_mp_delta(self):
         self.assertLess(self.mech_values(MP_LOSS_SPELL, "spell_mp_delta", "mp_delta"), 0.0)
 
-    def test_ap_gain_spell_577_emits_player_ap_gain(self):
-        self.assertGreater(self.mech_values(AP_GAIN_SPELL, "spell_ap_delta", "ap_delta"), 0.0)
+    def test_ap_steal_spell_577_emits_player_ap_loss(self):
+        # Id 84 "Steals .. AP" was misclassified ap_gain (+3 pinned here
+        # before the NAMED_KIND fix); a steal drains the victim: -3.
+        self.assertEqual(-3.0, self.mech_values(AP_STEAL_SPELL, "spell_ap_delta", "ap_delta"))
 
-    def test_mp_gain_spell_194_emits_player_mp_gain(self):
-        self.assertGreater(self.mech_values(MP_GAIN_SPELL, "spell_mp_delta", "mp_delta"), 0.0)
+    def test_mp_steal_spell_194_emits_player_mp_loss(self):
+        self.assertEqual(-1.0, self.mech_values(MP_STEAL_SPELL, "spell_mp_delta", "mp_delta"))
 
     def test_duration_is_emitted_for_player_spells(self):
         self.assertGreater(self.mech_values(AP_LOSS_SPELL, "spell_duration", "duration"), 0.0)
@@ -1617,6 +1623,96 @@ class StealVocabTests(unittest.TestCase):
                           "dmg_max": 0.95 * 23.0 + 0.05 * 30.0,
                           "heal": 0.0, "element": 0, "ally": False},
                          spell_row_from_level(lv))
+
+
+class StealPricingTests(unittest.TestCase):
+    """w48 steal pricing: AP/MP steal sign, 1207 best-element, touch pure-82.
+
+    77/441 (MP) and 84/440 (AP) carry unsigned "Steals .." templates with
+    bonusType 0, so the sign rule typed gains and both mechanic_columns
+    paths priced the victim GAINS; NAMED_KIND settles them as losses (the
+    prose path already did). 1207 "(best-element steal)" priced 0
+    everywhere; `_steal_component` now prices it under the level row's
+    dominant damage element (neutral 0 when the row carries none).
+    Touch `slot` dropped pure-82 (in neither DAMAGE_KINDS nor
+    ELEMENT_BY_EFFECT); it now prices like 91-95: hostile damage plus the
+    steal (heal-back) component, never ally.
+    """
+
+    @staticmethod
+    def _jl(eid, lo=2, hi=2, dur=0, trig="I"):
+        return {"effect_id": eid, "dice_num": lo, "dice_side": hi,
+                "value": 0, "duration": dur, "triggers": trig}
+
+    @staticmethod
+    def _raw(eid, lo=1, hi=1, dur=0):
+        return {"effectId": eid, "diceNum": lo, "diceSide": hi,
+                "value": 0, "duration": dur, "triggers": "I"}
+
+    def test_ap_mp_steals_price_negative_in_both_paths(self):
+        vocab = _mechanic_vocab()
+        for eid, key in ((84, "ap_delta"), (440, "ap_delta"),
+                         (77, "mp_delta"), (441, "mp_delta")):
+            with self.subTest(effect_id=eid):
+                got = mechanic_columns_jsonl({"effects": [self._jl(eid)]}, vocab)
+                self.assertEqual(-2.0, got[key])
+                # Vocabulary-miss path: explicit steal ids still drain.
+                miss = mechanic_columns_jsonl(
+                    {"effects": [self._jl(eid)]}, MechanicVocabulary({}))
+                self.assertEqual(-2.0, miss[key])
+                raw = mechanic_columns({"effects": [self._raw(eid)]}, vocab)
+                self.assertEqual(-1.0, raw[key])          # NdS 1d1 EV 1
+                raw_miss = mechanic_columns({"effects": [self._raw(eid)]})
+                self.assertEqual(-1.0, raw_miss[key])
+
+    def test_negative_ap_mp_twins_unchanged(self):
+        vocab = _mechanic_vocab()
+        for eid, key in ((101, "ap_delta"), (168, "ap_delta"),
+                         (127, "mp_delta"), (169, "mp_delta")):
+            with self.subTest(effect_id=eid):
+                self.assertEqual(-2.0, mechanic_columns_jsonl(
+                    {"effects": [self._jl(eid)]}, vocab)[key])
+                self.assertEqual(-1.0, mechanic_columns(
+                    {"effects": [self._raw(eid)]}, vocab)[key])
+
+    def test_1207_prices_steal_on_dominant_sibling_element(self):
+        # Fire sibling (99, 10-20) -> 1207 element is fire (2); strongest
+        # 1207 tier 20-30 EV 25. No crit field -> no blend.
+        level = {"effects": [self._jl(99, 10, 20), self._jl(1207, 20, 30)]}
+        self.assertEqual((25.0, 2), _steal_component(level))
+        row = _apply_family_columns({}, level, {})
+        self.assertEqual(25.0, row["steal_damage"])
+        self.assertEqual(2.0, row["steal_element"])
+
+    def test_1207_pure_row_prices_at_neutral_fallback(self):
+        # Spell 9591 shape: 1207 alone, no sibling element row -> amount
+        # prices (strongest tier 26-30 EV 28 over the 13-17 row), elem 0.
+        level = {"effects": [self._jl(1207, 26, 30), self._jl(1207, 13, 17)]}
+        self.assertEqual((28.0, 0), _steal_component(level))
+
+    def test_1207_shipped_pure_level_prices_steal(self):
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        row = adapter._rows_for_spell_ids([9591], 1)[0]
+        self.assertGreater(row["steal_damage"], 0.0)
+        # Mech-off legacy gate: no steal keys at all.
+        off = FightAdapter(Config(spells=1, enemies=0), mech_tables=False)
+        self.assertNotIn("steal_damage", off._rows_for_spell_ids([9591], 1)[0])
+
+    def test_pure_82_touch_slot_retained_hostile(self):
+        from combat.encounter.touch_source import TouchData
+        data = TouchData.__new__(TouchData)   # slot() is pure without vocab
+        row = data.slot({"apCost": 3, "effects": [
+            {"effectId": 82, "diceNum": 20, "diceSide": 20,
+             "value": 0, "duration": 0, "triggers": "I"}]})
+        self.assertIsNotNone(row)
+        # NdS 20d20 EV 210: damage component like 91-95, heal-back priced
+        # apart, and a pure steal is HOSTILE (never the ally/heal side).
+        self.assertEqual(210.0, row["damage"])
+        self.assertEqual(210.0, row["steal_damage"])
+        self.assertEqual(0, row["steal_element"])
+        self.assertEqual(0, row["element"])
+        self.assertEqual(0.0, row["heal"])
+        self.assertFalse(row["ally"])
 
 
 GLYPH_TRAP_SPELL, GLYPH_TRAP_LEVEL = 303, 1511      # effect 400 only ("Bombombe")

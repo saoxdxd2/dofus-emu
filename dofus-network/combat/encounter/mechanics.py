@@ -97,6 +97,15 @@ NAMED_KIND = {
     # image (steals borrow `damage` because env applies their damage half;
     # no existing kind applies a shield pool).
     1039: "other", 1040: "other", 2849: "other",
+    # AP/MP steals: shipped templates are the unsigned "Steals #1{~1~2 to }#2
+    # AP/MP" with bonusType 0, so the generic sign rule in `classify_effect`
+    # (bonus 0 -> sign +1) typed 84/440 `ap_gain` and 77/441 `mp_gain` and
+    # both `mechanic_columns` paths priced them as the victim GAINS. The
+    # prose path (`encode_official`'s _OFFICIAL_KIND) already types the same
+    # sentences `ap_loss`/`mp_loss`; settle the ids here so every id-based
+    # path agrees. The negative twins 101/168 (AP) and 127/169 (MP) carry an
+    # explicit minus/bonusType -1 and already classify as losses -- unchanged.
+    84: "ap_loss", 440: "ap_loss", 77: "mp_loss", 441: "mp_loss",
 }
 # 406 is the spell-scoped sibling of 132: its shipped template is "Removes the
 # effects of #3" and the client's `dispelSpell` removes every buff whose
@@ -643,7 +652,7 @@ def shield_points_for_effects(effects, caster_level=None, caster_max_hp=None) ->
 # Deliberately NOT priced (0, never guessed): the negative twins (168/169
 # AP/MP, 116/135 range, 186 power, 215-219 resist% -- debuff direction, and
 # the columns are positive-grant signals), steals (84/440 AP, 77/441 MP --
-# `classify_effect`'s sign rule reads their unsigned templates as gains),
+# `ap_loss`/`mp_loss` in NAMED_KIND, debuff direction on the recipient),
 # parries (160-163 char27/28), spell-cost/reduction scopes (285/2985,
 # 410/412 char82/83), flat resist points (240-244 char54-58 bonus+1: the
 # column is %resist, flat points are a different unit), PvP resist
