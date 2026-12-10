@@ -339,6 +339,77 @@ def _published_resists(fighter: Fighter) -> Optional[List[Optional[float]]]:
     return vec if published else None
 
 
+def _spawn_tracker_for(board: Board,
+                       spawn_hp_by_id: Optional[Dict[Any, float]]
+                       ) -> Dict[Any, float]:
+    """First-seen-HP tracker for one fight: explicit dict, else board's.
+
+    An explicit `spawn_hp_by_id` always wins (and the board stash is left
+    untouched) -- that is the durable home across polls, because live
+    callers reparse a fresh `Board` per payload and only a caller-held
+    dict survives that. With no explicit dict, a dict stashed on the
+    `Board` instance (`_spawn_hp_by_id`) carries sightings between
+    allocation calls on that same board object; a new board starts
+    empty, so its first sighting is that poll's hp. Reset = clear the
+    explicit dict, pass a fresh one, or `reset_spawn_hp_tracking(board)`.
+    """
+    if spawn_hp_by_id is not None:
+        return spawn_hp_by_id
+    tracker = getattr(board, "_spawn_hp_by_id", None)
+    if not isinstance(tracker, dict):
+        tracker = {}
+        try:
+            board._spawn_hp_by_id = tracker  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - un-stashable board: per-call dict
+            pass
+    return tracker
+
+
+def _record_spawn_hp(spawn_hp_by_id: Dict[Any, float], fighter_id: Any,
+                     hp: Any) -> Optional[float]:
+    """Record a positive hp sighting first time only; return first-seen."""
+    if fighter_id is None or isinstance(fighter_id, bool):
+        return _matcher_positive(hp)
+    try:
+        if fighter_id not in spawn_hp_by_id:
+            value = _matcher_positive(hp)
+            if value is not None:
+                spawn_hp_by_id[fighter_id] = value
+        return spawn_hp_by_id.get(fighter_id)
+    except TypeError:  # unhashable id: stateless first sight = this hp
+        return _matcher_positive(hp)
+
+
+def reset_spawn_hp_tracking(board: Optional[Board] = None,
+                            spawn_hp_by_id: Optional[Dict[Any, float]] = None
+                            ) -> None:
+    """Reset first-seen-HP tracking for a new fight.
+
+    Clears the explicit dict when given and/or the board-stashed dict.
+    The next sighting of each fighter id is then its new spawn_hp.
+    """
+    if spawn_hp_by_id is not None:
+        spawn_hp_by_id.clear()
+    if board is not None:
+        tracker = getattr(board, "_spawn_hp_by_id", None)
+        if isinstance(tracker, dict):
+            tracker.clear()
+
+
+def _record_board_spawn_hp(board: Board, cfg: Config,
+                           spawn_hp_by_id: Optional[Dict[Any, float]]
+                           ) -> None:
+    """Record this board's enemy sightings without building columns.
+
+    The legacy-layout allocation builds no identity profile, but its
+    sightings still count: a widened allocation later in the same fight
+    must send the hp first seen here, not that later poll's hp.
+    """
+    tracker = _spawn_tracker_for(board, spawn_hp_by_id)
+    for fighter in board.enemies[:cfg.enemies]:
+        _record_spawn_hp(tracker, fighter.id, fighter.hp)
+
+
 def _distance(board: Board, first: int, second: int) -> float:
     return float(max(1, board.cells.distance(first, second)))
 
@@ -492,7 +563,8 @@ def _enemy_rows(board: Board, fighter: Fighter, slots: int,
     return rows, known
 
 
-def _boss_columns(board: Board, cfg: Config, layout
+def _boss_columns(board: Board, cfg: Config, layout,
+                  spawn_hp_by_id: Optional[Dict[Any, float]] = None
                   ) -> Dict[str, Any]:
     """Per-slot monster identity + boss-rule columns for one board.
 
@@ -503,11 +575,22 @@ def _boss_columns(board: Board, cfg: Config, layout
     import means an absent identity module resolves nothing instead of
     crashing serving). Resolved ids feed `boss_rules.columns_for`;
     `boss` is the fighter's own flag widened by any nonzero rule.
+
+    `spawn_hp_by_id` is the per-fight first-seen-HP dict (see
+    `_spawn_tracker_for` for homes and reset): every enemy's positive
+    hp is recorded on first sight -- even when max_hp publishes or the
+    generic id is already known -- and the profile sends that ORIGINAL
+    value as `spawn_hp` only when no max_hp publishes. A published
+    max_hp therefore suppresses the key byte-for-byte, while a later
+    poll that drops max_hp still sends the true first-seen hp.
     """
     n = cfg.n_actors
     ids = np.zeros(n, dtype=np.int32)
     boss = np.zeros(n, dtype=bool)
     enemies = list(board.enemies[:cfg.enemies])
+    spawn_tracker = _spawn_tracker_for(board, spawn_hp_by_id)
+    for fighter in enemies:
+        _record_spawn_hp(spawn_tracker, fighter.id, fighter.hp)
     for slot, fighter in enumerate(enemies, start=1):
         boss[slot] = bool(getattr(fighter, "is_boss", False))
         generic = getattr(fighter, "creature_generic_id", None)
@@ -554,6 +637,15 @@ def _boss_columns(board: Board, cfg: Config, layout
                 number = _matcher_positive(getattr(fighter, "max_hp", None))
                 if number is not None:
                     profile["max_hp"] = number
+                else:
+                    # max_hp unpublished: first-seen hp is the matcher
+                    # necessary condition (grade life_points >= spawn_hp).
+                    # Recorded above for every enemy, so a first sight
+                    # here sends this poll's hp and later polls keep it.
+                    spawn = _record_spawn_hp(spawn_tracker, fighter.id,
+                                             fighter.hp)
+                    if spawn is not None:
+                        profile["spawn_hp"] = spawn
                 number = _matcher_positive(getattr(fighter, "level", None))
                 if number is not None:
                     profile["level"] = number
@@ -666,7 +758,8 @@ def _fill_encounter(board: Board, plan: TurnPlan, cfg: Config,
                     player_candidates: Optional[Sequence[Dict[str, Any]]],
                     enemy_rows: Optional[Dict[int, Sequence[Dict[str, Any]]]],
                     layout=LEGACY_LAYOUT,
-                    boss_columns: Optional[Dict[str, Any]] = None
+                    boss_columns: Optional[Dict[str, Any]] = None,
+                    spawn_hp_by_id: Optional[Dict[Any, float]] = None
                     ) -> None:
     enemies = board.enemies
     player = board.me
@@ -776,7 +869,8 @@ def _fill_encounter(board: Board, plan: TurnPlan, cfg: Config,
     if include_mech and "monster_id" in spec:
         cols = boss_columns
         if cols is None:
-            cols = _boss_columns(board, cfg, layout)
+            cols = _boss_columns(board, cfg, layout,
+                                 spawn_hp_by_id=spawn_hp_by_id)
         spec["monster_id"][index] = np.asarray(cols["monster_id"])
         spec["boss"][index] = np.asarray(cols["boss"], dtype=bool)
         if "rule_kind" in spec and cols.get("rule_cols") is not None:
@@ -798,7 +892,8 @@ def board_encounter(board: Board, plan: TurnPlan, cfg: Config,
                     player_candidates: Optional[Sequence[Dict[str, Any]]] = None,
                     enemy_rows: Optional[Dict[int, Sequence[Dict[str, Any]]]] = None,
                     as_jax: bool = True,
-                    obs_width=None
+                    obs_width=None,
+                    spawn_hp_by_id: Optional[Dict[Any, float]] = None
                     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Project the live board after ``plan`` into the encounter tensors.
 
@@ -813,14 +908,23 @@ def board_encounter(board: Board, plan: TurnPlan, cfg: Config,
 
     ``obs_width`` selects the table set (see `normalize_layout`): default
     legacy 49/9, bit-identical to the pre-widening allocation.
+
+    ``spawn_hp_by_id`` threads the per-fight first-seen-HP dict into
+    `_boss_columns` (see `_spawn_tracker_for`): pass the same dict on
+    every poll of one fight and clear/replace it for the next fight.
     """
     layout = _resolve_layout(cfg, obs_width)
     tables, spec = _allocate_encounter(cfg, 1, layout=layout)
-    boss_columns = _boss_columns(board, cfg, layout) \
-        if layout != LEGACY_LAYOUT else None
+    if layout != LEGACY_LAYOUT:
+        boss_columns = _boss_columns(board, cfg, layout,
+                                     spawn_hp_by_id=spawn_hp_by_id)
+    else:
+        boss_columns = None
+        _record_board_spawn_hp(board, cfg, spawn_hp_by_id)
     _fill_encounter(board, plan, cfg, tables, spec, 0, first_team,
                     player_rows, player_candidates, enemy_rows,
-                    layout=layout, boss_columns=boss_columns)
+                    layout=layout, boss_columns=boss_columns,
+                    spawn_hp_by_id=spawn_hp_by_id)
     return _encounter_output(tables, spec, as_jax)
 
 
@@ -829,7 +933,8 @@ def board_encounters(board: Board, plans: Sequence[TurnPlan], cfg: Config,
                      player_candidates: Optional[Sequence[Dict[str, Any]]] = None,
                      enemy_rows: Optional[Dict[int, Sequence[Dict[str, Any]]]] = None,
                      as_jax: bool = True,
-                     obs_width=None
+                     obs_width=None,
+                     spawn_hp_by_id: Optional[Dict[Any, float]] = None
                      ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Project a whole candidate batch into one set of encounter tensors.
 
@@ -837,16 +942,25 @@ def board_encounters(board: Board, plans: Sequence[TurnPlan], cfg: Config,
     seventeen arrays. Allocating the batch once removes those per-plan device
     transfers and the concatenate tree; the value head still sees exactly the
     same per-candidate rows.
+
+    ``spawn_hp_by_id`` is threaded to `_boss_columns` once for the whole
+    batch (see `board_encounter`); sightings record even at the legacy
+    layout, where no identity profile is built.
     """
     plans = list(plans)
     layout = _resolve_layout(cfg, obs_width)
     tables, spec = _allocate_encounter(cfg, len(plans), layout=layout)
-    boss_columns = _boss_columns(board, cfg, layout) \
-        if layout != LEGACY_LAYOUT else None
+    if layout != LEGACY_LAYOUT:
+        boss_columns = _boss_columns(board, cfg, layout,
+                                     spawn_hp_by_id=spawn_hp_by_id)
+    else:
+        boss_columns = None
+        _record_board_spawn_hp(board, cfg, spawn_hp_by_id)
     for index, plan in enumerate(plans):
         _fill_encounter(board, plan, cfg, tables, spec, index, first_team,
                         None, player_candidates, enemy_rows,
-                        layout=layout, boss_columns=boss_columns)
+                        layout=layout, boss_columns=boss_columns,
+                        spawn_hp_by_id=spawn_hp_by_id)
     return _encounter_output(tables, spec, as_jax)
 
 
@@ -863,12 +977,16 @@ def _batch_value(params: Dict[str, Any],
 
 
 def score_plan(params: Dict[str, Any], board: Board, plan: TurnPlan,
-               cfg: Optional[Config] = None, obs_width=None) -> float:
+               cfg: Optional[Config] = None, obs_width=None,
+               spawn_hp_by_id: Optional[Dict[Any, float]] = None) -> float:
     """Player-perspective value-head estimate in [-1, 1]; +1 is a certain win.
 
     The value head predicts the *acting* team's result. After the player's
     plan the monsters act next, so the raw head is the monsters' value and the
     player's score is its negation. Draws sit at zero.
+
+    ``spawn_hp_by_id`` threads the per-fight first-seen-HP dict (see
+    `board_encounter`); the caller owns its lifetime/reset.
     """
     cfg = cfg or Config(max_rounds=24)
     player = board.me
@@ -878,7 +996,8 @@ def score_plan(params: Dict[str, Any], board: Board, plan: TurnPlan,
         return 1.0
     layout = _resolve_layout(cfg, obs_width, params=params)
     tables, spec = board_encounter(board, plan, cfg, as_jax=False,
-                                   obs_width=layout)
+                                   obs_width=layout,
+                                   spawn_hp_by_id=spawn_hp_by_id)
     return -float(_batch_value(params, tables, spec, cfg)[0])
 
 
@@ -897,13 +1016,19 @@ def _tactical_bonus(plan: TurnPlan) -> float:
 def rank_plans(params: Dict[str, Any], board: Board,
                plans: Sequence[TurnPlan],
                cfg: Optional[Config] = None,
-               obs_width=None) -> List[Tuple[float, TurnPlan]]:
+               obs_width=None,
+               spawn_hp_by_id: Optional[Dict[Any, float]] = None
+               ) -> List[Tuple[float, TurnPlan]]:
     """Candidates sorted by player win value, best first.
 
     Ties are broken by the solver's damage/kill estimate so a certain win
     picks the lethal plan rather than passing. The spell tables that do not
     depend on the candidate are built once per board, and all candidate values
     are produced by one compiled batch instead of one eager forward each.
+
+    ``spawn_hp_by_id`` threads the per-fight first-seen-HP dict through
+    `board_encounters` (see `board_encounter`); pass the same dict on
+    every poll of one fight, clear/replace it for the next fight.
     """
     cfg = cfg or Config(max_rounds=24)
     plans = list(plans)
@@ -932,7 +1057,8 @@ def rank_plans(params: Dict[str, Any], board: Board,
     plans = original + [original[-1]] * (batch - len(original))
     tables, spec = board_encounters(
         board, plans, cfg, player_candidates=player_candidates,
-        enemy_rows=enemy_cache, as_jax=False, obs_width=layout)
+        enemy_rows=enemy_cache, as_jax=False, obs_width=layout,
+        spawn_hp_by_id=spawn_hp_by_id)
     values = np.asarray(_batch_value(params, tables, spec, cfg))
     scored = [(-float(value) + _tactical_bonus(plan), plan)
               for value, plan in zip(values[:len(original)], original)]

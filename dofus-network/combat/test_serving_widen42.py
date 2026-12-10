@@ -445,5 +445,200 @@ class SentinelOmissionTests(unittest.TestCase):
         self.assertEqual(31, int(spec["monster_id"][0, 1]))
 
 
+class SpawnHpFeedTests(unittest.TestCase):
+    """w44: first-seen hp feeds `spawn_hp` only when max_hp is absent.
+
+    Pins: (a) first sight sends spawn_hp=current hp with max_hp
+    unpublished; (b) later lower-hp sightings keep the ORIGINAL
+    spawn_hp -- via an explicit dict surviving fresh Board objects
+    (live reparse), via the board-stashed dict on one Board, via the
+    FightAdapter instance dict across build polls, and via
+    replay_segment's fresh per-segment dict resetting between fights;
+    (c) a published max_hp suppresses the spawn_hp key entirely (the
+    sighting still records, so a later max_hp-less poll sends it).
+    `monster_match` on this base ignores the unknown key; the
+    life_points>=spawn_hp filter lands with matcherv2.
+    """
+
+    def _foe_board(self, hp=240, max_hp=0):
+        fields = {"hp": hp, "max_hp": max_hp, "ap": 2, "mp": 1, "level": 29,
+                  "max_ap": 8, "max_mp": 3, "spells": (),
+                  "spell_ids": (5160, 5162, 5164), "resist_percent": ()}
+        foe = fighter(2, "Blue Larva", cell(22, 20), "enemy", **fields)
+        board = board_with(cell(20, 20), cell(22, 20))
+        board.fighters = [board.fighters[0], foe]
+        return board
+
+    def _plan_profile(self, board, tracker=None, *, pass_tracker=False):
+        from combat.encounter import live_adapter
+        captured = {}
+
+        def fake(casts, profiles, _n, _monsters=None):
+            captured["profiles"] = profiles
+            return {}
+
+        kwargs = {"spawn_hp_by_id": tracker} if pass_tracker else {}
+        with mock.patch.object(live_adapter, "boss_spec_columns", fake):
+            plan_value.board_encounter(board, _plan(board), Config(),
+                                       as_jax=False, obs_width=87, **kwargs)
+        return captured["profiles"][1]
+
+    def test_plan_value_first_sight_sends_spawn_hp_without_max_hp(self):
+        tracker: dict = {}
+        profile = self._plan_profile(self._foe_board(hp=240, max_hp=0),
+                                     tracker, pass_tracker=True)
+        self.assertEqual(240.0, profile["spawn_hp"])
+        self.assertNotIn("max_hp", profile)
+        self.assertEqual({2: 240.0}, tracker)
+
+    def test_plan_value_later_lower_sighting_keeps_original(self):
+        tracker: dict = {}
+        self._plan_profile(self._foe_board(hp=240), tracker,
+                           pass_tracker=True)
+        # Fresh Board per poll (live reparse): the explicit dict is the
+        # durable home, so hp=100 still sends the original 240.
+        profile = self._plan_profile(self._foe_board(hp=100), tracker,
+                                     pass_tracker=True)
+        self.assertEqual(240.0, profile["spawn_hp"])
+        # Reset semantics: clearing the dict makes the next sighting the
+        # new first-seen (a new fight reusing fighter ids).
+        tracker.clear()
+        profile = self._plan_profile(self._foe_board(hp=100), tracker,
+                                     pass_tracker=True)
+        self.assertEqual(100.0, profile["spawn_hp"])
+
+    def test_plan_value_board_stashed_tracker_without_explicit_dict(self):
+        board = self._foe_board(hp=240)
+        profile = self._plan_profile(board)
+        self.assertEqual(240.0, profile["spawn_hp"])
+        board.fighters[1] = self._foe_board(hp=100).fighters[1]
+        profile = self._plan_profile(board)
+        self.assertEqual(240.0, profile["spawn_hp"])
+        plan_value.reset_spawn_hp_tracking(board=board)
+        profile = self._plan_profile(board)
+        self.assertEqual(100.0, profile["spawn_hp"])
+
+    def test_plan_value_published_max_hp_suppresses_spawn_hp_key(self):
+        tracker: dict = {}
+        profile = self._plan_profile(self._foe_board(hp=240, max_hp=240),
+                                     tracker, pass_tracker=True)
+        self.assertEqual(240.0, profile["max_hp"])
+        self.assertNotIn("spawn_hp", profile)
+        # The sighting still recorded while suppressed...
+        self.assertEqual({2: 240.0}, tracker)
+        # ...so a later poll that drops max_hp sends the original.
+        profile = self._plan_profile(self._foe_board(hp=100, max_hp=0),
+                                     tracker, pass_tracker=True)
+        self.assertEqual(240.0, profile["spawn_hp"])
+        self.assertNotIn("max_hp", profile)
+
+    def test_live_adapter_identity_profile_first_seen(self):
+        from combat.encounter.live_adapter import _identity_profile
+        tracker: dict = {}
+        profile = _identity_profile(
+            {"id": 2, "name": "X", "hp": 180}, {}, tracker)
+        self.assertEqual(180.0, profile["spawn_hp"])
+        self.assertNotIn("max_hp", profile)
+        profile = _identity_profile(
+            {"id": 2, "name": "X", "hp": 90}, {}, tracker)
+        self.assertEqual(180.0, profile["spawn_hp"])
+        # Grade-published max_hp suppresses the key but still records.
+        tracker2: dict = {}
+        profile = _identity_profile(
+            {"id": 2, "name": "X", "hp": 90}, {"life_points": 300}, tracker2)
+        self.assertEqual(300.0, profile["max_hp"])
+        self.assertNotIn("spawn_hp", profile)
+        profile = _identity_profile(
+            {"id": 2, "name": "X", "hp": 50}, {}, tracker2)
+        self.assertEqual(90.0, profile["spawn_hp"])
+        # No tracker: this sighting is the first sight by definition.
+        profile = _identity_profile({"id": 2, "name": "X", "hp": 70}, {})
+        self.assertEqual(70.0, profile["spawn_hp"])
+
+    def _adapter_enemy(self, hp, **extra):
+        enemy = {"id": 2, "is_me": False,
+                 "name": "Monster That Does Not Exist", "hp": hp,
+                 "ap": 2, "mp": 1, "cell": cell(22, 20), "level": 29,
+                 "spell_ids": [5160, 5162]}
+        enemy.update(extra)
+        return enemy
+
+    def _adapter_player(self):
+        return {"id": 1, "is_me": True, "name": "me", "hp": 200,
+                "ap": 6, "mp": 3, "cell": cell(20, 20)}
+
+    def test_live_adapter_build_polls_keep_original_spawn_hp(self):
+        from combat.encounter.live_adapter import FightAdapter
+        seen = {}
+
+        def resolve(casts, profile):
+            seen["profile"] = profile
+            return {"monster_id": None, "candidates": [], "margin": 0.0}
+
+        fake = types.ModuleType("combat.encounter.monster_match")
+        fake.resolve = resolve
+        adapter = FightAdapter(Config(spells=4, enemies=1))
+        player = self._adapter_player()
+        with mock.patch.dict(sys.modules,
+                             {"combat.encounter.monster_match": fake}):
+            adapter.build([player, self._adapter_enemy(100)], [])
+            self.assertEqual(100.0, seen["profile"]["spawn_hp"])
+            self.assertNotIn("max_hp", seen["profile"])
+            # Next poll on the same adapter: lower hp, original sends.
+            adapter.build([player, self._adapter_enemy(60)], [])
+            self.assertEqual(100.0, seen["profile"]["spawn_hp"])
+            # Published max_hp suppresses the key byte-for-byte.
+            adapter.build([player, self._adapter_enemy(60, max_hp=240)], [])
+            self.assertEqual(240.0, seen["profile"]["max_hp"])
+            self.assertNotIn("spawn_hp", seen["profile"])
+            # Instance reset: next sighting is the new first-seen.
+            adapter.reset_spawn_hp_tracking()
+            adapter.build([player, self._adapter_enemy(60)], [])
+            self.assertEqual(60.0, seen["profile"]["spawn_hp"])
+
+    def test_replay_segment_fresh_dict_per_segment(self):
+        from combat.encounter.live_adapter import FightAdapter, replay_segment
+        captured = {}
+
+        def fake(casts, profiles, _n, _monsters=None):
+            captured["profiles"] = profiles
+            return {}
+
+        def segment(hp_start, hp_poll):
+            def f(fid, name, hp, is_me, at):
+                return {"id": fid, "name": name, "hp": hp, "ap": 6,
+                        "mp": 3, "cell": at, "is_me": is_me}
+            return [
+                {"event": "fight_start", "fight_id": 1,
+                 "fighters": [f(1, "me", 200, True, cell(20, 20)),
+                              f(2, "Monster That Does Not Exist", hp_start,
+                                False, cell(22, 20))],
+                 "spells": [], "new_log": []},
+                {"event": "fight_tick", "round": 1,
+                 "fighters": [f(1, "me", 200, True, cell(20, 20)),
+                              f(2, "Monster That Does Not Exist", hp_poll,
+                                False, cell(22, 20))],
+                 "new_log": []},
+            ]
+
+        adapter = FightAdapter(Config(spells=2, enemies=1,
+                                      sequential_casts=True))
+        with mock.patch("combat.encounter.live_adapter.boss_spec_columns",
+                        fake):
+            rep = replay_segment(segment(240, 100), adapter)
+            self.assertEqual(0, rep["steps_replayed"])
+            # Build sighting is the fight_start poll: spawn = 240, not
+            # the later poll's 100.
+            profile = captured["profiles"][1]
+            self.assertEqual(240.0, profile["spawn_hp"])
+            self.assertNotIn("max_hp", profile)
+            # A second segment on the same adapter starts fresh: the
+            # local dict resets, the adapter instance dict stays empty.
+            replay_segment(segment(100, 40), adapter)
+            profile = captured["profiles"][1]
+            self.assertEqual(100.0, profile["spawn_hp"])
+            self.assertEqual({}, adapter._spawn_hp_by_id)
+
+
 if __name__ == "__main__":
     unittest.main()

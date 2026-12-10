@@ -1712,6 +1712,39 @@ def _matcher_positive(value: object) -> Optional[float]:
     return number if number is not None and number > 0 else None
 
 
+def _actor_spawn_key(actor: dict):
+    """Tracker key for one raw actor: its `id`, else a name-tagged key.
+
+    Id-less captures (single-foe polls in practice) still track across
+    builds by name; the tuple tag keeps a name from colliding with a
+    numeric/string id of an unrelated actor.
+    """
+    fid = actor.get("id")
+    if fid is not None and not isinstance(fid, bool):
+        return fid
+    name = actor.get("name")
+    return ("name", name) if name else None
+
+
+def _first_seen_spawn_hp(spawn_hp_by_id: Optional[Dict[object, float]],
+                         key: object, hp_value: object) -> Optional[float]:
+    """First positive hp sighting for `key`, recorded on first sight only.
+
+    With no tracker (or no usable key) this sighting IS the first sight,
+    so its hp is returned statelessly. A missing/non-positive sighting
+    never overwrites -- nor invents -- a recorded value.
+    """
+    current = _matcher_positive(hp_value)
+    if spawn_hp_by_id is None or key is None or isinstance(key, bool):
+        return current
+    try:
+        if key not in spawn_hp_by_id and current is not None:
+            spawn_hp_by_id[key] = current
+        return spawn_hp_by_id.get(key, current)  # type: ignore[arg-type]
+    except TypeError:  # unhashable key: stateless first sight
+        return current
+
+
 def _raw_resist_vector(raw: object) -> Optional[List[Optional[float]]]:
     """Published resist vector (None elements unconstrained), or None.
 
@@ -1790,7 +1823,9 @@ def _actor_spell_ids(actor: dict) -> List[int]:
 
 
 def _identity_profile(actor: dict,
-                      grade: Optional[dict]) -> Dict[str, object]:
+                      grade: Optional[dict],
+                      spawn_hp_by_id: Optional[Dict[object, float]] = None
+                      ) -> Dict[str, object]:
     """`monster_match` profile for one enemy actor: published fields only.
 
     Raw actor/payload maxima win (`max_hp`/`life_points`, `max_ap`/
@@ -1800,15 +1835,28 @@ def _identity_profile(actor: dict,
     the observation spec arrays built in `FightAdapter.build` (their
     documented fills -- actor hp as max_hp, current-or-6 ap, zero
     resists -- are sentinels under the matcher's tolerance-0 exact
-    grade constraints) and never falls back to current `ap`/`mp`/`hp`.
+    grade constraints) and never falls back to current `ap`/`mp`.
+
+    The one current-hp use is `spawn_hp`: when no max_hp publishes
+    (actor nor grade), the first-seen hp recorded in `spawn_hp_by_id`
+    (see `_first_seen_spawn_hp`) feeds the matcher's necessary
+    condition `life_points >= spawn_hp`. Recording happens on every
+    call -- even when a published max_hp suppresses the key -- so a
+    later poll that loses max_hp still sends the original sighting.
+    With no tracker, this call's hp is the first sight by definition.
     """
     grade = grade or {}
     profile: Dict[str, object] = {}
     max_hp = (_matcher_positive(actor.get("max_hp"))
               or _matcher_positive(actor.get("life_points"))
               or _matcher_positive(grade.get("life_points")))
+    spawn_hp = _first_seen_spawn_hp(spawn_hp_by_id,
+                                    _actor_spawn_key(actor),
+                                    actor.get("hp"))
     if max_hp is not None:
         profile["max_hp"] = max_hp
+    elif spawn_hp is not None:
+        profile["spawn_hp"] = spawn_hp
     level = (_matcher_positive(actor.get("level"))
              or _matcher_positive(grade.get("level")))
     if level is not None:
@@ -1955,6 +2003,12 @@ class FightAdapter:
         (self.levels, self.monsters, self.name_to_id,
          self.names_to_ids) = load_graph(monsters_full_path)
         self.assumptions: List[str] = []
+        # Per-instance first-seen hp (actor id -> hp), the default
+        # tracker for `build` polls on this adapter. Lives until
+        # `reset_spawn_hp_tracking`, a new adapter, or a caller-supplied
+        # dict taking over; `replay_segment` always passes a fresh
+        # per-segment dict instead, so segments never inherit it.
+        self._spawn_hp_by_id: Dict[object, float] = {}
         # Learned enemy kits (observed live casts union static lists): static
         # class_Monsters spell lists are incomplete vs behavior (measured:
         # 12 of 24 observed (monster,spell) pairs absent from static kits).
@@ -1965,6 +2019,12 @@ class FightAdapter:
                 if line.strip():
                     r = json.loads(line)
                     self.learned_kits[r["name"]] = r.get("union_spell_ids") or []
+
+    def reset_spawn_hp_tracking(self) -> None:
+        """Clear this adapter's first-seen-hp dict (new fight)."""
+        tracker = getattr(self, "_spawn_hp_by_id", None)
+        if isinstance(tracker, dict):
+            tracker.clear()
 
     def resolve_actor(self, name, hp=None) -> Optional[int]:
         """Monster id for an actor display name, or `None` if unresolved.
@@ -2025,10 +2085,26 @@ class FightAdapter:
 
     def build(self, fighters: List[dict], player_spells: List[dict],
               pins: Optional[Dict[int, List[int]]] = None,
-              map_id: Optional[int] = None):
-        """fighters: capture fight_start fighters. Returns (spec, tables, slots)."""
+              map_id: Optional[int] = None,
+              spawn_hp_by_id: Optional[Dict[object, float]] = None):
+        """fighters: capture fight_start fighters. Returns (spec, tables, slots).
+
+        `spawn_hp_by_id` is the first-seen-hp tracker threaded into
+        `_identity_profile`: an explicit dict wins (caller owns its
+        lifetime -- same dict across one fight's polls, clear/replace
+        for the next); `None` uses this adapter's instance dict, which
+        persists across `build` polls until `reset_spawn_hp_tracking`
+        (or a new adapter). `replay_segment` passes a fresh dict.
+        """
         cfg = self.cfg
         n = cfg.n_actors
+        if spawn_hp_by_id is not None:
+            spawn_tracker = spawn_hp_by_id
+        else:
+            spawn_tracker = getattr(self, "_spawn_hp_by_id", None)
+            if not isinstance(spawn_tracker, dict):
+                spawn_tracker = {}
+                self._spawn_hp_by_id = spawn_tracker
         player = next(f for f in fighters if f.get("is_me"))
         enemies = [f for f in fighters if not f.get("is_me")][: cfg.enemies]
         actors = [player] + enemies
@@ -2460,7 +2536,7 @@ class FightAdapter:
             # from the sentinel-filled spec arrays above (actor hp as
             # max_hp, current-or-6 ap_max, zero resists), which under
             # the matcher's tolerance-0 constraints resolved nothing.
-            _profiles[idx] = _identity_profile(actor, _grade)
+            _profiles[idx] = _identity_profile(actor, _grade, spawn_tracker)
             _raw_ids = _actor_spell_ids(actor)
             if _raw_ids:
                 _casts[idx] = [{"spell_id": sid} for sid in _raw_ids]
@@ -2513,8 +2589,14 @@ def replay_segment(segment: List[dict], adapter: FightAdapter) -> dict:
                 if _x.get("spell") not in _pins[_slot]:
                     _pins[_slot].append(_x.get("spell"))
     _map_id = start.get("map_id")
+    # Per-fight first-seen-hp dict, local to this replay: `build` runs
+    # once from the fight_start sighting (the segment's first poll), so
+    # that hp is spawn_hp when max_hp is unpublished, and a fresh dict
+    # per segment resets tracking between fights on a reused adapter.
+    _spawn_hp_by_id: Dict[object, float] = {}
     spec, tables, slot_spells, grades_used = adapter.build(
-        fighters0, player_spells, pins=dict(_pins), map_id=_map_id)
+        fighters0, player_spells, pins=dict(_pins), map_id=_map_id,
+        spawn_hp_by_id=_spawn_hp_by_id)
     state = enc_env.initial_state(spec, tables, cfg)
     # `build`'s spec arrays are numpy; `env.step` indexes `dist` through the
     # backend's `.at`, which needs a backend array. Converting here (this
