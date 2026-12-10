@@ -15,6 +15,8 @@ Contract (fixed, imported by the serving worker)::
 * ``casts`` is an iterable of observed casts attributed to ONE enemy
   actor: dicts carrying ``spell_id`` (``spellId``/``spell``/``id`` are
   also read, as are bare int spell ids). Anything unparseable is skipped.
+  A one-shot iterator/generator is materialized to a list once at
+  ``resolve`` entry, so the spell-id and damage passes both see it.
 * ``profile`` is the observable stat block of that actor::
 
       {"max_hp": float, "level": float, "res": [5], "ap_max": float,
@@ -83,10 +85,18 @@ Filtering rules
   from excluding the true monster. Spells missing from a candidate's
   expected map, candidates missing from a per-candidate map,
   non-positive observed/expected values, and malformed values are all
-  unconstrained. If the damage filter would remove every candidate,
-  the pre-damage candidate set is retained instead (an expected value
-  is a pricing estimate, so a systematic pricing error must not erase
-  identity the exact observables already established). With no usable
+  unconstrained. Non-finite values (``nan``/``inf``/``-inf``, numeric or
+  the string forms ``float`` parses) are malformed: an observed damage
+  of that shape is skipped like a missing one (falling through to the
+  next damage alias) and such an expected entry is dropped, leaving
+  that spell unconstrained for that candidate. ``_num`` is the single
+  parse point, so the same absent-treatment applies to every numeric
+  profile field; legit shipped grade/profile values are all finite, so
+  exact grade matching on them is unchanged. If the damage filter
+  would remove every candidate, the pre-damage candidate set is
+  retained instead (an expected value is a pricing estimate, so a
+  systematic pricing error must not erase identity the exact
+  observables already established). With no usable
   damage on any cast, or no usable ``expected_damage``, the result is
   byte-identical to the casts+profile result.
 * Unknown/missing fields = no constraint. ``resolve`` never raises:
@@ -129,6 +139,7 @@ the working directory does not matter. Pure stdlib.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from statistics import median
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -161,9 +172,19 @@ def _num(value: Any) -> Optional[float]:
     if value is None or isinstance(value, bool):
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    # Non-finite parses (nan/inf/-inf, including the string forms) are
+    # malformed, i.e. absent -- never a constraining value. Every _num
+    # caller gets this: damage entries vanish (unconstrained) instead of
+    # failing the band, _int stops raising on nan/inf ids, and a
+    # non-finite profile field imposes no grade constraint. Legit
+    # shipped grade/profile values are finite, so exact grade matching
+    # on them is unchanged.
+    if not math.isfinite(number):
+        return None
+    return number
 
 
 def _int(value: Any) -> Optional[int]:
@@ -510,6 +531,11 @@ def resolve(casts: Any, profile: Any) -> Dict[str, Any]:
 
 
 def _resolve(casts: Any, profile: Any) -> Dict[str, Any]:
+    # Materialize once at entry: _cast_spell_ids below and the damage
+    # grouping later both consume casts, and a one-shot iterator would
+    # be exhausted by the first pass. _cast_items also normalizes the
+    # single-cast dict/int and junk shapes to a plain list.
+    casts = _cast_items(casts)
     index = _load_index()
     if not index:
         return {"monster_id": None, "candidates": [], "margin": 0.0}
