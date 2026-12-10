@@ -128,6 +128,52 @@ def _train_devices():
     return "1"
 
 
+def _require_gpu_devices(devices=None):
+    """Fail fast unless a GPU or TPU device is visible.
+
+    Kaggle encounter entries are GPU-only by design: a session that lands
+    on CPU (possible despite GPU kernel metadata) would otherwise train
+    for hours on CpuDevice. main() calls this right after the env report
+    (device discovery) and before any _train_devices() fallback (device
+    count / "1") or train_main() call can mask the platform. Passes on
+    gpu OR tpu (future TPU bundles), fails only CPU-only / no devices.
+    devices=None resolves via jax.devices() at runtime."""
+    if devices is None:
+        try:
+            import jax
+            devices = jax.devices()
+        except Exception as e:
+            raise SystemExit(
+                f"no GPU/TPU device visible: jax.devices() unavailable ({e!r}); "
+                f"devices seen=[] platforms=[]; aborting CPU-only run "
+                f"(Kaggle encounter entries are GPU-only by design)")
+    seen = [devices] if isinstance(devices, str) else list(devices)
+    platforms = []
+    for _d in seen:
+        if isinstance(_d, type):
+            _s = _d.__name__.lower()
+        elif isinstance(_d, str):
+            _s = _d.lower()
+        else:
+            _plat = getattr(_d, "platform", None)
+            _s = str(_plat).lower() if _plat is not None else type(_d).__name__.lower()
+        if "tpu" in _s:
+            platforms.append("tpu")
+        elif "cuda" in _s or "gpu" in _s:
+            platforms.append("gpu")
+        elif "cpu" in _s:
+            platforms.append("cpu")
+        else:
+            platforms.append(_s)
+    if not any(p in ("gpu", "tpu") for p in platforms):
+        raise SystemExit(
+            f"no GPU/TPU device visible (CPU-only session?): "
+            f"devices seen={seen!r} platforms={platforms!r}; "
+            f"Kaggle encounter entries are GPU-only by design, "
+            f"aborting instead of training on CPU")
+    return seen
+
+
 def _meminfo():
     try:
         d = {}
@@ -300,6 +346,9 @@ def main() -> int:
     smoke = os.environ.get("DOFUS_SMOKE") == "1"
     _env_report()
     _res("start")
+    # Fail fast on a CPU-only session (after the env report's device
+    # discovery, before _train_devices()/train_main() can mask it).
+    _require_gpu_devices()
     _init = _find_init()
     warm = _find_warmstarts()
     ladder = _find_ladder_npzs()
