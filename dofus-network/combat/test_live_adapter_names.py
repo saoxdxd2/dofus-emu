@@ -5,7 +5,11 @@ the English `dataset_v2/entities_monsters.jsonl`, so a French display name
 ("Larve Bleue") missed, got an empty spell kit, and had its resistances
 zeroed. The fallback is the `name_fr/name_en/name_es` multimap in
 `data/cache/monsters_full.json`, filtered to monsters present in the graph.
-Pinned against real shipped ids/names, not synthetic rows.
+One exact-hp exception to English-first: a last-row-wins incumbent with no
+grade at the actor's hp yields to a multimap candidate that has one
+("Count Harebourg" 4468/all-6000 -> 3416 at 13000; "Gobball" 4765/all-60
+-> 101 at 540). Pinned against real shipped ids/names, not synthetic rows
+(the one synthetic-map test is labelled as such).
 """
 
 from __future__ import annotations
@@ -86,7 +90,7 @@ class ActorNameResolutionTests(unittest.TestCase):
             with self.subTest(hp=hp):
                 self.assertEqual(31, self.adapter.resolve_actor("Larve Bleue", hp))
 
-    def test_english_map_unchanged_for_every_name(self):
+    def test_english_map_first_unless_exact_hp_candidate(self):
         expected = {}
         path = live_adapter.DSV2 / "entities_monsters.jsonl"
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -99,14 +103,49 @@ class ActorNameResolutionTests(unittest.TestCase):
         for name, mid in sample:
             with self.subTest(name=name):
                 self.assertEqual(mid, self.adapter.resolve_actor(name, 12345))
-        # English-first even where the fallback multimap has other candidates:
-        # "Gobball" keeps its last-row-wins id 4765 whatever the hp.
+        # English-first, except exact-hp override: "Gobball"'s last-row-wins
+        # id 4765 (monsters.jsonl: every grade 60) loses to a multimap
+        # candidate with a grade at the actor hp -- 36 grade 1 is 29, 101
+        # grade 1 is 540. At 60 the incumbent itself is exact and stays.
         self.assertEqual([36, 101, 3332, 4765], self.adapter.names_to_ids["Gobball"])
         self.assertEqual(4765, self.adapter.name_to_id["Gobball"])
-        self.assertEqual(4765, self.adapter.resolve_actor("Gobball", 29))
-        self.assertEqual(4765, self.adapter.resolve_actor("Gobball", 540))
+        self.assertEqual(36, self.adapter.resolve_actor("Gobball", 29))
+        self.assertEqual(101, self.adapter.resolve_actor("Gobball", 540))
+        self.assertEqual(4765, self.adapter.resolve_actor("Gobball", 60))
         self.assertEqual(5171, self.adapter.resolve_actor("Toxoliath", 3300))
         self.assertEqual(827, self.adapter.resolve_actor("Minotot", 10000))
+
+    def test_exact_hp_candidate_overrides_last_row_wins_incumbent(self):
+        # entities_monsters.jsonl rows in file order: 3416 then 4468, so
+        # `name_to_id` (last-row-wins) holds 4468. monsters.jsonl: 4468's
+        # grades are all 6000hp res [5, 25, 25, 25, 25]; 3416 grade 1 is
+        # 13000hp res [14, 17, 16, 29, 25]. At 13000 the multimap candidate
+        # 3416 has the exact grade and must win; at 6000 the incumbent
+        # itself is exact and stays.
+        self.assertEqual(4468, self.adapter.name_to_id["Count Harebourg"])
+        self.assertEqual([3416, 4468],
+                         self.adapter.names_to_ids["Count Harebourg"])
+        self.assertEqual({6000}, {g["life_points"] for g in
+                                  self.adapter.monsters[4468]["grades"]})
+        grade = grade_for_hp(self.adapter.monsters[3416]["grades"], 13000)
+        self.assertEqual(1, grade["grade"])
+        self.assertEqual(13000, grade["life_points"])
+        self.assertEqual([14, 17, 16, 29, 25],
+                         [grade["neutral_res"], grade["earth_res"],
+                          grade["fire_res"], grade["water_res"],
+                          grade["air_res"]])
+        self.assertEqual(3416, self.adapter.resolve_actor("Count Harebourg", 13000))
+        self.assertEqual(3416, resolve_monster_id(
+            "Count Harebourg", 13000, self.adapter.name_to_id,
+            self.adapter.names_to_ids, self.adapter.monsters))
+        self.assertEqual(4468, self.adapter.resolve_actor("Count Harebourg", 6000))
+        # hp=None never overrides an incumbent.
+        self.assertEqual(4468, self.adapter.resolve_actor("Count Harebourg", None))
+        # hp=0 (kit-tool no-hp sentinel) never overrides either: Gobball's
+        # exact-29 candidate 36 must not win at the sentinel, so the
+        # hp=0 incumbent behaviour the kit tools rely on is unchanged.
+        self.assertEqual(4765, self.adapter.resolve_actor("Gobball", 0))
+        self.assertEqual(4468, self.adapter.resolve_actor("Count Harebourg", 0))
 
     def test_unresolved_name_still_none(self):
         self.assertIsNone(self.adapter.resolve_actor("Monster That Does Not Exist", 100))
@@ -129,8 +168,9 @@ class ActorNameResolutionTests(unittest.TestCase):
             ("Bouftou", 160, 3332),
             ("Bouftou", 370, 36),   # equidistant tie -> lowest id
             ("Bouftou", None, 36),  # hp=None -> lowest candidate id
-            ("Gobball", 29, 4765),  # English map first, whatever the hp
-            ("Gobball", 540, 4765),
+            ("Gobball", 29, 36),    # exact-hp candidate 36 (grade 1: 29) over incumbent 4765 (all 60)
+            ("Gobball", 540, 101),  # exact-hp candidate 101 (grade 1: 540) over incumbent 4765
+            ("Gobball", 60, 4765),  # incumbent itself exact (all grades 60) stays
             ("Toxoliath", 3300, 5171),
             ("Minotot", 10000, 827),
             ("Monster That Does Not Exist", 100, None),
@@ -157,7 +197,9 @@ class ActorNameResolutionTests(unittest.TestCase):
         self.assertEqual(52, resolve_monster_id(
             "Arakne", None, self.adapter.name_to_id, self.adapter.names_to_ids,
             self.adapter.monsters))
-        # The English name still wins through the primary map.
+        # The English name still wins through the primary map: incumbent
+        # 246 (last entities row; grades from 29) has no exact-0 grade, but
+        # neither does candidate 52 (grades from 480), so no override fires.
         self.assertEqual(246, resolve_monster_id(
             "Arachnee", 0, self.adapter.name_to_id, self.adapter.names_to_ids,
             self.adapter.monsters))
@@ -179,8 +221,14 @@ class ActorNameResolutionTests(unittest.TestCase):
             "Larve Bleue", 240, name_to_id, names_to_ids, monsters))
         self.assertEqual(101, resolve_monster_id(
             "Bouftou", 540, name_to_id, names_to_ids, monsters))
-        self.assertEqual(4765, resolve_monster_id(
+        # Exact-hp override on synthetic maps: incumbent 4765 (grade 60)
+        # has no 540 grade, candidate 101 does; at 60 the incumbent is exact.
+        self.assertEqual(101, resolve_monster_id(
             "Gobball", 540, name_to_id, names_to_ids, monsters))
+        self.assertEqual(36, resolve_monster_id(
+            "Gobball", 29, name_to_id, names_to_ids, monsters))
+        self.assertEqual(4765, resolve_monster_id(
+            "Gobball", 60, name_to_id, names_to_ids, monsters))
         self.assertIsNone(resolve_monster_id(
             "Monster That Does Not Exist", 100, name_to_id, names_to_ids,
             monsters))
@@ -212,6 +260,30 @@ class ActorNameResolutionTests(unittest.TestCase):
         self.assertEqual(31, en_grades["Blue Larva"]["monster_id"])
         self.assertEqual(spec["res"][0, 1].tolist(), en_spec["res"][0, 1].tolist())
 
+    def test_build_count_harebourg_at_13000_uses_species_3416(self):
+        # End to end (was: 4468, all grades 6000 -> max_hp 6000 and res
+        # [5, 25, 25, 25, 25] baked from the wrong species). 3416 grade 1
+        # in monsters.jsonl: 13000hp, res [14, 17, 16, 29, 25], spell_ids
+        # [3653, 3654, 3655, 8305] (4468's kit is [8305, 8044, 8046]).
+        _adapter, spec, _tables, slots, grades = _build("Count Harebourg", 13000)
+        self.assertEqual({"monster_id": 3416, "grade": 1, "level": 220},
+                         grades["Count Harebourg"])
+        self.assertEqual(13000.0, float(spec["max_hp"][0, 1]))
+        self.assertEqual([14.0, 17.0, 16.0, 29.0, 25.0],
+                         [float(v) for v in spec["res"][0, 1]])
+        self.assertEqual({3653, 3654, 3655, 8305}, set(slots[1]))
+
+    def test_build_max_hp_never_below_current_hp(self):
+        # Invariant max_hp = max(grade.life_points, hp): "Larve Bleue" is
+        # single-candidate 31, whose closest grade to 9999 is grade 5
+        # (350hp). The baked max_hp must be the actor hp, not 350.
+        _adapter, spec, _tables, _slots, grades = _build("Larve Bleue", 9999)
+        self.assertEqual({"monster_id": 31, "grade": 5, "level": 37},
+                         grades["Larve Bleue"])
+        self.assertEqual(9999.0, float(spec["max_hp"][0, 1]))
+        self.assertGreaterEqual(float(spec["max_hp"][0, 1]),
+                                float(spec["hp"][0, 1]))
+
     def test_build_unresolved_enemy_keeps_assumption_and_zeroes(self):
         adapter, spec, _tables, slots, grades = _build("Monster That Does Not Exist", 100)
         self.assertEqual([], slots[1])
@@ -227,6 +299,8 @@ class ActorNameResolutionTests(unittest.TestCase):
                                    monsters_full_path=Path(td) / "missing.json")
         self.assertEqual({}, adapter.names_to_ids)
         self.assertEqual(31, adapter.resolve_actor("Blue Larva", 240))
+        # No multimap -> no exact-hp candidate to override with: the
+        # last-row-wins incumbent stays even though 36 has an exact 29 grade.
         self.assertEqual(4765, adapter.resolve_actor("Gobball", 29))
         self.assertIsNone(adapter.resolve_actor("Larve Bleue", 240))
 

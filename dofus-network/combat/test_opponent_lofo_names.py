@@ -69,13 +69,16 @@ class OpponentLofoNameTests(unittest.TestCase):
         # English names resolving before the fix resolve to the same id.
         self.assertEqual(self.adapter.name_to_id["Blue Larva"], 31)
 
-    def test_english_map_first_name_unchanged_whatever_hp(self):
-        # "Gobball" keeps its last-row-wins English id 4765 at any hp.
-        for hp in (29, 540):
+    def test_english_map_first_unless_exact_hp_candidate(self):
+        # "Gobball"'s last-row-wins English id is 4765 (monsters.jsonl: all
+        # grades 60lp), but a positive hp with an exact-grade multimap
+        # candidate overrides it: 36 grade 1 is 29lp, 101 grade 1 is 540lp.
+        # At 60 the incumbent itself is exact and stays.
+        for hp, expected_mid in ((29, 36), (540, 101), (60, 4765)):
             with self.subTest(hp=hp):
                 obs = observed_counts([_record("Gobball", hp=hp, spell=100)],
                                       self.resolve)
-                self.assertEqual({4765: Counter({100: 1})}, dict(obs))
+                self.assertEqual({expected_mid: Counter({100: 1})}, dict(obs))
 
     def test_unknown_name_and_unknown_source_count_nothing_no_crash(self):
         rec = _record("Monster That Does Not Exist", hp=100, spell=100)
