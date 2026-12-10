@@ -86,6 +86,21 @@ PHYSICS_COLUMNS = (
 PHYSICS_DEFAULTS = {col: (-1.0 if col == "spell_cooldown_set" else 0.0)
                     for col in PHYSICS_COLUMNS}
 
+# Heuristic buff columns (live_adapter emits spell_buff_* only under
+# mech_tables=True, priced by mechanics.buff_columns_for_effects) plus the
+# heal-over-time tick columns (env.HOT_TABLES). Registered only under
+# --mech-tables like every other optional column, so legacy packs keep
+# their exact key set. `spell_buff_resist` is the per-element vector
+# [B, N, S, 5]; `spell_buff_active` is per-target [B, N, S, N] (all-zero
+# from the adapter: no already-buffed state at row-build time).
+BUFF_COLUMNS = (
+    "spell_buff_ap", "spell_buff_mp", "spell_buff_power", "spell_buff_range",
+    "spell_buff_resist", "spell_buff_shield", "spell_buff_active",
+)
+HOT_COLUMNS = (
+    "spell_triggered_start_of_turn_heal", "spell_triggered_end_of_turn_heal",
+)
+
 
 def _class_elements(class_name: str):
     """The class's three build elements, env order (earth, fire, water, air)."""
@@ -182,8 +197,14 @@ def _pack_row_source(k, spec, tables, cfg):
     elif k in spec:
         src = np.asarray(spec[k])
     else:
-        shape = ((1, cfg.n_actors, cfg.spells, 5) if k.endswith("_elem")
-                 else (1, cfg.n_actors, cfg.spells))
+        if k == "spell_buff_resist":
+            shape = (1, cfg.n_actors, cfg.spells, 5)
+        elif k == "spell_buff_active":
+            shape = (1, cfg.n_actors, cfg.spells, cfg.n_actors)
+        elif k.endswith("_elem"):
+            shape = (1, cfg.n_actors, cfg.spells, 5)
+        else:
+            shape = (1, cfg.n_actors, cfg.spells)
         return np.full(shape, PHYSICS_DEFAULTS.get(k, 0.0),
                        dtype=np.float32)[0]
     if k == "spell_self_damage_elem" and src.ndim == 3:
@@ -246,7 +267,8 @@ def main() -> int:
                     help="emit spell_kill/push/ap_delta/mp_delta/duration so observe() "
                          "widens, plus the physics-only triggered/state columns, the "
                          "w35/w36 physics columns (duration-cut/dispel/roll-clamp/"
-                         "steal/immunity/cooldown-mod/self-damage), the "
+                         "steal/immunity/cooldown-mod/self-damage), the heuristic "
+                         "buff columns and the heal-over-time tick columns, the "
                          "summon columns and the per-element damage vectors "
                          "(spell_damage_elem + tick vectors; spell_damage then "
                          "carries the summed EV) the adapter computes under the "
@@ -409,8 +431,8 @@ def main() -> int:
         # Every optional column the adapter emits under mech_tables=True
         # (live_adapter.FightAdapter.build): the five MECH_TABLES observe()
         # widens on, the TB/TE tick columns, the state-id columns, the
-        # summon columns, the physics-only shield column, and the w35/w36
-        # PHYSICS_COLUMNS. Registering
+        # summon columns, the physics-only shield column, the w35/w36
+        # PHYSICS_COLUMNS, the BUFF_COLUMNS and the HOT_COLUMNS. Registering
         # only the five left generated packs
         # without ticks/state/summons even though the adapter computed them.
         # Gated on the flag exactly like the adapter, so legacy packs keep
@@ -427,7 +449,8 @@ def main() -> int:
                     "spell_max_cast_turn",
                     "spell_max_cast_target", "spell_max_cast_fight",
                     "spell_initial_cooldown", "spell_global_cooldown",
-                    "spell_min_cast_interval") + PHYSICS_COLUMNS:
+                    "spell_min_cast_interval") + PHYSICS_COLUMNS \
+                + BUFF_COLUMNS + HOT_COLUMNS:
             rows[_mk] = []
     meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [], "first_team": []}
     band_lo, band_hi = args.player_level - 5, args.player_level + 15
