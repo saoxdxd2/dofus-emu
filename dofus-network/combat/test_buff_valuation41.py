@@ -67,6 +67,66 @@ def _values(spec, tables, cfg):
     return np.asarray(value), np.asarray(legal)
 
 
+def _pairwise_board(batch, allies, enemies):
+    """Pairwise-dist board (zero diagonal, off-diagonal 3), all buff
+    branches populated, buff rows shipped ally=False like the adapter."""
+    n = allies + enemies
+    cfg = Config(allies=allies, enemies=enemies, spells=2, max_rounds=8,
+                 max_dist=12, sequential_casts=True)
+
+    def rep(arr):
+        return XP.asarray(np.repeat(np.asarray(arr, dtype=np.float32), batch, axis=0))
+
+    d = np.full((1, n, n), 3.0, np.float32)
+    for i in range(n):
+        d[0, i, i] = 0.0
+    spec = {
+        "hp": rep(np.full((1, n), 200.0)),
+        "max_hp": rep(np.full((1, n), 200.0)),
+        "ap_max": rep(np.array([[6.0] * n])),
+        "mp_max": rep(np.array([[6.0] * n])),
+        "power": rep(np.zeros((1, n))),
+        "res": XP.asarray(np.zeros((batch, n, 5), np.float32)),
+        "dist": XP.asarray(np.repeat(d, batch, axis=0)),
+        "initiative": rep(np.arange(n, dtype=np.float32)[None, :]),
+        "alive": XP.asarray(np.ones((batch, n), bool)),
+        "first_team": XP.asarray(np.ones(batch, dtype="int32")),
+    }
+
+    def rows(player, monster, dtype=np.float32):
+        arr = np.zeros((1, n, 2), dtype)
+        arr[0, :allies] = player
+        arr[0, allies:] = monster
+        return XP.asarray(np.repeat(arr, batch, axis=0))
+
+    tables = {
+        "spell_ap": rows([3.0, 2.0], [4.0, 2.0]),
+        "spell_rmin": rows([1.0, 1.0], [1.0, 1.0]),
+        "spell_rmax": rows([6.0, 1.0], [6.0, 1.0]),
+        "spell_damage": rows([18.0, 0.0], [18.0, 0.0]),
+        "spell_heal": rows([0.0, 5.0], [0.0, 5.0]),
+        "spell_element": rows([1, 0], [1, 0], np.int32),
+        "spell_ally": rows([False, False], [False, False], bool),
+        "spell_duration": rows([0.0, 2.0], [0.0, 2.0]),
+        "spell_kill": rows([1.0, 0.0], [1.0, 0.0]),
+    }
+    resist = np.zeros((batch, n, 2, 5), np.float32)
+    resist[:, :, 1, 1] = 20.0
+    tables["spell_buff_resist"] = XP.asarray(resist)
+
+    def buff_slot(value):
+        arr = np.zeros((batch, n, 2), np.float32)
+        arr[:, :, 1] = value
+        return XP.asarray(arr)
+
+    tables["spell_buff_ap"] = buff_slot(2.0)
+    tables["spell_buff_mp"] = buff_slot(2.0)
+    tables["spell_buff_power"] = buff_slot(50.0)
+    tables["spell_buff_range"] = buff_slot(2.0)
+    tables["spell_shield"] = buff_slot(10.0)
+    return spec, tables, cfg
+
+
 def _resist_tables(tables, pct):
     buff = np.zeros((1, 3, 2, 5), np.float32)
     buff[0, 1:, 1, 1] = pct
@@ -200,6 +260,35 @@ class ApValuationTests(unittest.TestCase):
         self.assertLessEqual(buff, 0.5 * 200.0 + 0.01)
         self.assertLess(buff, kill_line)
         self.assertGreater(buff, 90.0)
+
+
+@unittest.skipUnless(find_spec("jax"), "the heuristic requires JAX")
+class PairwiseMoveBlockTests(unittest.TestCase):
+    def test_heuristic_actions_pairwise_batch_ne_actors(self):
+        # Regression w44-heur550: `legacy` is [B] (_dist_legacy) while
+        # ally_chosen/pair_gap/delta are [B,A]; bare `~legacy` trailing-
+        # aligns as (1,B) and crashes when B != A (pilot: B=512, A=5).
+        # :540 indexes legacy[:, None, None] for its [B,N,S] gap; the
+        # [B,A] move block needs legacy[:, None]. Both orientations pin.
+        from combat.encounter.heuristic import action_values, heuristic_actions
+
+        for batch, allies, enemies in ((4, 2, 3), (5, 1, 3)):
+            with self.subTest(batch=batch, actors=allies + enemies):
+                n = allies + enemies
+                spec, tables, cfg = _pairwise_board(batch, allies, enemies)
+                state = initial_state(spec, tables, cfg)
+                value, _legal, _acting = action_values(state, tables, cfg)
+                acts = heuristic_actions(state, tables, cfg)
+                value = np.asarray(value)
+                self.assertEqual((batch, n, cfg.spells + 1, n), value.shape)
+                self.assertTrue(np.isfinite(value).all())
+                for key in ("move", "spell", "target"):
+                    self.assertEqual((batch, n), np.asarray(acts[key]).shape)
+                spell = np.asarray(acts["spell"])
+                self.assertGreaterEqual(int(spell.min()), 0)
+                self.assertLessEqual(int(spell.max()), cfg.spells)
+                self.assertTrue(set(np.unique(np.asarray(acts["move"])).tolist())
+                                <= {0, 1, 2, 4})
 
 
 if __name__ == "__main__":
