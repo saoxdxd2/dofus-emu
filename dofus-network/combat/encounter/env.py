@@ -491,8 +491,10 @@ def _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx):
         nd_y = jnp.where(along_x, cell1v, y_next)
         p1x = jnp.where(diag, x_next, nd_x).astype(jnp.int64)
         p1y = jnp.where(diag, y_next, nd_y).astype(jnp.int64)
-        p2x = nd_x.astype(jnp.int64)
-        p2y = nd_y.astype(jnp.int64)
+        # Second crossed cell: along_x ? (x_next, cell2) : (cell2, y_next),
+        # matching grid_arenas.line_cells -- never p1 repeated.
+        p2x = jnp.where(along_x, x_next, cell2).astype(jnp.int64)
+        p2y = jnp.where(along_x, cell2, y_next).astype(jnp.int64)
         seg1 = _lookup(p1x, p1y)
         seg2 = _lookup(p2x, p2y)
         blocked = (blocked | (active & _occ(seg1))

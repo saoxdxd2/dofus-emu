@@ -4275,6 +4275,47 @@ class GridDynLosExactCollisionTests(unittest.TestCase):
         self.assertEqual(200.0, float(np.asarray(state["hp"])[0, 2]),
                          "cast landed through the enemy standing on the line")
 
+    @staticmethod
+    def _dyn_los_ok(ca, cb, cells):
+        from combat.encounter.env import _grid_dyn_los_ok
+        return bool(np.asarray(_grid_dyn_los_ok(
+            XP.asarray([ca], dtype=np.int32),
+            XP.asarray([cb], dtype=np.int32),
+            XP.asarray([cells], dtype=np.int32),
+            XP.asarray([[True] * len(cells)]), 0, 2))[0])
+
+    def test_dyn_los_second_crossed_cell_blocks_along_x(self):
+        # Regression (w49): 210 -> 144 crosses two cells on one step,
+        # p1=170 then p2=184. A blocker solely on 184 sits on no p1 entry,
+        # so only the seg2 check can block -- pre-fix p2 copied p1 and the
+        # batched check read clear (reviewer probe: scalar blocked).
+        from combat.encounter import grid_arenas as ga
+        ca, cb, blocker = 210, 144, 184
+        far = self._pt(ca, -3, 4)
+        segment = ga.line_cells(ca, cb)
+        self.assertIn(blocker, segment)
+        self.assertNotIn(far, segment)
+        self.assertFalse(self._dyn_los_ok(ca, cb, [ca, blocker, cb, far]),
+                         "actor solely on the second crossed cell (184, "
+                         "p2 of the (170, 184) step) did not block batched LoS")
+        self.assertTrue(self._dyn_los_ok(ca, cb, [ca, far, cb, far]),
+                        "clear segment read as blocked")
+
+    def test_dyn_los_second_crossed_cell_blocks_along_y(self):
+        # Symmetric along_y case: 210 -> 284 crosses p1=254 then p2=240 on
+        # one step; a blocker solely on 240 must block batched LoS.
+        from combat.encounter import grid_arenas as ga
+        ca, cb, blocker = 210, 284, 240
+        far = self._pt(ca, -3, 4)
+        segment = ga.line_cells(ca, cb)
+        self.assertIn(blocker, segment)
+        self.assertNotIn(far, segment)
+        self.assertFalse(self._dyn_los_ok(ca, cb, [ca, blocker, cb, far]),
+                         "actor solely on the second crossed cell (240, "
+                         "p2 of the (254, 240) step) did not block batched LoS")
+        self.assertTrue(self._dyn_los_ok(ca, cb, [ca, far, cb, far]),
+                        "clear segment read as blocked")
+
     def test_fixed_range_lands_exactly_around_blocker(self):
         # rmin == rmax == 3, blocker ally on the direct row at +3 (itself a
         # range-3 cell, but unreachable): greedy descent freezes against
