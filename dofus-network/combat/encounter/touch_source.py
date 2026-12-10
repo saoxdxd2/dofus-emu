@@ -328,9 +328,17 @@ class TouchData:
             if effect_id in HEAL_EFFECT_IDS or effect_id in (81,):
                 heal += amount
                 counts["HEAL"] = counts.get("HEAL", 0.0) + amount
-            elif effect_id in DAMAGE_KINDS or effect_id in ELEMENT_BY_EFFECT:
+            elif (effect_id in DAMAGE_KINDS or effect_id in ELEMENT_BY_EFFECT
+                  or effect_id in STEAL_ELEMENTS):
+                # Steal ids price their damage component here too (the
+                # heal-back half rides `steal_damage` above): 91-95 arrive
+                # via ELEMENT_BY_EFFECT, but the fixed Neutral steal 82 is
+                # in neither map, so a pure-82 level priced no damage and
+                # `slot` dropped it below. STEAL_ELEMENTS names its element.
                 damage += amount
-                element = DAMAGE_KINDS.get(effect_id) or ELEMENT_BY_EFFECT[effect_id][1]
+                element = (DAMAGE_KINDS.get(effect_id)
+                           or (ELEMENT_BY_EFFECT.get(effect_id)
+                               or ("steal", STEAL_ELEMENTS[effect_id].upper()))[1])
                 counts[element] = counts.get(element, 0.0) + amount
                 idx = ELEMENT_INDEX.get(str(element).lower())
                 if idx is not None:
@@ -417,7 +425,13 @@ class TouchData:
                                                   "dispel_all", "roll_clamp",
                                                   "immunity_spell", "cooldown_mod_spell",
                                                   "triggered_start_of_turn_heal",
-                                                  "triggered_end_of_turn_heal"))
+                                                  "triggered_end_of_turn_heal",
+                                                  # A priced steal component
+                                                  # retains the slot (pure-82
+                                                  # also prices damage above,
+                                                  # so this is the belt: the
+                                                  # steal half alone is a cast).
+                                                  "steal_damage"))
                         or bool(summoned)
                         or bool(mechanics & {"glyph", "teleport", "swap", "carry"})
                         or bool(columns.get("triggered_start_of_turn")

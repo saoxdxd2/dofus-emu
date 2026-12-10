@@ -1041,6 +1041,38 @@ def _triggered_heal(level_row: dict, trigger: str, caster_ctx=None,
     return heal, next(iter(durations))
 
 
+def _best_steal_element(level_row: dict) -> int:
+    """Element index for a 1207 best-element steal on one level row.
+
+    Template channel (`class_Effects` 1207 "(best-element steal)", like
+    1200 "(best element)"): the element is the caster's best/dominant one,
+    and row-building carries no caster stats -- `_crit_ctx_from_grade`
+    supplies crit bonuses only, and monster grades ship no element stat
+    (`class_Monsters` grades carry level/hp/ap/mp/dodges/wisdom/resists/
+    agility). The one dominant-element channel a level row itself carries
+    is its own damage effects, so 1207 resolves to that row's dominant
+    damage element: strongest-per-element tier over the normal effects'
+    `EFFECT_ELEMENT` rows (96-100 plus the fixed steals 82/91-95), then the
+    argmax -- the same dominant pick `expected_damage` makes. The crit
+    list is consulted only when the normal list prices no element.
+    Fallback (documented residual): a pure-1207 level (e.g. spell 9591)
+    carries no sibling element row, so 1207 prices at element 0 (neutral),
+    the same index every pricer's no-element default returns; the amount
+    still prices. (The shipped resolver `advisor.spells._best_element_roll`
+    takes the caster's focus element and defaults to earth without one --
+    a player-build choice row-building cannot make for monster rows.)
+    """
+    for effects in (level_row.get("effects") or [],
+                    _critical_effects(level_row)):
+        picked = [eff for eff in (effects or [])
+                  if eff.get("effect_id") in EFFECT_ELEMENT
+                  and (eff.get("dice_num") or eff.get("dice_side"))]
+        by_elem, _heal = _price_effects(picked)
+        if by_elem:
+            return max(by_elem, key=lambda e: by_elem[e][0])
+    return 0
+
+
 def _steal_component(level_row: dict, caster_ctx=None) -> Tuple[float, int]:
     """`(expected_steal_damage, element_idx)` -- the steal half of a cast.
 
@@ -1048,35 +1080,75 @@ def _steal_component(level_row: dict, caster_ctx=None) -> Tuple[float, int]:
     half of it, recomputed post-resist (`_computeDamage(i, {extraMultiplier:
     .5})` over `EFFECTS_IDS.STEALING` = {82, 91, 92, 93, 94, 95, 1207}). This
     prices the same component with the damage pricer restricted to the steal
-    ids in `EFFECT_ELEMENT` (1207 best-element has no caster-independent
-    element, excluded everywhere -- see `HEAL_EFFECTS` note): strongest tier
+    ids: fixed steals 82/91-95 through `EFFECT_ELEMENT`, and 1207
+    best-element under the resolved element of `_best_steal_element`
+    (strongest 1207 tier merged into that element's slot) -- strongest tier
     per element, dominant element, crit-blended exactly like the instant
     damage it rides beside. Partition-aware like `_partition_damage`: when
     the level splits by trigger, only the instant (`I`) partition's steals
     heal back (tick steals pay damage per tick with no client-previewed
     heal-back); on a fallback level every steal row is in the lumped instant
     and prices here. `(0.0, 0)` when the level carries no steal row.
+    Only called under mech tables (`_apply_family_columns`), so the legacy
+    damage column is untouched: 1207 stays out of `EFFECT_ELEMENT`.
     """
     def steals(effects):
         return [eff for eff in (effects or [])
                 if eff.get("effect_id") in _STEAL_IDS
                 and eff.get("effect_id") in EFFECT_ELEMENT
                 and (eff.get("dice_num") or eff.get("dice_side"))]
+
+    def best_steals(effects):
+        return [eff for eff in (effects or [])
+                if eff.get("effect_id") == _BEST_ELEMENT_STEAL_ID
+                and (eff.get("dice_num") or eff.get("dice_side"))]
+
+    def strongest_best(effects):
+        """Strongest-tier `(avg, lo, hi)` over 1207 rows, sentinel-guarded
+        exactly like `_price_effects` (tiers: duplicate rows, strongest)."""
+        best = None
+        for eff in effects:
+            lo = eff.get("dice_num") or 0
+            hi = eff.get("dice_side") or lo
+            if lo >= 10000 or hi >= 100000:
+                continue
+            avg = (lo + hi) / 2.0 if (lo or hi) else float(eff.get("value") or 0)
+            if best is None or avg > best[0]:
+                best = (avg, float(lo), float(hi))
+        return best
+
+    def merge_best(by_elem, effects, elem):
+        priced = strongest_best(effects)
+        if priced is not None:
+            prev = by_elem.get(elem)
+            if prev is None or priced[0] > prev[0]:
+                by_elem[elem] = priced
+        return by_elem
+
     split = _partition_damage(level_row, caster_ctx)
     if split is not None:
         normal = [eff for eff in steals(level_row.get("effects") or [])
                   if str(eff.get("triggers") or "") == "I"]
         crit = [eff for eff in steals(_critical_effects(level_row))
                 if str(eff.get("triggers") or "") == "I"]
+        normal_best = [eff for eff in best_steals(level_row.get("effects") or [])
+                       if str(eff.get("triggers") or "") == "I"]
+        crit_best = [eff for eff in best_steals(_critical_effects(level_row))
+                     if str(eff.get("triggers") or "") == "I"]
     else:
         normal = steals(level_row.get("effects") or [])
         crit = steals(_crit_damage_effects(level_row))
-    if not normal:
+        normal_best = best_steals(level_row.get("effects") or [])
+        crit_best = best_steals(_critical_effects(level_row))
+    if not normal and not normal_best:
         return 0.0, 0
+    best_elem = _best_steal_element(level_row)
     by_elem, _heal = _price_effects(normal)
+    by_elem = merge_best(by_elem, normal_best, best_elem)
     p = _crit_probability(level_row, caster_ctx)
-    if p > 0 and crit:
+    if p > 0 and (crit or crit_best):
         crit_by, _crit_heal = _price_effects(crit)
+        crit_by = merge_best(crit_by, crit_best, best_elem)
         if crit_by:
             by_elem = _blended_by_elem(by_elem, crit_by, p,
                                        _critical_damage_bonus(caster_ctx))
@@ -1229,10 +1301,16 @@ _PULL_IDS = {6, 1042}
 # damage rolls for their duration. All five are physics-only env columns
 # (zero damage/heal of their own, modulo rows shipped beside them).
 _TIMER_DISPEL_CLAMP_IDS = {1075, 406, 132, 781, 782, 1044, 1035, 1036, 1045}
-# 1207 (best-element steal) is in the client's STEALING set but has no
-# caster-independent element in EFFECT_ELEMENT, so it is excluded from the
-# priced steal component here (same residual as 1200 damage). 82/91-95 only.
-_STEAL_IDS = {82, 91, 92, 93, 94, 95}
+# 1207 (best-element steal; `class_Effects` "#1{~1~2 to }#2 (best-element
+# steal)", category 2 / characteristic 0 / bonusType 0 like 91-95) is in the
+# client's STEALING set but has no caster-independent element in
+# EFFECT_ELEMENT. `_steal_component` prices it under mech tables only (the
+# legacy damage column stays 0, `EFFECT_ELEMENT` unchanged): its element is
+# resolved per level row from that row's dominant damage element -- see
+# `_best_steal_element`. 1200 "(best element)" damage stays unpriced (no
+# steal half, same residual as before).
+_STEAL_IDS = {82, 91, 92, 93, 94, 95, 1207}
+_BEST_ELEMENT_STEAL_ID = 1207
 # 1008 joins 181/1011: its shipped `class_Effects` text is "Summons #1",
 # byte-identical to both (see `mechanics.NAMED_KIND`). 180/405 are not here:
 # different shipped texts, different semantics, and no species payload priced.
@@ -1285,6 +1363,14 @@ def _spell_conditions(level_row: dict, vocab=None, level_resolver=None) -> bool:
 # `spell_row_from_level`).
 _AP_LOSS, _AP_GAIN = {"ap_loss"}, {"ap_gain"}
 _MP_LOSS, _MP_GAIN = {"mp_loss"}, {"mp_gain"}
+# AP/MP steal ids (`class_Effects` "Steals #1.. AP/MP", unsigned templates):
+# `mechanics.NAMED_KIND` types them ap_loss/mp_loss, so a vocabulary built
+# from that table already agrees -- these explicit sets keep the columns
+# correct on a vocabulary miss (the _KILL_IDS/_PUSH_IDS precedent above),
+# where the kind would otherwise default to "other" and price 0. The
+# negative twins 101/168 (AP) and 127/169 (MP) are NOT here: they classify
+# by their explicit minus/bonusType and need no id rescue.
+_AP_STEAL_IDS, _MP_STEAL_IDS = {84, 440}, {77, 441}
 
 
 def _roll_mean(effect: dict) -> float:
@@ -1408,11 +1494,11 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
             out["push"] += amount
         elif eid in _PULL_IDS or kind == "pull":
             out["push"] -= amount
-        elif kind in _AP_LOSS:
+        elif eid in _AP_STEAL_IDS or kind in _AP_LOSS:
             out["ap_delta"] -= amount
         elif kind in _AP_GAIN:
             out["ap_delta"] += amount
-        elif kind in _MP_LOSS:
+        elif eid in _MP_STEAL_IDS or kind in _MP_LOSS:
             out["mp_delta"] -= amount
         elif kind in _MP_GAIN:
             out["mp_delta"] += amount
