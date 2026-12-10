@@ -67,6 +67,12 @@ if [ "$heavy" -eq 1 ]; then
   exec 9>>"$LOCK_FILE"
   printf '[run_pytest_heavy] %s heavy suite: waiting for exclusive flock on %s (blocks until prior heavy run exits)\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$LOCK_FILE" >&2
   flock -x 9
+  flock_status=$?
+  if [ "$flock_status" -ne 0 ]; then
+    printf '[run_pytest_heavy] ERROR: flock -x 9 failed (exit %s) on %s; refusing to run heavy suite unlocked\n' "$flock_status" "$LOCK_FILE" >&2
+    exec 9>&-
+    exit 127
+  fi
   printf '[run_pytest_heavy] %s flock acquired: running pytest serialized\n' "$(date '+%Y-%m-%d %H:%M:%S')" >&2
   "$PY" -m pytest "${ARGS[@]}"
   status=$?
