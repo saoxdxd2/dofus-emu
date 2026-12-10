@@ -3620,6 +3620,41 @@ class GridMovementPushTests(unittest.TestCase):
         d_before = int(arena.dist[origin, target])
         d_after = int(arena.dist[int(nxt["cell"][0, 0]), int(nxt["cell"][0, 1])])
         self.assertLess(d_after, d_before)
+
+
+class GridVendoredArenaPoolTests(unittest.TestCase):
+    """Clean-checkout proof for the tracked arena pool: with the main
+    checkout's gitignored ``data/maps`` hidden (``_maps_dirs`` patched to
+    the vendored dir alone), every pool id loads. Light by design: flags
+    plus one no-LoS arena build (shapes only), no generation."""
+
+    def test_vendored_pool_loads_with_maps_dirs_vendored_only(self):
+        from combat.encounter import grid_arenas as ga
+        vendored = ga.ARENA_POOL_DIR
+        self.assertEqual(DN / "data" / "arena_pool", vendored)
+        self.assertIn(vendored, ga._maps_dirs())
+        pool = ga.arena_pool()
+        self.assertEqual(list(ga.POOL_IDS), pool)
+        self.assertTrue(pool)
+        orig_maps_dirs = ga._maps_dirs
+        ga._maps_dirs = lambda: [vendored]
+        try:
+            for pid in pool:
+                flags = ga.load_flags(pid)
+                self.assertEqual((ga.NB_CELLS,), flags.shape)
+                self.assertTrue(ga.pool_qualifies(flags),
+                                "vendored arena %d fails pool criteria" % pid)
+            arena = ga.build_arena(pool[1], with_los=False)
+            self.assertEqual((ga.NB_CELLS,), arena.flags.shape)
+            self.assertEqual((ga.NB_CELLS,), arena.walkable.shape)
+            self.assertEqual((ga.NB_CELLS, ga.NB_CELLS), arena.dist.shape)
+            self.assertEqual((ga.NB_CELLS, 4), arena.neigh.shape)
+            self.assertIsNone(arena.los)
+            self.assertGreater(int(arena.walkable.sum()), 0)
+        finally:
+            ga._maps_dirs = orig_maps_dirs
+
+
 class BossRulePairWindowTests(unittest.TestCase):
     """Kimbo's pair trigger and the end-of-turn window tick.
 
