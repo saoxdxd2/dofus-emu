@@ -888,9 +888,49 @@ class EmpiricalOpponentTest(unittest.TestCase):
         got, _mask = train._opponent_actions(
             state, tables, cfg, "empirical", key, kits_mat=kits)
         heur = heuristic_actions(state, tables, cfg)
-        # The blend's empirical leg is train's per-board-mapped wrapper
-        # (see _empirical_actions); compare against that, same key.
+        # The blend's empirical leg is a direct batched call (see
+        # _empirical_actions); compare against that, same key.
         emp = train._empirical_actions(state, tables, cfg, key, kits)
+        for k in ("move", "spell", "target"):
+            np.testing.assert_array_equal(
+                np.asarray(got[k])[:, 1], np.asarray(emp[k])[:, 1])
+            np.testing.assert_array_equal(
+                np.asarray(got[k])[:, 0], np.asarray(heur[k])[:, 0])
+
+    def test_empirical_actions_batched_b4_direct_call(self):
+        import jax
+        import jax.numpy as jnp
+        from combat.encounter.heuristic import heuristic_actions
+        from combat.encounter.opponent_empirical import empirical_actions
+
+        # B=4 widened from the 1-board fixture: a direct batched call used to
+        # crash here (fallback `zeros_like(hp)` [B,N] vs `tm` [B,N,N]); the
+        # train.py per-board scan masked it. Wrapper and direct call agree.
+        state, tables, cfg, kits = self._board([[0, 2]], [[False, True]])
+        tables4 = {k: jnp.concatenate([v] * 4, axis=0)
+                   for k, v in tables.items()}
+        state4 = jax.tree_util.tree_map(
+            lambda x: jnp.concatenate([x] * 4, axis=0), state)
+        key = jax.random.PRNGKey(11)
+        emp = empirical_actions(state4, tables4, cfg, key, kits)
+        for k in ("move", "spell", "target"):
+            got = np.asarray(emp[k])
+            self.assertEqual(got.shape, (4, 2), msg=k)
+            self.assertTrue(np.all(np.isfinite(got.astype(np.float64))),
+                            msg=k)
+        self.assertTrue(np.all((np.asarray(emp["spell"]) >= 0)
+                               & (np.asarray(emp["spell"]) <= cfg.spells)))
+        self.assertTrue(np.all((np.asarray(emp["target"]) >= 0)
+                               & (np.asarray(emp["target"]) < 2)))
+        self.assertTrue(np.all((np.asarray(emp["move"]) >= 0)
+                               & (np.asarray(emp["move"]) <= 2)))
+        # Wrapper is the same direct batched call, same key.
+        self._assert_actions_equal(
+            train._empirical_actions(state4, tables4, cfg, key, kits), emp)
+        # Blend unchanged at B=4: emp_has_kit still governs per actor.
+        got, _mask = train._opponent_actions(
+            state4, tables4, cfg, "empirical", key, kits_mat=kits)
+        heur = heuristic_actions(state4, tables4, cfg)
         for k in ("move", "spell", "target"):
             np.testing.assert_array_equal(
                 np.asarray(got[k])[:, 1], np.asarray(emp[k])[:, 1])
