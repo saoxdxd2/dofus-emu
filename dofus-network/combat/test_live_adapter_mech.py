@@ -141,6 +141,9 @@ class MechanicColumnsJsonlTests(unittest.TestCase):
                           "immunity_spell": 0.0, "immunity_duration": 0.0,
                           "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
                           "cooldown_set": -1.0,
+                          "range_delta": 0.0, "range_spell_delta": 0.0,
+                          "range_spell": 0.0, "range_steal": 0.0,
+                          "range_lock": 0.0, "range_lock_spell": 0.0,
                           "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0,
                           "buff_range": 0.0, "buff_resist": [0.0] * 5,
                           "buff_shield": 0.0}, got)
@@ -893,6 +896,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         # pre-existing VALUE below was verified unchanged at staging
         # 74f4925 by direct probe -- pure rows 66/282/202 and mixed
         # 469/1014 carry no TB/TE heal and no buff/family/self effect.
+        # w48-rangeprice adds the range_* keys (_apply_range_columns):
+        # all zero on these witnesses, and range_can_boost 0.0 because
+        # every picked level (326/1406/1006/2343/5536) ships
+        # rangeCanBeBoosted False in class_SpellLevels.
         # Named witnesses: spell 66 / level 326 / effect 98 (pure TB),
         # spell 282 / level 1406 (pure TE), spell 202 / level 1006 (pure I).
         adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
@@ -930,6 +937,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
               "cooldown_set": -1.0,
               "steal_damage": 0.0, "steal_element": 0.0,
+              "range_delta": 0.0, "range_spell_delta": 0.0,
+              "range_spell": 0.0, "range_steal": 0.0,
+              "range_lock": 0.0, "range_lock_spell": 0.0,
+              "range_can_boost": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -962,6 +973,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
               "cooldown_set": -1.0,
               "steal_damage": 0.0, "steal_element": 0.0,
+              "range_delta": 0.0, "range_spell_delta": 0.0,
+              "range_spell": 0.0, "range_steal": 0.0,
+              "range_lock": 0.0, "range_lock_spell": 0.0,
+              "range_can_boost": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -995,6 +1010,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
               "cooldown_set": -1.0,
               "steal_damage": 0.0, "steal_element": 0.0,
+              "range_delta": 0.0, "range_spell_delta": 0.0,
+              "range_spell": 0.0, "range_steal": 0.0,
+              "range_lock": 0.0, "range_lock_spell": 0.0,
+              "range_can_boost": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -1029,6 +1048,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
               "cooldown_set": -1.0,
               "steal_damage": 0.0, "steal_element": 0.0,
+              "range_delta": 0.0, "range_spell_delta": 0.0,
+              "range_spell": 0.0, "range_steal": 0.0,
+              "range_lock": 0.0, "range_lock_spell": 0.0,
+              "range_can_boost": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -1062,6 +1085,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
               "cooldown_set": -1.0,
               "steal_damage": 0.0, "steal_element": 0.0,
+              "range_delta": 0.0, "range_spell_delta": 0.0,
+              "range_spell": 0.0, "range_steal": 0.0,
+              "range_lock": 0.0, "range_lock_spell": 0.0,
+              "range_can_boost": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
               "self_heal": 0.0,
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
@@ -1863,6 +1890,9 @@ class PositionalConditionRetentionTests(unittest.TestCase):
                  "immunity_spell", "immunity_duration",
                  "cooldown_mod_spell", "cooldown_mod", "cooldown_set",
                  "steal_damage", "steal_element",
+                 "range_delta", "range_spell_delta", "range_spell",
+                 "range_steal", "range_lock", "range_lock_spell",
+                 "range_can_boost",
                  "self_damage", "self_damage_elem", "self_heal",
                  "state_add_self_id", "state_add_self_duration",
                  "state_remove_self_id",
@@ -2089,6 +2119,9 @@ class SummonEmissionTests(unittest.TestCase):
                          "immunity_spell", "immunity_duration",
                          "cooldown_mod_spell", "cooldown_mod", "cooldown_set",
                          "steal_damage", "steal_element",
+                 "range_delta", "range_spell_delta", "range_spell",
+                 "range_steal", "range_lock", "range_lock_spell",
+                 "range_can_boost",
                          "self_damage", "self_damage_elem", "self_heal",
                          "state_add_self_id", "state_add_self_duration",
                          "state_remove_self_id",
@@ -3698,6 +3731,234 @@ class CastLimitEmissionTests(unittest.TestCase):
         expanded, skipped = resolve_executed_effects(parent["effects"], resolver)
         self.assertEqual(1, skipped)
         self.assertEqual([2873], [e["effect_id"] for e in expanded])
+
+
+RANGE_TABLES = ("spell_range_delta", "spell_range_spell_delta",
+                "spell_range_spell", "spell_range_steal",
+                "spell_range_lock", "spell_range_lock_spell")
+
+
+class RangeModifierTests(unittest.TestCase):
+    """w48-rangeprice: range-modifier family pricing + gated emission.
+
+    Shipped witnesses (raw `class_SpellLevels` / `spells.jsonl`):
+    281 spell 2736 "Long distance" level 17933 (dice_num 2734 = Polymorphkick,
+    value 10; the same level also carries 117 dice 5, gated to 0 because
+    the level ships rangeCanBeBoosted False); 294 spell 2737 level 17934
+    (-4 on 2734); 136 spell 505 level 3294 (dice 4, level False); 320 spell
+    2078 level 11477 (dice 1/0, level True); 282 spell 9649 level 38005
+    (-> 9657, lock -1); 2995 spell 10551 level 39828 (-> 51, lock +1);
+    116+117 spell 9 level 41 (-2/+2 net 0, level True). Synthetic rows are
+    labelled where used.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adapter = FightAdapter(Config())
+        cls.vocab = _mechanic_vocab()
+
+    def cols(self, spell_id, level_id=None):
+        lv = self.adapter.levels[level_id] if level_id else \
+            level_for(self.adapter, spell_id)
+        self.assertIsNotNone(lv, f"spell {spell_id} not in shipped table")
+        return lv, mechanic_columns_jsonl(lv, self.vocab)
+
+    def single_tables(self, spell_id, mech_tables=True):
+        adapter = FightAdapter(Config(spells=1, enemies=0),
+                               mech_tables=mech_tables)
+        lv = level_for(adapter, spell_id)
+        self.assertIsNotNone(lv, f"spell {spell_id} not in shipped table")
+        sp = {"id": spell_id, "spell_level_id": lv["level_id"],
+              "ap_cost": lv.get("ap_cost"), "min_range": lv.get("min_range"),
+              "range": lv.get("range")}
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        _spec, tables, slots, _grades = adapter.build(
+            fighters, [sp], pins={0: [spell_id]})
+        self.assertEqual([spell_id], slots[0])
+        return adapter, tables, lv
+
+    def synthetic(self, boost, eid, dice_num, dice_side, value=0):
+        # Labelled synthetic: one effect row, gate carried iff given.
+        lv = {"effects": [{"effect_id": eid, "dice_num": dice_num,
+                           "dice_side": dice_side, "value": value,
+                           "duration": 1, "triggers": "I"}]}
+        if boost is not None:
+            lv["range_can_boost"] = boost
+        return mechanic_columns_jsonl(lv, self.vocab)
+
+    # -- classification ----------------------------------------------------
+    def test_range_family_kinds_are_settled(self):
+        for eid in (281, 294, 320, 282, 2995, 135):
+            self.assertEqual("other", self.vocab.kind[eid], eid)
+        # 116/117/136 keep their correct signed-characteristic kinds.
+        self.assertEqual("stat_down", self.vocab.kind[116])
+        self.assertEqual("stat_up", self.vocab.kind[117])
+        self.assertEqual("stat_up", self.vocab.kind[136])
+
+    # -- 281/294 per-spell delta --------------------------------------------
+    def test_281_long_distance_prices_referenced_spell_only(self):
+        _lv, got = self.cols(2736, 17933)
+        self.assertEqual(10.0, got["range_spell_delta"])
+        self.assertEqual(2734.0, got["range_spell"])
+        # Referenced spell only: nothing lands on the caster delta. The
+        # level's own 117 (dice 5) is gated to 0 -- the level ships
+        # rangeCanBeBoosted False -- while the explicit per-spell delta
+        # prices regardless (2734 itself is also False-shipped).
+        self.assertEqual(0.0, got["range_delta"])
+        self.assertEqual(0.0, got["buff_range"])
+
+    def test_294_prices_negative_on_referenced_spell(self):
+        _lv, got = self.cols(2737, 17934)
+        self.assertEqual(-4.0, got["range_spell_delta"])
+        self.assertEqual(2734.0, got["range_spell"])
+        self.assertEqual(0.0, got["range_delta"])
+
+    def test_281_mechanics_never_add_the_spell_id(self):
+        # Labelled synthetic: dice_num is a spell ref, not a roll -- the
+        # delta is `value` alone (7), never value + spell id.
+        got = self.synthetic(True, 281, 9999, 0, value=7)
+        self.assertEqual(7.0, got["range_spell_delta"])
+        self.assertEqual(9999.0, got["range_spell"])
+        got = self.synthetic(True, 294, 9999, 0, value=7)
+        self.assertEqual(-7.0, got["range_spell_delta"])
+
+    def test_281_emission_tables(self):
+        _adapter, tables, _lv = self.single_tables(2736)
+        self.assertEqual(10.0, float(tables["spell_range_spell_delta"][0, 0, 0]))
+        self.assertEqual(2734.0, float(tables["spell_range_spell"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_range_delta"][0, 0, 0]))
+
+    # -- caster delta + rangeCanBeBoosted gate ----------------------------
+    def test_136_on_nonboostable_level_prices_zero_delta(self):
+        lv, got = self.cols(505, 3294)
+        self.assertFalse(lv["range_can_boost"])
+        self.assertEqual(0.0, got["range_delta"])
+        self.assertEqual(0.0, got["buff_range"])
+        _adapter, tables, _lv = self.single_tables(505)
+        self.assertEqual(0.0, float(tables["spell_range_delta"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_buff_range"][0, 0, 0]))
+
+    def test_gate_is_explicit_false_only(self):
+        # Labelled synthetic 136 dice 4/0: False gates, True and absent
+        # (pre-carriage rows) price the pre-existing delta.
+        self.assertEqual(0.0, self.synthetic(False, 136, 4, 0)["range_delta"])
+        self.assertEqual(0.0, self.synthetic(False, 136, 4, 0)["buff_range"])
+        self.assertEqual(4.0, self.synthetic(True, 136, 4, 0)["range_delta"])
+        self.assertEqual(4.0, self.synthetic(None, 136, 4, 0)["range_delta"])
+        self.assertEqual(4.0, self.synthetic(None, 136, 4, 0)["buff_range"])
+
+    def test_negative_caster_family_prices_signed(self):
+        # Labelled synthetic: 135 dice 2-3 EV 2.5 negative; 116 dice 2.
+        self.assertEqual(-2.5, self.synthetic(True, 135, 2, 3)["range_delta"])
+        self.assertEqual(-2.0, self.synthetic(True, 116, 2, 0)["range_delta"])
+        # Gated negatives price 0 too (same caster-delta table).
+        self.assertEqual(0.0, self.synthetic(False, 116, 2, 0)["range_delta"])
+
+    def test_spell9_net_zero_and_buff_range_kept(self):
+        # Shipped spell 9 level 41 (True): 117 +2 and 116 -2 net to a
+        # zero caster delta while the positive half still signs buff_range.
+        _lv, got = self.cols(9, 41)
+        self.assertEqual(0.0, got["range_delta"])
+        self.assertEqual(2.0, got["buff_range"])
+
+    # -- 320 steal ----------------------------------------------------------
+    def test_320_steal_prices_steal_table(self):
+        _lv, got = self.cols(2078, 11477)
+        self.assertEqual(1.0, got["range_steal"])
+        _adapter, tables, _lv2 = self.single_tables(2078)
+        self.assertEqual(1.0, float(tables["spell_range_steal"][0, 0, 0]))
+        # Labelled synthetic forceMinMax EV; a False level still steals
+        # (the steal is exempt from the caster-delta gate).
+        self.assertEqual(1.5, self.synthetic(True, 320, 1, 2)["range_steal"])
+        self.assertEqual(1.0, self.synthetic(False, 320, 1, 0)["range_steal"])
+
+    # -- 282/2995 lock toggles ----------------------------------------------
+    def test_lock_flags_round_trip(self):
+        _lv, got = self.cols(9649, 38005)
+        self.assertEqual(-1.0, got["range_lock"])        # 282: modifiable
+        self.assertEqual(9657.0, got["range_lock_spell"])
+        _adapter, tables, _lv2 = self.single_tables(9649)
+        self.assertEqual(-1.0, float(tables["spell_range_lock"][0, 0, 0]))
+        self.assertEqual(9657.0, float(tables["spell_range_lock_spell"][0, 0, 0]))
+
+        _lv, got = self.cols(10551, 39828)
+        self.assertEqual(1.0, got["range_lock"])         # 2995: locked
+        self.assertEqual(51.0, got["range_lock_spell"])
+        _adapter, tables, _lv2 = self.single_tables(10551)
+        self.assertEqual(1.0, float(tables["spell_range_lock"][0, 0, 0]))
+        self.assertEqual(51.0, float(tables["spell_range_lock_spell"][0, 0, 0]))
+
+    # -- carriage: load_graph backfill + spell rows --------------------------
+    def test_load_graph_backfills_range_can_boost(self):
+        self.assertFalse(self.adapter.levels[17933]["range_can_boost"])
+        self.assertTrue(self.adapter.levels[11477]["range_can_boost"])
+        self.assertTrue(self.adapter.levels[41]["range_can_boost"])
+
+    def test_spell_rows_carry_range_can_boost(self):
+        # Mech-gated carriage: pricing runs on a mech_tables=True adapter
+        # (the shared setUpClass adapter is legacy-mode and its rows carry
+        # no range keys at all -- see the off-mode test below).
+        adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
+        rows = {r["spell_id"]: r for r in
+                adapter._rows_for_spell_ids([2736, 2078], 1)}
+        self.assertEqual(0.0, rows[2736]["range_can_boost"])
+        self.assertEqual(1.0, rows[2078]["range_can_boost"])
+        self.assertEqual(10.0, rows[2736]["range_spell_delta"])
+
+    def test_touch_slot_carries_gate_and_amounts(self):
+        # Labelled synthetic Touch rows (raw camelCase convention) on a
+        # constructor-less instance, the suite's slot() purity pattern.
+        from combat.encounter.touch_source import TouchData
+        data = TouchData.__new__(TouchData)
+        data.monsters = {}
+
+        def lvl(spell_id, boost_key, boost, eid, dice_num, value):
+            return {"spellId": spell_id, "apCost": 3, "minRange": 0,
+                    "range": 0, boost_key: boost, "minPlayerLevel": 1,
+                    "effects": [{"effectId": eid, "diceNum": dice_num,
+                                 "diceSide": 0, "value": value,
+                                 "duration": 1, "targetMask": "C",
+                                 "triggers": "I"}]}
+
+        row = data.slot(lvl(2736, "rangeCanBeBoosted", True, 281, 2734, 10))
+        self.assertIsNotNone(row)
+        self.assertEqual(1.0, row["range_can_boost"])
+        self.assertEqual(10.0, row["range_spell_delta"])
+        self.assertEqual(2734.0, row["range_spell"])
+        self.assertTrue(row["ally"])
+
+        gated = data.slot(lvl(505, "rangeCanBeBoosted", False, 136, 4, 0))
+        self.assertIsNotNone(gated)   # retained by id, delta gated to 0
+        self.assertEqual(0.0, gated["range_can_boost"])
+        self.assertEqual(0.0, gated["range_delta"])
+        self.assertEqual(0.0, gated["buff_range"])
+
+    # -- legacy: mech_tables=False bit-identical ----------------------------
+    def test_mech_tables_false_omits_range_tables(self):
+        _adapter, off, _lv = self.single_tables(2736, mech_tables=False)
+        _adapter, on, _lv = self.single_tables(2736, mech_tables=True)
+        for key in RANGE_TABLES:
+            self.assertNotIn(key, off)
+            self.assertIn(key, on)
+        for key, value in off.items():
+            if key == "spell_ally":
+                continue    # the documented on-mode flip, asserted below
+            self.assertEqual(value.tolist(), on[key].tolist(), key)
+        # Pure range row (damage/heal 0, mask C): on-mode flips ally via
+        # `_apply_range_columns`, exactly the buff/shield flip class. Off
+        # keeps the legacy False, so legacy output is bit-identical.
+        self.assertEqual([[[False]]], off["spell_ally"].tolist())
+        self.assertEqual([[[True]]], on["spell_ally"].tolist())
+
+    def test_mech_tables_false_rows_carry_no_range_keys(self):
+        off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+        row = {r["spell_id"]: r
+               for r in off._rows_for_spell_ids([2736, 2078], 1)}[2736]
+        for key in ("range_delta", "range_spell_delta", "range_spell",
+                    "range_steal", "range_lock", "range_lock_spell",
+                    "range_can_boost"):
+            self.assertNotIn(key, row)
 
 
 if __name__ == "__main__":

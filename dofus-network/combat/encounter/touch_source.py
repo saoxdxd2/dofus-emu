@@ -19,11 +19,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from combat.battle_solver import ELEMENT_BY_EFFECT, HEAL_EFFECT_IDS
-from combat.encounter.mechanics import (EXECUTE_SPELL_EFFECTS, NAMED_KIND,
+from combat.encounter.mechanics import (EXECUTE_SPELL_EFFECTS,
+                                        RANGE_EFFECT_IDS, NAMED_KIND,
                                         MechanicVocabulary,
                                         has_triggered_damage, lumped_damage,
                                         mechanic_columns, partition_damage,
                                         partition_damage_by_elem,
+                                        range_can_boost_of,
                                         resolve_executed_effects)
 from combat.encounter.mechanics import (NAMED_KIND, STEAL_ELEMENTS,
                                         MechanicVocabulary, mechanic_columns)
@@ -431,7 +433,18 @@ class TouchData:
                                                   # also prices damage above,
                                                   # so this is the belt: the
                                                   # steal half alone is a cast).
-                                                  "steal_damage"))
+                                                  "steal_damage",
+                                                  "range_delta", "range_spell_delta",
+                                                  "range_steal", "range_lock"))
+                        # Range retention is also by effect id, like the
+                        # live `_CONDITION_IDS` retention: a caster-delta
+                        # row gated to 0 by this level's rangeCanBeBoosted
+                        # (shipped 136 rows all carry it False) still
+                        # occupies its kit slot labelled unpriced instead
+                        # of vanishing with its delta.
+                        or bool({int(e.get("effectId") or e.get("effect_id") or -1)
+                                 for e in (level.get("effects") or [])
+                                 if isinstance(e, dict)} & RANGE_EFFECT_IDS)
                         or bool(summoned)
                         or bool(mechanics & {"glyph", "teleport", "swap", "carry"})
                         or bool(columns.get("triggered_start_of_turn")
@@ -480,7 +493,25 @@ class TouchData:
                             and damage == 0.0 and heal == 0.0)
                         or (damage == 0.0
                             and (columns["triggered_start_of_turn_heal"] > 0
-                                 or columns["triggered_end_of_turn_heal"] > 0)),
+                                 or columns["triggered_end_of_turn_heal"] > 0))
+                        # Pure caster-side range rows (positive caster delta,
+                        # per-spell delta, lock toggle -- shipped masks
+                        # `a`/`C`/`a,A`), mirroring live
+                        # `_apply_range_columns`. A steal or a negative
+                        # delta alone never flips (masks `A`).
+                        or (damage == 0.0 and heal == 0.0
+                            and (columns.get("range_delta", 0.0) > 0
+                                 or columns.get("range_spell_delta", 0.0) != 0
+                                 or columns.get("range_lock", 0.0) != 0)),
+                # Boostability carriage, verbatim off the Touch level
+                # (`rangeCanBeBoosted`): 1.0 unless the level explicitly
+                # carries False (absent prices ungated, the mechanics
+                # default). The range amounts themselves (`range_delta`
+                # gated on this flag, `range_spell_delta`/`range_spell`,
+                # `range_steal`, `range_lock`/`range_lock_spell`) ride the
+                # `**columns` spread below.
+                "range_can_boost": 0.0 if range_can_boost_of(level) is False
+                else 1.0,
                 # Shipped cast limits, carried verbatim off the Touch level
                 # (`spelllevels_fr` camelCase, the same fields the graph
                 # snake_cases); pricing/selection above is untouched. 0 --
