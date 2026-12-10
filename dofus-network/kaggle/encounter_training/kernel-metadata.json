@@ -8,9 +8,7 @@
   "enable_gpu": false,
   "enable_internet": true,
   "machine_shape": "TpuV5E8",
-  "dataset_sources": [
-    "tajdinenizar/dofusfarm-encounters-gen"
-  ],
+  "dataset_sources": [],
   "competition_sources": [],
   "kernel_sources": [],
   "model_sources": []
