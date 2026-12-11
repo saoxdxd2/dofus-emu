@@ -47,6 +47,10 @@ MODULES = [
     ("combat.encounter.model", ROOT / "combat" / "encounter" / "model.py"),
     ("combat.encounter.heuristic", ROOT / "combat" / "encounter" / "heuristic.py"),
     ("combat.encounter.opponent_empirical", ROOT / "combat" / "encounter" / "opponent_empirical.py"),
+    # checkpoint before train: train.py imports dest_cell_from_payload at
+    # top level (warmstart-resume) and the loader execs blobs in MODULES
+    # order; checkpoint itself only needs backend + env (already above).
+    ("combat.encounter.checkpoint", ROOT / "combat" / "encounter" / "checkpoint.py"),
     ("combat.encounter.train", ROOT / "combat" / "encounter" / "train.py"),
 ]
 
