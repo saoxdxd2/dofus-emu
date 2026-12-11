@@ -397,6 +397,35 @@ class BossShufflePackTests(unittest.TestCase):
         np.testing.assert_array_equal(
             pack["res"][:, 0, :], np.full((b, 5), 32.0, dtype=np.float32))
 
+    def test_boss_grid_pack_carries_cell_and_arena_id(self):
+        # w49-gridfix: --grid boss packs must CONTAIN the adapter's grid
+        # keys (they were sampled and used for pairwise dist, then dropped
+        # at pack assembly -- 0 shipped boss packs carried them).
+        from combat.encounter.grid_arenas import arena_pool
+        pack = self.pack
+        cfg = Config()
+        b = pack["hp"].shape[0]
+        self.assertGreater(b, 0)
+        self.assertIn("cell", pack)
+        self.assertIn("arena_id", pack)
+        self.assertEqual((b, cfg.n_actors), pack["cell"].shape)
+        self.assertEqual((b,), pack["arena_id"].shape)
+        self.assertTrue(np.issubdtype(pack["cell"].dtype, np.integer))
+        self.assertTrue(np.issubdtype(pack["arena_id"].dtype, np.integer))
+        # Alive slots sit on real arena cells; dead/padding slots are -1.
+        self.assertTrue(bool((pack["cell"][pack["alive"]] >= 0).all()))
+        self.assertTrue(bool((pack["cell"][~pack["alive"]] == -1).all()))
+        self.assertTrue(bool((pack["arena_id"] >= 0).all()))
+        self.assertLessEqual({int(x) for x in pack["arena_id"]},
+                             set(arena_pool()))
+
+    def test_boss_nongrid_pack_omits_cell_and_arena_id(self):
+        # Grid keys are written only under --grid: a non-grid boss pack
+        # keeps its exact pre-fix key set (no cell/arena_id).
+        self.assertGreater(self.pack_nongrid["hp"].shape[0], 0)
+        self.assertNotIn("cell", self.pack_nongrid)
+        self.assertNotIn("arena_id", self.pack_nongrid)
+
 
 class KitPinTests(unittest.TestCase):
     """w49 kit retention pins: kill/heal/summon survive the top-4 cut.
@@ -468,34 +497,6 @@ class KitPinTests(unittest.TestCase):
         want = np.tile(np.array([9747, 8, 19, 9]), (ids.shape[0], 1))
         np.testing.assert_array_equal(ids, want)
 
-    def test_boss_grid_pack_carries_cell_and_arena_id(self):
-        # w49-gridfix: --grid boss packs must CONTAIN the adapter's grid
-        # keys (they were sampled and used for pairwise dist, then dropped
-        # at pack assembly -- 0 shipped boss packs carried them).
-        from combat.encounter.grid_arenas import arena_pool
-        pack = self.pack
-        cfg = Config()
-        b = pack["hp"].shape[0]
-        self.assertGreater(b, 0)
-        self.assertIn("cell", pack)
-        self.assertIn("arena_id", pack)
-        self.assertEqual((b, cfg.n_actors), pack["cell"].shape)
-        self.assertEqual((b,), pack["arena_id"].shape)
-        self.assertTrue(np.issubdtype(pack["cell"].dtype, np.integer))
-        self.assertTrue(np.issubdtype(pack["arena_id"].dtype, np.integer))
-        # Alive slots sit on real arena cells; dead/padding slots are -1.
-        self.assertTrue(bool((pack["cell"][pack["alive"]] >= 0).all()))
-        self.assertTrue(bool((pack["cell"][~pack["alive"]] == -1).all()))
-        self.assertTrue(bool((pack["arena_id"] >= 0).all()))
-        self.assertLessEqual({int(x) for x in pack["arena_id"]},
-                             set(arena_pool()))
-
-    def test_boss_nongrid_pack_omits_cell_and_arena_id(self):
-        # Grid keys are written only under --grid: a non-grid boss pack
-        # keeps its exact pre-fix key set (no cell/arena_id).
-        self.assertGreater(self.pack_nongrid["hp"].shape[0], 0)
-        self.assertNotIn("cell", self.pack_nongrid)
-        self.assertNotIn("arena_id", self.pack_nongrid)
 
 
 class BossFetchedGradeTests(unittest.TestCase):
