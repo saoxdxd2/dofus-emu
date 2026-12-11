@@ -15,15 +15,20 @@ kernels finish and their outputs are pulled to
   ``warmstart_<cls>_default.pkl`` / ``warmstart_<cls>_boss.pkl`` and write
   ``manifest.json`` there. A class with no boss checkpoint (sram-like) is
   skipped and listed, never fabricated. A non-empty staging dir is refused
-  without ``--force``; with ``--force`` same-named files are overwritten,
-  unrelated files are left alone, and manifest entries merge by dest name,
-  so slots accumulate into one warmstart dir across calls. The source dir
-  is never modified (overlap with the staging dir is refused outright).
+  without ``--force``; with ``--force`` same-named files are overwritten
+  (each overwrite warns on stderr naming the dest and its prior manifest
+  provenance when available), unrelated files are left alone, and manifest
+  entries merge by dest name, so slots accumulate into one warmstart dir
+  across calls. The manifest keeps ``source_dir`` (latest call) plus a
+  ``sources`` list accumulating every staged slot dir (deduped). The source
+  dir is never modified (overlap with the staging dir is refused outright).
 - ``plan <slot> [--quota-hours-slot0 H]``: print the exact relaunch
   commands for one slot -- the ``publish_final.py`` invocation that uploads
   the staged warmstarts as a new dataset version, the ``launch_pairs.py``
-  render into the v9 bundle root (the only place the slot-0 quota override
-  applies), and the ``kaggle kernels push`` for that bundle.
+  render into the v9 bundle root (``/tmp/opencode/pairbundles-v9``, under
+  launch_pairs' ``ALLOWED_OUT_BASE``; the only place the slot-0 quota
+  override applies), and the ``kaggle kernels push`` for the rendered
+  ``<bundle_root>/slot<N>`` dir the render just wrote.
 
 This tool never publishes or pushes by design: it has no execution mode
 and no ``--dry-run`` flag, because ``plan`` only prints and
@@ -67,7 +72,7 @@ NETWORK = TOOLS.parent
 PUBLISH_FINAL = Path("/home/sao/kaggle-out/final-publish/publish_final.py")
 DEFAULT_SOURCE_DATASET = NETWORK / "kaggle" / "encounter_training" / "dataset"
 DEFAULT_WARMSTART_STAGING = Path("/home/sao/kaggle-out/harvest-warmstarts")
-DEFAULT_BUNDLE_ROOT = Path("/home/sao/kaggle-out/pairbundles-v9")
+DEFAULT_BUNDLE_ROOT = Path("/tmp/opencode/pairbundles-v9")
 SELECTED_TIERS = ("default", "boss")
 CKPT_PREFIX = "encounter_policy_"
 REPORT_PREFIX = "report_"
@@ -362,14 +367,30 @@ def _check_staging_free(source_dir: Path, staging_dir: Path, force: bool) -> Non
             f"staging dir is non-empty (refusing without --force): {staging}")
 
 
+def _load_prior_manifest(staging_dir: Path):
+    """Parsed prior manifest dict, or None (absent/unreadable/non-dict)."""
+    prior_path = staging_dir / "manifest.json"
+    if not prior_path.is_file():
+        return None
+    try:
+        prior = json.loads(prior_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None  # unreadable prior manifest: this call's entries win
+    return prior if isinstance(prior, dict) else None
+
+
 def stage(slot_dir, staging_dir, force: bool = False) -> dict:
     """Copy selected checkpoints to ``staging_dir`` as warmstart files.
 
     Writes / merges ``manifest.json`` in the staging dir (one entry per
     dest file: class/tier/source/dest/md5/size/report mobs_beaten) plus
-    this call's skipped list. Refuses a non-empty staging dir without
-    ``force`` and any staging dir overlapping the source. Never writes
-    into the source dir.
+    this call's skipped list. ``source_dir`` is this call's slot dir;
+    ``sources`` accumulates every slot dir merged into the manifest so
+    a later ``--force`` restage never clobbers earlier provenance.
+    Refuses a non-empty staging dir without ``force`` and any staging
+    dir overlapping the source. With ``force``, overwriting an existing
+    dest warmstart warns on stderr (dest + prior provenance). Never
+    writes into the source dir.
     """
     source_dir = Path(slot_dir)
     staging_dir = Path(staging_dir)
@@ -382,11 +403,28 @@ def stage(slot_dir, staging_dir, force: bool = False) -> dict:
         raise ValueError(f"no selectable checkpoints in {source_dir} "
                          f"(nothing staged; see skipped: {skipped})")
     staging_dir.mkdir(parents=True, exist_ok=True)
+    prior = _load_prior_manifest(staging_dir) if force else None
+    prior_by_dest: dict[str, dict] = {}
+    if prior is not None and isinstance(prior.get("files"), list):
+        for f in prior["files"]:
+            if isinstance(f, dict) and f.get("dest"):
+                prior_by_dest[f["dest"]] = f
     files = []
     for ck in selected:
         dest_name = f"warmstart_{ck['class']}_{ck['tier']}.pkl"
         src = source_dir / ck["path"]
         dst = staging_dir / dest_name
+        if force and dst.is_file():
+            prev = prior_by_dest.get(dest_name)
+            if prev is not None:
+                provenance = (
+                    f"prior source={prev.get('source')} "
+                    f"prior md5={prev.get('md5')} "
+                    f"prior source_dir={prior.get('source_dir') if prior else None}")
+            else:
+                provenance = "no prior manifest provenance"
+            print(f"warning: --force overwriting existing {dst} "
+                  f"({provenance})", file=sys.stderr)
         shutil.copyfile(src, dst)
         report = inv["classes"][ck["class"]]["reports"].get(ck["tier"], {})
         files.append({
@@ -397,19 +435,26 @@ def stage(slot_dir, staging_dir, force: bool = False) -> dict:
             "best_iter": report.get("best_iter"),
         })
     by_dest = {f["dest"]: f for f in files}
-    if force:
-        prior_path = staging_dir / "manifest.json"
-        if prior_path.is_file():
-            try:
-                prior = json.loads(prior_path.read_text(encoding="utf-8"))
-                for f in prior.get("files", []) if isinstance(prior, dict) else []:
-                    if isinstance(f, dict) and f.get("dest") and f["dest"] not in by_dest:
-                        by_dest[f["dest"]] = f
-            except (OSError, ValueError):
-                pass  # unreadable prior manifest: this call's entries win
+    if force and prior is not None:
+        for dest, f in prior_by_dest.items():
+            if dest not in by_dest:
+                by_dest[dest] = f
     merged = [by_dest[k] for k in sorted(by_dest)]
+    sources: list[str] = []
+
+    def _add_source(value) -> None:
+        if value and str(value) not in sources:
+            sources.append(str(value))
+
+    if force and prior is not None:
+        if isinstance(prior.get("sources"), list):
+            for s in prior["sources"]:
+                _add_source(s)
+        _add_source(prior.get("source_dir"))
+    _add_source(source_dir)
     manifest = {
         "source_dir": str(source_dir),
+        "sources": sources,
         "inventory_source": inv["source"],
         "files": merged,
         "skipped": skipped,
