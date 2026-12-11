@@ -28,22 +28,36 @@ count):
   feeds its chunked evals, so a sequential checkpoint is played to its
   round cap, not truncated mid-fight.
 * **One fixed key, both arms (the train() gate convention).** `train()`'s
-  greedy gate derives one key for the whole corpus
-  (`greedy_eval_keys = split(PRNGKey((seed + 7919) & 0xFFFFFFFF))`, the
-  heuristic leg reused at every eval) because `make_eval_rollout`'s scan
-  consumes a single key with no per-lane key axis. A literal per-board
-  batch-1 loop (`PRNGKey(seed + board_idx)` per row) was measured on
-  fogg-low/CPU at ~320s first-compile + ~1.3s/board execution -- 256x2
-  boards cannot finish in minutes that way. Batched lanes instead draw
-  independent per-lane dice substreams from the shared key stream inside
-  `env.step` (jax.random over `[B, ...]` shapes), and both arms consume
-  the identical key sequence lane-for-lane, so the pairing is by
+  greedy gate derives its legs with
+  `greedy_eval_keys = split(PRNGKey((seed + 7919) & 0xFFFFFFFF))` and
+  unpacks them as `_k_eval, _k_heur = greedy_eval_keys` -- the heuristic
+  leg is element `[1]` of the split, reused at every eval -- because
+  `make_eval_rollout`'s scan consumes a single key with no per-lane key
+  axis. This duel uses exactly that heuristic leg,
+  `split(PRNGKey((seed + 7919) & 0xFFFFFFFF))[1]`. Caveat: the duel's
+  subset lanes draw from that shared stream over a sampled subset of
+  boards, so its lanes differ from the full-corpus gate lanes in subset
+  sampling (the gate plays the whole corpus lane-for-lane; the duel
+  plays `Random(seed).sample` rows) -- a duel baseline is the same
+  derivation, not the same per-board dice as a full-corpus gate row.
+  Pairing is intact: the key is created once and both arms consume the
+  identical key. A literal per-board batch-1 loop
+  (`PRNGKey(seed + board_idx)` per row) was measured on fogg-low/CPU at
+  ~320s first-compile + ~1.3s/board execution -- 256x2 boards cannot
+  finish in minutes that way. Batched lanes instead draw independent
+  per-lane dice substreams from the shared key stream inside `env.step`
+  (jax.random over `[B, ...]` shapes), and both arms consume the
+  identical key sequence lane-for-lane, so the pairing is by
   (board lane, seed): same rows, same initial states, same dice streams.
 * **Pack resolution follows the checkpoint** (`wsp_read.board_source_info`):
   a wide encounter checkpoint resolves the pack its `data` names under the
   encounter dataset (ancestor walk included); `--pack` overrides with a
-  file (or a dir containing the named basename). Boards are sampled
-  without replacement via `Random(seed).sample`, the `wsp_read` semantics.
+  file (or a dir containing the named basename), and an explicit `--pack`
+  that does not resolve is a hard error naming that path -- it never falls
+  back to the checkpoint pack. A feat-49 selfplay checkpoint is refused
+  outright, regardless of `--pack` (`tools/wsp_fight.py` is the selfplay
+  duel harness). Boards are sampled without replacement via
+  `Random(seed).sample`, the `wsp_read` semantics.
   Arm loading reuses `wsp_footprint.load_arm` (`load_params_config` +
   config equality + leaf-geometry asserts), so duel and footprint can
   never disagree about what an arm is.
@@ -103,14 +117,21 @@ def outcome_label(winner) -> str:
 def duel_key(seed: int):
     """The fixed env key both arms consume (train() greedy-gate derivation).
 
-    `train()` splits `PRNGKey((seed + 7919) & 0xFFFFFFFF)` into the
-    random-greedy and heuristic-greedy legs and reuses them at every eval;
-    the heuristic leg key is this duel's key, so a duel baseline at seed S
-    is the same dice sequence the greedy gate scored at --seed S.
+    `train()` derives `greedy_eval_keys = split(PRNGKey((seed + 7919) &
+    0xFFFFFFFF))` and unpacks `_k_eval, _k_heur = greedy_eval_keys`, so
+    the heuristic leg is `split(...)[1]` -- this duel's key, not the
+    pre-split `PRNGKey(...)`. Caveat: duel subset lanes draw from that
+    shared stream over `Random(seed).sample` rows and differ from the
+    full-corpus gate lanes in subset sampling, so this is the same
+    derivation the greedy gate scored at --seed S, not the same
+    per-board dice as a full-corpus gate row. Pairing is intact: the
+    key is created once in `run_duel` and both arms consume it
+    identically.
     """
     import jax
 
-    return jax.random.PRNGKey((int(seed) + 7919) & 0xFFFFFFFF)
+    return jax.random.split(
+        jax.random.PRNGKey((int(seed) + 7919) & 0xFFFFFFFF))[1]
 
 
 def eval_length(cfg) -> int:
@@ -192,30 +213,48 @@ def resolve_pack(payload, base_params, checkpoint, pack_arg=None):
     encounter-pack ancestor walk) so duel boards are the boards footprint
     screened. Returns (path, source_info); exits naming the fix when no
     pack resolves.
+
+    A selfplay checkpoint (feat 49, `board_source_info` source
+    `"selfplay"`) is refused outright regardless of `--pack`: an encounter
+    duel cannot play it, and a supplied pack must not launder it into one.
+    An explicit `--pack` that fails to resolve is likewise a hard error
+    naming that path -- it never silently falls back to the checkpoint
+    pack, which would duel the wrong boards under the user's `--pack`.
+    Only the default path (no `--pack`) resolves via the checkpoint.
     """
     import wsp_read as wr
 
     checkpoint = pathlib.Path(checkpoint)
     source = wr.board_source_info(payload, params=base_params,
                                   checkpoint=checkpoint)
-    candidates = []
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if source.get("source") == "selfplay":
+        raise SystemExit(
+            "unsupported checkpoint format for encounter duel; "
+            "use tools/wsp_fight.py for selfplay models "
+            "(board source %s, feat_dim=%r)"
+            % (source["source"], source.get("feat_dim")))
     if pack_arg:
+        # Explicit --pack is a file, or a dir holding the checkpoint's
+        # named basename -- checked directly, without wsp_read's global
+        # search, so an unresolvable --pack can never silently land on
+        # the checkpoint pack (or any other same-basename pack).
         given = pathlib.Path(pack_arg).expanduser()
         if given.is_file():
             return given.resolve(), source
-        resolved = wr.resolve_encounter_pack(payload.get("data"),
-                                             pack_dir=str(given),
-                                             checkpoint=checkpoint)
-        if resolved:
-            return resolved, source
-        candidates.append(str(given))
+        basename = pathlib.Path(str(data)).name if data else ""
+        candidate = given / basename if basename else None
+        if candidate is not None and candidate.is_file():
+            return candidate.resolve(), source
+        raise SystemExit(
+            "explicit --pack %s does not resolve to an encounter pack "
+            "(checkpoint data %r, board source %s); refusing to fall back "
+            "to the checkpoint pack" % (given, data, source["source"]))
     if source.get("pack"):
         return pathlib.Path(source["pack"]), source
-    resolved = wr.resolve_encounter_pack(payload.get("data"),
-                                         checkpoint=checkpoint)
+    resolved = wr.resolve_encounter_pack(data, checkpoint=checkpoint)
     if resolved:
         return resolved, source
-    data = payload.get("data") if isinstance(payload, dict) else None
     if data and pathlib.Path(str(data)).is_file():
         return pathlib.Path(str(data)).resolve(), source
     raise SystemExit(
@@ -317,7 +356,12 @@ def run_duel(checkpoint, arm_path, boards=256, seed=7, pack_arg=None):
         "pack_boards_total": total,
         "boards_requested": int(boards),
         "seed": int(seed),
-        "key_derivation": "PRNGKey((seed + 7919) & 0xFFFFFFFF) (train greedy-gate heuristic leg)",
+        "key_derivation": (
+            "split(PRNGKey((seed + 7919) & 0xFFFFFFFF))[1] "
+            "(train greedy-gate heuristic leg); duel subset lanes draw "
+            "from the shared stream and differ from full-corpus gate "
+            "lanes in subset sampling; key created once, both arms "
+            "identical"),
         "length": eval_length(base_cfg),
         "opponent": "heuristic",
         "player": "greedy",
