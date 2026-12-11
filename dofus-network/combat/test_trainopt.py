@@ -17,7 +17,12 @@
     stopped before any full eval falls back to the best mid-eval
     checkpoint for saving. Pins: the pure `_eval_plan` arithmetic, the
     parser default, and tiny real `train()` runs recording the board
-    count each eval rollout actually received.
+    count each eval rollout actually received. Report gating
+    (w49-optfix2): top-level `mobs_total`/`mobs_beaten`/`all_mobs_beaten`
+    are full-corpus claims (`selection == "best_eval"` only, else
+    0/0/False with subset counts in `mid_eval_mobs_*`), the gated shape
+    cannot BEATEN/PROMOTE in the real `_ladder_exit`, and the resolved
+    empirical-kits path (not the raw arg) keys the baseline cache.
 
 Choice, per the dispatch: the cache-hit proof is unit-level (counting
 compute through `_cached_baseline_row`) plus one integration pass where
@@ -51,6 +56,21 @@ def _cfg(**over):
     base = {"allies": 1, "enemies": 1, "spells": 2, "max_rounds": 2}
     base.update(over)
     return train.Config(**base)
+
+
+def _ladder_exit_fn():
+    """Real rendered-entry `_ladder_exit` (test_ladderbudget pattern)."""
+    import importlib.util
+    path = (Path(__file__).resolve().parent.parent
+            / "tools" / "build_encounter_training.py")
+    spec = importlib.util.spec_from_file_location(
+        "build_encounter_training_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    text = mod._render_entry({})
+    ns = {"__file__": "kaggle_entry.py", "__name__": "trainopt_entry"}
+    exec(compile(text, "kaggle_entry.py", "exec"), ns)
+    return ns["_ladder_exit"]
 
 
 class BaselineCacheKeyTest(unittest.TestCase):
@@ -129,6 +149,19 @@ class BaselineCacheKeyTest(unittest.TestCase):
         other = Path(self._tmp.name) / "other.npz"
         other.write_bytes(self.data.read_bytes())
         self.assertNotEqual(self._key(), self._key(data=other))
+
+    def test_resolved_default_kits_matches_explicit_default(self):
+        # train() setup resolves a falsy --empirical-kits to
+        # DEFAULT_EMPIRICAL_KITS and threads that resolved path into
+        # the cache key; resolved identity must match explicit.
+        resolved = Path(None or train.DEFAULT_EMPIRICAL_KITS)
+        over = {"opponent_arg": "empirical", "opponent": "heuristic"}
+        self.assertEqual(
+            self._key(empirical_kits=resolved, **over),
+            self._key(empirical_kits=str(train.DEFAULT_EMPIRICAL_KITS),
+                      **over))
+        self.assertNotEqual(self._key(empirical_kits=None, **over),
+                            self._key(empirical_kits=resolved, **over))
 
     def test_mutation_isolation_both_directions(self):
         source = {"baseline_boards": 64, "nested": {"win": 0.25}}
@@ -213,6 +246,31 @@ class EvalPlanTest(unittest.TestCase):
         args = train.build_parser().parse_args(
             ["--data", "x.npz", "--eval-boards-mid", "0"])
         self.assertEqual(args.eval_boards_mid, 0)
+
+
+class MidFallbackLadderExitTest(unittest.TestCase):
+    """Gated 0/0 report shape fed to the real `_ladder_exit` (no jax)."""
+
+    KW = dict(attempts_max=14, promote_deficit=5, plateau_patience=5,
+              plateau_min_attempts=8)
+
+    def test_zero_zero_shape_neither_beaten_nor_promote(self):
+        exit_fn = _ladder_exit_fn()
+        # Builder caller shape after one best-mid fallback attempt:
+        # history=[0], tier_best_mobs=0, tier_best_g1=None (best_iter=0
+        # matches no row), mobs_total/all_beaten from the gated report.
+        kw = dict(mobs_total=0, all_beaten=False, tier_best_mobs=0,
+                  tier_best_g1=None, **self.KW)
+        self.assertIsNone(exit_fn([0], **kw))
+        # g1 satisfied alone cannot promote: falsy mobs_total guards
+        # the deficit arithmetic (`mobs_total and tier_best >= ...`).
+        self.assertIsNone(
+            exit_fn([0], **{**kw, "tier_best_g1": 0.97}))
+        # A long zero history can plateau-advance on attempt count
+        # alone, but never carries BEATEN/PROMOTE semantics.
+        self.assertEqual(
+            exit_fn([0] * 10, **{**kw, "tier_best_g1": 0.97}),
+            "PLATEAU-ADVANCE")
 
 
 @unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
@@ -316,6 +374,16 @@ class TrainOptIntegrationTest(unittest.TestCase):
             self.assertEqual(report["best_iter"], 6)
             self.assertEqual(report["selection"], "best_eval")
             self.assertEqual(report["eval_boards_mid"], 4)
+            # Top-level counts are the full corpus (best_eval only);
+            # the best mid subset saw only the first mob.
+            self.assertEqual(report["mobs_total"], 2)
+            self.assertEqual(
+                report["mobs_beaten"],
+                sum(1 for m in report["per_mob"].values() if m["beaten"]))
+            self.assertEqual(
+                report["all_mobs_beaten"],
+                all(m["beaten"] for m in report["per_mob"].values()))
+            self.assertEqual(report["mid_eval_mobs_total"], 1)
             # Report denominators are the full corpus, not the subset.
             self.assertEqual(report["per_mob"]["777"]["boards"], 4)
             self.assertEqual(report["per_mob"]["888"]["boards"], 12)
@@ -336,6 +404,10 @@ class TrainOptIntegrationTest(unittest.TestCase):
                              [False, False])
             self.assertEqual([rows[i]["eval_boards"] for i in (1, 2)], [8, 8])
             self.assertEqual(report["selection"], "best_eval")
+            self.assertEqual(report["mobs_total"], 2)
+            # Legacy full evals never run a subset eval: mid fields 0/0.
+            self.assertEqual(report["mid_eval_mobs_total"], 0)
+            self.assertEqual(report["mid_eval_mobs_beaten"], 0)
             self.assertIn(report["best_iter"], (1, 2))
             best_row = rows[report["best_iter"]]
             self.assertIsNotNone(best_row.get("eval_heuristic_player_win"))
@@ -371,6 +443,27 @@ class TrainOptIntegrationTest(unittest.TestCase):
             # Report per_mob is the saved (mid) checkpoint's subset gate.
             self.assertEqual(report["per_mob"]["777"]["boards"], 4)
             self.assertNotIn("888", report["per_mob"])
+            # Gated top level: subset counts never pose as corpus truth.
+            self.assertEqual(report["mobs_total"], 0)
+            self.assertEqual(report["mobs_beaten"], 0)
+            self.assertIs(report["all_mobs_beaten"], False)
+            # Subset counts survive only in the additive mid fields.
+            self.assertEqual(report["mid_eval_mobs_total"], 1)
+            self.assertEqual(report["mid_eval_mobs_total"],
+                             len(report["per_mob"]))
+            self.assertEqual(
+                report["mid_eval_mobs_beaten"],
+                sum(1 for m in report["per_mob"].values() if m["beaten"]))
+            # Feeding the gated report (builder caller shape) into the
+            # real _ladder_exit cannot exit BEATEN (or PROMOTE) on att1.
+            outcome = _ladder_exit_fn()(
+                [report["mobs_beaten"]], mobs_total=report["mobs_total"],
+                all_beaten=bool(report["all_mobs_beaten"]),
+                tier_best_mobs=report["mobs_beaten"], tier_best_g1=None,
+                attempts_max=14, promote_deficit=5, plateau_patience=5,
+                plateau_min_attempts=8)
+            self.assertIsNone(outcome)
+            self.assertNotEqual(outcome, "BEATEN")
             # A valid checkpoint was saved: the returned payload is on disk.
             out = Path(tmp) / "out.pkl"
             self.assertTrue(out.is_file())
@@ -415,6 +508,34 @@ class TrainOptIntegrationTest(unittest.TestCase):
                                    mid=4, seed=9)
                 self._run(args3)
                 self.assertEqual(len(compute_calls), 2)
+
+    def test_empirical_kits_falsy_resolves_to_default_cache_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = self._corpus(tmp, B=16, n_first_mob=4)
+            compute_calls = []
+            real_compute = train._compute_baseline_row
+
+            def counting(*a, **k):
+                compute_calls.append(1)
+                return real_compute(*a, **k)
+
+            with mock.patch.object(train, "_compute_baseline_row", counting):
+                # Falsy --empirical-kits resolves to the default kits
+                # in setup; the explicit default must hit the same key
+                # (the tiny corpus has no spell_ids, so setup falls
+                # back to heuristic before any kits load).
+                args1 = self._args(
+                    tmp, corpus, 16, iters=0, eval_every=2, mid=4,
+                    extra=["--opponent", "empirical",
+                           "--empirical-kits", ""])
+                self._run(args1)
+                args2 = self._args(
+                    tmp, corpus, 16, iters=0, eval_every=2, mid=4,
+                    extra=["--opponent", "empirical",
+                           "--empirical-kits",
+                           str(train.DEFAULT_EMPIRICAL_KITS)])
+                self._run(args2)
+                self.assertEqual(len(compute_calls), 1)
 
 
 if __name__ == "__main__":
