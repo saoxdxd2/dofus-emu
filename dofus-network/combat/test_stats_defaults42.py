@@ -49,7 +49,12 @@ GENERATOR = DN / "tools" / "generate_encounters.py"
 # A/B verified by stash this wave -- base main and this diff hash
 # bit-identical (93a11332...), i.e. the summon-retention diff leaves the
 # legacy (regime=None) build byte-identical while the pin was stale.
-LEGACY_SHA256 = "93a113328f543f929778ebe136eff98e96d982bdabd0b346c8c6e288402e2c6a"
+# w49-gereg re-baseline (integration w49sumfix1, main@d9a95dc): gereg
+# registered the additive spell_buff_duration key (WAVE2_PHYSICS_KEYS
+# buff_duration) in build_dataset.build; main alone hashes 3192cb69...
+# and the summonfix diff leaves that legacy build byte-identical
+# (combined staging hashes the same 3192cb69...), i.e. the pin was stale.
+LEGACY_SHA256 = "3192cb698cb0f075b689ba598d842b162aeb6e49eb96401027d1e6c86af05ad7"
 
 EXPECTED_REGIME = {
     "ap_max": 12.0,
