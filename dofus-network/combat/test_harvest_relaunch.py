@@ -190,6 +190,64 @@ def test_stage_refuses_staging_overlapping_source(tmp_path):
         hr.stage(slot, slot / "warmstarts")
 
 
+def test_stage_force_second_slot_overwrite_warns_and_accumulates_sources(
+        tmp_path, capsys):
+    # Cross-slot collision (the same-slot restage alone missed this):
+    # a SECOND slot dir restaged with --force overwrites the first
+    # slot's same-class warmstarts, warns on stderr naming each dest
+    # + prior provenance, and the manifest keeps both slot dirs.
+    slot_a = make_slot(tmp_path)  # cra default+boss, sram default
+    staging = tmp_path / "warmstarts"
+    first = hr.stage(slot_a, staging)
+    assert first["sources"] == [str(slot_a)]
+    assert first["source_dir"] == str(slot_a)
+    capsys.readouterr()
+
+    slot_b = tmp_path / "slot1"
+    slot_b.mkdir()
+    cra_default_v2 = b"cra-default-v2-bytes"
+    cra_boss_v2 = b"cra-boss-v2-bytes!!"
+    (slot_b / "encounter_policy_cra_default.pkl").write_bytes(cra_default_v2)
+    (slot_b / "encounter_policy_cra_boss.pkl").write_bytes(cra_boss_v2)
+    (slot_b / "report_cra_default.json").write_text(json.dumps({
+        "mobs_beaten": 99, "best_iter": 1}))
+
+    second = hr.stage(slot_b, staging, force=True)
+    err = capsys.readouterr().err
+    assert "warning" in err
+    assert "overwriting" in err
+    assert "warmstart_cra_default.pkl" in err
+    assert "warmstart_cra_boss.pkl" in err
+    # Prior manifest provenance named for the overwritten dests.
+    assert "encounter_policy_cra_default.pkl" in err  # prior entry source
+    assert str(slot_a) in err  # prior source_dir
+    assert _md5(CRA_DEFAULT) in err  # prior entry md5
+
+    # Content is the second slot's; the sram row from slot A survives.
+    assert (staging / "warmstart_cra_default.pkl").read_bytes() == cra_default_v2
+    assert (staging / "warmstart_cra_boss.pkl").read_bytes() == cra_boss_v2
+    assert (staging / "warmstart_sram_default.pkl").read_bytes() == SRAM_DEFAULT
+
+    # sources accumulates (append on merge, dedupe); source_dir retained
+    # as the latest call for schema compatibility.
+    assert second["sources"] == [str(slot_a), str(slot_b)]
+    assert second["source_dir"] == str(slot_b)
+    on_disk = json.loads((staging / "manifest.json").read_text())
+    assert on_disk["sources"] == [str(slot_a), str(slot_b)]
+    by_dest = {f["dest"]: f for f in second["files"]}
+    assert sorted(by_dest) == ["warmstart_cra_boss.pkl",
+                                "warmstart_cra_default.pkl",
+                                "warmstart_sram_default.pkl"]
+    assert by_dest["warmstart_cra_default.pkl"]["md5"] == _md5(cra_default_v2)
+    assert by_dest["warmstart_cra_default.pkl"]["mobs_beaten"] == 99
+    assert by_dest["warmstart_sram_default.pkl"]["md5"] == _md5(SRAM_DEFAULT)
+
+    # Restaging slot B again dedupes sources (no repeats).
+    third = hr.stage(slot_b, staging, force=True)
+    capsys.readouterr()
+    assert third["sources"] == [str(slot_a), str(slot_b)]
+
+
 # -- plan ---------------------------------------------------------------------
 
 def test_plan_slot0_quota_override_and_publish_push_shapes(tmp_path, capsys):
@@ -206,7 +264,7 @@ def test_plan_slot0_quota_override_and_publish_push_shapes(tmp_path, capsys):
     assert "--quota-hours-slot0 8.5" in out
     assert "launch_pairs.py --slots 0" in out
     assert ("kaggle kernels push -p "
-            "/home/sao/kaggle-out/pairbundles-v9/slot0") in out
+            "/tmp/opencode/pairbundles-v9/slot0") in out
     assert "env -u KAGGLE_API_TOKEN kaggle" in out  # slot0 env-unset pattern
 
 
@@ -222,7 +280,7 @@ def test_plan_fallback_slot_uses_kaggle_as_and_ignores_slot0_quota(capsys):
     out = capsys.readouterr().out
     assert "--quota-hours-slot0" not in out  # override is slot-0 only
     assert "kaggle_as 3 kernels push -p" in out
-    assert "/home/sao/kaggle-out/pairbundles-v9/slot3" in out
+    assert "/tmp/opencode/pairbundles-v9/slot3" in out
 
 
 def test_plan_default_staging_and_source_dataset(tmp_path, capsys):
@@ -231,3 +289,24 @@ def test_plan_default_staging_and_source_dataset(tmp_path, capsys):
     assert f"--warmstart-dir {hr.DEFAULT_WARMSTART_STAGING}" in out
     assert f"--source-dataset {hr.DEFAULT_SOURCE_DATASET}" in out
     assert "kaggle_as 1" in out
+
+
+def test_default_bundle_root_under_launch_pairs_allowed_out_base():
+    # Pin: the default bundle root must be one launch_pairs.py accepts
+    # (it rejects any --out-root outside ALLOWED_OUT_BASE), so the
+    # printed render command is actually runnable. tools/ is on
+    # sys.path (top of file), same import pattern as harvest_relaunch.
+    import launch_pairs
+
+    assert hr.DEFAULT_BUNDLE_ROOT == Path("/tmp/opencode/pairbundles-v9")
+    assert hr.DEFAULT_BUNDLE_ROOT.is_relative_to(
+        launch_pairs.ALLOWED_OUT_BASE)
+    # Render writes --out-root = bundle root; push points at the
+    # rendered slot<N> dir under it.
+    render = hr.render_command(0)
+    assert render[render.index("--out-root") + 1] == str(
+        hr.DEFAULT_BUNDLE_ROOT)
+    assert str(hr.DEFAULT_BUNDLE_ROOT / "slot0") in " ".join(
+        hr.push_command(0))
+    assert str(hr.DEFAULT_BUNDLE_ROOT / "slot3") in " ".join(
+        hr.push_command(3))
