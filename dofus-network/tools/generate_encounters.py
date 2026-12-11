@@ -483,9 +483,19 @@ def main() -> int:
     # player loadout from first harvested fight
     first = json.loads(sorted((GG / "live_fights").glob("fight_*.json"))[0].read_text(encoding="utf-8"))
     player_spells = first.get("spells") or []
+    # The harvested kit's weapon row (capture spell_id 0, `is_weapon`,
+    # effect-100 weapon-hit line): breed books carry class spells only,
+    # so a `--class-name` kit built from the breed table alone silently
+    # drops the weapon spell the harvested character actually casts.
+    # `kit_for_level` re-appends this exact row (fallback: the
+    # spells.jsonl id-0 level row), and `player_kit_pins` retains it.
+    harvested_weapon = next(
+        (dict(sp) for sp in player_spells
+         if sp.get("is_weapon") or sp.get("id") == 0), None)
     class_spell_ids = None
     kit_cache = {}
     pins_cache = {}
+    by_spell = {}
 
     def player_pins_for(level, kit_rows):
         """Player-slot retention pins for a class kit at `level`.
@@ -493,9 +503,10 @@ def main() -> int:
         Returns {0: [...]} -- slot 0 is the player; enemy slots never
         receive pins (enemy generation is untouched). The pin list is
         `FightAdapter.player_kit_pins`'s retention policy (1 kill /
-        1 heal / 1 summon guaranteed within the 4-spell cap when the
-        class book carries that mechanic at this level; mixed
-        heal+damage spells count as heal-retained), cached per level
+        1 heal / 1 summon / 1 weapon / 1 power-buff guaranteed within
+        the 4-spell cap when the class book carries that mechanic at
+        this level, in that pin order; mixed heal+damage spells count
+        as heal-retained), cached per level
         because boss packs span levels 100..200. No class kit (the
         harvested level-20 character) -> {}: legacy packs unchanged.
         """
@@ -524,6 +535,27 @@ def main() -> int:
                              "ap_cost": lv.get("ap_cost"),
                              "min_range": lv.get("min_range"),
                              "range": lv.get("range")})
+            # Weapon retention at the source: breed books carry no
+            # weapon spell, so append the harvested kit's weapon row
+            # (spell_id 0, effect-100 line) verbatim when present,
+            # else the spells.jsonl id-0 level row at this level.
+            # `player_kit_pins` then guarantees it a slot; without the
+            # row here there is nothing for the pin to retain.
+            if all(r["id"] != 0 for r in rows):
+                if harvested_weapon is not None:
+                    rows.append(dict(harvested_weapon))
+                elif by_spell.get(0) and by_spell[0].get("levels"):
+                    sp0 = by_spell[0]
+                    elig0 = [lv for lv in sp0["levels"]
+                             if (lv.get("min_player_level") or 0) <= level]
+                    lv0 = (max(elig0, key=lambda x: x.get("min_player_level") or 0)
+                           if elig0 else sp0["levels"][0])
+                    rows.append({"id": 0, "name": "spell0", "level": 1,
+                                 "spell_level_id": lv0["level_id"],
+                                 "ap_cost": lv0.get("ap_cost"),
+                                 "min_range": lv0.get("min_range"),
+                                 "range": lv0.get("range"),
+                                 "is_weapon": True})
             kit_cache[level] = rows
         return kit_cache[level]
 
@@ -543,7 +575,9 @@ def main() -> int:
             if not line.strip():
                 continue
             sp = json.loads(line)
-            if sp["spell_id"] in class_spell_ids:
+            # id 0 rides along as the weapon-row fallback for
+            # `kit_for_level` when the harvested kit carries no weapon.
+            if sp["spell_id"] in class_spell_ids or sp["spell_id"] == 0:
                 by_spell[sp["spell_id"]] = sp
         player_spells = kit_for_level(args.player_level)
         print(f"class kit {args.class_name}: {len(player_spells)} spells at level {args.player_level}")
