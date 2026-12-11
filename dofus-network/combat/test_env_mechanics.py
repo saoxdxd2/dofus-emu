@@ -1331,7 +1331,10 @@ class StartOfTurnDamageTests(unittest.TestCase):
                       in zip(seq, seq_zero)]
         self.assertEqual([10.0] * 8, cumulative)
         for key in state:
-            if key == "hp":
+            if key in ("hp", "erosion_total"):
+                # erosion_total is new with per-hit erosion: it books
+                # 10% of the tick damage, so it differs by design
+                # alongside hp when the tick column moves.
                 continue
             np.testing.assert_array_equal(
                 np.asarray(state[key]), np.asarray(state_zero[key]),
@@ -1424,7 +1427,10 @@ class StartOfTurnDamageTests(unittest.TestCase):
                       in zip(seq_open, seq_zero)]
         self.assertEqual([3.0, 3.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0], cumulative)
         for key in state_open:
-            if key == "hp":
+            if key in ("hp", "erosion_total"):
+                # erosion_total is new with per-hit erosion: it books
+                # 10% of the tick damage, so it differs by design
+                # alongside hp when the tick column moves.
                 continue
             np.testing.assert_array_equal(
                 np.asarray(state_open[key]), np.asarray(state_zero[key]),
@@ -1663,7 +1669,10 @@ class EndOfTurnDamageTests(unittest.TestCase):
                       in zip(seq_open, seq_zero)]
         self.assertEqual([0.0, 3.0, 3.0, 6.0, 6.0, 9.0, 9.0, 9.0], cumulative)
         for key in state_open:
-            if key == "hp":
+            if key in ("hp", "erosion_total"):
+                # erosion_total is new with per-hit erosion: it books
+                # 10% of the tick damage, so it differs by design
+                # alongside hp when the tick column moves.
                 continue
             np.testing.assert_array_equal(
                 np.asarray(state_open[key]), np.asarray(state_zero[key]),
@@ -1713,7 +1722,10 @@ class EndOfTurnDamageTests(unittest.TestCase):
         self.assertEqual([0.0, 24.0, 24.0, 48.0, 48.0, 48.0, 48.0, 48.0],
                          cumulative)
         for key in state:
-            if key == "hp":
+            if key in ("hp", "erosion_total"):
+                # erosion_total is new with per-hit erosion: it books
+                # 10% of the tick damage, so it differs by design
+                # alongside hp when the tick column moves.
                 continue
             np.testing.assert_array_equal(
                 np.asarray(state[key]), np.asarray(state_zero[key]),

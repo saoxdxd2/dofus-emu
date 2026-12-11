@@ -188,9 +188,13 @@ class ParityTests(unittest.TestCase):
                         0.0833333358168602, 1.0, 0.6889345843032159, 0.0, 0.0,
                         0.0, 0.30474372950996303, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
                         0.0, 0.0, 0.0, 0.0]))
+        # Their mean hp_ratio reads effective ceilings under erosion:
+        # actor 1 took 20 damage (eroded 2, eff 98) -> 40/98, actor 2
+        # untouched at 60/100; (0.40816328 + 0.6) / 2.
         np.testing.assert_array_equal(
             np.asarray(glob)[0],
-            np.asarray([1.0, 1.0, 0.0625, 1.0, 0.5, 0.4166666567325592,
+            np.asarray([1.0, 1.0, 0.0625, 1.0, 0.504081666469574,
+                        0.4166666567325592,
                         0.4166666567325592, 1.0, 0.0]))
 
     def test_a_zero_rule_column_plays_out_the_same_fight(self):
@@ -429,8 +433,10 @@ class ReviveTests(unittest.TestCase):
             rule={1: ("revive", 1, 0.2, 0)})
         state = initial_state(spec, tables, cfg)
         after = player_turn(state, tables, cfg, 0, target=1)
-        # 40 HP, two casts of 30: dead, then the boss turn start revives at 20% of 100.
-        self.assertEqual(hp_of(after, 1), 20.0)
+        # 40 HP, two casts of 30: dead, then the boss turn start revives at 20%.
+        # Per-hit erosion books 10% of each 30 (6 total), so the revive
+        # fraction reads the effective ceiling 94: 20% of 94 = 18.8.
+        self.assertAlmostEqual(hp_of(after, 1), 18.8, places=5)
         self.assertTrue(bool(np.asarray(after["alive"])[0, 1]))
 
 
