@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import copy
 import gc
+import inspect
 import json
 import os
 import pickle
@@ -196,6 +197,31 @@ def _resolve_eval_boards_mid(args) -> int:
             f"--eval-boards-mid must be >= 0 (0 = legacy full-corpus "
             f"mid evals), got {value}")
     return value
+
+
+def _parser_bool(text):
+    """argparse `type=` for `--eval-greedy[=BOOL]`: true/false spellings.
+
+    `BooleanOptionalAction` rejects an explicit `--eval-greedy=False`
+    (its documented off-switch is `--no-eval-greedy`), but ladder argv
+    and operator docs spell the off form with `=False`; accept both.
+    """
+    v = str(text).strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"expected a boolean, got {text!r}")
+
+
+def _resolve_eval_greedy(args) -> bool:
+    """`--eval-greedy` with the CLI default (True) for hand-built namespaces."""
+    raw = getattr(args, "eval_greedy", True)
+    if raw is None or isinstance(raw, bool):
+        return True if raw is None else raw
+    if isinstance(raw, str):
+        return _parser_bool(raw)
+    return bool(raw)
 
 
 def _eval_plan(it, iters, eval_every, eval_boards_mid, n_boards):
@@ -567,17 +593,53 @@ def _unbeaten_ids(per_mob) -> list:
     return sorted(ids)
 
 
-def _board_weights(monster_np, allies, per_mob, max_w=5.0):
+def _resolve_oversample_unbeaten_weight(args) -> float:
+    """Effective unbeaten-mob weight cap for one `train()` attempt.
+
+    Precedence: explicit `--oversample-unbeaten-weight`, then the legacy
+    explicit `--oversample-max-w` (> 0; the ladder entry passes it from
+    its baked `LADDER_OVERSAMPLE_MAX_W`/env), then
+    `DOFUS_OVERSAMPLE_MAX_W`, then the 12.0 default. Both CLI args use a
+    None/0 sentinel default (rather than a literal 12.0) so an explicit
+    pass is distinguishable from the default; `_board_weights` then
+    hard-caps the result to [1, 12].
+    """
+    def _positive(v):
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if f > 0 else None
+
+    explicit = _positive(getattr(args, "oversample_unbeaten_weight", None))
+    if explicit is not None:
+        return explicit
+    legacy = _positive(getattr(args, "oversample_max_w", 0) or 0)
+    if legacy is not None:
+        return legacy
+    env = _positive(os.environ.get("DOFUS_OVERSAMPLE_MAX_W"))
+    if env is not None:
+        return env
+    return 12.0
+
+
+def _board_weights(monster_np, allies, per_mob, max_w=12.0):
     """Per-board oversampling weights from a prior attempt's `per_mob`.
 
-    Ladder-budget v2 (DESIGN §5): an unbeaten mob weighs `max_w` (5.0 by
-    default, hard-capped [1, 5]), a beaten-but-fragile mob (win_rate < 0.5)
-    weighs 2.0, everything else floors at 1.0. A board's weight is the max
-    over its enemy mobs. If boosted boards (weight > 1) would take more
-    than 30% of total weight mass, the excess (w-1) over floor boards is
-    scaled down uniformly until their share is exactly 30% -- when every
-    board is boosted, or boosted boards alone already exceed 30% at floor
-    weight, no scaling can reach 30% and the honest share is reported.
+    Ladder-budget v2 (DESIGN §5), strengthened (w49-stubbornfix2): an
+    unbeaten mob weighs `max_w` (12.0 by default, hard-capped [1, 12]),
+    a beaten-but-fragile mob (win_rate < 0.5) weighs 2.0, everything else
+    floors at 1.0. A board's weight is the max over its enemy mobs. If
+    boosted boards (weight > 1) would take more than 30% of total weight
+    mass, the excess is scaled down tier-first: fragile boards scale
+    toward the floor first and the unbeaten tier keeps its full weight
+    whenever unbeaten mass plus fragile-at-floor fits the 30% target.
+    Unbeaten boards scale (proportionally, excess-only, weight never
+    below the 1.0 floor) only when they must to reach exactly 30% --
+    the old uniform scaling collapsed every boost to the floor once
+    boosted boards alone exceeded the target mass. When every board is
+    boosted, or boosted boards alone already exceed 30% at floor weight,
+    no scaling can reach 30% and the honest share is reported.
     Returns (weights float64[N], stats dict).
     """
     monster_np = np.asarray(monster_np)
@@ -590,10 +652,10 @@ def _board_weights(monster_np, allies, per_mob, max_w=5.0):
     try:
         cap = float(max_w)
     except (TypeError, ValueError):
-        cap = 5.0
+        cap = 12.0
     if not cap > 0:
-        cap = 5.0
-    cap = min(5.0, max(1.0, cap))
+        cap = 12.0
+    cap = min(12.0, max(1.0, cap))
     mob_w: Dict[int, float] = {}
     unbeaten_mobs = 0
     for mid, m in per_mob.items():
@@ -631,11 +693,39 @@ def _board_weights(monster_np, allies, per_mob, max_w=5.0):
         share = float(weights[boosted].sum()) / total if total > 0 else 0.0
         if share > 0.30 and floor_boards > 0:
             target = 0.30 / 0.70 * floor_boards
-            excess = float((weights[boosted] - 1.0).sum())
-            if excess > 0:
-                s = (target - float(boosted.sum())) / excess
-                s = min(1.0, max(0.0, s))
-                weights[boosted] = 1.0 + s * (weights[boosted] - 1.0)
+            # Tier by pre-scaling weight: unbeaten boards sit at the cap
+            # (a fragile board also lands there when cap <= 2, which correctly
+            # makes it unbeaten-tier: there is no cheaper tier to sacrifice).
+            unbeaten_mask = boosted & (weights >= cap)
+            fragile_mask = boosted & ~unbeaten_mask
+            if bool(fragile_mask.any()):
+                n_fragile = int(fragile_mask.sum())
+                unbeaten_mass = float(weights[unbeaten_mask].sum())
+                fragile_target = target - unbeaten_mass
+                if fragile_target >= n_fragile:
+                    excess_f = float((weights[fragile_mask] - 1.0).sum())
+                    if excess_f > 0:
+                        s_f = (fragile_target - n_fragile) / excess_f
+                        s_f = min(1.0, max(0.0, s_f))
+                        weights[fragile_mask] = (
+                            1.0 + s_f * (weights[fragile_mask] - 1.0))
+                else:
+                    weights[fragile_mask] = 1.0
+            # Unbeaten tier scales only if the post-fragile mass still
+            # busts the target; excess-only scaling keeps every weight
+            # >= 1.0 (never 0). When even unbeaten-at-floor busts the
+            # target the share stays honestly above 30% (log above).
+            if (bool(unbeaten_mask.any())
+                    and float(weights[boosted].sum()) > target):
+                n_unbeaten = int(unbeaten_mask.sum())
+                fragile_mass = float(weights[fragile_mask].sum())
+                unbeaten_target = target - fragile_mass
+                excess_u = float((weights[unbeaten_mask] - 1.0).sum())
+                if excess_u > 0:
+                    s_u = (unbeaten_target - n_unbeaten) / excess_u
+                    s_u = min(1.0, max(0.0, s_u))
+                    weights[unbeaten_mask] = (
+                        1.0 + s_u * (weights[unbeaten_mask] - 1.0))
     boosted = weights > 1.0
     total = float(weights.sum())
     stats["n_boosted_boards"] = int(boosted.sum())
@@ -1513,6 +1603,30 @@ def make_eval_chunked_rollout(cfg: Config, length: int, opponent: str = "random"
     return chunked
 
 
+def _make_eval_chunked_rollout_with_player(cfg: Config, length: int,
+                                           opponent: str, blind: tuple,
+                                           player: str):
+    """`make_eval_chunked_rollout(..., player=player)`, wrapper-tolerant.
+
+    External wrappers of `make_eval_chunked_rollout` that predate the
+    `player` kwarg (test recorders patching the module attribute) would
+    raise TypeError on the greedy construction; detect the parameter
+    instead and fall back to their legacy (sampled) rollout so such
+    wrappers keep recording the evals they always recorded. The real
+    factory always accepts `player`.
+    """
+    make = make_eval_chunked_rollout
+    try:
+        params = inspect.signature(make).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if ("player" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())):
+        return make(cfg, length, opponent=opponent, blind=blind,
+                    player=player)
+    return make(cfg, length, opponent=opponent, blind=blind)
+
+
 def make_baseline_rollout(cfg: Config, length: int):
     """Both sides on the scripted opponent: the environment's fair-fight rate."""
     def rollout(state0, tables):
@@ -1593,8 +1707,9 @@ def _compute_baseline_row(cfg: Config, length: int, state0, tables,
     return baseline_row
 
 
-def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Config] = None):
-    """Training-only terminal return: a round-cap draw is a loss, not a draw.
+def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Config] = None,
+                           final_max_hp=None):
+    """Training-only terminal return: cap-draw partial credit (w49-stubbornfix2).
 
     `env.terminal_reward` is untouched (eval/heuristic semantics keep
     winner==2 at 0); this shaping lives only in `prepare_batch`, the one
@@ -1602,13 +1717,20 @@ def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Con
     and `final_hp` separates them exactly:
 
     * cap/timeout -- both teams still have a living actor at the end, so
-      nobody was killed: -1 for the acting team. Failure to kill is a loss.
-      With the terminal-only return this removes the stall premium measured
-      on held-out boards (pass-only draws ~14% vs ~0.4% heuristic mirror):
-      a stalling policy now scores exactly like a losing one, so there is
-      nothing left to farm. No per-step cost is added: it would tax long
-      legitimate wins and, under the broadcast terminal return, distort
-      every value target rather than just the stall tie this replaces.
+      nobody was killed: partial credit
+      `clamp(acting_hp_frac - other_hp_frac, -1, 0)` when `final_max_hp`
+      is available, where each side's fraction is its fighters' summed
+      final HP over summed max HP (per-actor slots only; summon pools
+      are a separate env field and are excluded). For the trained
+      player (team 0) this is exactly
+      `clamp(player_hp_frac - enemy_hp_frac, -1, 0)`; team 1 mirrors it,
+      keeping self-play symmetric. ~90% of stubborn non-wins are cap
+      draws (e.g. 81% enemy HP left): the old flat -1 gave those episodes
+      no gradient distinguishing a near-kill from a stall, while this
+      credit is still <= 0 and strictly better only by HP margin
+      actually banked. Without `final_max_hp` the fractions are
+      unknowable and the legacy flat -1 stands (real rollouts always
+      carry `final_max_hp`; direct legacy callers keep the old pin).
     * mutual death -- no living actor on either side (simultaneous trade,
       reflect/DoT double-kill): 0, unchanged. Both sides did kill the
       other; that is a genuine draw, not a stall, and scoring it -1 would
@@ -1618,10 +1740,10 @@ def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Con
       -1), which already scores an unfinished episode as a loss.
 
     In heuristic-opponent training only player-team (team 0) steps are
-    valid, so the enemy side's shaped -1 on a cap draw is never trained
-    on; in self-play the cap draw is -1 for both teams symmetrically.
-    Without `final_hp`/`cfg` the cap-vs-mutual split is unknowable and the
-    env return is returned unchanged (real rollouts always carry final_hp).
+    valid. Without `final_hp`/`cfg` the cap-vs-mutual split is unknowable
+    and the env return is returned unchanged (real rollouts always carry
+    final_hp). No other shaping is added; GAE/returns are untouched
+    beyond this terminal value.
     """
     base = terminal_reward(winner, acting_team)
     if final_hp is None or cfg is None:
@@ -1630,7 +1752,21 @@ def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Con
     player_alive = jnp.any(final_hp[..., :cfg.allies] > 0, axis=-1)
     enemy_alive = jnp.any(final_hp[..., cfg.allies:] > 0, axis=-1)
     cap_draw = (jnp.asarray(winner) == 2) & player_alive & enemy_alive
-    return jnp.where(cap_draw, jnp.float32(-1.0), base).astype(jnp.float32)
+    if final_max_hp is None:
+        return jnp.where(cap_draw, jnp.float32(-1.0), base).astype(jnp.float32)
+    final_max_hp = jnp.asarray(final_max_hp)
+
+    def _frac(hp, max_hp):
+        denom = jnp.sum(max_hp, axis=-1)
+        return jnp.sum(hp, axis=-1) / jnp.where(denom > 0, denom, 1.0)
+
+    player_frac = _frac(final_hp[..., :cfg.allies], final_max_hp[..., :cfg.allies])
+    enemy_frac = _frac(final_hp[..., cfg.allies:], final_max_hp[..., cfg.allies:])
+    player_partial = jnp.clip(player_frac - enemy_frac, -1.0, 0.0)
+    enemy_partial = jnp.clip(enemy_frac - player_frac, -1.0, 0.0)
+    partial = jnp.where(jnp.asarray(acting_team) == 0,
+                        player_partial, enemy_partial)
+    return jnp.where(cap_draw, partial, base).astype(jnp.float32)
 
 
 def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Array]:
@@ -1651,7 +1787,11 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
         final_hp = traj.get("final_hp")
         if final_hp is not None:
             final_hp = final_hp[:, None, :, :]
-        ret = shaped_terminal_reward(winner, team, final_hp, cfg).reshape(D, T * B)
+        final_max_hp = traj.get("final_max_hp")
+        if final_max_hp is not None:
+            final_max_hp = final_max_hp[:, None, :, :]
+        ret = shaped_terminal_reward(
+            winner, team, final_hp, cfg, final_max_hp=final_max_hp).reshape(D, T * B)
         learned = _merge_time_device(traj["learned"])
         valid = (~_merge_time_device(traj["done_before"])) & learned
         flat["ret"] = ret
@@ -1678,7 +1818,11 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
     final_hp = traj.get("final_hp")
     if final_hp is not None:
         final_hp = final_hp[None, :, :]
-    ret = shaped_terminal_reward(winner, team, final_hp, cfg).reshape(T * B)
+    final_max_hp = traj.get("final_max_hp")
+    if final_max_hp is not None:
+        final_max_hp = final_max_hp[None, :, :]
+    ret = shaped_terminal_reward(
+        winner, team, final_hp, cfg, final_max_hp=final_max_hp).reshape(T * B)
     learned = traj["learned"].reshape(T * B)
     valid = (~traj["done_before"]).reshape(T * B) & learned
     flat["ret"] = ret
@@ -1918,15 +2062,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 _monster_np_w = (np.asarray(spec["monster_id"])
                                  if "monster_id" in spec
                                  else np.zeros(spec["hp"].shape, dtype=np.int64))
-                try:
-                    _max_w = float(getattr(args, "oversample_max_w", 0) or 0)
-                except (TypeError, ValueError):
-                    _max_w = 0.0
-                if _max_w <= 0:
-                    try:
-                        _max_w = float(os.environ.get("DOFUS_OVERSAMPLE_MAX_W", "5"))
-                    except (TypeError, ValueError):
-                        _max_w = 5.0
+                _max_w = _resolve_oversample_unbeaten_weight(args)
                 _weights_w, _stats_w = _board_weights(
                     _monster_np_w, cfg.allies, _per_mob_w, _max_w)
                 _seed_w = int(getattr(args, "oversample_seed", 0) or 0)
@@ -1950,6 +2086,27 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                                             blind=blind)
     eval_heur = make_eval_chunked_rollout(cfg, length, opponent="heuristic",
                                           blind=blind)
+    # Greedy beaten gate (w49-stubbornfix2): full-corpus evals -- the sole
+    # authority for mobs_beaten/top-level counts/best_iter -- run the
+    # player greedily (argmax) on a fixed key derived from --seed, instead
+    # of one sampled realization split from the training stream per eval.
+    # Subset mid-evals stay on the sampled rollouts above; the heuristic
+    # baseline row is params-free and unchanged. Dice/opponent-random
+    # draws inside the greedy rollouts consume the fixed keys, so the
+    # gate is deterministic run-to-run for a given --seed. --no-eval-greedy
+    # (or --eval-greedy=False) restores the legacy sampled gate.
+    eval_greedy_enabled = _resolve_eval_greedy(args)
+    eval_random_greedy = None
+    eval_heur_greedy = None
+    greedy_eval_keys = None
+    if eval_greedy_enabled:
+        eval_random_greedy = _make_eval_chunked_rollout_with_player(
+            cfg, length, opponent="random", blind=blind, player="greedy")
+        eval_heur_greedy = _make_eval_chunked_rollout_with_player(
+            cfg, length, opponent="heuristic", blind=blind, player="greedy")
+        _eval_seed = int(getattr(args, "seed", 1) or 0)
+        greedy_eval_keys = jax.random.split(
+            jax.random.PRNGKey((_eval_seed + 7919) & 0xFFFFFFFF))
     # One jitted Adam step for the whole run (same jit distill_beam applies
     # to adam_update); lr is constant per run, so this compiles once.
     adam_step = jax.jit(adam_update)
@@ -2223,12 +2380,21 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 _ev_first = first_np[:_n_eval]
                 _ev_monster = monster_np[:_n_eval]
                 _ev_rule = rule_kind_np[:_n_eval] if rule_kind_np is not None else None
-            key, k_eval, k_heur = jax.random.split(key, 3)
-            final = eval_random(params, _ev_state0, _ev_tables, k_eval)
-            w = np.asarray(final["winner"])
-            row["eval_random_player_win"] = float((w == 0).mean())
-            row["eval_random_draw"] = float((w == 2).mean())
-            final = eval_heur(params, _ev_state0, _ev_tables, k_heur)
+            _greedy_gate = bool(eval_greedy_enabled and _eval_full)
+            if _greedy_gate:
+                _k_eval, _k_heur = greedy_eval_keys
+                final = eval_random_greedy(params, _ev_state0, _ev_tables, _k_eval)
+                w = np.asarray(final["winner"])
+                row["eval_random_player_win"] = float((w == 0).mean())
+                row["eval_random_draw"] = float((w == 2).mean())
+                final = eval_heur_greedy(params, _ev_state0, _ev_tables, _k_heur)
+            else:
+                key, k_eval, k_heur = jax.random.split(key, 3)
+                final = eval_random(params, _ev_state0, _ev_tables, k_eval)
+                w = np.asarray(final["winner"])
+                row["eval_random_player_win"] = float((w == 0).mean())
+                row["eval_random_draw"] = float((w == 2).mean())
+                final = eval_heur(params, _ev_state0, _ev_tables, k_heur)
             w = np.asarray(final["winner"])
             row["eval_heuristic_player_win"] = float((w == 0).mean())
             row["eval_heuristic_draw"] = float((w == 2).mean())
@@ -2243,6 +2409,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             # separates subset metrics from full-corpus authority.
             row["eval_boards"] = int(_n_eval)
             row["eval_subset"] = bool(not _eval_full)
+            row["eval_greedy"] = bool(_greedy_gate)
             last_per_mob = _per_mob_win_rates(_ev_monster, cfg.allies, w)
             last_per_rule = _per_rule_win_rates(_ev_rule, cfg.allies, w)
             _unb = _unbeaten_ids(last_per_mob)
@@ -2427,8 +2594,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="seed for the training-corpus resample (independent of "
                         "--seed, which drives the jax training stream)")
     p.add_argument("--oversample-max-w", type=float, default=0.0,
-                   help="unbeaten-mob board weight cap (0 = env "
-                        "DOFUS_OVERSAMPLE_MAX_W, else 5)")
+                   help="legacy unbeaten-mob board weight cap, hard-capped "
+                        "at 12 (0 = --oversample-unbeaten-weight / env "
+                        "DOFUS_OVERSAMPLE_MAX_W, else 12); the ladder entry "
+                        "passes this from its baked constant")
+    p.add_argument("--oversample-unbeaten-weight", type=float, default=None,
+                   help="unbeaten-mob board weight (effective default 12; "
+                        "explicit pass wins over --oversample-max-w and the "
+                        "env; hard-capped [1, 12] in _board_weights)")
     p.add_argument("--hidden", type=int, default=96)
     p.add_argument("--layers", type=int, default=2)
     p.add_argument("--devices", type=int, default=0,
@@ -2441,6 +2614,17 @@ def build_parser() -> argparse.ArgumentParser:
                         "from best_iter/best-checkpoint selection; the final "
                         "iter always evals the full corpus (0 = legacy "
                         "full-corpus intermediate evals)")
+    p.add_argument("--eval-greedy", nargs="?", const=True, default=True,
+                   type=_parser_bool, metavar="BOOL",
+                   help="full-corpus evals (mobs_beaten/top-level counts/"
+                        "best_iter authority) use greedy argmax player "
+                        "actions on a fixed --seed-derived key (default "
+                        "true); subset mid-evals stay sampled; "
+                        "--eval-greedy=False or --no-eval-greedy restores "
+                        "the legacy sampled gate")
+    p.add_argument("--no-eval-greedy", action="store_false",
+                   dest="eval_greedy", default=argparse.SUPPRESS,
+                   help="legacy sampled-player full evals (see --eval-greedy)")
     p.add_argument("--save-every", type=int, default=100,
                    help="write a checkpoint every N iterations (0 disables)")
     p.add_argument("--blind", default="",
