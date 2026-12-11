@@ -2766,6 +2766,75 @@ class FightAdapter:
         picked.sort(key=lambda rc: (-_rank_damage(rc[0]), -rc[0]["heal"], -rc[1]))
         return [r for r, _cond in picked]
 
+    def player_kit_pins(self, player_spells: List[dict]) -> List[int]:
+        """Retention pins for the player slot (slot 0): [kill?, heal?, summon?].
+
+        Kit policy (tools/generate_encounters.py passes the result as
+        `pins={0: ...}` into `build`; enemy slots never receive these
+        pins): within the `cfg.spells` cap, one slot is guaranteed to
+        each mechanic the class book carries at this kit's picked
+        levels --
+
+          * kill: a spell whose expanded (792/1160 rider-inlined) level
+            carries effect 141 (`_KILL_IDS`, the same id set
+            `mechanic_columns_jsonl` sets `kill=1.0` from -- 141 is the
+            only `NAMED_KIND` kill id);
+          * heal: a spell whose RAW heal (`expected_damage`'s heal,
+            before `spell_row_from_level` zeroes it on any spell that
+            also deals damage) is > 0. Mixed heal+damage spells count
+            as heal-retained here even though their priced row carries
+            `heal=0` -- selection must not rank them 0; a pure heal
+            (damage == 0) is preferred when the book has one, because
+            its row really carries the heal column;
+          * summon: a spell whose expanded level carries a summon
+            effect (`_SUMMON_IDS`, the set `_summon_ids` prices bodies
+            from).
+
+        One spell may satisfy several categories (e.g. Enutrof 6821 is
+        kill+summon); it is pinned once and frees the slot. Classes
+        lacking a category reserve nothing; a kit with none of the
+        three returns [] and `apply_pins` then reproduces the legacy
+        damage-ranked top-`cfg.spells` kit bit for bit. Representative
+        per category: highest `_rank_damage`, ties to the lowest spell
+        id (heal: pure first, then highest raw heal, then rank).
+        Player path only: this prices `player_spells` rows the same
+        way `build`'s player branch does and never touches an enemy
+        kit.
+        """
+        level_resolver = _level_resolver_for(self.levels)
+        kill_c, heal_c, summon_c = [], [], []
+        for sp in player_spells or []:
+            lv = self.levels.get(sp.get("spell_level_id"))
+            if not lv:
+                continue
+            lvx = _expanded_level_row(lv, level_resolver)
+            row = spell_row_from_level(lvx, None)
+            _sid = row.get("spell_id")
+            if _sid is None:
+                _sid = sp.get("id")
+            if _sid is None:
+                continue
+            sid = int(_sid)
+            rank = _rank_damage(row)
+            eff_ids = {int(e.get("effect_id") or e.get("effectId") or -1)
+                       for e in (lvx.get("effects") or [])
+                       if isinstance(e, dict)}
+            if eff_ids & _KILL_IDS:
+                kill_c.append((-rank, sid))
+            dmg_raw, _elem, heal_raw, _dmin, _dmax = expected_damage(lvx, None)
+            if heal_raw > 0:
+                heal_c.append((0 if dmg_raw == 0 else 1,
+                                -float(heal_raw), -rank, sid))
+            if eff_ids & _SUMMON_IDS:
+                summon_c.append((-rank, sid))
+        pins: List[int] = []
+        for cand in (min(kill_c) if kill_c else None,
+                     min(heal_c) if heal_c else None,
+                     min(summon_c) if summon_c else None):
+            if cand is not None and cand[-1] not in pins:
+                pins.append(cand[-1])
+        return pins
+
     def build(self, fighters: List[dict], player_spells: List[dict],
               pins: Optional[Dict[int, List[int]]] = None,
               map_id: Optional[int] = None,

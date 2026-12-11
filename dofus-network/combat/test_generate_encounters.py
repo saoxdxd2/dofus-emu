@@ -122,6 +122,17 @@ def _generate_boss(out: Path, samples: int = 16, seed: int = 11) -> dict:
         return {k: data[k] for k in data.files}
 
 
+def _generate_boss_class(out: Path, class_name: str, samples: int = 8,
+                         seed: int = 11) -> dict:
+    """A small mech boss pack for one class (no grid: pins are kit logic)."""
+    cmd = [sys.executable, str(GENERATOR), "--samples", str(samples),
+           "--seed", str(seed), "--class-name", class_name,
+           "--mech-tables", "--boss-pack", "--out", str(out)]
+    subprocess.run(cmd, cwd=str(DN), check=True, capture_output=True, text=True)
+    with np.load(out) as data:
+        return {k: data[k] for k in data.files}
+
+
 def _first_team_matches_initiative(pack: dict) -> bool:
     """first_team is the higher-initiative side (ties to the player)."""
     inits, groups, mids = pack["initiative"], pack["group"], pack["monster_id"]
@@ -372,10 +383,83 @@ class BossShufflePackTests(unittest.TestCase):
         for col in ("rule_kind", "rule_p1", "rule_p2", "rule_p3"):
             self.assertIn(col, pack, col)
             self.assertEqual((b, cfg.n_actors), pack[col].shape, col)
-        # Staged boss CLI: the max tier sheet on the player slot.
-        np.testing.assert_array_equal(pack["power"][:, 0], 150.0)
+        # Staged boss CLI: the max tier sheet on the player slot
+        # (slow-descent x0.90 of the default sheet: power 150 -> 135,
+        # res 35 -> 32; stale 150/30 expectation predates that tier).
+        np.testing.assert_array_equal(pack["power"][:, 0], 135.0)
         np.testing.assert_array_equal(
-            pack["res"][:, 0, :], np.full((b, 5), 30.0, dtype=np.float32))
+            pack["res"][:, 0, :], np.full((b, 5), 32.0, dtype=np.float32))
+
+
+class KitPinTests(unittest.TestCase):
+    """w49 kit retention pins: kill/heal/summon survive the top-4 cut.
+
+    Census (spells.jsonl breed books; expanded-row pricing as in
+    `FightAdapter.player_kit_pins`): row-kill (effect 141, incl.
+    792/1160 riders) in 11/16 books -- Osamodas, Enutrof, Sram (74 via
+    rider), Xelor, Eniripsa, Cra (5737/5543 via riders), Sadida,
+    Sacrier, Pandawa (6997 via rider), Masqueraider, Foggernaut;
+    direct-141 only in 8 of those (all but Sram/Cra/Pandawa). Heal
+    (raw, incl. mixed heal+damage) in 6/16: Osamodas, Xelor, Ecaflip
+    (7467, mixed only), Eniripsa, Sadida, Foggernaut. Summon in
+    13/16 (all but Feca/Sram/Iop). Feca carries none of the three, so
+    its pin list is empty and its kit is the legacy damage-top-4.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not (GG / "spawn_pools.jsonl").is_file() or not GG.joinpath("live_fights").is_dir():
+            raise unittest.SkipTest("game-graph data not present")
+        cls.tmp = tempfile.TemporaryDirectory(prefix="w49_kitpin_")
+        tmp = Path(cls.tmp.name)
+        cls.enu_boss = _generate_boss_class(tmp / "enu_boss.npz", "Enutrof")
+        cls.eca = _generate(tmp / "eca.npz", "Ecaflip", 8, mech=True)
+        cls.eni = _generate(tmp / "eni.npz", "Eniripsa", 8, mech=True)
+        cls.feca = _generate(tmp / "feca.npz", "Feca", 8, mech=False)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _player_ids(self, pack):
+        return pack["spell_ids"][:, 0, :]
+
+    def test_boss_pack_kill_spell_survives_in_player_kit(self):
+        pack = self.enu_boss
+        ids = self._player_ids(pack)
+        # Enutrof's only kill spell (6821, also a summon carrier).
+        self.assertTrue(bool((ids == 6821).any(axis=1).all()),
+                        f"kill spell 6821 crowded out: {ids.tolist()}")
+        for b, s in np.argwhere(ids == 6821):
+            self.assertEqual(1.0, float(pack["spell_kill"][b, 0, s]),
+                             "6821 slot must carry spell_kill=1")
+
+    def test_mixed_heal_and_summon_retained(self):
+        # Ecaflip's only heal is 7467 (heal+damage): it counts as
+        # heal-retained even though its priced row carries heal=0
+        # (spell_row_from_level zeroes heal on damaging spells), and
+        # 7459 is its only summon carrier.
+        ids = self._player_ids(self.eca)
+        self.assertTrue(bool((ids == 7467).any(axis=1).all()),
+                        f"mixed-heal 7467 crowded out: {ids.tolist()}")
+        self.assertTrue(bool((ids == 7459).any(axis=1).all()),
+                        f"summon 7459 crowded out: {ids.tolist()}")
+
+    def test_pure_heal_retained_and_priced(self):
+        pack = self.eni
+        ids = self._player_ids(pack)
+        # 4951 is Eniripsa's pure heal; a kill spell must also survive.
+        self.assertTrue(bool((ids == 4951).any(axis=1).all()),
+                        f"pure heal 4951 crowded out: {ids.tolist()}")
+        self.assertTrue(bool((pack["spell_heal"][:, 0, :].max(axis=1) > 0).all()))
+        self.assertTrue(bool((pack["spell_kill"][:, 0, :].max(axis=1) == 1.0).all()))
+
+    def test_unpinned_class_kit_unchanged_vs_base(self):
+        # Feca: no kill/heal/summon in book -> pins {} -> legacy kit.
+        # Fixture (every row): base f3924d6, seed 11, samples=8.
+        ids = self._player_ids(self.feca)
+        want = np.tile(np.array([9747, 8, 19, 9]), (ids.shape[0], 1))
+        np.testing.assert_array_equal(ids, want)
 
 
 def _generate_build(out: Path, build: str, element: str = "", samples: int = 8) -> dict:

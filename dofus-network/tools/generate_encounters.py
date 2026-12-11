@@ -472,6 +472,25 @@ def main() -> int:
     player_spells = first.get("spells") or []
     class_spell_ids = None
     kit_cache = {}
+    pins_cache = {}
+
+    def player_pins_for(level, kit_rows):
+        """Player-slot retention pins for a class kit at `level`.
+
+        Returns {0: [...]} -- slot 0 is the player; enemy slots never
+        receive pins (enemy generation is untouched). The pin list is
+        `FightAdapter.player_kit_pins`'s retention policy (1 kill /
+        1 heal / 1 summon guaranteed within the 4-spell cap when the
+        class book carries that mechanic at this level; mixed
+        heal+damage spells count as heal-retained), cached per level
+        because boss packs span levels 100..200. No class kit (the
+        harvested level-20 character) -> {}: legacy packs unchanged.
+        """
+        if not class_spell_ids:
+            return {}
+        if level not in pins_cache:
+            pins_cache[level] = {0: adapter.player_kit_pins(kit_rows)}
+        return pins_cache[level]
 
     def kit_for_level(level):
         """The class kit at a level, cached: boss packs span levels 100..200."""
@@ -769,8 +788,12 @@ def main() -> int:
                 _boss_pos = rng.randrange(1, len(fighters))
                 for _lst in (fighters, levels, mids, bosses):
                     _lst.insert(_boss_pos, _lst.pop(1))
+            # Player-slot kit pins only (slot 0): boss-critical kill /
+            # heal / summon spells survive the damage-top-4 truncation.
             spec, tables, _slots, _grades = adapter.build(
-                fighters, player_spells, pins={}, map_id=_grid_map)
+                fighters, player_spells,
+                pins=player_pins_for(boss_level, player_spells),
+                map_id=_grid_map)
             if args.stats_preset:
                 # `real` pins the harvest (resist_percent 0 on every
                 # live_fights2 poll); regime tiers derive power/res/
@@ -861,8 +884,11 @@ def main() -> int:
             continue
         # adapter resolves enemy by NAME (dataset_v2 names); game_graph names are
         # text ids in some builds -- resolve via dataset_v2 id->name when needed
+        # Player-slot kit pins only (slot 0), as on the boss path above.
         spec, tables, _slots, _grades = adapter.build(
-            fighters, player_spells, pins={}, map_id=_grid_map)
+            fighters, player_spells,
+            pins=player_pins_for(args.player_level, player_spells),
+            map_id=_grid_map)
         # Stat curriculum: sample the player's power/resists/hp multiplier per
         # encounter (max-stats regimes down to harvested-real values), so the
         # policy learns mechanics across regimes instead of only at the
