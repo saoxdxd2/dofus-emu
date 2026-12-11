@@ -9,6 +9,10 @@ Pins, one per behaviour:
   replay    entry main() over a stub train_main: exits at the DESIGN §3
             replay attempts, tier-best copy retention, boss entered on
             every exit kind, oversample argv from attempt 2 only
+  taper     _attempt_iters (w49-opttaper): plateaued attempts >=3 run 32
+            iters, improving attempts keep 48, DOFUS_ATTEMPT_ITERS forces
+            a constant, v1 renders keep fixed 48; replayed through the
+            stub harness (boss site is attempt 1, so base/forced there)
   weights   _board_weights 5/2/1 + board=max + 30% mass cap; resample
             deterministic per seed, full coverage
   train     real tiny train() run: oversample stats line + report key,
@@ -166,6 +170,108 @@ class LadderExitDecisionTest(unittest.TestCase):
         self.assertIsNone(self._call([229] * 14, **kw))
 
 
+class AttemptItersDecisionTest(unittest.TestCase):
+    """Rendered _attempt_iters (w49-opttaper) over scripted tier_history.
+
+    tier_history is the RAW per-attempt mobs_beaten list main() appends
+    after each attempt (regressed attempts included), so at attempt N the
+    decider sees completed attempts 1..N-1. Attempts 1-2 have no gain
+    delta yet and always run the base iters.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._td = tempfile.TemporaryDirectory()
+        _text, cls.ns_v2 = _entry_ns(cls._td.name)
+        _text, cls.ns_v1 = _entry_ns(cls._td.name, ladder_budget=False)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._td.cleanup()
+
+    _UNSET = object()
+
+    def _call(self, ns, attempt, history, base=48, env=_UNSET, smoke=False):
+        missing = object()
+        prev = os.environ.get("DOFUS_ATTEMPT_ITERS", missing)
+        try:
+            if env is self._UNSET:
+                os.environ.pop("DOFUS_ATTEMPT_ITERS", None)
+            else:
+                os.environ["DOFUS_ATTEMPT_ITERS"] = str(env)
+            return ns["_attempt_iters"](attempt, list(history), base,
+                                         smoke=smoke)
+        finally:
+            if prev is missing:
+                os.environ.pop("DOFUS_ATTEMPT_ITERS", None)
+            else:
+                os.environ["DOFUS_ATTEMPT_ITERS"] = prev
+
+    def _seq(self, ns, completed, base=48):
+        # Iters each attempt would run given the completed-attempt scores.
+        return [self._call(ns, n, completed[:n - 1], base=base)
+                for n in range(1, len(completed) + 1)]
+
+    def test_plateau_sequence_full_then_tapered(self):
+        self.assertEqual(self._seq(self.ns_v2, [229] * 5),
+                         [48, 48, 32, 32, 32])
+
+    def test_improving_gains_above_two_keep_full_iters(self):
+        self.assertEqual(self._seq(self.ns_v2, [200, 210, 220, 230, 235]),
+                         [48, 48, 48, 48, 48])
+        # Boundary: a gain of exactly 3 keeps base, exactly 2 tapers.
+        self.assertEqual(self._call(self.ns_v2, 3, [200, 203]), 48)
+        self.assertEqual(self._call(self.ns_v2, 3, [200, 202]), 32)
+
+    def test_raw_delta_semantics_not_tier_best(self):
+        # att2 regressed to 200 off a 220 best; att3 recovered +5 raw to
+        # 205: the raw delta (>2) keeps full iters even though the score
+        # is still below the tier best (a best-so-far delta would taper).
+        self.assertEqual(self._call(self.ns_v2, 4, [220, 200, 205]), 48)
+        # A negative raw delta tapers; att2 has no delta at all yet.
+        self.assertEqual(self._call(self.ns_v2, 3, [205, 200]), 32)
+        self.assertEqual(self._call(self.ns_v2, 2, [200]), 48)
+        self.assertEqual(self._call(self.ns_v2, 1, []), 48)
+
+    def test_env_override_forces_constant_invalid_ignored(self):
+        for attempt, hist in ((1, []), (2, [200]), (3, [229, 229]),
+                              (3, [200, 210])):
+            self.assertEqual(
+                self._call(self.ns_v2, attempt, hist, env=16), 16)
+        for bad in ("abc", "0", "-5"):
+            self.assertEqual(self._call(self.ns_v2, 1, [], env=bad), 48)
+            self.assertEqual(self._call(self.ns_v2, 3, [229, 229], env=bad), 32)
+        # Smoke beats the iters envs, mirroring DOFUS_TIER_ITERS today.
+        self.assertEqual(
+            self._call(self.ns_v2, 3, [229, 229], env=16, smoke=True), 2)
+
+    def test_v1_render_never_tapers_but_forced_env_wins(self):
+        self.assertEqual(self._seq(self.ns_v1, [229] * 5),
+                         [48, 48, 48, 48, 48])
+        self.assertEqual(self._call(self.ns_v1, 3, [229, 229], env=16), 16)
+
+    def test_boss_site_attempt1_yields_base_same_rule(self):
+        # The boss site calls the helper as (1, [], boss_base): the base
+        # passes through untouched (string base from DOFUS_BOSS_ITERS
+        # included); the very same rule tapers a hypothetical att>=3.
+        self.assertEqual(self._call(self.ns_v2, 1, [], base="48"), 48)
+        self.assertEqual(self._call(self.ns_v2, 1, [], base=60), 60)
+        self.assertEqual(self._call(self.ns_v2, 3, [229, 229]), 32)
+        # Taper is a cap, never a raise above a smaller custom base.
+        self.assertEqual(self._call(self.ns_v2, 3, [229, 229], base=20), 20)
+        self.assertEqual(self._call(self.ns_v2, 3, [229, 229], base=60), 32)
+
+    def test_render_bakes_taper_flag(self):
+        b = _builder()
+        v2 = b._render_entry({"x": "e30="})
+        v1 = b._render_entry({"x": "e30="}, ladder_budget=False)
+        self.assertIn("LADDER_ATTEMPT_TAPER = True", v2)
+        self.assertIn("LADDER_ATTEMPT_TAPER = False", v1)
+        for text in (v2, v1):
+            self.assertNotIn("__ATTEMPT_TAPER__", text)
+            self.assertIn("def _attempt_iters(", text)
+
+
 class BoardWeightsTest(unittest.TestCase):
     PM = {"101": {"beaten": False, "win_rate": 0.0},
           "102": {"beaten": True, "win_rate": 0.3},
@@ -249,9 +355,10 @@ class LadderEntryReplayTest(unittest.TestCase):
     ENV_KEYS = ("DOFUS_SMOKE", "DOFUS_TIER_ATTEMPTS", "DOFUS_TIER_ITERS",
                 "DOFUS_ONLY_CLASSES", "DOFUS_CLASS", "DOFUS_PROMOTE_DEFICIT",
                 "DOFUS_PLATEAU_PATIENCE", "DOFUS_PLATEAU_MIN_ATTEMPTS",
-                "DOFUS_OVERSAMPLE", "DOFUS_OVERSAMPLE_MAX_W", "DOFUS_BOSS")
+                "DOFUS_OVERSAMPLE", "DOFUS_OVERSAMPLE_MAX_W", "DOFUS_BOSS",
+                "DOFUS_ATTEMPT_ITERS", "DOFUS_BOSS_ITERS")
 
-    def _run(self, seqs, tiers=("default", "real")):
+    def _run(self, seqs, tiers=("default", "real"), env=None, render_kw=None):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
         root = Path(td.name)
@@ -262,7 +369,7 @@ class LadderEntryReplayTest(unittest.TestCase):
             p = dataset / f"enc_{self.CLS}_{tier}.npz"
             p.write_bytes(b"stub")
             paths[tier] = p
-        _text, ns = _entry_ns(root)
+        _text, ns = _entry_ns(root, **(render_kw or {}))
         state = {"calls": [], "boss_calls": [], "counters": {}}
         tier_by_data = {str(paths[t]): t for t in tiers}
 
@@ -322,6 +429,8 @@ class LadderEntryReplayTest(unittest.TestCase):
         ns["_peak_rss_mib"] = lambda: 1.0
         ns["_train_devices"] = lambda: "1"
         prev = {k: os.environ.pop(k, None) for k in self.ENV_KEYS}
+        for k, v in (env or {}).items():
+            os.environ[k] = str(v)
         prev_mod = None
         import sys
         if "combat.encounter.train" in sys.modules:
@@ -421,6 +530,54 @@ class LadderEntryReplayTest(unittest.TestCase):
         self.assertEqual(calls[4]["init_bytes"], b"default-att4-mobs201")
         best = r["root"] / "out" / f"encounter_policy_{self.CLS}_default_best.pkl"
         self.assertEqual(best.read_bytes(), b"default-att5-mobs230")
+
+    @staticmethod
+    def _iters_of(call):
+        argv = call["argv"]
+        return argv[argv.index("--iters") + 1]
+
+    def _tier_iters(self, r, tier):
+        return [self._iters_of(c) for c in r["state"]["calls"]
+                if c["tier"] == tier]
+
+    # Plateaued tier: raw gains 0,0,0 -> att1/att2 full (no delta yet),
+    # att>=3 tapered to 32. Ends BEATEN at att5 (exits unchanged).
+    PLATEAU5 = [(225, 0.5, 0.97)] * 4 + [(235, 0.5, 0.97)]
+
+    def test_attempt_taper_plateau_replay_iters_sequence(self):
+        r = self._run({"default": self.PLATEAU5, "real": self.BEATEN})
+        self.assertEqual(self._tier_iters(r, "default"),
+                         ["48", "48", "32", "32", "32"])
+        self.assertEqual(self._tier_iters(r, "real"), ["48"])
+        self.assertEqual(
+            r["summary"]["ladder_exits"][self.CLS]["default"], "BEATEN")
+        # Boss site: a single attempt-1 call, so the same rule yields
+        # the base 48 -- no boss attempt >=2 exists to taper.
+        self.assertEqual([self._iters_of(c)
+                          for c in r["state"]["boss_calls"]], ["48"])
+
+    def test_attempt_taper_improving_replay_keeps_full_iters(self):
+        seq = [(m, 0.5, 0.97) for m in (200, 203, 206, 209, 235)]
+        r = self._run({"default": seq, "real": self.BEATEN})
+        self.assertEqual(self._tier_iters(r, "default"), ["48"] * 5)
+        self.assertEqual([self._iters_of(c)
+                          for c in r["state"]["boss_calls"]], ["48"])
+
+    def test_attempt_iters_env_forces_constant_replay(self):
+        r = self._run({"default": self.PLATEAU5, "real": self.BEATEN},
+                      env={"DOFUS_ATTEMPT_ITERS": "16"})
+        self.assertEqual(self._tier_iters(r, "default"), ["16"] * 5)
+        self.assertEqual(self._tier_iters(r, "real"), ["16"])
+        self.assertEqual([self._iters_of(c)
+                          for c in r["state"]["boss_calls"]], ["16"])
+
+    def test_attempt_taper_v1_render_replay_fixed_48(self):
+        r = self._run({"default": self.PLATEAU5, "real": self.BEATEN},
+                      render_kw={"ladder_budget": False})
+        self.assertEqual(self._tier_iters(r, "default"), ["48"] * 5)
+        self.assertEqual(self._tier_iters(r, "real"), ["48"])
+        self.assertEqual([self._iters_of(c)
+                          for c in r["state"]["boss_calls"]], ["48"])
 
 
 @unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
