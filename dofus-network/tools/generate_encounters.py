@@ -28,7 +28,8 @@ sys.path.insert(0, str(ROOT))
 
 from combat.encounter.env import Config  # noqa: E402
 from combat.encounter.live_adapter import FightAdapter, manhattan  # noqa: E402
-from combat.encounter.build_dataset import CARRIED_SPEC_KEYS, DEFAULT_REGIME  # noqa: E402
+from combat.encounter.build_dataset import (  # noqa: E402
+    CARRIED_SPEC_KEYS, DEFAULT_REGIME, _resolve_regime)
 
 GG = ROOT / "data/game_graph"
 OUT = GG / "encounters_gen.npz"
@@ -115,68 +116,126 @@ GRID_ALIGN_COLUMNS = (
     "spell_range_can_boost",
 )
 
-# w42 player-stat ladder, slow-reduce order: the user-declared default
-# sheet STARTS the ladder, then the pre-existing tiers run untouched
-# (max -> high -> mid -> low -> real); train.py's win gate advances a
-# tier only after every mob is beaten at the current one. The enemy
-# side takes no tier: it stays grade-real in every pack.
+# w42/w49 player-stat ladder, slow-descent order: the user-declared
+# default sheet STARTS the ladder, then the reduced tiers descend
+# slowly as FULL-REGIME scalings of that sheet (max -> high -> mid ->
+# low -> real); train.py's win gate advances a tier only after every
+# mob is beaten at the current one. The enemy side takes no tier: it
+# stays grade-real in every pack, untouched by every player write here.
 STATS_PRESET_LADDER = ("default", "max", "high", "mid", "low", "real")
 
-# Pre-existing (power, res, hp_mult) tiers, verbatim.
+# w49 slow descent (user decision): the reduced tiers are NOT the old
+# harvested power/res/hp tuples. Each is DEFAULT_REGIME x factor,
+# applied to EVERY declared stat, round-half-up to int, floors AP/MP
+# min 2, range/summons min 1, all others min 0 (no floor binds at
+# these factors). Per-tier player vectors (hp/ap/mp/range/summons/
+# res/element/power/parry/reduction/wisdom/crit/critdmg/fixed/
+# collision/heals/lock/dodge/pa/pm):
+#   default x1.00: 4500/12/6/6/6/35/1500/150/30/30/30/30/150/50/100/
+#                  150/50/50/50/50/50/50
+#   max     x0.90: 4050/11/5/5/5/32/1350/135/27/27/27/27/135/45/90/
+#                  135/45/45/45/45/45/45
+#   high    x0.75: 3375/9/5/5/5/26/1125/113/23/23/23/23/113/38/75/
+#                  113/38/38/38/38/38/38
+#   mid     x0.60: 2700/7/4/4/4/21/900/90/18/18/18/18/90/30/60/
+#                  90/30/30/30/30/30/30
+#   low     x0.45: 2025/5/3/3/3/16/675/68/14/14/14/14/68/23/45/
+#                  68/23/23/23/23/23/23
+SLOW_DESCENT_FACTORS = {"max": 0.90, "high": 0.75, "mid": 0.60, "low": 0.45}
+
+# Harvested floor tier only: (power, res, hp_mult) verbatim, final tier.
 STATS_PRESETS = {
-    "max": (150, 30.0, 1.5),
-    "high": (60, 20.0, 1.2),
-    "mid": (20, 10.0, 1.0),
-    "low": (0, 5.0, 1.0),
     "real": (20, 0.0, 1.0),
 }
 
-# Carried spec keys a `default` pack registers (BD's carried schema
+# Carried spec keys a regime pack registers (BD's carried schema
 # plus the BD primary-fold value itself: in BD element1500 is consumed
 # by the pick_loadout fold, while GE packs are priced row-by-row by
 # the adapter, which has no fold -- so here `element` is carried only,
-# and the consumed damage column is the tier-channel power150).
+# scaled with its tier, and the consumed damage column is the
+# tier-channel power from the same regime).
 DEFAULT_REGIME_SPEC_KEYS = CARRIED_SPEC_KEYS + ("element",)
+
+
+def _scaled_regime(factor: float):
+    """DEFAULT_REGIME x `factor`, round-half-up to int per stat.
+
+    Floors: ap_max/mp_max min 2, range_bonus/max_summons min 1, every
+    other stat min 0. Returned through build_dataset's partial-regime
+    merge (`_resolve_regime`, BD:96-108) as a full regime dict.
+    Player-side only: this never reads or writes any enemy array.
+    """
+    partial = {}
+    for key, value in DEFAULT_REGIME.items():
+        scaled = int(float(value) * float(factor) + 0.5)
+        if key in ("ap_max", "mp_max"):
+            scaled = max(2, scaled)
+        elif key in ("range_bonus", "max_summons"):
+            scaled = max(1, scaled)
+        else:
+            scaled = max(0, scaled)
+        partial[key] = float(scaled)
+    return _resolve_regime(partial)
+
+
+def regime_for_stats_preset(name: str):
+    """Full player regime for a `--stats-preset` tier, or None.
+
+    `default` is DEFAULT_REGIME exact; max/high/mid/low are its
+    slow-descent scalings (SLOW_DESCENT_FACTORS); `real` (and empty)
+    has no regime -- the harvested floor keeps its legacy writes.
+    """
+    if name == "default":
+        return dict(DEFAULT_REGIME)
+    if name in SLOW_DESCENT_FACTORS:
+        return _scaled_regime(SLOW_DESCENT_FACTORS[name])
+    return None
 
 
 def stats_preset_tier(name: str, base_hp: float = 0.0):
     """`(power, res, hp_mult)` for a `--stats-preset` tier.
 
-    `default` reads power150/res35 from build_dataset.DEFAULT_REGIME
-    and derives its hp multiplier from the encounter's own base player
-    HP, so hp_mult x base lands on the declared vitality4500 in both
-    the normal and the boss-curve paths (`_write_default_regime` then
-    pins the exact 4500). Every other tier is the pre-existing tuple.
+    Regime tiers (`default` and the slow-descent max/high/mid/low)
+    read power/res from their regime and derive the hp multiplier
+    from the encounter's own base player HP, so hp_mult x base lands
+    on the regime hp in both the normal and the boss-curve paths
+    (`_write_default_regime` then pins the exact regime hp). `real`
+    is the pre-existing harvested tuple.
     """
-    if name == "default":
-        mult = (float(DEFAULT_REGIME["hp"]) / float(base_hp)
+    regime = regime_for_stats_preset(name)
+    if regime is not None:
+        mult = (float(regime["hp"]) / float(base_hp)
                 if base_hp else 1.0)
-        return (float(DEFAULT_REGIME["power"]),
-                float(DEFAULT_REGIME["res"]), mult)
+        return (float(regime["power"]), float(regime["res"]), mult)
     return STATS_PRESETS[name]
 
 
-def _write_default_regime(spec) -> None:
-    """Pin the player slot to the w42 declared sheet on an adapter spec.
+def _write_default_regime(spec, regime=None) -> None:
+    """Pin the player slot to a regime sheet on an adapter spec.
 
-    Consumed channels: hp/max_hp 4500, ap_max 12, mp_max 6, res 35 on
-    every element (power150 is the caller's tier-channel write).
-    Carried only: every DEFAULT_REGIME_SPEC_KEYS entry on the player
-    slot. Enemy slots keep whatever the adapter wrote (zeros on the
-    new keys -- grade-real elsewhere); this helper never touches them.
+    `regime=None` is the w42 declared sheet (DEFAULT_REGIME exact);
+    a mapping is merged over DEFAULT_REGIME via `_resolve_regime`,
+    so the slow-descent tiers pin their scaled values through the
+    same helper. Consumed channels: hp/max_hp, ap_max, mp_max, res
+    on every element (power is the caller's tier-channel write, so
+    --build archetype splits keep working). Carried only: every
+    DEFAULT_REGIME_SPEC_KEYS entry on the player slot. Enemy slots
+    keep whatever the adapter wrote (zeros on the new keys --
+    grade-real elsewhere); this helper never touches them.
     """
-    spec["hp"][0, 0] = float(DEFAULT_REGIME["hp"])
-    spec["max_hp"][0, 0] = float(DEFAULT_REGIME["hp"])
-    spec["ap_max"][0, 0] = float(DEFAULT_REGIME["ap_max"])
-    spec["mp_max"][0, 0] = float(DEFAULT_REGIME["mp_max"])
-    spec["res"][0, 0, :] = float(DEFAULT_REGIME["res"])
+    reg = dict(DEFAULT_REGIME) if regime is None else _resolve_regime(regime)
+    spec["hp"][0, 0] = float(reg["hp"])
+    spec["max_hp"][0, 0] = float(reg["hp"])
+    spec["ap_max"][0, 0] = float(reg["ap_max"])
+    spec["mp_max"][0, 0] = float(reg["mp_max"])
+    spec["res"][0, 0, :] = float(reg["res"])
     n = int(np.asarray(spec["hp"]).shape[1])
     for key in DEFAULT_REGIME_SPEC_KEYS:
         arr = spec.get(key)
         if arr is None:
             arr = np.zeros((1, n), dtype=np.float32)
             spec[key] = arr
-        arr[0, 0] = float(DEFAULT_REGIME[key])
+        arr[0, 0] = float(reg[key])
 
 
 def _class_elements(class_name: str):
@@ -324,14 +383,17 @@ def _sample_grid_cells(arena, count, rng):
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        epilog="Player-stat ladder (--stats-preset), slow-reduce order: "
+        epilog="Player-stat ladder (--stats-preset), slow-descent order: "
                "default -> max -> high -> mid -> low -> real. `default` is "
                "the w42 declared sheet (hp4500, AP12/MP6, power150, res35, "
                "element1500 carried, plus the carried parry/reduction/"
                "wisdom/crit/lock/dodge/heals/collision/fixed-damage/"
-               "max_summons/range fields); the win-gated advance between "
-               "tiers lives in combat/encounter/train.py. The enemy side "
-               "stays grade-real under every tier.")
+               "max_summons/range fields); max/high/mid/low are that sheet "
+               "scaled x0.90/x0.75/x0.60/x0.45 (round-half-up int per stat), "
+               "and `real` is the harvested floor (power20, res0); the "
+               "win-gated advance between tiers lives in "
+               "combat/encounter/train.py. The enemy side stays grade-real "
+               "under every tier.")
     ap.add_argument("--samples", type=int, default=4096)
     ap.add_argument("--out", default=str(OUT))
     ap.add_argument("--seed", type=int, default=11)
@@ -554,10 +616,13 @@ def main() -> int:
                     "spell_min_cast_interval") + PHYSICS_COLUMNS \
                 + BUFF_COLUMNS + HOT_COLUMNS + GRID_ALIGN_COLUMNS:
             rows[_mk] = []
-    if args.stats_preset == "default":
+    _preset_regime = regime_for_stats_preset(args.stats_preset)
+    if _preset_regime is not None:
         # Carried regime columns ([B, N] scalars off the spec): registered
-        # only under the default tier, so every other pack keeps its exact
-        # legacy key set. `_write_default_regime` fills the player slot;
+        # under every regime tier (default + slow-descent max/high/mid/
+        # low), so those packs carry the full-regime player slot;
+        # `real`/no-preset packs keep their exact legacy key set.
+        # `_write_default_regime` fills the player slot;
         # `_pack_row_source` reads them off the spec like hp/power.
         for _ck in DEFAULT_REGIME_SPEC_KEYS:
             rows[_ck] = []
@@ -737,8 +802,9 @@ def main() -> int:
                 fighters, player_spells, pins={}, map_id=_grid_map)
             if args.stats_preset:
                 # `real` pins the harvest (resist_percent 0 on every
-                # live_fights2 poll); `default` derives its hp_mult from
-                # this boss-curve base HP. Other tiers verbatim.
+                # live_fights2 poll); regime tiers derive power/res/
+                # hp_mult from their (scaled) regime and this
+                # boss-curve base HP, then pin the regime sheet below.
                 _pw, _rs, _hp_mult = stats_preset_tier(
                     args.stats_preset, float(spec["hp"][0, 0]))
             else:
@@ -747,8 +813,8 @@ def main() -> int:
             spec["res"][0, 0, :] = _rs
             spec["hp"][0, 0] *= _hp_mult
             spec["max_hp"][0, 0] *= _hp_mult
-            if args.stats_preset == "default":
-                _write_default_regime(spec)
+            if _preset_regime is not None:
+                _write_default_regime(spec, _preset_regime)
             for k in rows:
                 if k in boss_rules.RULE_COLUMNS:
                     continue
@@ -846,8 +912,8 @@ def main() -> int:
             spec["res"][0, 0, :] = 10.0
             spec["power"][0, 0] = 20
             # Harvested player resist_percent is 0 in every element on every
-            # live_fights2 poll (160 polls). The max/high/mid/low tiers keep
-            # their resist knobs (30/20/10/5); only the real values pin 0.
+            # live_fights2 poll (160 polls). The regime tiers keep their
+            # scaled regime resists; only the real values pin 0.
             spec["res"][0, 0, :] = 0.0
             _hp_mult = 1.0
         elif args.stats_preset:
@@ -865,11 +931,12 @@ def main() -> int:
             _hp_mult = rng.choices([1.0, 1.2, 1.5], weights=[4, 3, 2])[0]
         spec["hp"][0, 0] *= _hp_mult
         spec["max_hp"][0, 0] *= _hp_mult
-        if args.stats_preset == "default":
-            # Exact declared sheet on top of the tier channel (the
-            # mult above lands on 4500 within float rounding; this pin
-            # is exact, and adds the AP/MP caps + carried keys).
-            _write_default_regime(spec)
+        if _preset_regime is not None:
+            # Exact regime sheet on top of the tier channel (the
+            # mult above lands on the regime hp within float rounding;
+            # this pin is exact, and adds the AP/MP caps + carried keys
+            # at their scaled values). Player slot only.
+            _write_default_regime(spec, _preset_regime)
         for k in rows:
             rows[k].append(_pack_row_source(k, spec, tables, cfg))
         levels += [0] * (cfg.n_actors - len(levels))
@@ -922,10 +989,11 @@ def main() -> int:
     if build_shares_arr is not None:
         out["power_build"] = np.asarray(args.build)
         out["power_build_elements"] = np.asarray(",".join(build_chosen))
-    # Provenance for the default tier only: written solely under
-    # --stats-preset default, so other packs keep their exact key set.
-    if args.stats_preset == "default":
-        out["stats_preset"] = np.asarray("default")
+    # Provenance for regime tiers only: written solely under a regime
+    # --stats-preset (default/slow-descent), so `real`/no-preset packs
+    # keep their exact legacy key set.
+    if _preset_regime is not None:
+        out["stats_preset"] = np.asarray(args.stats_preset)
     np.savez(args.out, **out)
     print(f"wrote {args.out}: {len(meta['group'])} encounters, group sizes {Counter(meta['group'])}")
     return 0
