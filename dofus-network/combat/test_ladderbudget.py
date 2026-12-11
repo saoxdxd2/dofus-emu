@@ -245,10 +245,14 @@ class AttemptItersDecisionTest(unittest.TestCase):
         self.assertEqual(
             self._call(self.ns_v2, 3, [229, 229], env=16, smoke=True), 2)
 
-    def test_v1_render_never_tapers_but_forced_env_wins(self):
+    def test_v1_render_never_tapers_and_ignores_forced_env(self):
         self.assertEqual(self._seq(self.ns_v1, [229] * 5),
                          [48, 48, 48, 48, 48])
-        self.assertEqual(self._call(self.ns_v1, 3, [229, 229], env=16), 16)
+        # v1 ignores DOFUS_ATTEMPT_ITERS entirely (valid or invalid):
+        # fixed/base iters, no taper and no env force.
+        self.assertEqual(self._call(self.ns_v1, 3, [229, 229], env=16), 48)
+        for bad in ("abc", "0", "-5"):
+            self.assertEqual(self._call(self.ns_v1, 3, [229, 229], env=bad), 48)
 
     def test_boss_site_attempt1_yields_base_same_rule(self):
         # The boss site calls the helper as (1, [], boss_base): the base

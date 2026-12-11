@@ -111,8 +111,9 @@ ONLY_CLASSES = __ONLY_CLASSES__
 # 14 at the default 30h/2-class render. v1 renders bake cap 30 with
 # promote/plateau disabled (deficit -1, plateau min above the cap).
 # Attempt-iter taper (w49-opttaper, v2 renders only): plateaued attempts
-# run 32 iters instead of 48 (see _attempt_iters); v1 renders bake False
-# and keep the fixed-48 argv. DOFUS_ATTEMPT_ITERS forces a constant.
+# run 32 iters instead of 48 (see _attempt_iters); v1 renders bake False,
+# keep the fixed-48 argv, and ignore DOFUS_ATTEMPT_ITERS entirely. In v2
+# renders DOFUS_ATTEMPT_ITERS forces a constant.
 LADDER_ATTEMPTS_CAP = __TIER_ATTEMPTS_DEFAULT__
 LADDER_PROMOTE_DEFICIT = __PROMOTE_DEFICIT__
 LADDER_PLATEAU_PATIENCE = __PLATEAU_PATIENCE__
@@ -168,8 +169,10 @@ def _attempt_iters(attempt, history, base_iters, *, smoke=False):
     """`--iters` for one attempt (w49-opttaper), pure/testable bar env.
 
     Precedence: smoke (2, as the DOFUS_TIER_ITERS / DOFUS_BOSS_ITERS envs
-    behave today) -> DOFUS_ATTEMPT_ITERS valid int >=1 (constant for every
-    tier and boss attempt; invalid values ignored, mirroring
+    behave today) -> v1 renders (LADDER_ATTEMPT_TAPER baked False) return
+    `base_iters` immediately, DOFUS_ATTEMPT_ITERS not consulted -> in v2
+    renders, DOFUS_ATTEMPT_ITERS valid int >=1 (constant for every tier
+    and boss attempt; invalid values ignored, mirroring
     DOFUS_TRAIN_DEVICES) -> taper -> `base_iters` (DOFUS_TIER_ITERS for
     tiers, DOFUS_BOSS_ITERS for boss, default 48 either way).
 
@@ -190,6 +193,9 @@ def _attempt_iters(attempt, history, base_iters, *, smoke=False):
     """
     if smoke:
         return 2
+    _base = int(base_iters)
+    if not LADDER_ATTEMPT_TAPER:
+        return _base
     _env_raw = os.environ.get("DOFUS_ATTEMPT_ITERS")
     if _env_raw is not None:
         try:
@@ -198,8 +204,7 @@ def _attempt_iters(attempt, history, base_iters, *, smoke=False):
             _env_iters = None
         if _env_iters is not None and _env_iters >= 1:
             return _env_iters
-    _base = int(base_iters)
-    if not LADDER_ATTEMPT_TAPER or attempt < 3 or len(history) < 2:
+    if attempt < 3 or len(history) < 2:
         return _base
     if history[-1] - history[-2] > 2:
         return _base
@@ -923,8 +928,8 @@ def _ladder_budget_constants(quota_hours=30.0, n_classes=2, enabled=True) -> dic
     enabled=False: v1 constants -- cap 30, promote disabled
     (deficit -1), plateau min above the cap (never fires before
     STUCK-CAP), oversample max weight unused (entry never passes it),
-    attempt-iter taper off (fixed 48-iter argv, byte-identical to v1
-    when no DOFUS_*_ITERS env is set).
+    attempt-iter taper off (fixed 48-iter argv, byte-identical to v1;
+    v1 renders ignore DOFUS_ATTEMPT_ITERS entirely).
     """
     if not enabled:
         return {"attempts": 30, "promote_deficit": -1, "plateau_patience": 5,
