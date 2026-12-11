@@ -11,7 +11,8 @@ level 10461), not invented dice.
 import unittest
 
 from combat.encounter.env import Config
-from combat.encounter.live_adapter import (FightAdapter,
+from combat.encounter.live_adapter import (MECH_TABLE_ROW_KEYS,
+                                           FightAdapter,
                                            _apply_triggered_split,
                                            _mechanic_vocab,
                                            expected_damage,
@@ -22,14 +23,14 @@ from combat.encounter.live_adapter import (FightAdapter,
 from combat.encounter.mechanics import buff_columns_for_effects
 
 
-def _jsonl(eid, lo, hi=0, value=0):
+def _jsonl(eid, lo, hi=0, value=0, duration=1):
     return {"effect_id": eid, "dice_num": lo, "dice_side": hi,
-            "value": value, "duration": 1}
+            "value": value, "duration": duration}
 
 
-def _raw(eid, lo, hi=0, value=0):
+def _raw(eid, lo, hi=0, value=0, duration=1):
     return {"effectId": eid, "diceNum": lo, "diceSide": hi,
-            "value": value, "duration": 1}
+            "value": value, "duration": duration}
 
 
 def _assert_all_zero(test, buff):
@@ -39,6 +40,7 @@ def _assert_all_zero(test, buff):
     test.assertEqual(0.0, buff["buff_range"])
     test.assertEqual([0.0] * 5, list(buff["buff_resist"]))
     test.assertEqual(0.0, buff["buff_shield"])
+    test.assertEqual(0.0, buff["buff_duration"])
 
 
 class BuffPricingTests(unittest.TestCase):
@@ -91,6 +93,60 @@ class BuffPricingTests(unittest.TestCase):
             [_jsonl(2849, 100)], caster_level=54)["buff_shield"])
         self.assertEqual(0.0, buff_columns_for_effects([_jsonl(1039, 10)])["buff_shield"])
 
+    def test_buff_duration_is_last_priced_buff_row_verbatim(self):
+        # w49-gereg: the exact buff armed rounds ride the buff dict --
+        # the last *priced* buff row's own duration (-1 permanent
+        # verbatim, mirroring state/erosion durations); a non-buff row
+        # with a longer duration never wins this slot.
+        self.assertEqual(2.0, buff_columns_for_effects(
+            [_jsonl(100, 5, 6, duration=5),
+             _jsonl(111, 1, duration=2)])["buff_duration"])
+        # Identical-to-fallback still emits (uniform under mech-tables).
+        self.assertEqual(3.0, buff_columns_for_effects(
+            [_jsonl(138, 10, duration=3)])["buff_duration"])
+        # Permanent buff: -1 verbatim, never the mechanic-max 0.
+        self.assertEqual(-1.0, buff_columns_for_effects(
+            [_jsonl(111, 1, duration=-1)])["buff_duration"])
+        # Multiple priced buff rows: last wins (one scalar slot).
+        self.assertEqual(9.0, buff_columns_for_effects(
+            [_jsonl(111, 1, duration=3),
+             _jsonl(128, 1, duration=9)])["buff_duration"])
+        # Raw convention prices identically.
+        self.assertEqual(4.0, buff_columns_for_effects(
+            [_raw(210, 10, duration=4)])["buff_duration"])
+
+    def test_buff_duration_unpriced_rows_do_not_win(self):
+        # Sentinel rows (amount 0) and range-gated rows price no pool,
+        # so their durations never win the armed-rounds slot.
+        self.assertEqual(0.0, buff_columns_for_effects(
+            [_jsonl(111, 10000, duration=7)])["buff_duration"])
+        self.assertEqual(0.0, buff_columns_for_effects(
+            [_jsonl(117, 2, duration=4)], range_can_boost=False)["buff_duration"])
+        self.assertEqual(4.0, buff_columns_for_effects(
+            [_jsonl(117, 2, duration=4)])["buff_duration"])
+
+    def test_record_paths_carry_buff_duration(self):
+        # build_dataset rows: encode_level's record carries the exact
+        # value through columns_from_record; an effects-bearing record
+        # without the key prices it off the buff rows (the erosion
+        # fallback shape); prose records read honest 0 (fallback).
+        from combat.encounter.mechanics import (MechanicVocabulary,
+                                                columns_from_record,
+                                                encode_level,
+                                                mechanic_columns)
+        raw = [_raw(100, 5, 6, duration=5), _raw(111, 1, duration=2)]
+        cols = mechanic_columns({"effects": raw})
+        self.assertEqual(5.0, cols["duration"])
+        self.assertEqual(2.0, cols["buff_duration"])
+        rec = encode_level({"apCost": 3, "minRange": 1, "range": 5,
+                            "effects": raw}, MechanicVocabulary({}))
+        self.assertEqual(2.0, rec["buff_duration"])
+        self.assertEqual(2.0, columns_from_record(rec)["buff_duration"])
+        fb = columns_from_record({"effects": [_jsonl(111, 1, duration=-1)]})
+        self.assertEqual(-1.0, fb["buff_duration"])
+        none = columns_from_record({"duration": 4.0})
+        self.assertEqual(0.0, none["buff_duration"])
+
     def test_plain_damage_spell_prices_all_buff_zero(self):
         # Effect 100 (neutral damage, dice 5-6: spell 0 level 10461).
         _assert_all_zero(self, buff_columns_for_effects([_jsonl(100, 5, 6)]))
@@ -137,9 +193,38 @@ class BuffLiveColumnsTests(unittest.TestCase):
 
     def test_shipped_damage_level_all_buff_zero(self):
         cols = self._cols(10461)   # spell 0: effect 100 only
-        for key in ("buff_ap", "buff_mp", "buff_power", "buff_range", "buff_shield"):
+        for key in ("buff_ap", "buff_mp", "buff_power", "buff_range",
+                    "buff_shield", "buff_duration"):
             self.assertEqual(0.0, cols[key], key)
         self.assertEqual([0.0] * 5, list(cols["buff_resist"]))
+
+    def test_shipped_buff_duration_differs_from_spell_duration(self):
+        # Shipped witnesses where the env's spell_duration fallback is
+        # wrong (w49-gereg): spell 884 level 4886 grants +MP (128) for
+        # 1 turn beside a 3-turn row (161) -- mechanic-max duration 3,
+        # exact buff rounds 1. Spell 872 level 4826 is a permanent
+        # +AP (111 duration -1): fallback reads 0, exact reads -1.
+        cols = self._cols(4886)
+        self.assertEqual(3.0, cols["duration"])
+        self.assertEqual(1.0, cols["buff_duration"])
+        self.assertGreater(cols["buff_mp"], 0.0)
+        cols = self._cols(4826)
+        self.assertEqual(0.0, cols["duration"])
+        self.assertEqual(-1.0, cols["buff_duration"])
+        self.assertEqual(1.0, cols["buff_ap"])
+        # Identical case still emits the exact value (spell 261 level
+        # 1301: +1 AP for 6 turns, mechanic-max also 6).
+        cols = self._cols(1301)
+        self.assertEqual(6.0, cols["duration"])
+        self.assertEqual(6.0, cols["buff_duration"])
+
+    def test_tables_carry_exact_buff_duration(self):
+        tables = self._player_tables(884, 4886)
+        self.assertEqual((1, 1, 1), tables["spell_buff_duration"].shape)
+        self.assertEqual(1.0, float(tables["spell_buff_duration"][0, 0, 0]))
+        self.assertEqual(3.0, float(tables["spell_duration"][0, 0, 0]))
+        tables = self._player_tables(872, 4826)
+        self.assertEqual(-1.0, float(tables["spell_buff_duration"][0, 0, 0]))
 
     def _player_tables(self, spell_id, level_id, mech_tables=True, adapter=None):
         adapter = adapter or self.adapter
@@ -182,16 +267,22 @@ class BuffLiveColumnsTests(unittest.TestCase):
             self.assertEqual(0.0, float(tables[key].sum()), key)
         self.assertEqual(0.0, float(tables["spell_buff_resist"].sum()))
 
+    def test_mech_row_keys_carry_buff_duration(self):
+        self.assertIn(("spell_buff_duration", "buff_duration"),
+                      MECH_TABLE_ROW_KEYS)
+
     def test_mech_tables_off_carries_no_buff_columns(self):
         adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=False)
         tables = self._player_tables(261, 1301, adapter=adapter)
         for key in ("spell_buff_ap", "spell_buff_mp", "spell_buff_power",
                     "spell_buff_range", "spell_buff_resist",
-                    "spell_buff_shield", "spell_buff_active"):
+                    "spell_buff_shield", "spell_buff_active",
+                    "spell_buff_duration"):
             self.assertNotIn(key, tables)
         row = adapter._rows_for_spell_ids([261], 9)[0]
         self.assertNotIn("buff_ap", row)
         self.assertNotIn("buff_shield", row)
+        self.assertNotIn("buff_duration", row)
 
 
 class ResolverSignatureSmokeTests(unittest.TestCase):

@@ -133,8 +133,9 @@ PHYSICS_DEFAULTS = {"cooldown_set": -1.0}
 # vector sibling and `buff_active` the all-zero [B,N,S,N] table, both
 # registered beside `spell_self_damage_elem` in `build`.
 WAVE2_PHYSICS_KEYS = ("buff_ap", "buff_mp", "buff_power", "buff_range",
-                      "buff_shield", "range_delta", "range_spell_delta",
-                      "range_spell", "range_steal", "range_lock",
+                      "buff_shield", "buff_duration", "range_delta",
+                      "range_spell_delta", "range_spell", "range_steal",
+                      "range_lock",
                       "range_lock_spell", "range_can_boost",
                       "teleport_kind", "teleport_ref", "swap", "carry",
                       "throw", "zone_kind", "zone_radius", "zone_damage",

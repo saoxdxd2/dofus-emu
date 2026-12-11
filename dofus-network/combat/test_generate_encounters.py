@@ -68,16 +68,37 @@ PHYSICS_COLUMNS = (
 # (env.HOT_TABLES): generated packs must register them under the same flag.
 BUFF_COLUMNS = ("spell_buff_ap", "spell_buff_mp", "spell_buff_power",
                 "spell_buff_range", "spell_buff_resist", "spell_buff_shield",
-                "spell_buff_active")
+                "spell_buff_active", "spell_buff_duration")
 HOT_COLUMNS = ("spell_triggered_start_of_turn_heal",
                "spell_triggered_end_of_turn_heal")
+
+# Grid-alignment carriage + range boostability gate the adapter emits
+# under mech_tables=True (tools/generate_encounters.GRID_ALIGN_COLUMNS).
+GRID_ALIGN_COLUMNS = ("spell_test_los", "spell_cast_in_line",
+                      "spell_cast_in_diagonal", "spell_range_can_boost")
+
+# Teleport/swap/carry/throw/zone family + range-modifier amounts the
+# adapter emits under mech_tables=True
+# (tools/generate_encounters.TELEZONE_COLUMNS / RANGE_COLUMNS, env
+# ZONE_TABLES / BUFF_POOL_TABLES consumption): generated packs dropped
+# these at savez until registered (regenprep blocker 1).
+TELEZONE_COLUMNS = ("spell_teleport_kind", "spell_teleport_ref",
+                    "spell_swap", "spell_carry", "spell_throw",
+                    "spell_zone_kind", "spell_zone_radius",
+                    "spell_zone_damage", "spell_zone_spell",
+                    "spell_zone_endturn", "spell_zone_duration",
+                    "spell_zone_elem")
+RANGE_COLUMNS = ("spell_range_delta", "spell_range_spell_delta",
+                 "spell_range_spell", "spell_range_steal",
+                 "spell_range_lock", "spell_range_lock_spell")
 
 # Every optional column a --mech-tables generated pack carries. Kept apart
 # from OPTIONAL_MECH_COLUMNS above, which is shared with the build_dataset
 # parity pin at the bottom of this file (build_dataset emits the physics
 # columns but not the buff/HoT ones).
 GENERATED_MECH_COLUMNS = OPTIONAL_MECH_COLUMNS + CAST_LIMIT_COLUMNS \
-    + PHYSICS_COLUMNS + BUFF_COLUMNS + HOT_COLUMNS
+    + PHYSICS_COLUMNS + BUFF_COLUMNS + HOT_COLUMNS + GRID_ALIGN_COLUMNS \
+    + TELEZONE_COLUMNS + RANGE_COLUMNS
 
 # Columns whose pack shape carries a trailing element axis. Membership in
 # ELEM_COLUMNS is NOT this set: it also holds the scalar summon-damage and
@@ -276,6 +297,43 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
         self.assertGreater(hits, 0, "buff pricing must reach generated packs")
         for pack in (self.sram_mech, self.sadida_mech, self.feca_mech):
             self.assertEqual(0, int(np.count_nonzero(pack["spell_buff_active"])))
+
+    def test_mech_tables_carry_nonzero_telezone_range_buff_duration(self):
+        # Registration alone would pass with all-zero telezone/range
+        # columns; shipped kits carry priced teleport/range/buff rows,
+        # and the exact buff armed rounds reach the pack (w49-gereg).
+        hits = sum(int(np.count_nonzero(pack[k]))
+                   for pack in (self.sram_mech, self.sadida_mech,
+                                self.feca_mech)
+                   for k in TELEZONE_COLUMNS + RANGE_COLUMNS)
+        self.assertGreater(hits, 0,
+                           "telezone/range pricing must reach generated packs")
+        hits = sum(int(np.count_nonzero(pack["spell_buff_duration"]))
+                   for pack in (self.sram_mech, self.sadida_mech,
+                                self.feca_mech))
+        self.assertGreater(hits, 0,
+                           "spell_buff_duration must reach generated packs")
+
+    def test_mech_registration_is_additive_over_the_legacy_pack(self):
+        # Same seed/samples/class: --mech-tables adds exactly the
+        # optional mech columns over the legacy key set (no RNG draws,
+        # no board/kit divergence) -- the encounters and kits are the
+        # legacy ones, key for key. The mech-priced legacy spell
+        # columns (spell_damage / spell_dmg_min / spell_dmg_max /
+        # spell_ally) reprice under mech pricing by pre-existing
+        # design (TB/TE split, pure-buff ally flip) and are pinned
+        # equal only on the identity/board keys here.
+        mech, legacy = self.sram_mech_a, self.sram_legacy
+        self.assertEqual(set(LEGACY_KEYS) | set(GENERATED_MECH_COLUMNS),
+                         set(mech))
+        self.assertLessEqual(set(legacy), set(mech))
+        for key in legacy:
+            self.assertEqual(legacy[key].shape, mech[key].shape, key)
+        for key in ("spell_ids", "monster_id", "hp", "max_hp", "level",
+                    "group", "first_team", "_classes", "initiative",
+                    "alive", "spell_ap", "spell_rmin", "spell_rmax",
+                    "spell_element", "spell_heal"):
+            np.testing.assert_array_equal(mech[key], legacy[key], err_msg=key)
 
     def test_legacy_mode_key_set_is_the_pre_fix_set(self):
         self.assertEqual(LEGACY_KEYS, frozenset(self.sram_legacy))
