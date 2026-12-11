@@ -1493,13 +1493,21 @@ def initial_state(spec: Dict[str, jax.Array],
         state["actor_done"] = jnp.zeros_like(alive)
         state["moved"] = jnp.zeros_like(alive)
     if all(key in tables for key in SUMMON_TABLES):
-        # One mean-field swarm per team rather than new actor slots. Actors would have to be
-        # inserted into the initiative order, given kits, and carried through `observe`, and the
-        # batch axis is fixed at build time -- 8 bodies per cast at 4 casts per turn has no slot
-        # budget. What a swarm does to a fight is stand between the boss and the attacker and add
-        # its own damage each round, and both of those are one number per team.
-        state["pool_hp"] = jnp.zeros((batch, 2))
-        state["pool_dmg"] = jnp.zeros((batch, 2))
+        # Per-owner summon pools [B, N] (w49-summonowner): slot i's pool is
+        # i's own swarm -- creation scatters to the caster slot, absorb soaks
+        # hits aimed at that fighter only, the strike sums alive owners on
+        # the acting team, and a summoner's death zeroes its pool with it
+        # (game-true: Touch creature summons die with the summoner). Still
+        # mean-field bodies rather than actor slots: 8 bodies per cast at 4
+        # casts per turn has no slot budget, and a swarm's board effect is
+        # standing in front of its owner and adding damage at turn end.
+        # LIMITATION (lumped verbatim): bombs/static/slaves/companions use
+        # these same tables with no kind distinction, so they share the
+        # creature-summon lifecycle here; whether each class dies with its
+        # owner is unverified (summonrule-scout REPORT.md S6) -- do not
+        # invent distinctions until that capture exists.
+        state["pool_hp"] = jnp.zeros((batch, cfg.n_actors))
+        state["pool_dmg"] = jnp.zeros((batch, cfg.n_actors))
     if "spell_triggered_start_of_turn" in tables:
         # A start-of-turn damage effect (the client's `triggers="TB"`) lives on the
         # victim: how many of its own turn-starts are left, and how much each one
@@ -1730,7 +1738,7 @@ def initial_state(spec: Dict[str, jax.Array],
         state["elem_mask"] = jnp.zeros((batch, cfg.n_actors), dtype=jnp.int32)
         state["ap_spent"] = jnp.zeros((batch, cfg.n_actors), dtype=jnp.float32)
         if "pool_hp" in state:
-            state["pool_bodies"] = jnp.zeros((batch, 2), dtype=jnp.float32)
+            state["pool_bodies"] = jnp.zeros((batch, cfg.n_actors), dtype=jnp.float32)
     return state
 
 
@@ -2229,19 +2237,26 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
 
     hp_in = hp
     if has_summons:
-        standing = _gather_target(pool_hp, tgt_team)
-        striking = _gather_target(pool_dmg, tgt_team)
+        # Owner-only absorb (w49-summonowner): a hit aimed at fighter `tgt`
+        # is soaked by tgt's OWN pool (slot tgt) -- real summons are
+        # individual fighters and never soak teammate-targeted hits. The
+        # gate reads pre-cast hp so a pool-bypass death earlier this step
+        # (pool still nonzero until the death-clear) soaks nothing further;
+        # a hit that kills through an exhausted pool still absorbed first.
+        _owner_up = _gather_target(hp, tgt) > 0.0
+        standing = jnp.where(_owner_up, _gather_target(pool_hp, tgt), 0.0)
+        striking = _gather_target(pool_dmg, tgt)
         absorb = jnp.minimum(hit, standing)
         hp = at(hp)[rows, tgt].add(mend - (hit - absorb))
-        pool_hp = at(pool_hp)[rows, tgt_team].add(-absorb)
+        pool_hp = at(pool_hp)[rows, tgt].add(-absorb)
         ratio = (standing - absorb) / jnp.maximum(standing, 1.0)
-        pool_dmg = at(pool_dmg)[rows, tgt_team].set(striking * ratio)
+        pool_dmg = at(pool_dmg)[rows, tgt].set(striking * ratio)
         if pool_bodies is not None:
             # Bodies are a count, not an HP reserve: they vanish only when an existing
             # swarm is wiped, so a body count granted by mp_inversion survives.
-            bodies = _gather_target(pool_bodies, tgt_team)
+            bodies = _gather_target(pool_bodies, tgt)
             wiped = (standing > 0.0) & ((standing - absorb) <= 0.0)
-            pool_bodies = at(pool_bodies)[rows, tgt_team].set(
+            pool_bodies = at(pool_bodies)[rows, tgt].set(
                 jnp.where(wiped, 0.0, bodies))
         dealt = hit - absorb
     else:
@@ -2278,7 +2293,10 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
     # Element strip: p1*100 percent off the hit's element, p2 rounds, stacks per hit.
     gate = p3t != 1.0
     if pool_bodies is not None:
-        opp_bodies = jnp.where(tgt_team == 0, pool_bodies[:, 1], pool_bodies[:, 0])
+        # Boss-rule consumer: bodies aggregate ALIVE owners only (a dead
+        # owner's pool is zeroed at the death-clear in any case).
+        opp_bodies = jnp.sum(
+            jnp.where((team != tgt_team[:, None]) & alive, pool_bodies, 0.0), axis=1)
         gate = gate | (opp_bodies > 0.0)
     strip_hit = (kind_t == _R_STRIP_ELEM) & landed & gate
     strip_row = _gather_target(res_strip, tgt)
@@ -2296,10 +2314,10 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         # The inversion heal obeys the same eroded ceiling as mend.
         hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
     if pool_bodies is not None:
-        bodies = _gather_target(pool_bodies, tgt_team)
+        bodies = _gather_target(pool_bodies, tgt)
         inc = jnp.where(invert, p1t, 0.0)
-        cap = _gather_target(pool_cap, tgt_team)
-        pool_bodies = at(pool_bodies)[rows, tgt_team].set(
+        cap = _gather_target(pool_cap, tgt)
+        pool_bodies = at(pool_bodies)[rows, tgt].set(
             jnp.minimum(bodies + inc, jnp.maximum(cap, 0.0)))
 
     # Heal punish: a heal on an ally within 1 of the actor damages the healee.
@@ -2455,8 +2473,10 @@ def _rule_start_of_turn(hp, max_hp, alive, team, starting, rule_kind, rule_p1,
     res_strip = jnp.where((incoming & (strip_rounds <= 0.0))[:, :, None], 0.0, res_strip)
 
     if pool_bodies is not None:
-        opp_bodies = jnp.where(team == 0, pool_bodies[:, 1][:, None],
-                               pool_bodies[:, 0][:, None])
+        # summon_vuln consumer: per-team bodies summed over ALIVE owners.
+        _b0 = jnp.sum(jnp.where((team == 0) & alive, pool_bodies, 0.0), axis=1)
+        _b1 = jnp.sum(jnp.where((team == 1) & alive, pool_bodies, 0.0), axis=1)
+        opp_bodies = jnp.where(team == 0, _b1[:, None], _b0[:, None])
     else:
         opp_bodies = jnp.zeros_like(rule_window)
     summon_open = ((rule_kind == _R_SUMMON_VULN) & incoming & alive
@@ -2527,13 +2547,16 @@ def step(state: Dict[str, jax.Array],
 
     has_summons = all(key in tables for key in SUMMON_TABLES)
     if has_summons:
-        pool_hp = state.get("pool_hp", jnp.zeros((batch, 2)))
-        pool_dmg = state.get("pool_dmg", jnp.zeros((batch, 2)))
-        # A swarm cannot outbulk the team that summoned it: 4 casts per turn of an 8-body spell
-        # would otherwise print an army with no ceiling. The cap is that team's own total HP, so
-        # the pool is measured in the same units as the fighters it stands in front of.
-        pool_cap = jnp.stack([jnp.sum(max_hp * (team == t), axis=1)
-                              for t in range(2)], axis=1)          # [B, 2]
+        pool_hp = state.get("pool_hp", jnp.zeros((batch, cfg.n_actors)))
+        pool_dmg = state.get("pool_dmg", jnp.zeros((batch, cfg.n_actors)))
+        # Per-owner cap (w49-summonowner): a swarm cannot outbulk its OWN
+        # summoner -- 4 casts per turn of an 8-body spell would otherwise
+        # print an army with no ceiling. The per-owner analog of the old
+        # team-sum cap is the owner's BASE max HP: erosion lowers the
+        # fighter's effective ceiling only, the pool ceiling stays base max
+        # (erosionimpl deviation, kept per-owner here), and pool-absorbed
+        # damage erodes nothing.
+        pool_cap = max_hp          # [B, N] per-owner ceiling
     # Start-of-turn damage ("TB") is presence-gated on its optional table, exactly like the
     # summon columns: no table, no state, no tick, and the pre-poison fight is bit-identical.
     has_dot = "spell_triggered_start_of_turn" in tables
@@ -2676,7 +2699,7 @@ def step(state: Dict[str, jax.Array],
         elem_mask = state["elem_mask"]
         ap_spent = state["ap_spent"]
         if has_summons:
-            pool_bodies = state.get("pool_bodies", jnp.zeros((batch, 2)))
+            pool_bodies = state.get("pool_bodies", jnp.zeros((batch, cfg.n_actors)))
         else:
             pool_hp = None
             pool_dmg = None
@@ -3038,19 +3061,21 @@ def step(state: Dict[str, jax.Array],
                 # below. The next repetition sees the target's updated life.
                 pool_absorb = jnp.zeros_like(hit)
                 if has_summons:
-                    # The swarm stands in front of the fighter it was summoned for, so the hit lands on
-                    # bodies before it lands on the boss. `absorb` is 0 wherever there is no pool, and
-                    # `hit - 0.0` is exact, so a board with no summon columns plays out unchanged.
-                    tgt_pool = _gather_target(team, tgt)
-                    standing = _gather_target(pool_hp, tgt_pool)
-                    striking = _gather_target(pool_dmg, tgt_pool)
+                    # Owner-only absorb (twin of `_rule_cast`): the swarm stands in front of
+                    # its own summoner only, so the hit lands on tgt's bodies before tgt.
+                    # `absorb` is 0 wherever there is no pool, and `hit - 0.0` is exact, so a
+                    # board with no summon columns plays out unchanged. Pre-hit hp gate:
+                    # a pool-bypass death earlier this step soaks nothing further.
+                    standing = jnp.where(hp[rows, tgt] > 0.0,
+                                         _gather_target(pool_hp, tgt), 0.0)
+                    striking = _gather_target(pool_dmg, tgt)
                     absorb = jnp.minimum(hit, standing)
                     pool_absorb = absorb
                     hp = at(hp)[rows, tgt].add(mend - (hit - absorb))
-                    pool_hp = at(pool_hp)[rows, tgt_pool].add(-absorb)
+                    pool_hp = at(pool_hp)[rows, tgt].add(-absorb)
                     # Half a swarm hits for half: output travels with surviving bodies instead of
                     # sitting on the board as a free attack after the bodies are gone.
-                    pool_dmg = at(pool_dmg)[rows, tgt_pool].set(
+                    pool_dmg = at(pool_dmg)[rows, tgt].set(
                         striking * ((standing - absorb) / jnp.maximum(standing, 1.0)))
                 else:
                     hp = at(hp)[rows, tgt].add(mend - hit)
@@ -3072,8 +3097,8 @@ def step(state: Dict[str, jax.Array],
                     # and `permanentDamages` rides the post-shield-loss
                     # variation step in the client). Pool damage likewise
                     # does not erode the fighter behind the swarm, and the
-                    # pool's own ceiling stays the summed BASE max (known
-                    # deviation: pools are not redesigned here). The mend
+                    # pool's own ceiling stays the owner's BASE max (known
+                    # deviation: pools are not eroded). The mend
                     # half is capped at the lowered ceiling.
                     eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
                                        hit - pool_absorb - shield_abs)
@@ -3465,22 +3490,21 @@ def step(state: Dict[str, jax.Array],
             if has_summons:
                 # The bodies arrive on every legal repetition of the cast, which is what the AP
                 # economy already does for damage: a summoner that can afford the spell four times
-                # this turn summons four times.
+                # this turn summons four times. Per-owner (w49-summonowner): scatter to the
+                # CASTER slot i, capped by the caster's own base max (`pool_cap`); `own_team`
+                # survives only for the summon-window trigger below.
                 called = legal & (f["bodies"] > 0)
                 own = team[:, i]
-                # The cap is applied to both team columns rather than only the caster's: the other
-                # column is already inside it, so the extra `minimum` cannot change it, and a
-                # per-column cap would need the scatter's own mask instead of its index.
                 pool_hp = jnp.minimum(
-                    at(pool_hp)[rows, own].add(
+                    at(pool_hp)[rows, i].add(
                         jnp.where(called, f["bodies"] * f["summon_hp"], 0.0)),
                     pool_cap)
                 pool_dmg = jnp.minimum(
-                    at(pool_dmg)[rows, own].add(
+                    at(pool_dmg)[rows, i].add(
                         jnp.where(called, f["bodies"] * f["summon_damage"], 0.0)),
                     pool_cap)
                 if has_rules:
-                    pool_bodies = at(pool_bodies)[rows, own].add(
+                    pool_bodies = at(pool_bodies)[rows, i].add(
                         jnp.where(called, f["bodies"], 0.0))
                     # A summon landing on the opposing team opens a summon_bodies window.
                     trig = ((rule_kind == _R_INVULN) & (rule_p1 == _TR_SUMMON)
@@ -3655,24 +3679,44 @@ def step(state: Dict[str, jax.Array],
         # first, by the same rule as above, which is what keeps the two sides' arithmetic one rule
         # rather than two: the same weights play both, and an asymmetry here would be a bug that
         # reads as an advantage.
+        #
+        # Per-owner (w49-summonowner): ORDER PINNED -- the pre-strike
+        # death-clear runs FIRST. A summoner who died at any point this
+        # step (cast loop, kill spell, reflect, self-hit) has its whole
+        # pool zeroed here, before the swing is read, so it neither strikes
+        # nor intercepts this turn; the final death-clear below re-zeros
+        # for deaths the boundary phases themselves cause. A caster later
+        # revived at this boundary does not resurrect its summons. The
+        # swing is the sum of ALIVE acting-team owners' own `pool_dmg`;
+        # the intercept is drawn from alive defending owners in slot
+        # order (each owner's `pool_dmg` scaled by its own surviving
+        # fraction, exactly the old per-pool halving; `pool_bodies` is
+        # untouched by an intercept, verbatim).
+        pool_hp = jnp.where(alive, pool_hp, 0.0)
+        pool_dmg = jnp.where(alive, pool_dmg, 0.0)
+        if has_rules:
+            pool_bodies = jnp.where(alive, pool_bodies, 0.0)
         foes = alive & (team != acting[:, None])
         n_foes = jnp.sum(foes, axis=1)
-        swing = jnp.where(still_running & (n_foes > 0), pool_dmg[rows, acting], 0.0)
+        _own_dmg = jnp.sum(jnp.where(alive & (team == acting[:, None]),
+                                     pool_dmg, 0.0), axis=1)
+        swing = jnp.where(still_running & (n_foes > 0), _own_dmg, 0.0)
         each = jnp.floor(swing / jnp.maximum(n_foes, 1.0))
-        guard = 1 - acting
-        standing = pool_hp[rows, guard]
-        intercept = jnp.minimum(swing, standing)
+        _guard_standing = jnp.where(foes, pool_hp, 0.0)
+        intercept = jnp.minimum(swing, jnp.sum(_guard_standing, axis=1))
         dealt = jnp.maximum(each - jnp.floor(intercept / jnp.maximum(n_foes, 1.0)), 0.0)
         hp = hp - jnp.where(foes, dealt[:, None], 0.0)
         if has_erosion:
             # Swarm damage reaching fighters erodes them; the intercepted
-            # share hit the pool, whose ceiling stays summed base max
+            # share hit the pool, whose ceiling stays the owner's base max
             # (known deviation, see the cast-site comment).
             eroded = _erode_vec(eroded, erosion_bonus,
                                 jnp.where(foes, dealt[:, None], 0.0))
-        pool_hp = at(pool_hp)[rows, guard].add(-intercept)
-        pool_dmg = at(pool_dmg)[rows, guard].set(
-            pool_dmg[rows, guard] * ((standing - intercept) / jnp.maximum(standing, 1.0)))
+        _before = jnp.cumsum(_guard_standing, axis=1) - _guard_standing
+        _share = jnp.clip(intercept[:, None] - _before, 0.0, _guard_standing)
+        pool_hp = pool_hp - _share
+        _ratio = (_guard_standing - _share) / jnp.maximum(_guard_standing, 1.0)
+        pool_dmg = jnp.where(foes, pool_dmg * _ratio, pool_dmg)
 
     next_round = state["round"] + (acting == 1).astype(jnp.int32)
     if has_rules:
@@ -3845,6 +3889,17 @@ def step(state: Dict[str, jax.Array],
     alive = hp > 0.0
     if has_shield:
         shield = jnp.where(alive, shield, 0.0)
+    if has_summons:
+        # Summons die with the summoner (w49-summonowner): the dead owner's
+        # whole pool -- hp, damage, bodies -- is zeroed beside shield. This
+        # final clear covers deaths the boundary phases (rules, DoT, glyphs,
+        # strike) caused after the pre-strike clear; both clears are the
+        # same `where(alive, ...)` so a revived caster keeps nothing either
+        # way (its pool was already zeroed pre-strike or stays zero here).
+        pool_hp = jnp.where(alive, pool_hp, 0.0)
+        pool_dmg = jnp.where(alive, pool_dmg, 0.0)
+        if has_rules:
+            pool_bodies = jnp.where(alive, pool_bodies, 0.0)
     if has_erosion:
         # Death clears the 776 bonus beside shield/buff pools (a revive
         # must not resurrect the rate); erosion_total itself persists
@@ -4068,9 +4123,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     mod_rounds = state.get("mod_rounds", jnp.zeros_like(ap))
     has_summons = all(k in tables for k in SUMMON_TABLES)
     if has_summons:
-        pool_hp = state.get("pool_hp", jnp.zeros((batch, 2)))
-        pool_dmg = state.get("pool_dmg", jnp.zeros((batch, 2)))
-        pool_cap = jnp.stack([jnp.sum(max_hp * (team == t), axis=1) for t in range(2)], axis=1)
+        pool_hp = state.get("pool_hp", jnp.zeros((batch, n)))
+        pool_dmg = state.get("pool_dmg", jnp.zeros((batch, n)))
+        # Per-owner cap, seq twin of the team body: owner's BASE max.
+        pool_cap = max_hp          # [B, N] per-owner ceiling
     has_rules = "rule_kind" in state
     if has_rules:
         rule_kind = state["rule_kind"]; rule_p1 = state["rule_p1"]
@@ -4080,7 +4136,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         boss_dmg_taken = state["boss_dmg_taken"]; elem_mask = state["elem_mask"]
         ap_spent = state["ap_spent"]
         if has_summons:
-            pool_bodies = state.get("pool_bodies", jnp.zeros((batch, 2)))
+            pool_bodies = state.get("pool_bodies", jnp.zeros((batch, n)))
         else:
             pool_hp = None
             pool_dmg = None
@@ -4464,14 +4520,15 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             mend = jnp.where(legal & f["ally"], heal, 0.0)
             pool_absorb = jnp.zeros_like(hit)
             if has_summons:
-                tgt_pool = _gather_target(team, tgt)
-                standing = _gather_target(pool_hp, tgt_pool)
-                striking = _gather_target(pool_dmg, tgt_pool)
+                # Owner-only absorb, seq twin of the team no-rules site.
+                standing = jnp.where(hp[rows, tgt] > 0.0,
+                                     _gather_target(pool_hp, tgt), 0.0)
+                striking = _gather_target(pool_dmg, tgt)
                 absorb = jnp.minimum(hit, standing)
                 pool_absorb = absorb
                 hp = at(hp)[rows, tgt].add(mend - (hit - absorb))
-                pool_hp = at(pool_hp)[rows, tgt_pool].add(-absorb)
-                pool_dmg = at(pool_dmg)[rows, tgt_pool].set(
+                pool_hp = at(pool_hp)[rows, tgt].add(-absorb)
+                pool_dmg = at(pool_dmg)[rows, tgt].set(
                     striking * ((standing - absorb) / jnp.maximum(standing, 1.0)))
             else:
                 hp = at(hp)[rows, tgt].add(mend - hit)
@@ -4822,16 +4879,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 cast_cooldowns = at(cast_cooldowns)[rows, i, :].set(
                     jnp.where(slot_match, new_cd, cur_cd))
         if has_summons:
+            # Per-owner scatter to the caster slot i, seq twin of the team body.
             called = legal & (f["bodies"] > 0)
             own = team[:, i]
             pool_hp = jnp.minimum(
-                at(pool_hp)[rows, own].add(
+                at(pool_hp)[rows, i].add(
                     jnp.where(called, f["bodies"] * f["summon_hp"], 0.0)), pool_cap)
             pool_dmg = jnp.minimum(
-                at(pool_dmg)[rows, own].add(
+                at(pool_dmg)[rows, i].add(
                     jnp.where(called, f["bodies"] * f["summon_damage"], 0.0)), pool_cap)
             if has_rules:
-                pool_bodies = at(pool_bodies)[rows, own].add(
+                pool_bodies = at(pool_bodies)[rows, i].add(
                     jnp.where(called, f["bodies"], 0.0))
                 trig = ((rule_kind == _R_INVULN) & (rule_p1 == _TR_SUMMON)
                         & (team != own[:, None]) & alive)
@@ -4995,24 +5053,36 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         (remaining & (slots > turn_pos[:, None])).astype(jnp.int32), axis=1).astype(jnp.int32)
 
     if has_summons:
+        # Per-owner strike, seq twin of the team body: pre-strike
+        # death-clear FIRST (a summoner dead as of this micro-step --
+        # including the flip step itself -- neither strikes nor
+        # intercepts), swing = sum of alive acting owners' own pool_dmg,
+        # intercept slot-order draw over alive defending owners.
+        pool_hp = jnp.where(alive, pool_hp, 0.0)
+        pool_dmg = jnp.where(alive, pool_dmg, 0.0)
+        if has_rules:
+            pool_bodies = jnp.where(alive, pool_bodies, 0.0)
         foes = alive & (team != acting[:, None])
         n_foes = jnp.sum(foes, axis=1)
-        swing = jnp.where(flip & still_running & (n_foes > 0), pool_dmg[rows, acting], 0.0)
+        _own_dmg = jnp.sum(jnp.where(alive & (team == acting[:, None]),
+                                     pool_dmg, 0.0), axis=1)
+        swing = jnp.where(flip & still_running & (n_foes > 0), _own_dmg, 0.0)
         each = jnp.floor(swing / jnp.maximum(n_foes, 1.0))
-        guard = 1 - acting
-        standing = pool_hp[rows, guard]
-        intercept = jnp.minimum(swing, standing)
+        _guard_standing = jnp.where(foes, pool_hp, 0.0)
+        intercept = jnp.minimum(swing, jnp.sum(_guard_standing, axis=1))
         dealt = jnp.maximum(each - jnp.floor(intercept / jnp.maximum(n_foes, 1.0)), 0.0)
         hp = hp - jnp.where(foes, dealt[:, None], 0.0)
         if has_erosion:
             # Swarm damage reaching fighters erodes them; the intercepted
-            # share hit the pool, whose ceiling stays summed base max
+            # share hit the pool, whose ceiling stays the owner's base max
             # (known deviation, see the cast-site comment).
             eroded = _erode_vec(eroded, erosion_bonus,
                                 jnp.where(foes, dealt[:, None], 0.0))
-        pool_hp = at(pool_hp)[rows, guard].add(-intercept)
-        pool_dmg = at(pool_dmg)[rows, guard].set(
-            pool_dmg[rows, guard] * ((standing - intercept) / jnp.maximum(standing, 1.0)))
+        _before = jnp.cumsum(_guard_standing, axis=1) - _guard_standing
+        _share = jnp.clip(intercept[:, None] - _before, 0.0, _guard_standing)
+        pool_hp = pool_hp - _share
+        _ratio = (_guard_standing - _share) / jnp.maximum(_guard_standing, 1.0)
+        pool_dmg = jnp.where(foes, pool_dmg * _ratio, pool_dmg)
 
     if has_rules:
         run = flip & ~state["done"]
@@ -5176,6 +5246,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     alive = hp > 0.0
     if has_shield:
         shield = jnp.where(alive, shield, 0.0)
+    if has_summons:
+        # Summons die with the summoner (w49-summonowner): the dead owner's
+        # whole pool -- hp, damage, bodies -- is zeroed beside shield. This
+        # final clear covers deaths the boundary phases (rules, DoT, glyphs,
+        # strike) caused after the pre-strike clear; both clears are the
+        # same `where(alive, ...)` so a revived caster keeps nothing either
+        # way (its pool was already zeroed pre-strike or stays zero here).
+        pool_hp = jnp.where(alive, pool_hp, 0.0)
+        pool_dmg = jnp.where(alive, pool_dmg, 0.0)
+        if has_rules:
+            pool_bodies = jnp.where(alive, pool_bodies, 0.0)
     if has_erosion:
         # Death clears the 776 bonus beside shield/buff pools (a revive
         # must not resurrect the rate); erosion_total itself persists
@@ -5528,12 +5609,17 @@ def observe(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
     if "pool_hp" in state:
         # Each side's swarm, as a share of the same ceiling `step` caps it with, so the network can
         # read "the boss is behind 1,200 HP of bodies" rather than infer it from an attack that
-        # mysteriously did no damage.
+        # mysteriously did no damage. Per-owner pools [B, N] aggregate over ALIVE owners per
+        # team (w49-summonowner): width and denominator (team base-max sum) unchanged.
         cap = jnp.stack([jnp.sum(state["max_hp"] * (team == t), axis=1)
                          for t in range(2)], axis=1)
         safe = jnp.maximum(cap, 1.0)
-        glob += [state["pool_hp"][:, 0] / safe[:, 0], state["pool_hp"][:, 1] / safe[:, 1],
-                 state["pool_dmg"][:, 0] / safe[:, 0], state["pool_dmg"][:, 1] / safe[:, 1]]
+        _ph0 = jnp.sum(jnp.where(alive & (team == 0), state["pool_hp"], 0.0), axis=1)
+        _ph1 = jnp.sum(jnp.where(alive & (team == 1), state["pool_hp"], 0.0), axis=1)
+        _pd0 = jnp.sum(jnp.where(alive & (team == 0), state["pool_dmg"], 0.0), axis=1)
+        _pd1 = jnp.sum(jnp.where(alive & (team == 1), state["pool_dmg"], 0.0), axis=1)
+        glob += [_ph0 / safe[:, 0], _ph1 / safe[:, 1],
+                 _pd0 / safe[:, 0], _pd1 / safe[:, 1]]
         if "pool" in blind:
             glob = glob[:-4] + [z * 0.0 for z in glob[-4:]]
     if has_rules:
@@ -5558,8 +5644,10 @@ def observe(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
             cap = jnp.stack([jnp.sum(state["max_hp"] * (team == t), axis=1)
                              for t in range(2)], axis=1)
             safe = jnp.maximum(cap, 1.0)
-            s0 = state["pool_hp"][:, 0] / safe[:, 0]
-            s1 = state["pool_hp"][:, 1] / safe[:, 1]
+            s0 = jnp.sum(jnp.where(alive & (team == 0), state["pool_hp"], 0.0),
+                         axis=1) / safe[:, 0]
+            s1 = jnp.sum(jnp.where(alive & (team == 1), state["pool_hp"], 0.0),
+                         axis=1) / safe[:, 1]
         else:
             s0 = jnp.zeros_like(rf)
             s1 = jnp.zeros_like(rf)
