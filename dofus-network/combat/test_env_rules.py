@@ -495,6 +495,10 @@ class MpInversionTests(unittest.TestCase):
         after = player_turn(state, tables, cfg, 0)
         # Each cast: -10 damage, +15 heal -> +5, twice.
         self.assertEqual(hp_of(after, 1), 110.0)
+        # pool_bodies is per-owner [B, N] (w49-summonowner): column 1 is the
+        # boss's own slot (on this 1v1 board it coincides with the old team
+        # column), and mp_inversion feeds the TARGET's pool.
+        self.assertEqual(np.asarray(after["pool_bodies"]).shape, (1, cfg.n_actors))
         self.assertEqual(float(np.asarray(after["pool_bodies"])[0, 1]), 4.0)
 
 

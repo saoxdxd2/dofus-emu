@@ -708,9 +708,11 @@ class SummonTests(unittest.TestCase):
     a mechanic the fight cannot express -- which is the same failure the kill column had before
     `spell_kill` existed, and the reason the ablation of every enemy mechanic read 0 of 1,024.
 
-    The model is one mean-field pool per team, so the assertions are about what a pool does to a
-    fight: it intercepts damage aimed at the boss behind it, it strikes back for its own damage
+    The model is one mean-field pool PER OWNER ([B, N], w49-summonowner -- summons die with
+    their summoner), so the assertions are about what a pool does to a fight: it intercepts
+    damage aimed at its owner, it strikes back for its own damage
     spread over whoever is standing, it dies, and its dying changes who the player can hit.
+    On this 1v1 board owner slot == team index, so the numbers below are the pre-redesign ones.
     """
 
     def hp_of(self, state, index):
@@ -811,8 +813,9 @@ class SummonTests(unittest.TestCase):
 
     def test_the_pool_never_outbulksthe_team_that_summoned_it(self):
         # 8 bodies of 200 would be 1,600 HP in front of a 500 HP boss, which is not a summon spell
-        # but a second fight. The cap is that team's own total HP, and it is the number `observe`
-        # divides by, so a saturated pool reads as exactly 1.0.
+        # but a second fight. The cap is the OWNER's own base max HP (per-owner analog of the old
+        # team-sum cap; on this 1v1 board the two coincide at 500), and `observe` divides by the
+        # team base-max sum, so a saturated pool reads as exactly 1.0.
         spec, tables = with_summons(
             board(player_hp=500.0, enemy_hp=500.0, spell_damage=0.0),
             bodies=8.0, hp_each=200.0)
@@ -837,7 +840,9 @@ class SummonTests(unittest.TestCase):
                         {k: XP.asarray(np.repeat(np.asarray(v), batch, axis=0))
                          for k, v in act(spell=0, target=1).items()}, tables, CFG)
         pool = np.asarray(summoned["pool_hp"])
-        self.assertEqual(pool.shape, (batch, 2))
+        # Per-owner pools are [B, N] (actor slots), not the old [B, 2] team pools;
+        # on this 1v1 board N == 2 so only the meaning of column 1 changed.
+        self.assertEqual(pool.shape, (batch, CFG.n_actors))
         np.testing.assert_allclose(pool[:, 1], 500.0, rtol=1e-5)
 
     def test_a_corpus_without_the_columns_plays_the_old_fight_exactly(self):
@@ -868,8 +873,8 @@ class LiveSummonWiringTests(unittest.TestCase):
     species 55; 4 AP, range 1). Priced from the graph, one cast is 1 body of
     730 HP dealing 18 (species 55 nearest grade to the summoner's level 60;
     kit spell 664 dice 16-20). Current env semantics, asserted as built:
-    bodies arrive on the caster's team pool, the defending pool absorbs hits
-    aimed at the boss behind it, and the pool strikes at the end of its
+    bodies arrive on the caster's OWN pool slot, that pool absorbs hits
+    aimed at its owner, and the pool strikes at the end of its
     master's turn. The `mech_tables=False` arm is the mutation control: no
     summon keys, no pool, the same casts damage the boss directly.
     """
@@ -895,7 +900,7 @@ class LiveSummonWiringTests(unittest.TestCase):
         self.assertEqual(218, slots[1][0])
         # Both bars at 500 HP; resistances zeroed (the bite then pays its
         # dice expectation floored: 20 per cast). The jelly keeps its shipped
-        # 1400 max HP: the pool cap is the team's own max-HP sum, and a 500
+        # 1400 max HP: the pool cap is the owner's own base max HP, and a 500
         # cap would clip the 730 HP body the test is pricing.
         spec["hp"][0] = [500.0, 500.0]
         spec["max_hp"][0] = [500.0, 1400.0]
@@ -1015,9 +1020,10 @@ class ObservationTests(unittest.TestCase):
         np.testing.assert_allclose(np.asarray(glob)[0, 9:], [0.0] * 4, atol=1e-7)
         struck = step(state, act(spell=0, target=1), tables, CFG)
         _obs2, glob2, _m2 = observe(struck, tables, CFG)
-        # the enemy's own total HP is the ceiling `step` caps its swarm with, so the pool reads as
-        # a share of it; asserted against the state rather than a literal to keep the pin on the
-        # feature, not on this board's arithmetic
+        # the owner's own base max HP is the ceiling `step` caps its swarm with (the obs
+        # denominator is the team base-max sum, 500 on this 1v1 board, and the pool now
+        # sits at owner slot 1); asserted against the state rather than a literal to keep
+        # the pin on the feature, not on this board's arithmetic
         self.assertAlmostEqual(float(np.asarray(glob2)[0, 10]),
                                float(np.asarray(struck["pool_hp"])[0, 1]) / 500.0, places=5)
         self.assertGreater(float(np.asarray(glob2)[0, 10]), 0.0)
