@@ -19,6 +19,9 @@ Run: python3 tools/build_encounter_training.py [--tpu]
   clamp(floor((H-2h)/(n_classes*6*600s)), 8, 16) -- 14 at the default
   30h/2-class -- plus promote/plateau exits and tier-best-copy retries;
   --no-ladder-budget-v2 renders the v1 constants (cap 30, no exits).
+  v2 also bakes the attempt-iter taper (plateaued attempts >=3 run 32
+  iters instead of 48; DOFUS_ATTEMPT_ITERS forces a constant at runtime);
+  v1 renders keep the fixed 48-iter argv.
   Per-account pair kernels use
   --render-entry-to DIR (render-only, no dataset/metadata staging); the
   baked subset is still intersected at runtime with a DOFUS_ONLY_CLASSES
@@ -107,11 +110,15 @@ ONLY_CLASSES = __ONLY_CLASSES__
 # the quota formula clamp(floor((quota_h-2)/(n_classes*6*600s)), 8, 16):
 # 14 at the default 30h/2-class render. v1 renders bake cap 30 with
 # promote/plateau disabled (deficit -1, plateau min above the cap).
+# Attempt-iter taper (w49-opttaper, v2 renders only): plateaued attempts
+# run 32 iters instead of 48 (see _attempt_iters); v1 renders bake False
+# and keep the fixed-48 argv. DOFUS_ATTEMPT_ITERS forces a constant.
 LADDER_ATTEMPTS_CAP = __TIER_ATTEMPTS_DEFAULT__
 LADDER_PROMOTE_DEFICIT = __PROMOTE_DEFICIT__
 LADDER_PLATEAU_PATIENCE = __PLATEAU_PATIENCE__
 LADDER_PLATEAU_MIN_ATTEMPTS = __PLATEAU_MIN_ATTEMPTS__
 LADDER_OVERSAMPLE_MAX_W = __OVERSAMPLE_MAX_W__
+LADDER_ATTEMPT_TAPER = __ATTEMPT_TAPER__
 
 
 def _ladder_exit(history, *, mobs_total, all_beaten, tier_best_mobs,
@@ -155,6 +162,48 @@ def _ladder_exit(history, *, mobs_total, all_beaten, tier_best_mobs,
     if attempt >= attempts_max:
         return "STUCK-CAP"
     return None
+
+
+def _attempt_iters(attempt, history, base_iters, *, smoke=False):
+    """`--iters` for one attempt (w49-opttaper), pure/testable bar env.
+
+    Precedence: smoke (2, as the DOFUS_TIER_ITERS / DOFUS_BOSS_ITERS envs
+    behave today) -> DOFUS_ATTEMPT_ITERS valid int >=1 (constant for every
+    tier and boss attempt; invalid values ignored, mirroring
+    DOFUS_TRAIN_DEVICES) -> taper -> `base_iters` (DOFUS_TIER_ITERS for
+    tiers, DOFUS_BOSS_ITERS for boss, default 48 either way).
+
+    Taper (ladder-budget v2 renders only, LADDER_ATTEMPT_TAPER baked):
+    attempts 1 and 2 keep base -- fewer than two attempts have completed,
+    so no gain delta exists yet. From attempt >=3 the attempt runs
+    min(base, 32) when the last completed attempt gained <=2 mobs over
+    the attempt before it, else base. `history` is tier_history: the RAW
+    per-attempt mobs_beaten of completed attempts on this tier (appended
+    after each attempt in main(), regressed attempts included), NOT a
+    monotonic tier-best series -- so the gain delta consulted here is
+    history[-1] - history[-2] on those raw scores, negative deltas
+    included. At the call site history holds attempts 1..attempt-1.
+
+    The boss stage is a single call (attempt 1, empty history), so the
+    same rule yields its base/forced value at that site -- there is no
+    boss attempt >=2 in the current entry to taper.
+    """
+    if smoke:
+        return 2
+    _env_raw = os.environ.get("DOFUS_ATTEMPT_ITERS")
+    if _env_raw is not None:
+        try:
+            _env_iters = int(_env_raw)
+        except (TypeError, ValueError):
+            _env_iters = None
+        if _env_iters is not None and _env_iters >= 1:
+            return _env_iters
+    _base = int(base_iters)
+    if not LADDER_ATTEMPT_TAPER or attempt < 3 or len(history) < 2:
+        return _base
+    if history[-1] - history[-2] > 2:
+        return _base
+    return min(_base, 32)
 
 # Measured on the local dev host on 2026-12-07 (linux x86_64, 8 cores,
 # 7,899,468 kB RAM, no GPU). Printed next to this host's live numbers so the
@@ -475,7 +524,9 @@ def main() -> int:
     # amortizes the ~140s baseline/eval overhead (eval-every 20 since w47:
     # eval overhead halved, best_iter granularity coarser; patience-evals
     # counts evals, so its bail window widens to ~60 iters and the 48-iter
-    # attempt plus max-minutes bound it instead).
+    # attempt plus max-minutes bound it instead). Attempt-iter taper
+    # (v2 renders; _attempt_iters): attempts >=3 that gained <=2 raw mobs
+    # over the previous completed attempt run 32 iters -- exits unchanged.
     iters = 2 if smoke else int(os.environ.get("DOFUS_TIER_ITERS", "48"))
     attempts_max = 1 if smoke else int(os.environ.get("DOFUS_TIER_ATTEMPTS", str(LADDER_ATTEMPTS_CAP)))
     promote_deficit = int(os.environ.get("DOFUS_PROMOTE_DEFICIT", str(LADDER_PROMOTE_DEFICIT)))
@@ -520,9 +571,11 @@ def main() -> int:
             for attempt in range(1, attempts_max + 1):
                 out_path = out_dir / f"encounter_policy_{cls}_{tier}.pkl"
                 report_path = out_dir / f"report_{cls}_{tier}.json"
+                # Taper decision point: tier_history holds the RAW
+                # mobs_beaten of attempts 1..attempt-1 on this tier.
                 argv = ["--data", str(data), "--out", str(out_path),
                         "--samples", "64" if smoke else "1024",
-                        "--iters", str(iters),
+                        "--iters", str(_attempt_iters(attempt, tier_history, iters, smoke=smoke)),
                         # Damping: 4 epochs on ~7k valid rows swung the policy
                         # +-15% win per iter (enutrof collapse at iter 6);
                         # higher entropy weight counters cast-rate collapse.
@@ -689,9 +742,11 @@ def main() -> int:
             out_path = out_dir / f"encounter_policy_{cls}_boss.pkl"
             report_path = out_dir / f"report_{cls}_boss.json"
             boss_init = warm.get((cls, "boss")) or last_ckpt or _init
+            # Same taper rule at the separate boss site: single call, so
+            # attempt 1 / empty history -> base (or DOFUS_ATTEMPT_ITERS).
             argv = ["--data", str(boss_data), "--out", str(out_path),
                     "--samples", "64" if smoke else "1024",
-                    "--iters", "2" if smoke else os.environ.get("DOFUS_BOSS_ITERS", "48"),
+                    "--iters", str(_attempt_iters(1, [], os.environ.get("DOFUS_BOSS_ITERS", "48"), smoke=smoke)),
                     "--epochs", "2", "--ent-coef", "0.02",
                     "--minibatch", "16384", "--eval-every", "20",
                     # Bosses train against the per-monster empirical opponent
@@ -863,17 +918,22 @@ def _ladder_budget_constants(quota_hours=30.0, n_classes=2, enabled=True) -> dic
     """Baked ladder-budget constants for one render (DESIGN §8).
 
     enabled=True: quota formula cap, promote deficit 5, plateau
-    patience 5 / min-attempts 8, oversample max weight 5.0.
+    patience 5 / min-attempts 8, oversample max weight 5.0, attempt-iter
+    taper on.
     enabled=False: v1 constants -- cap 30, promote disabled
     (deficit -1), plateau min above the cap (never fires before
-    STUCK-CAP), oversample max weight unused (entry never passes it).
+    STUCK-CAP), oversample max weight unused (entry never passes it),
+    attempt-iter taper off (fixed 48-iter argv, byte-identical to v1
+    when no DOFUS_*_ITERS env is set).
     """
     if not enabled:
         return {"attempts": 30, "promote_deficit": -1, "plateau_patience": 5,
-                "plateau_min_attempts": 31, "oversample_max_w": 5.0}
+                "plateau_min_attempts": 31, "oversample_max_w": 5.0,
+                "attempt_taper": False}
     return {"attempts": _ladder_attempt_cap(quota_hours, n_classes),
             "promote_deficit": 5, "plateau_patience": 5,
-            "plateau_min_attempts": 8, "oversample_max_w": 5.0}
+            "plateau_min_attempts": 8, "oversample_max_w": 5.0,
+            "attempt_taper": True}
 
 
 def _render_entry(blobs: dict, tpu: bool = False, only_classes=None,
@@ -900,7 +960,8 @@ def _render_entry(blobs: dict, tpu: bool = False, only_classes=None,
             .replace("__PROMOTE_DEFICIT__", repr(int(consts["promote_deficit"])))
             .replace("__PLATEAU_PATIENCE__", repr(int(consts["plateau_patience"])))
             .replace("__PLATEAU_MIN_ATTEMPTS__", repr(int(consts["plateau_min_attempts"])))
-            .replace("__OVERSAMPLE_MAX_W__", repr(float(consts["oversample_max_w"]))))
+            .replace("__OVERSAMPLE_MAX_W__", repr(float(consts["oversample_max_w"])))
+            .replace("__ATTEMPT_TAPER__", repr(bool(consts["attempt_taper"]))))
 
 
 def render_entry_to_dir(target_dir, only_classes=None, tpu: bool = False,
