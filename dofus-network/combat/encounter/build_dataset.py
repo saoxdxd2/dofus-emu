@@ -24,7 +24,8 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
-from combat.encounter.mechanics import columns_from_record, encode_official
+from combat.encounter.mechanics import (  # noqa: E402
+    ELEMENT_DAMAGE, STEAL_ELEMENTS, columns_from_record, encode_official)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SPELLS_PATH = REPO_ROOT / "data" / "cache" / "official_class_spells.json"
@@ -295,6 +296,140 @@ def _official_level_limits(spell_id: Any, level_data: Dict[str, Any],
     return dict(pick[1])
 
 
+# Graph summon join for the official rows (w49-summonretain): the
+# encyclopedia prose types no species id (`encode_official` always carries
+# `summon_ids=[]`), so a summon spell is invisible to this builder unless
+# its species are joined from `data/game_graph/spells.jsonl` by spell id --
+# the same id space the limits join above already reads. Priced-summon
+# effect ids are live_adapter's `_SUMMON_IDS` (181/1011/1008, mirrored here
+# as literals because BD must not import live_adapter); 180/405 are the
+# retention-only double/replace ids (see live_adapter
+# `_SUMMON_RETENTION_IDS`): they join as a `creates_double` flag and price
+# no body. The plain-damage figure per graph level (elementary damage ids
+# only, min/max midpoint) feeds `_bd_summon_line`'s species-kit maximum,
+# the BD mirror of `live_adapter._summon_line`'s damage leg.
+_GRAPH_SUMMON_INDEX: Optional[Tuple[Dict[int, list], Dict[int, dict]]] = None
+_GRAPH_SUMMON_IDS = (181, 1011, 1008)
+_GRAPH_DOUBLE_IDS = (180, 405)
+_GRAPH_DAMAGE_IDS = frozenset(ELEMENT_DAMAGE) | frozenset(STEAL_ELEMENTS)
+
+
+def _graph_summon_index():
+    """`(by_spell, monsters)` from the game graph, loaded once.
+
+    `by_spell`: {spell_id: [(min_player_level, [species ids],
+    creates_double, plain_damage), ...]} in shipped level order;
+    `monsters`: {monster_id: {"grades": [...], "spell_ids": [...]}}.
+    A missing graph file degrades to empty indexes (no row joins a
+    summon), exactly the pre-join behaviour.
+    """
+    global _GRAPH_SUMMON_INDEX
+    if _GRAPH_SUMMON_INDEX is None:
+        by_spell: Dict[int, list] = {}
+        graph_path = GG_PATH / "spells.jsonl"
+        if graph_path.is_file():
+            for line in graph_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                sp = json.loads(line)
+                entries = []
+                for lv in sp.get("levels") or []:
+                    species: List[int] = []
+                    creates_double = False
+                    plain_damage = 0.0
+                    for eff in lv.get("effects") or []:
+                        if not isinstance(eff, dict):
+                            continue
+                        eid = int(eff.get("effect_id")
+                                  or eff.get("effectId") or -1)
+                        if eid in _GRAPH_SUMMON_IDS:
+                            species.append(
+                                int(eff.get("dice_num")
+                                    or eff.get("diceNum") or 0))
+                        elif eid in _GRAPH_DOUBLE_IDS:
+                            creates_double = True
+                        if eid in _GRAPH_DAMAGE_IDS:
+                            lo = float(eff.get("dice_num")
+                                       or eff.get("diceNum") or 0)
+                            hi = float(eff.get("dice_side")
+                                       or eff.get("diceSide") or 0)
+                            plain_damage += (lo + (hi or lo)) / 2.0
+                    entries.append((int(lv.get("min_player_level") or 0),
+                                    species, creates_double, plain_damage))
+                if entries:
+                    by_spell[int(sp["spell_id"])] = entries
+        monsters: Dict[int, dict] = {}
+        monsters_path = GG_PATH / "monsters.jsonl"
+        if monsters_path.is_file():
+            for line in monsters_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                mon = json.loads(line)
+                monsters[int(mon["monster_id"])] = {
+                    "grades": mon.get("grades") or [],
+                    "spell_ids": mon.get("spell_ids") or [],
+                }
+        _GRAPH_SUMMON_INDEX = (by_spell, monsters)
+    return _GRAPH_SUMMON_INDEX
+
+
+def _graph_summon_at(spell_id: Any, required_level: int):
+    """`([species ids], creates_double)` for one spell at a required level.
+
+    Nearest graph level by the `_official_level_limits` rule: highest
+    `min_player_level` not above `required_level`, else the first level.
+    Unknown spell -> ([], False).
+    """
+    try:
+        sid = int(spell_id)
+    except (TypeError, ValueError):
+        return [], False
+    entries = (_graph_summon_index()[0].get(sid) or [])
+    if not entries:
+        return [], False
+    eligible = [e for e in entries if e[0] <= required_level]
+    pick = (max(eligible, key=lambda e: e[0]) if eligible else entries[0])
+    return list(pick[1]), bool(pick[2])
+
+
+def _bd_summon_line(ids: List[int], level: int):
+    """`(bodies, hp_each, damage_each)` for one BD player summon row.
+
+    The BD mirror of `live_adapter._summon_line` (which BD cannot import:
+    live_adapter is outside the encounter bundle's module set): bodies are
+    the joined species resolving in the graph monsters; hp/damage are the
+    FIRST resolved species homogenised -- nearest grade to `level` by
+    absolute level distance (first-minimum tie-break, `min` semantics),
+    that grade's `life_points`, and the strongest plain damage line of
+    that species' kit at that grade's level (graph plain-damage entries,
+    depth 1: a kit summon row contributes only its plain damage).
+    """
+    by_spell, monsters = _graph_summon_index()
+    real = [int(i) for i in (ids or []) if int(i) > 0 and int(i) in monsters]
+    if not real:
+        return 0, 0.0, 0.0
+    mon = monsters[real[0]]
+    grades = mon.get("grades") or []
+    if not grades:
+        return 0, 0.0, 0.0
+    nearest = min(grades,
+                  key=lambda g: abs(int(g.get("level") or 0) - int(level)))
+    ref_level = int(nearest.get("level") or level)
+    damage = 0.0
+    for sid in mon.get("spell_ids") or []:
+        try:
+            entries = by_spell.get(int(sid)) or []
+        except (TypeError, ValueError):
+            continue
+        if not entries:
+            continue
+        eligible = [e for e in entries if e[0] <= ref_level]
+        pick = (max(eligible, key=lambda e: e[0]) if eligible
+                else entries[0])
+        damage = max(damage, float(pick[3]))
+    return len(real), float(nearest.get("life_points") or 0.0), float(damage)
+
+
 def load_class_loadouts(level: int,
                         payload: Optional[Dict[str, Any]] = None
                         ) -> List[Tuple[str, List[Dict[str, Any]]]]:
@@ -308,17 +443,34 @@ def load_class_loadouts(level: int,
             if lv is None:
                 continue
             row = _spell_row(spell, lv)
-            if row["damage"] > 0 or row["heal"] > 0:
+            # Summon join (w49-summonretain): species ids + the
+            # double/replace flag from the graph level nearest the
+            # official row's required level. A pure summon/double spell
+            # (damage 0, heal 0) was dropped here before this join -- the
+            # row never existed for `pick_loadout` to retain.
+            summon_ids, creates_double = _graph_summon_at(
+                spell.get("id"), int(lv.get("required_level") or 0))
+            if row["damage"] > 0 or row["heal"] > 0 or summon_ids \
+                    or creates_double:
                 # The same sentence the environment reads for a monster, read for the player:
                 # 264 of 1,980 class spell levels push and 36 steal MP. `encode_official` prices
                 # damage identically to `_spell_row` on all 1,980, so this is one cast described
                 # twice, not a second opinion.
-                row.update(columns_from_record(encode_official(lv)))
+                try:
+                    rec = encode_official(lv)
+                except ValueError:
+                    # A summon-only prose row the encyclopedia encoder
+                    # refuses (no recognised effect): no honest row to
+                    # keep. Damage/heal rows never raised here before.
+                    continue
+                row.update(columns_from_record(rec))
                 # Shipped cast limits joined from the graph level (see
                 # `_official_level_limits`): without this every class row
                 # registered 0 = unlimited and generated kits recast spells
                 # the client forbids.
                 row.update(_official_level_limits(spell.get("id"), lv))
+                row["summon_ids"] = summon_ids
+                row["creates_double"] = bool(creates_double)
                 rows.append(row)
         if rows:
             out.append((cls.get("name") or str(cls.get("breed_id")), rows))
@@ -337,6 +489,26 @@ def _boosted(row: Dict[str, Any], stat: float) -> Dict[str, Any]:
     out = dict(row)
     out["damage"] = float(row["damage"]) * (100.0 + stat) / 100.0
     return out
+
+
+def _summon_representative(rows: List[Dict[str, Any]]):
+    """The one summon spell a regime kit retains, or None.
+
+    Mirror of `live_adapter.player_kit_pins`' summon representative on BD
+    rows: candidates are rows carrying joined species (`summon_ids`) or
+    the retention-only double/replace flag (`creates_double`); the
+    representative is the highest priced damage, ties to the lowest spell
+    id (BD rows carry no `_rank_damage` -- their `damage` is the priced
+    figure the loadout itself ranks by). Classes with no candidate
+    (Feca/Iop in the shipped census) reserve nothing and keep the legacy
+    loadout below.
+    """
+    cands = [r for r in rows
+             if r.get("summon_ids") or r.get("creates_double")]
+    if not cands:
+        return None
+    return min(cands, key=lambda r: (-float(r.get("damage") or 0.0),
+                                     int(r.get("id") or 0)))
 
 
 def pick_loadout(rows: List[Dict[str, Any]], slots: int = 4,
@@ -417,6 +589,38 @@ def pick_loadout(rows: List[Dict[str, Any]], slots: int = 4,
 
     if heals:
         picked = picked[:slots - 1] + [heals[0]]
+
+    # Summon retention (w49-summonretain, regime/default packs only;
+    # legacy `regime=None` consumes no draws and stays bit-identical):
+    # mirror kitpins' kill>heal>summon priority on this builder's slots.
+    # The representative (`_summon_representative`) replaces the single
+    # lowest-damage picked slot that is neither a kill row nor the heal
+    # slot; if every damage slot is a kill row it replaces the
+    # lowest-damage non-heal slot; a representative already picked (a
+    # summon spell that also deals damage, picked by element above) frees
+    # the slot and nothing is replaced. Slot count is invariant -- the
+    # replacement is in place -- and archetype identity survives: the
+    # focused-element picks keep every slot except that one victim.
+    if resolved is not None:
+        rep = _summon_representative(rows)
+        if rep is not None and picked:
+            rep_key = rep.get("id") or id(rep)
+            picked_keys = {e.get("id") or id(e) for e in picked}
+            if rep_key not in picked_keys:
+                def _is_heal(entry):
+                    return bool(entry.get("ally")
+                                and float(entry.get("heal") or 0.0) > 0)
+                pool = [i for i, e in enumerate(picked)
+                        if not e.get("kill") and not _is_heal(e)]
+                if not pool:
+                    pool = [i for i, e in enumerate(picked)
+                            if not _is_heal(e)]
+                if pool:
+                    victim = min(
+                        pool,
+                        key=lambda i: (float(picked[i].get("damage") or 0.0), i))
+                    picked[victim] = _boosted(
+                        rep, stats.get(int(rep.get("element") or 0), 0.0))
     while len(picked) < slots:
         picked.append({"ap": 6.0, "rmin": 0.0, "rmax": 0.0, "damage": 0.0,
                        "heal": 0.0, "element": 0, "ally": False})
@@ -545,6 +749,27 @@ def _fill_ally(b: int, a: int, level: int,
         tables["spell_erosion_pct"][b, a, s] = float(row.get("erosion_pct", 0.0))
         tables["spell_erosion_duration"][b, a, s] = float(
             row.get("erosion_duration", 0.0))
+        # Summon columns (w49-summonretain, regime packs only -- legacy
+        # regime=None packs read the registered zeros bit for bit, like
+        # the enemy Touch loop's writes below): priced here, not in
+        # `slot()`, because the caster level that decides the summoned
+        # species' grade is this loop's `level`. Rows type joined species
+        # ids (`summon_ids`); double-only rows (`creates_double`, no
+        # species priced) write zeros and stay retention-only casts.
+        if regime is not None and row.get("summon_ids"):
+            _bodies, _hp_each, _dmg_each = _bd_summon_line(
+                row.get("summon_ids") or [], int(level))
+            for _skey, _sval in (
+                    ("spell_summon_bodies", _bodies),
+                    ("spell_summon_hp", _hp_each),
+                    ("spell_summon_damage", _dmg_each)):
+                if _skey in tables:
+                    tables[_skey][b, a, s] = float(_sval)
+            if _bodies:
+                stats["player_slots_with_a_summon"] = (
+                    stats.get("player_slots_with_a_summon", 0) + 1)
+                stats["player_summon_bodies"] = (
+                    stats.get("player_summon_bodies", 0) + _bodies)
 
         for key in ("damage_elem", "triggered_start_of_turn_elem",
                     "triggered_end_of_turn_elem", "buff_resist"):
