@@ -13,7 +13,8 @@ Pins, one per behaviour:
             iters, improving attempts keep 48, DOFUS_ATTEMPT_ITERS forces
             a constant, v1 renders keep fixed 48; replayed through the
             stub harness (boss site is attempt 1, so base/forced there)
-  weights   _board_weights 5/2/1 + board=max + 30% mass cap; resample
+  weights   _board_weights default 12/2/1 (BoardWeightsTest pins the
+            explicit max_w=5 pass) + board=max + 30% mass cap; resample
             deterministic per seed, full coverage
   train     real tiny train() run: oversample stats line + report key,
             eval per_mob board counts stay full-corpus, corrupt weights
@@ -98,10 +99,12 @@ class LadderAttemptCapTest(unittest.TestCase):
         self.assertIn("LADDER_PROMOTE_DEFICIT = 5", text)
         self.assertIn("LADDER_PLATEAU_PATIENCE = 5", text)
         self.assertIn("LADDER_PLATEAU_MIN_ATTEMPTS = 8", text)
-        self.assertIn("LADDER_OVERSAMPLE_MAX_W = 5.0", text)
+        self.assertIn("LADDER_OVERSAMPLE_MAX_W = 12.0", text)
         v1 = b._render_entry({"x": "e30="}, ladder_budget=False)
         self.assertIn("LADDER_PROMOTE_DEFICIT = -1", v1)
         self.assertIn("LADDER_PLATEAU_MIN_ATTEMPTS = 31", v1)
+        # v1 opt-out keeps the legacy (unused) oversample bake at 5.0.
+        self.assertIn("LADDER_OVERSAMPLE_MAX_W = 5.0", v1)
 
     def test_exit_labels_in_template_source(self):
         b = _builder()
@@ -654,10 +657,11 @@ class TrainOversampleIntegrationTest(unittest.TestCase):
             self.assertEqual(len(stats_lines), 1)
             st = stats_lines[0]
             self.assertEqual(st["n_boosted_boards"], 8)
-            self.assertEqual(st["weight_max"], 5.0)
+            self.assertEqual(st["weight_max"], 12.0)  # default unbeaten wt
             self.assertEqual(st["unbeaten_mobs"], 1)
             self.assertEqual(st["seed"], 7)
-            self.assertAlmostEqual(st["boosted_mass_share"], 40 / 288)
+            # 8 boards x 12 / (8x12 + 248x1) = 96/344 (< 30%: no scaling).
+            self.assertAlmostEqual(st["boosted_mass_share"], 96 / 344)
             report = json.loads((Path(tmp) / "report.json").read_text())
             self.assertEqual(report["oversample"]["n_boosted_boards"], 8)
             # Eval untouched: denominators are the full corpus boards.

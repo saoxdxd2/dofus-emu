@@ -923,7 +923,7 @@ def _ladder_budget_constants(quota_hours=30.0, n_classes=2, enabled=True) -> dic
     """Baked ladder-budget constants for one render (DESIGN §8).
 
     enabled=True: quota formula cap, promote deficit 5, plateau
-    patience 5 / min-attempts 8, oversample max weight 5.0, attempt-iter
+    patience 5 / min-attempts 8, oversample max weight 12.0, attempt-iter
     taper on.
     enabled=False: v1 constants -- cap 30, promote disabled
     (deficit -1), plateau min above the cap (never fires before
@@ -937,7 +937,7 @@ def _ladder_budget_constants(quota_hours=30.0, n_classes=2, enabled=True) -> dic
                 "attempt_taper": False}
     return {"attempts": _ladder_attempt_cap(quota_hours, n_classes),
             "promote_deficit": 5, "plateau_patience": 5,
-            "plateau_min_attempts": 8, "oversample_max_w": 5.0,
+            "plateau_min_attempts": 8, "oversample_max_w": 12.0,
             "attempt_taper": True}
 
 
