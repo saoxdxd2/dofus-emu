@@ -122,6 +122,22 @@ class FoggLowEncounterTests(unittest.TestCase):
         self.assertIsNone(summary["first_error"])
         self.assertEqual(summary["class_counts_sum"],
                          summary["policy_decisions"])
+        # Stratified split: per-class counts by pack_first_team sum back
+        # to the pooled totals, and ft0+ft1 accounts for every attempt.
+        by_ft = summary["class_counts_by_pack_first_team"]
+        self.assertIn("0", by_ft)
+        self.assertIn("1", by_ft)
+        for kind, total in summary["class_counts"].items():
+            self.assertEqual(
+                sum(stratum.get(kind, 0) for stratum in by_ft.values()),
+                total)
+        self.assertEqual(
+            sum(sum(by_ft[ft].values()) for ft in ("0", "1")),
+            summary["boards_attempted"])
+        self.assertEqual(
+            summary["pack_first_team_totals"]["0"]
+            + summary["pack_first_team_totals"]["1"],
+            summary["boards_attempted"])
         self.assertEqual(len(document["episodes"]),
                          summary["policy_decisions"])
         self.assertIn("_heuristic_actions", summary["teacher"]["entrypoint"])
