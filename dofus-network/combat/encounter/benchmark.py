@@ -40,6 +40,7 @@ import numpy as np
 
 from combat.metrics import auc as _auc, ece as _ece
 from combat.encounter import model
+from combat.encounter.checkpoint import dest_cell_from_payload
 from combat.encounter.env import Config, action_masks, initial_state, observe
 from combat.encounter.labels import _enemy_facts, _player_facts
 from combat.encounter.train import (SPEC_KEYS, TABLE_KEYS, make_baseline_rollout,
@@ -116,20 +117,34 @@ def rollout_length(cfg: Config) -> int:
 
 
 def config_from_saved(saved: Dict[str, Any], fallback: Config) -> Config:
+    # `saved` is a checkpoint's saved config dict (Checkpoint.saved_config);
+    # a full checkpoint payload is also accepted so the dest flag can ride
+    # param-tree presence exactly as checkpoint.config_from_payload reads
+    # it. Config dataclass fields never include `config`/`params` keys.
+    payload = saved if ("config" in saved or "params" in saved) \
+        else {"config": saved}
+    cfgd = payload.get("config") or {}
     return Config(
-        allies=int(saved.get("allies", fallback.allies)),
-        enemies=int(saved.get("enemies", fallback.enemies)),
-        spells=int(saved.get("spells", fallback.spells)),
-        max_rounds=int(saved.get("max_rounds", fallback.max_rounds)),
-        max_dist=int(saved.get("max_dist", fallback.max_dist)),
-        casts_per_turn=int(saved.get("casts_per_turn", fallback.casts_per_turn)),
+        allies=int(cfgd.get("allies", fallback.allies)),
+        enemies=int(cfgd.get("enemies", fallback.enemies)),
+        spells=int(cfgd.get("spells", fallback.spells)),
+        max_rounds=int(cfgd.get("max_rounds", fallback.max_rounds)),
+        max_dist=int(cfgd.get("max_dist", fallback.max_dist)),
+        casts_per_turn=int(cfgd.get("casts_per_turn", fallback.casts_per_turn)),
         # Same contract as checkpoint.config_from_payload: shipped
         # sequential+stochastic checkpoints save both keys, and dropping
         # them benchmarked dice-trained weights in the legacy EV fight.
         # A checkpoint without the keys takes the fallback's flags (the
         # benchmark override cfg, default False: pre-flag behaviour).
-        sequential_casts=bool(saved.get("sequential_casts", fallback.sequential_casts)),
-        stochastic_damage=bool(saved.get("stochastic_damage", fallback.stochastic_damage)),
+        sequential_casts=bool(cfgd.get("sequential_casts", fallback.sequential_casts)),
+        stochastic_damage=bool(cfgd.get("stochastic_damage", fallback.stochastic_damage)),
+        # Same contract as checkpoint.config_from_payload: param-tree
+        # presence wins, then declared top-level/config copies; legacy
+        # payloads (no head, no declaration) stay False. Unlike the dice
+        # flags there is no fallback: dest is a fact about the params,
+        # and enabling it without a dest head would serve a head the
+        # checkpoint does not carry.
+        dest_cell=dest_cell_from_payload(payload),
     )
 
 
@@ -559,7 +574,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raise SystemExit(
                 f"{checkpoint.name}: global_dim {checkpoint.global_dim} does not "
                 f"match the environment's {int(glob0.shape[-1])}")
-        saved_cfg = config_from_saved(checkpoint.saved_config, cfg)
+        saved_cfg = config_from_saved(checkpoint.payload, cfg)
         if saved_cfg.max_rounds != cfg.max_rounds:
             print(f"[benchmark] note: {checkpoint.name} was trained with "
                   f"max_rounds={saved_cfg.max_rounds}, benchmarking at {cfg.max_rounds}")
@@ -568,13 +583,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # the override cfg silently reverts to legacy EV team-steps (and a
         # sequential step needs the turn_pos state keys the override state0
         # lacks). Keep the benchmark's actor/spell/round geometry, take the
-        # saved dice flags, and rebuild the start state when they differ.
+        # saved dice/dest flags, and rebuild the start state when the
+        # sequential flag differs (dest does not change initial_state).
         # Stochastic on a corpus without dice tables is the same silent-EV
-        # trap train refuses, so refuse it here too.
+        # trap train refuses, so refuse it here too. dest_cell rides the
+        # same way: a dest checkpoint benchmarked with the flag off would
+        # silently serve its dest head as the legacy pairwise decode.
         eval_cfg = replace(
             cfg,
             sequential_casts=saved_cfg.sequential_casts,
-            stochastic_damage=saved_cfg.stochastic_damage)
+            stochastic_damage=saved_cfg.stochastic_damage,
+            dest_cell=saved_cfg.dest_cell)
         require_stochastic_tables(tables, eval_cfg, source=str(Path(args.data)))
         eval_state0 = (initial_state(spec, tables, eval_cfg)
                        if eval_cfg.sequential_casts != cfg.sequential_casts

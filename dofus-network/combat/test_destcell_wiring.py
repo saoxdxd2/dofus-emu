@@ -669,5 +669,38 @@ class DestHeuristicTests(DestBoard, unittest.TestCase):
         self.assertEqual(0, int(kinds[cells[0]]))
 
 
+class DestBenchmarkConfigTests(unittest.TestCase):
+    def test_benchmark_config_from_saved_dest_and_legacy(self):
+        # benchmark.config_from_saved dropped dest_cell (the silently-dead
+        # dest class fixed for checkpoint.config_from_payload in S5fix1):
+        # a dest checkpoint benchmarked through it served with dest off.
+        from combat.encounter.benchmark import config_from_saved
+        # Declared in the saved config dict (train writes cfg.__dict__).
+        got = config_from_saved({"dest_cell": True},
+                                Config(allies=2, dest_cell=False))
+        self.assertTrue(got.dest_cell)
+        self.assertEqual(2, got.allies)  # fallback geometry untouched
+        # Full payload: param-tree presence wins even when undeclared,
+        # exactly checkpoint.dest_cell_from_payload's contract.
+        dest_payload = {
+            "params": {"dest": (np.zeros((8, 560), np.float32),
+                                np.zeros((560,), np.float32))},
+            "config": {},
+        }
+        self.assertTrue(config_from_saved(dest_payload, Config()).dest_cell)
+        # Declared top-level on a full payload also counts.
+        declared = {"params": {}, "config": {}, "dest_cell": True}
+        self.assertTrue(config_from_saved(declared, Config()).dest_cell)
+        # Legacy payloads: no head, no declaration -> False unchanged,
+        # even under a dest-on fallback (dest is a fact about the params,
+        # not a benchmark override knob like the dice flags).
+        self.assertFalse(config_from_saved({}, Config()).dest_cell)
+        legacy = {"params": {"enc1": (np.zeros((1, 1), np.float32),)},
+                  "config": {"allies": 3}}
+        got = config_from_saved(legacy, Config(dest_cell=True))
+        self.assertFalse(got.dest_cell)
+        self.assertEqual(3, got.allies)
+
+
 if __name__ == "__main__":
     unittest.main()
