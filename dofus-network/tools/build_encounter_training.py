@@ -13,7 +13,12 @@ Run: python3 tools/build_encounter_training.py [--tpu]
   identical.
   --only-classes bakes a class subset into the entry (tiers default->real +
   boss per class, w46 retry-until-beaten semantics unchanged); default
-  (unset) is every discovered class. Per-account pair kernels use
+  (unset) is every discovered class. Ladder-budget v2 (DESIGN.md §6/§8):
+  --quota-hours H bakes the per-tier attempt cap at render time,
+  clamp(floor((H-2h)/(n_classes*6*600s)), 8, 16) -- 14 at the default
+  30h/2-class -- plus promote/plateau exits and tier-best-copy retries;
+  --no-ladder-budget-v2 renders the v1 constants (cap 30, no exits).
+  Per-account pair kernels use
   --render-entry-to DIR (render-only, no dataset/metadata staging); the
   baked subset is still intersected at runtime with a DOFUS_ONLY_CLASSES
   env var when one is set.
@@ -26,6 +31,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import shutil
 import sys
 import zlib
@@ -68,6 +74,7 @@ import base64
 import json
 import os
 import resource
+import shutil
 import subprocess
 import sys
 import time
@@ -91,6 +98,62 @@ _BLOBS = __BLOBS__
 # pair kernel bakes its subset here; a runtime DOFUS_ONLY_CLASSES env var,
 # when present, narrows this by intersection (see main()).
 ONLY_CLASSES = __ONLY_CLASSES__
+
+# Ladder-budget v2 knobs (DESIGN §6/§8), baked at render time by
+# build_encounter_training.py and still env-overridable in-entry
+# (DOFUS_TIER_ATTEMPTS / DOFUS_PROMOTE_DEFICIT / DOFUS_PLATEAU_PATIENCE /
+# DOFUS_PLATEAU_MIN_ATTEMPTS / DOFUS_OVERSAMPLE_MAX_W). The attempt cap is
+# the quota formula clamp(floor((quota_h-2)/(n_classes*6*600s)), 8, 16):
+# 14 at the default 30h/2-class render. v1 renders bake cap 30 with
+# promote/plateau disabled (deficit -1, plateau min above the cap).
+LADDER_ATTEMPTS_CAP = __TIER_ATTEMPTS_DEFAULT__
+LADDER_PROMOTE_DEFICIT = __PROMOTE_DEFICIT__
+LADDER_PLATEAU_PATIENCE = __PLATEAU_PATIENCE__
+LADDER_PLATEAU_MIN_ATTEMPTS = __PLATEAU_MIN_ATTEMPTS__
+LADDER_OVERSAMPLE_MAX_W = __OVERSAMPLE_MAX_W__
+
+
+def _ladder_exit(history, *, mobs_total, all_beaten, tier_best_mobs,
+                 tier_best_g1, attempts_max, promote_deficit,
+                 plateau_patience, plateau_min_attempts):
+    """Tier-exit decision after an attempt (DESIGN §4/§7), pure/testable.
+
+    `history` is the raw mobs_beaten of every completed attempt on this
+    tier including the current one; `tier_best_mobs`/`tier_best_g1` are
+    the tier-best checkpoint's score and its best-iter group-1 win rate.
+    Order: BEATEN (all_mobs_beaten only, 235/235) -> PROMOTE-THRESHOLD
+    (tier-best deficit <= promote_deficit and g1 >= 0.90) ->
+    PLATEAU-ADVANCE (attempt >= plateau_min_attempts, >= plateau_patience
+    attempts since the last strict tier-best improvement, and tier-best
+    gain over the last plateau_patience attempts < 2) -> STUCK-CAP at the
+    attempt cap. None means retry from the tier-best copy. Only BEATEN
+    may carry beaten semantics; every other label is an honest advance
+    with all_mobs_beaten=False preserved by the caller.
+    """
+    attempt = len(history)
+    if all_beaten:
+        return "BEATEN"
+    if (promote_deficit >= 0 and mobs_total
+            and tier_best_mobs >= mobs_total - promote_deficit
+            and tier_best_g1 is not None and tier_best_g1 >= 0.90):
+        return "PROMOTE-THRESHOLD"
+    if attempt >= plateau_min_attempts and attempt >= 6 and history:
+        best = None
+        last_improve = 0
+        for i, v in enumerate(history):
+            if best is None or v > best:
+                best = v
+                last_improve = i
+        since_best = (attempt - 1) - last_improve
+        if plateau_patience > 0 and attempt > plateau_patience:
+            five_ago_best = max(history[:-plateau_patience])
+        else:
+            five_ago_best = history[0]
+        if since_best >= plateau_patience and (tier_best_mobs - five_ago_best) < 2:
+            return "PLATEAU-ADVANCE"
+    if attempt >= attempts_max:
+        return "STUCK-CAP"
+    return None
 
 # Measured on the local dev host on 2026-12-07 (linux x86_64, 8 cores,
 # 7,899,468 kB RAM, no GPU). Printed next to this host's live numbers so the
@@ -376,17 +439,23 @@ def main() -> int:
     only = os.environ.get("DOFUS_CLASS")
     if only:
         classes = [c for c in classes if c == only.lower()]
-    # Ladder semantics (w46): STAY on a tier and retry, warm-starting each
-    # attempt from that tier's best checkpoint, until `all_mobs_beaten`;
-    # only then advance to the harder tier. 48 iters/attempt amortizes the
-    # ~140s baseline/eval overhead (eval-every 20 since w47: eval overhead
-    # halved, best_iter granularity coarser; patience-evals counts evals,
-    # so its bail window widens to ~60 iters and the 48-iter attempt plus
-    # max-minutes bound it instead). 30 attempts is a
-    # safety cap only: on exhaustion the tier logs STUCK-CAP and advances
-    # (explicit deviation below) instead of abandoning the ladder.
+    # Ladder semantics (w46 + ladder-budget v2): STAY on a tier and retry,
+    # warm-starting each attempt from a COPY of that tier's best checkpoint
+    # (copy-on-improve `*_best.pkl`, DESIGN §5), until an exit fires:
+    # BEATEN (all_mobs_beaten only), PROMOTE-THRESHOLD (deficit<=5 and
+    # best-iter group1>=0.90), PLATEAU-ADVANCE (att>=8, >=5 since tier-best,
+    # gain<2 in 5), or the quota-baked attempt cap (STUCK-CAP, default 14
+    # at 30h/2-class; env DOFUS_TIER_ATTEMPTS overrides). 48 iters/attempt
+    # amortizes the ~140s baseline/eval overhead (eval-every 20 since w47:
+    # eval overhead halved, best_iter granularity coarser; patience-evals
+    # counts evals, so its bail window widens to ~60 iters and the 48-iter
+    # attempt plus max-minutes bound it instead).
     iters = 2 if smoke else int(os.environ.get("DOFUS_TIER_ITERS", "48"))
-    attempts_max = 1 if smoke else int(os.environ.get("DOFUS_TIER_ATTEMPTS", "30"))
+    attempts_max = 1 if smoke else int(os.environ.get("DOFUS_TIER_ATTEMPTS", str(LADDER_ATTEMPTS_CAP)))
+    promote_deficit = int(os.environ.get("DOFUS_PROMOTE_DEFICIT", str(LADDER_PROMOTE_DEFICIT)))
+    plateau_patience = int(os.environ.get("DOFUS_PLATEAU_PATIENCE", str(LADDER_PLATEAU_PATIENCE)))
+    plateau_min_attempts = int(os.environ.get("DOFUS_PLATEAU_MIN_ATTEMPTS", str(LADDER_PLATEAU_MIN_ATTEMPTS)))
+    oversample_max_w = float(os.environ.get("DOFUS_OVERSAMPLE_MAX_W", str(LADDER_OVERSAMPLE_MAX_W)))
     summary = {"jobs": [], "smoke": smoke, "mode": "ladder" if ladder else "flat",
                "only_classes": list(_only) if _only is not None else None}
     resources = []
@@ -397,19 +466,31 @@ def main() -> int:
             tiers = [("flat", class_sets.get(cls) or _find_npz())]
         current_init = warm.get((cls, tiers[0][0])) or warm.get((cls, "default")) or _init
         last_ckpt = None
-        # Boss gate (w46): the boss stage runs LAST, only after the gate tier
-        # -- "real" when present, else the final tier present -- was beaten
-        # (`all_mobs_beaten`) or exhausted its attempts safety cap
-        # (STUCK-CAP). Flat mode has no ladder gate, so it stays ready.
+        # Boss gate (w46/v2): the boss stage runs LAST, only after the gate
+        # tier -- "real" when present, else the final tier present --
+        # produced ANY exit (BEATEN|PROMOTE-THRESHOLD|PLATEAU-ADVANCE|
+        # STUCK-CAP, DESIGN §7). Only BEATEN carries beaten semantics.
+        # Flat mode has no ladder gate, so it stays ready.
         final_tier = tiers[-1][0] if tiers else None
         gate_tier = "real" if any(t == "real" for t, _d in tiers) else final_tier
-        gate_beaten = not ladder
-        gate_capped = False
+        gate_exit = None
         cap_exhausted_tiers = []
-        for tier, data in tiers:
+        summary.setdefault("ladder_exits", {})
+        for tier_idx, (tier, data) in enumerate(tiers):
             gated = bool(ladder)
-            beaten = not gated
-            capped = False
+            tier_best_score = (-1, -1.0)
+            tier_best_mobs = None
+            tier_best_g1 = None
+            tier_best_attempt = 0
+            tier_best_path = None
+            tier_history = []
+            tier_outcome = None
+            tier_mobs_total = None
+            oversample_path = out_dir / f"oversample_{cls}_{tier}.json"
+            try:
+                oversample_path.unlink(missing_ok=True)
+            except Exception:
+                pass
             for attempt in range(1, attempts_max + 1):
                 out_path = out_dir / f"encounter_policy_{cls}_{tier}.pkl"
                 report_path = out_dir / f"report_{cls}_{tier}.json"
@@ -436,6 +517,15 @@ def main() -> int:
                         "--sequential", "--stochastic-damage"]
                 if current_init is not None:
                     argv += ["--init", str(current_init)]
+                # Oversampling (DESIGN §5): attempt>=2 on the same tier
+                # only, from the previous attempt's per_mob file (reset at
+                # tier start, never carried across tiers or into boss).
+                if (gated and attempt >= 2 and not smoke
+                        and os.environ.get("DOFUS_OVERSAMPLE", "") != "off"
+                        and oversample_path.is_file()):
+                    argv += ["--mob-weights-json", str(oversample_path),
+                             "--oversample-seed", str(1000003 + attempt * 7919 + tier_idx),
+                             "--oversample-max-w", str(oversample_max_w)]
                 print(f"== class {cls} tier {tier} attempt {attempt}: data={data} init={current_init}", flush=True)
                 _res(f"{cls}.{tier}.pre")
                 io0 = _io_counters()
@@ -464,54 +554,111 @@ def main() -> int:
                        "mobs_beaten": report.get("mobs_beaten"),
                        "mobs_total": report.get("mobs_total"),
                        "all_mobs_beaten": report.get("all_mobs_beaten")}
+                # Per-attempt unbeaten ids (DESIGN §5): ends the log
+                # blindness where stdout carried only the aggregate count.
+                _per_mob = report.get("per_mob") or {}
+                unbeaten_ids = []
+                for _mid, _m in _per_mob.items():
+                    if isinstance(_m, dict) and not _m.get("beaten"):
+                        try:
+                            unbeaten_ids.append(int(_mid))
+                        except (TypeError, ValueError):
+                            pass
+                unbeaten_ids.sort()
+                print(f"[ladder] unbeaten mobs att{attempt} tier={tier}: {unbeaten_ids} (n={len(unbeaten_ids)})", flush=True)
+                if "per_mob" in report:
+                    try:
+                        oversample_path.write_text(json.dumps(_per_mob), encoding="utf-8")
+                    except Exception:
+                        pass
+                _best_row = {}
+                for _r in report.get("rows") or []:
+                    if _r.get("iter") == report.get("best_iter"):
+                        _best_row = _r
+                        break
+                _eval_pw = _best_row.get("eval_heuristic_player_win")
+                tier_mobs_total = report.get("mobs_total")
+                _mobs = report.get("mobs_beaten")
+                tier_history.append(int(_mobs) if _mobs is not None else (tier_history[-1] if tier_history else 0))
+                _score = (int(_mobs) if _mobs is not None else -1,
+                          float(_eval_pw) if _eval_pw is not None else -1.0)
+                # Tier-best copy-on-improve (DESIGN §5 hole): a regressed
+                # attempt overwrites out_path but must neither replace the
+                # tier-best copy nor become the next warm start.
+                if out_path.is_file() and _score > tier_best_score:
+                    tier_best_score = _score
+                    tier_best_mobs = _score[0]
+                    tier_best_g1 = _best_row.get("eval_heuristic_player_win_group1")
+                    tier_best_attempt = attempt
+                    tier_best_path = out_dir / f"encounter_policy_{cls}_{tier}_best.pkl"
+                    try:
+                        shutil.copy2(out_path, tier_best_path)
+                    except Exception:
+                        tier_best_path = out_path
+                    current_init = tier_best_path
+                tier_outcome = _ladder_exit(
+                    tier_history, mobs_total=tier_mobs_total,
+                    all_beaten=bool(report.get("all_mobs_beaten")),
+                    tier_best_mobs=tier_best_mobs if tier_best_mobs is not None else -1,
+                    tier_best_g1=tier_best_g1, attempts_max=attempts_max,
+                    promote_deficit=promote_deficit,
+                    plateau_patience=plateau_patience,
+                    plateau_min_attempts=plateau_min_attempts) if gated else None
+                row["outcome"] = tier_outcome
+                row["tier_best_mobs"] = tier_best_mobs
+                row["unbeaten_ids"] = unbeaten_ids
                 resources.append(row)
                 summary["jobs"].append(row)
                 print(json.dumps(row), flush=True)
-                if out_path.is_file():
-                    # Warm-start chain: train.py writes its best-iter payload
-                    # to out_path, so the next attempt (same tier) retrains
-                    # from the best checkpoint, not the last iter.
-                    current_init = out_path
-                    last_ckpt = out_path
-                beaten = bool(report.get("all_mobs_beaten"))
-                if beaten or not gated:
+                if not gated:
                     break
-                print(f"[ladder] {cls} tier {tier}: {row['mobs_beaten']}/{row['mobs_total']} mobs beaten; "
-                      + ("retrying same tier from best checkpoint" if attempt < attempts_max else "attempts cap reached"), flush=True)
-            if gated and not beaten:
-                # DEVIATION (explicit): the 30-attempt safety cap is not
+                if tier_outcome is not None:
+                    break
+                print(f"[ladder] {cls} tier {tier}: {_mobs}/{tier_mobs_total} mobs beaten; "
+                      "retrying same tier from tier-best checkpoint", flush=True)
+            if gated and tier_outcome is not None:
+                summary["ladder_exits"].setdefault(cls, {})[tier] = tier_outcome
+                print(f"[ladder] {cls} tier {tier}: exit {tier_outcome} at attempt {attempt} "
+                      f"(tier_best={tier_best_mobs}/{tier_mobs_total} att{tier_best_attempt})", flush=True)
+            if gated and tier_outcome == "STUCK-CAP":
+                # DEVIATION (explicit): the attempt safety cap is not
                 # "beaten" -- the tier advances anyway so one impossible
                 # tier cannot starve every harder tier and the boss stage.
                 # Logged as STUCK-CAP (never as beaten) and recorded in
                 # cap_exhausted_tiers for the summary/log reader.
-                capped = True
                 cap_exhausted_tiers.append(tier)
                 print(f"[ladder] {cls}: STUCK-CAP at tier {tier} after {attempts_max} attempts; "
                       f"DEVIATION: advancing to next tier (safety cap, all_mobs_beaten=False)", flush=True)
+            elif gated and tier_outcome in ("PROMOTE-THRESHOLD", "PLATEAU-ADVANCE"):
+                print(f"[ladder] {cls}: advancing from tier {tier} on {tier_outcome} "
+                      f"(DEVIATION: all_mobs_beaten=False, tier_best={tier_best_mobs}/{tier_mobs_total})", flush=True)
+            if tier_best_path is not None:
+                current_init = tier_best_path
+                last_ckpt = tier_best_path
             if tier == gate_tier:
-                gate_beaten = beaten or not gated
-                gate_capped = bool(gated and not beaten)
-            # No break on STUCK-CAP: advancing is the point. The tier loop
-            # only ends after every tier was beaten or cap-exhausted.
+                gate_exit = tier_outcome if gated else None
+            # No break on any exit: advancing is the point. The tier loop
+            # only ends after every tier produced an exit.
         if cap_exhausted_tiers:
             summary.setdefault("tier_caps", {})[cls] = list(cap_exhausted_tiers)
-        # Boss stage LAST (w46): the papycha rule table, at each boss's real
-        # grade, runs only after the ladder's gate tier ("real" if present,
-        # else the final tier) was beaten or STUCK-CAP exhausted -- never
-        # mid-ladder, never via the old STUCK -> fall-through-to-boss path
-        # that left tiers past default untrained. A cap-exhausted gate tier
-        # still admits the boss (the safety cap is the explicit DEVIATION
-        # logged above, not a pass). Warm start (w49): salvaged
+        # Boss stage LAST (w46/v2): the papycha rule table, at each boss's
+        # real grade, runs only after the ladder's gate tier ("real" if
+        # present, else the final tier) produced ANY exit -- BEATEN,
+        # PROMOTE-THRESHOLD, PLATEAU-ADVANCE or STUCK-CAP (DESIGN §7) --
+        # never mid-ladder, never via the old STUCK -> fall-through-to-boss
+        # path that left tiers past default untrained. A non-BEATEN gate
+        # exit still admits the boss (the logged DEVIATION above, not a
+        # pass); only 235/235 counts BEATEN. Warm start (w49): salvaged
         # `warmstart_<cls>_boss.pkl` (99/17, exact boss width) when staged,
         # else the class's final ladder checkpoint (`last_ckpt`, zero-padded
         # 81/13 -> 99/17 by the trainer), else the generic `_init`.
         # The boss checkpoint is written to its own file and never becomes the live
         # model: the live binding is still 49/9 and refuses it.
         boss_data = boss_packs.get(cls)
-        boss_ready = gate_beaten or gate_capped
+        boss_ready = (not ladder) or (gate_exit is not None)
         if boss_data is not None and not boss_ready:
-            print(f"[ladder] {cls}: boss SKIPPED: gate tier {gate_tier} neither beaten nor cap-exhausted"
-                  f" (beaten={gate_beaten} capped={gate_capped} cap_exhausted={cap_exhausted_tiers})", flush=True)
+            print(f"[ladder] {cls}: boss SKIPPED: gate tier {gate_tier} produced no exit"
+                  f" (exit={gate_exit!r} cap_exhausted={cap_exhausted_tiers})", flush=True)
         if boss_data is not None and boss_ready and os.environ.get("DOFUS_BOSS", "on") != "off":
             out_path = out_dir / f"encounter_policy_{cls}_boss.pkl"
             report_path = out_dir / f"report_{cls}_boss.json"
@@ -673,19 +820,72 @@ def _normalize_only_classes(only_classes) -> tuple | None:
     return normalized
 
 
-def _render_entry(blobs: dict, tpu: bool = False, only_classes=None) -> str:
+def _ladder_attempt_cap(quota_h, n_classes) -> int:
+    """Per-tier attempt cap baked at render time (DESIGN §6):
+
+    clamp(floor((quota_h - 2.0) / (n_classes * 6 * 600s)), 8, 16)
+
+    600s/attempt is the conservative planner (observed 361-407s on the
+    default tier); 2.0h reserves launch/eval overhead + boss attempts.
+    At 30h/2-class this is 14 (worst case 2*6*14*600s = 28h < 30h quota).
+    """
+    n = max(1, int(n_classes))
+    return max(8, min(16, math.floor((float(quota_h) - 2.0) * 3600 / (n * 6 * 600))))
+
+
+def _ladder_budget_constants(quota_hours=30.0, n_classes=2, enabled=True) -> dict:
+    """Baked ladder-budget constants for one render (DESIGN §8).
+
+    enabled=True: quota formula cap, promote deficit 5, plateau
+    patience 5 / min-attempts 8, oversample max weight 5.0.
+    enabled=False: v1 constants -- cap 30, promote disabled
+    (deficit -1), plateau min above the cap (never fires before
+    STUCK-CAP), oversample max weight unused (entry never passes it).
+    """
+    if not enabled:
+        return {"attempts": 30, "promote_deficit": -1, "plateau_patience": 5,
+                "plateau_min_attempts": 31, "oversample_max_w": 5.0}
+    return {"attempts": _ladder_attempt_cap(quota_hours, n_classes),
+            "promote_deficit": 5, "plateau_patience": 5,
+            "plateau_min_attempts": 8, "oversample_max_w": 5.0}
+
+
+def _render_entry(blobs: dict, tpu: bool = False, only_classes=None,
+                  quota_hours: float = 30.0, ladder_budget=None) -> str:
+    """Render the entry. `ladder_budget` None/True bakes v2 constants
+    from `quota_hours` and the baked class count (2-class pair fallback
+    when only_classes is None); False bakes the v1 constants; a dict
+    overrides individual constants on top of the v2 set."""
     normalized = _normalize_only_classes(only_classes)
+    n_classes = len(normalized) if normalized else 2
+    if ladder_budget is None or ladder_budget is True:
+        consts = _ladder_budget_constants(quota_hours, n_classes, enabled=True)
+    elif ladder_budget is False:
+        consts = _ladder_budget_constants(quota_hours, n_classes, enabled=False)
+    elif isinstance(ladder_budget, dict):
+        consts = _ladder_budget_constants(quota_hours, n_classes, enabled=True)
+        consts.update(ladder_budget)
+    else:
+        raise ValueError(f"ladder_budget must be None/True/False/dict, got {ladder_budget!r}")
     return (ENTRY_TEMPLATE.replace("__BLOBS__", repr(blobs))
             .replace("__TPU_MODE__", "True" if tpu else "False")
-            .replace("__ONLY_CLASSES__", repr(normalized)))
+            .replace("__ONLY_CLASSES__", repr(normalized))
+            .replace("__TIER_ATTEMPTS_DEFAULT__", repr(int(consts["attempts"])))
+            .replace("__PROMOTE_DEFICIT__", repr(int(consts["promote_deficit"])))
+            .replace("__PLATEAU_PATIENCE__", repr(int(consts["plateau_patience"])))
+            .replace("__PLATEAU_MIN_ATTEMPTS__", repr(int(consts["plateau_min_attempts"])))
+            .replace("__OVERSAMPLE_MAX_W__", repr(float(consts["oversample_max_w"]))))
 
 
 def render_entry_to_dir(target_dir, only_classes=None, tpu: bool = False,
-                        blobs: dict | None = None) -> Path:
+                        blobs: dict | None = None, quota_hours: float = 30.0,
+                        ladder_budget=None) -> Path:
     """Render kaggle_entry.py into target_dir (created if needed) and
     return its path. Render-only: no dataset staging, no committed-entry
     or kernel-metadata writes -- per-account pair kernels (e.g.
-    only_classes=("bellaphone", "cra")) are pushed from target_dir."""
+    only_classes=("bellaphone", "cra")) are pushed from target_dir.
+    `quota_hours`/`ladder_budget` bake the ladder-budget v2 constants
+    (defaults: 30h v2, see _render_entry)."""
     if blobs is None:
         blobs = {}
         for name, path in MODULES:
@@ -695,7 +895,9 @@ def render_entry_to_dir(target_dir, only_classes=None, tpu: bool = False,
     target = Path(target_dir)
     target.mkdir(parents=True, exist_ok=True)
     out = target / "kaggle_entry.py"
-    out.write_text(_render_entry(blobs, tpu=tpu, only_classes=only_classes), encoding="utf-8")
+    out.write_text(_render_entry(blobs, tpu=tpu, only_classes=only_classes,
+                                 quota_hours=quota_hours,
+                                 ladder_budget=ladder_budget), encoding="utf-8")
     return out
 
 
@@ -713,6 +915,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="render-only: write kaggle_entry.py to DIR and exit "
                         "without staging the dataset/kernel metadata or "
                         "touching the committed entry")
+    p.add_argument("--quota-hours", type=float, default=30.0, metavar="HOURS",
+                   help="slot quota hours at render time; bakes the "
+                        "per-tier attempt cap clamp(floor((H-2)/"
+                        "(n_classes*6*600s)), 8, 16) (default 30 -> 14 "
+                        "for a 2-class render)")
+    p.add_argument("--ladder-budget-v2", action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help="bake ladder-budget v2 (promote/plateau exits, "
+                        "tier-best-copy retries, oversampling); "
+                        "--no-ladder-budget-v2 renders v1 constants")
     return p
 
 
@@ -720,7 +932,9 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     only_classes = _normalize_only_classes(args.only_classes)
     if args.render_entry_to:
-        out = render_entry_to_dir(args.render_entry_to, only_classes=only_classes, tpu=args.tpu)
+        out = render_entry_to_dir(args.render_entry_to, only_classes=only_classes, tpu=args.tpu,
+                                  quota_hours=args.quota_hours,
+                                  ladder_budget=args.ladder_budget_v2)
         print(f"entry rendered: {out} only_classes={list(only_classes) if only_classes else None}")
         return 0
     import os as _os
@@ -758,7 +972,9 @@ def main(argv=None) -> int:
         if not path.is_file():
             raise SystemExit(f"missing module source: {path}")
         blobs[name] = base64.b64encode(zlib.compress(path.read_bytes(), 9)).decode("ascii")
-    entry = _render_entry(blobs, tpu=args.tpu, only_classes=only_classes)
+    entry = _render_entry(blobs, tpu=args.tpu, only_classes=only_classes,
+                          quota_hours=args.quota_hours,
+                          ladder_budget=args.ladder_budget_v2)
     (BUNDLE / "kaggle_entry.py").write_text(entry, encoding="utf-8")
 
     kernel_meta = kernel_metadata(tpu=args.tpu)

@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import pickle
 import time
 from dataclasses import replace
@@ -412,6 +413,138 @@ def _per_mob_win_rates(monster_ids: np.ndarray, allies: int,
                               "undecided": undecided,
                               "win_rate": wins / n, "beaten": wins > 0}
     return out
+
+
+def _unbeaten_ids(per_mob) -> list:
+    """Sorted enemy ids with no win in `per_mob` (ladder-budget v2 log).
+
+    `per_mob` maps str(mid) -> {beaten, win_rate, ...} as written by
+    `_per_mob_win_rates`; anything not explicitly beaten counts unbeaten.
+    """
+    ids = []
+    for mid, m in (per_mob or {}).items():
+        if isinstance(m, dict) and not m.get("beaten"):
+            try:
+                ids.append(int(mid))
+            except (TypeError, ValueError):
+                continue
+    return sorted(ids)
+
+
+def _board_weights(monster_np, allies, per_mob, max_w=5.0):
+    """Per-board oversampling weights from a prior attempt's `per_mob`.
+
+    Ladder-budget v2 (DESIGN §5): an unbeaten mob weighs `max_w` (5.0 by
+    default, hard-capped [1, 5]), a beaten-but-fragile mob (win_rate < 0.5)
+    weighs 2.0, everything else floors at 1.0. A board's weight is the max
+    over its enemy mobs. If boosted boards (weight > 1) would take more
+    than 30% of total weight mass, the excess (w-1) over floor boards is
+    scaled down uniformly until their share is exactly 30% -- when every
+    board is boosted, or boosted boards alone already exceed 30% at floor
+    weight, no scaling can reach 30% and the honest share is reported.
+    Returns (weights float64[N], stats dict).
+    """
+    monster_np = np.asarray(monster_np)
+    n = int(monster_np.shape[0]) if monster_np.ndim >= 1 else 0
+    weights = np.ones(n, dtype=np.float64)
+    stats = {"n_boards": n, "n_boosted_boards": 0, "weight_max": 1.0,
+             "boosted_mass_share": 0.0, "unbeaten_mobs": 0}
+    if n == 0 or not per_mob:
+        return weights, stats
+    try:
+        cap = float(max_w)
+    except (TypeError, ValueError):
+        cap = 5.0
+    if not cap > 0:
+        cap = 5.0
+    cap = min(5.0, max(1.0, cap))
+    mob_w: Dict[int, float] = {}
+    unbeaten_mobs = 0
+    for mid, m in per_mob.items():
+        try:
+            mid_i = int(mid)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(m, dict):
+            continue
+        if not m.get("beaten"):
+            mob_w[mid_i] = cap
+            unbeaten_mobs += 1
+        else:
+            wr = m.get("win_rate")
+            if wr is not None and float(wr) < 0.5:
+                mob_w[mid_i] = min(2.0, cap)
+            else:
+                mob_w[mid_i] = 1.0
+    stats["unbeaten_mobs"] = unbeaten_mobs
+    if monster_np.ndim == 2:
+        enemy = monster_np[:, int(allies):]
+    else:
+        enemy = monster_np.reshape(n, -1)
+    for i in range(n):
+        w = 1.0
+        for mid in enemy[i]:
+            mid_i = int(mid)
+            if mid_i > 0:
+                w = max(w, mob_w.get(mid_i, 1.0))
+        weights[i] = w
+    boosted = weights > 1.0
+    if bool(boosted.any()):
+        floor_boards = int((~boosted).sum())
+        total = float(weights.sum())
+        share = float(weights[boosted].sum()) / total if total > 0 else 0.0
+        if share > 0.30 and floor_boards > 0:
+            target = 0.30 / 0.70 * floor_boards
+            excess = float((weights[boosted] - 1.0).sum())
+            if excess > 0:
+                s = (target - float(boosted.sum())) / excess
+                s = min(1.0, max(0.0, s))
+                weights[boosted] = 1.0 + s * (weights[boosted] - 1.0)
+    boosted = weights > 1.0
+    total = float(weights.sum())
+    stats["n_boosted_boards"] = int(boosted.sum())
+    stats["weight_max"] = float(weights.max()) if n else 1.0
+    stats["boosted_mass_share"] = (
+        float(weights[boosted].sum()) / total if total > 0 and bool(boosted.any()) else 0.0)
+    return weights, stats
+
+
+def _resample_indices(weights, size, seed):
+    """With-replacement board indices, deterministic per `seed`.
+
+    A dedicated numpy Generator: resampling never advances the jax PRNG
+    stream (`--seed`) the training loop splits, so given the same weights
+    and oversample seed the training corpus is identical run to run, and
+    uniform (no weights file) keeps the legacy loop bit-for-bit.
+    """
+    w = np.asarray(weights, dtype=np.float64).reshape(-1)
+    if w.size == 0:
+        raise ValueError("_resample_indices: empty weights")
+    if int(size) < 0:
+        raise ValueError("_resample_indices: negative size")
+    total = float(w.sum())
+    if not total > 0:
+        raise ValueError("_resample_indices: weights carry no mass")
+    rng = np.random.default_rng(int(seed))
+    return rng.choice(w.size, size=int(size), replace=True, p=w / total)
+
+
+def _load_mob_weights(path):
+    """`per_mob` dict from a ladder oversample file, or None if unusable.
+
+    Accepts the bare per_mob mapping the entry writes and a
+    {"per_mob": {...}} wrapper. Missing/corrupt/empty never raises here:
+    the caller logs and falls back to the uniform corpus (DESIGN §5).
+    """
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if isinstance(raw, dict) and isinstance(raw.get("per_mob"), dict):
+        raw = raw["per_mob"]
+    if not isinstance(raw, dict) or not raw:
+        return None
+    return raw
 
 
 def _per_rule_win_rates(rule_kind: Optional[np.ndarray], allies: int,
@@ -1585,6 +1718,51 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                       "batch": batch_size, "usable_boards": usable_boards,
                       "dropped_boards": dropped_boards}, sort_keys=True))
 
+    # Ladder-budget v2 oversampling (DESIGN §5): resample the TRAINING
+    # corpus once per attempt from the previous attempt's per_mob weights.
+    # Eval/baseline/checkpoint-samples below keep the full state0/tables;
+    # only the rollout inputs (and the rollout-side group/boss/first/slot
+    # arrays sliced by the same train_idx) see the resample. Identity
+    # whenever there is no usable weights file, one board, or a smoke run
+    # (--samples < 256), so legacy invocations are untouched.
+    train_state0, train_tables = state0, tables
+    train_idx = None
+    oversample_stats: Optional[Dict[str, Any]] = None
+    _mw_path = str(getattr(args, "mob_weights_json", "") or "")
+    if _mw_path:
+        _samples_arg = getattr(args, "samples", None)
+        if _samples_arg is not None and int(_samples_arg) < 256:
+            print(f"[oversample] disabled for --samples {_samples_arg} "
+                  "(<256 smoke); uniform training corpus")
+        else:
+            _per_mob_w = _load_mob_weights(_mw_path)
+            if _per_mob_w is None:
+                print(f"[oversample] weights file {_mw_path} missing/corrupt/"
+                      "empty; uniform training corpus")
+            elif usable_boards > 0 and batch_size > 1:
+                _monster_np_w = (np.asarray(spec["monster_id"])
+                                 if "monster_id" in spec
+                                 else np.zeros(spec["hp"].shape, dtype=np.int64))
+                try:
+                    _max_w = float(getattr(args, "oversample_max_w", 0) or 0)
+                except (TypeError, ValueError):
+                    _max_w = 0.0
+                if _max_w <= 0:
+                    try:
+                        _max_w = float(os.environ.get("DOFUS_OVERSAMPLE_MAX_W", "5"))
+                    except (TypeError, ValueError):
+                        _max_w = 5.0
+                _weights_w, _stats_w = _board_weights(
+                    _monster_np_w, cfg.allies, _per_mob_w, _max_w)
+                _seed_w = int(getattr(args, "oversample_seed", 0) or 0)
+                train_idx = _resample_indices(_weights_w, usable_boards, _seed_w)
+                oversample_stats = {**_stats_w, "seed": _seed_w}
+                print(json.dumps({"oversample": oversample_stats}, sort_keys=True))
+                train_state0 = jax.tree_util.tree_map(
+                    lambda x: x[train_idx], state0)
+                train_tables = jax.tree_util.tree_map(
+                    lambda x: x[train_idx], tables)
+
     loss_fn = make_loss(cfg, ent_coef=getattr(args, "ent_coef", 0.01))
     rollout_fn, chunked_rollout, pmap_chunked_rollout = make_rollout(
         cfg, length, opponent=opponent, blind=blind, kits_mat=kits_mat)
@@ -1603,9 +1781,9 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
 
     if n_dev > 1:
         shard_state0 = jax.tree_util.tree_map(
-            lambda x: x[:usable_boards], state0)
+            lambda x: x[:usable_boards], train_state0)
         shard_tables = jax.tree_util.tree_map(
-            lambda x: x[:usable_boards], tables)
+            lambda x: x[:usable_boards], train_tables)
         dev_state0 = _shard_inputs(shard_state0, n_dev)
         dev_tables = _shard_inputs(shard_tables, n_dev)
         rollout = pmap_chunked_rollout
@@ -1663,11 +1841,12 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     # Training-rollout metrics index `traj` winners, which cover only the
     # usable (device-sharded) boards; baseline/eval below still cover the
     # full corpus, so they keep the unsliced arrays above.
-    rollout_group_np = group_np[:usable_boards]
-    rollout_boss_np = boss_np[:usable_boards]
-    rollout_first_np = first_np[:usable_boards]
-    rollout_player_slots = player_slots[:usable_boards]
-    rollout_enemy_slots = enemy_slots[:usable_boards]
+    _roll_idx = train_idx if train_idx is not None else slice(usable_boards)
+    rollout_group_np = group_np[_roll_idx]
+    rollout_boss_np = boss_np[_roll_idx]
+    rollout_first_np = first_np[_roll_idx]
+    rollout_player_slots = player_slots[_roll_idx]
+    rollout_enemy_slots = enemy_slots[_roll_idx]
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1709,7 +1888,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             traj = rollout(params, dev_state0, dev_tables,
                            jax.random.split(k_roll, n_dev))
         else:
-            traj = rollout(params, state0, tables, k_roll)
+            traj = rollout(params, train_state0, train_tables, k_roll)
         batch = prepare_batch(traj, cfg)
         # Per-minibatch losses stay on device and are stacked below: one
         # host sync per iteration (the mean over the stacked array) instead
@@ -1855,6 +2034,9 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     group_np == group_size, w)
             last_per_mob = _per_mob_win_rates(monster_np, cfg.allies, w)
             last_per_rule = _per_rule_win_rates(rule_kind_np, cfg.allies, w)
+            _unb = _unbeaten_ids(last_per_mob)
+            print(f"[eval] unbeaten mobs iter {it}: {_unb} (n={len(_unb)})",
+                  flush=True)
             row["mobs_total"] = len(last_per_mob)
             row["mobs_beaten"] = sum(1 for m in last_per_mob.values() if m["beaten"])
             score = (row["mobs_beaten"], float(row["eval_heuristic_player_win"]))
@@ -1921,6 +2103,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         # Only a boss corpus has the column; a pre-boss report keeps its exact shape.
         if report_per_rule:
             report["rules"] = report_per_rule
+        if oversample_stats is not None:
+            report["oversample"] = oversample_stats
         rp = Path(args.report_json)
         rp.parent.mkdir(parents=True, exist_ok=True)
         rp.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -1973,6 +2157,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "the head is spells+1 because the last choice is pass")
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--mob-weights-json", default="",
+                   help="per_mob JSON from the previous attempt (ladder-budget "
+                        "v2 oversampling); missing/corrupt/empty falls back to "
+                        "the uniform training corpus, eval is always full-corpus")
+    p.add_argument("--oversample-seed", type=int, default=0,
+                   help="seed for the training-corpus resample (independent of "
+                        "--seed, which drives the jax training stream)")
+    p.add_argument("--oversample-max-w", type=float, default=0.0,
+                   help="unbeaten-mob board weight cap (0 = env "
+                        "DOFUS_OVERSAMPLE_MAX_W, else 5)")
     p.add_argument("--hidden", type=int, default=96)
     p.add_argument("--layers", type=int, default=2)
     p.add_argument("--devices", type=int, default=0,
