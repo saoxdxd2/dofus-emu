@@ -463,7 +463,12 @@ class KitPinTests(unittest.TestCase):
 
 
 def _generate_build(out: Path, build: str, element: str = "", samples: int = 8) -> dict:
-    """A Sadida pack at the fixed `max` tier (budget B=150) with a --build archetype."""
+    """A Sadida pack at the fixed `max` tier (budget B=135) with a --build archetype.
+
+    B=135 is the slow-descent max tier: DEFAULT_REGIME power 150 x0.90
+    (round-half-up), per tools/generate_encounters.py SLOW_DESCENT_FACTORS
+    and its per-tier vector comment (max: power135/res32/HP4050/AP11/MP5).
+    """
     cmd = [sys.executable, str(GENERATOR), "--samples", str(samples), "--seed", "11",
            "--class-name", "Sadida", "--stats-preset", "max", "--build", build,
            "--out", str(out)]
@@ -477,7 +482,9 @@ def _generate_build(out: Path, build: str, element: str = "", samples: int = 8) 
 class GeneratedPackBuildArchetypeTests(unittest.TestCase):
     """`--build` splits the tier budget across the class's elements (Sadida:
     earth/fire/water). Budget B is the TOTAL across the chosen elements;
-    enemy power stays the broadcast scalar enemy power (10 on occupied
+    at the fixed `max` tier used here B=135 (slow-descent x0.90 of the
+    default power 150; tools/generate_encounters.py:121-124,131).
+    Enemy power stays the broadcast scalar enemy power (10 on occupied
     slots, w29) in the [B,N,5] pack, zero on padding slots."""
 
     @classmethod
@@ -501,7 +508,8 @@ class GeneratedPackBuildArchetypeTests(unittest.TestCase):
         self.assertEqual(5, pack["power"].shape[2])
         np.testing.assert_allclose(
             pack["power"][:, 0, :], np.broadcast_to(want_row, pack["power"][:, 0, :].shape))
-        np.testing.assert_allclose(pack["power"][:, 0, :].sum(axis=1), 150.0)
+        # max tier budget: 150 (default power) x0.90 = 135 total across elements.
+        np.testing.assert_allclose(pack["power"][:, 0, :].sum(axis=1), 135.0)
         # Monsters carry no per-element stats: their scalar enemy power
         # (10, unified in w29; live_adapter sets power[0, idx] = 10.0 for
         # foes) broadcasts across all five slots on occupied rows, and
@@ -514,19 +522,22 @@ class GeneratedPackBuildArchetypeTests(unittest.TestCase):
 
     def test_mono_defaults_to_first_class_element_in_env_order(self):
         # Sadida set {earth, fire, water}; env order earth < fire < water.
-        self._check(self.mono, [0, 150, 0, 0, 0], "earth")
+        # Whole max-tier budget B=135 in one element.
+        self._check(self.mono, [0, 135, 0, 0, 0], "earth")
 
     def test_mono_named_element_gets_the_whole_budget(self):
-        self._check(self.mono_fire, [0, 0, 150, 0, 0], "fire")
+        self._check(self.mono_fire, [0, 0, 135, 0, 0], "fire")
 
     def test_hybrid_defaults_to_first_two_class_elements(self):
-        self._check(self.hybrid, [0, 75, 75, 0, 0], "earth,fire")
+        # 135/2 = 67.5 per element.
+        self._check(self.hybrid, [0, 67.5, 67.5, 0, 0], "earth,fire")
 
     def test_hybrid_named_pair_splits_half_half(self):
-        self._check(self.hybrid_pair, [0, 0, 75, 75, 0], "fire,water")
+        self._check(self.hybrid_pair, [0, 0, 67.5, 67.5, 0], "fire,water")
 
     def test_omni_splits_the_budget_three_ways(self):
-        self._check(self.omni, [0, 50, 50, 50, 0], "earth,fire,water")
+        # 135/3 = 45 per element.
+        self._check(self.omni, [0, 45, 45, 45, 0], "earth,fire,water")
 
     def test_mono_outside_the_class_set_refuses(self):
         out = Path(self.tmp.name) / "bad.npz"
