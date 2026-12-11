@@ -30,7 +30,7 @@ import pickle
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import numpy as np
@@ -309,6 +309,16 @@ class RealCheckpointTests(unittest.TestCase):
         self.assertAlmostEqual(armed["summary"]["kl"]["move"]["mean"],
                                moved["kl"]["move"]["mean"], places=6)
         self.assertEqual(armed["summary"]["flips"], moved["flips"])
+
+
+class MissingAssetTests(unittest.TestCase):
+    def test_missing_checkpoint_exits_2_without_traceback(self):
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = fp.main(["--checkpoint", "/nonexistent/w49_missing.pkl"])
+        self.assertEqual(code, 2)
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertIn("w49_missing.pkl", err.getvalue())
 
 
 class BoardSourceGateTests(unittest.TestCase):

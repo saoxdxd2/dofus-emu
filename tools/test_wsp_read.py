@@ -96,6 +96,22 @@ class BoardSourceGateTests(unittest.TestCase):
         self.assertEqual(info["source"], "encounter_pack")
         self.assertEqual((info["feat_dim"], info["global_dim"]), (99, 17))
 
+    def test_param_widths_win_over_payload_stamps_both_directions(self):
+        # Widths are ground truth (the matmul check): disagreeing payload
+        # stamps must not flip the board source either way.
+        enc_named = "/kaggle/input/x/enc_cra_default.npz"
+        info49 = wr.board_source_info(
+            {"feat_dim": 81, "global_dim": 13, "data": enc_named},
+            params=fake_params(49, 9))
+        self.assertEqual(info49["source"], "selfplay")
+        self.assertEqual((info49["feat_dim"], info49["global_dim"]), (49, 9))
+        self.assertIsNone(info49["pack"])
+        info81 = wr.board_source_info(
+            {"feat_dim": 49, "global_dim": 9, "data": enc_named},
+            params=fake_params(81, 13))
+        self.assertEqual(info81["source"], "encounter_pack")
+        self.assertEqual((info81["feat_dim"], info81["global_dim"]), (81, 13))
+
     def test_wide_weight_reading_names_every_row(self):
         reading = wr.weight_reading(fake_params(81, 13), n_spells=4, n_actors=5)
         self.assertEqual(len(reading["enc1_row_rms"]), 81)

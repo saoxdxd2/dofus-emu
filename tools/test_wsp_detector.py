@@ -160,6 +160,22 @@ class EncounterCheckpointTests(unittest.TestCase):
             code = det.main(argv)
         return code, out.getvalue(), err.getvalue()
 
+    def test_observe_runtime_error_in_encounter_probe_exits_2_clean_json(self):
+        # The encounter probe `observe` sits outside the per-board binding
+        # try: a non-ValueError there must still be clean exit-2 JSON.
+        from unittest.mock import patch
+        with patch("combat.encounter.env.observe",
+                   side_effect=RuntimeError("probe boom")):
+            code, _out, err = self._run(
+                ["--checkpoint", str(CRA_WARMSTART), "--boards", "16"])
+        self.assertEqual(code, 2)
+        self.assertNotIn("Traceback", err)
+        document = json.loads(err)
+        self.assertIn("RuntimeError", document["error"])
+        self.assertIn("probe boom", document["error"])
+        self.assertEqual(document["binding_errors"], 0)
+        self.assertEqual(document["feat_dim"], 81)
+
     def test_cra_warmstart_exits_2_with_encounter_counts(self):
         code, _out, err = self._run(
             ["--checkpoint", str(CRA_WARMSTART), "--boards", "16"])
