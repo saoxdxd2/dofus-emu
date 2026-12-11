@@ -1044,6 +1044,143 @@ class WarmstartSeedTemplateTest(unittest.TestCase):
         self.assertIn('warm.get((cls, "boss"))', text)
 
 
+class DeviceGuardTemplateTest(unittest.TestCase):
+    """w49 entry fail-fast GPU guard in the rendered encounter entry.
+
+    A pair kernel ran for hours on a CPU-only (CpuDevice) session despite
+    T4 metadata because the entry only printed devices and continued.
+    `_require_gpu_devices` must abort a CPU-only/no-device session and
+    pass on gpu OR tpu. The rendered entry top level is exec'd (like the
+    warmstart finder tests) but main() never runs, so no CPU abort fires
+    here except through direct calls with fake device lists.
+    """
+
+    def _builder(self):
+        import importlib.util
+        path = (Path(__file__).resolve().parent.parent
+                / "tools" / "build_encounter_training.py")
+        spec = importlib.util.spec_from_file_location(
+            "build_encounter_training_under_test", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _entry(self, tpu=False):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        entry_path = Path(td.name) / "kaggle_entry.py"
+        text = self._builder()._render_entry(
+            {"x": "e30="}, tpu=tpu, only_classes=("bellaphone", "cra"))
+        ns = {"__file__": str(entry_path),
+              "__name__": "deviceguard_entry_under_test"}
+        exec(compile(text, str(entry_path), "exec"), ns)
+        return text, ns
+
+    def _fakes(self):
+        class CpuDevice:
+            platform = "cpu"
+
+            def __repr__(self):
+                return "CpuDevice(cpu)"
+
+        class CudaDevice:
+            platform = "gpu"
+
+            def __repr__(self):
+                return "CudaDevice(gpu)"
+
+        class TpuDevice:
+            platform = "tpu"
+
+            def __repr__(self):
+                return "TpuDevice(tpu)"
+
+        class TPU:
+            # No `platform` attribute: the class-name fallback must pass it.
+            def __repr__(self):
+                return "TPU"
+
+        return CpuDevice, CudaDevice, TpuDevice, TPU
+
+    def test_rendered_entry_pins_guard_and_early_main_call(self):
+        for tpu in (False, True):
+            with self.subTest(tpu=tpu):
+                text, ns = self._entry(tpu=tpu)
+                self.assertIn("def _require_gpu_devices(devices=None):", text)
+                self.assertTrue(callable(ns["_require_gpu_devices"]))
+                tree = ast.parse(text)
+                self.assertTrue(any(
+                    isinstance(n, ast.FunctionDef)
+                    and n.name == "_require_gpu_devices"
+                    for n in tree.body))
+                main_fn = next(
+                    n for n in tree.body
+                    if isinstance(n, ast.FunctionDef) and n.name == "main")
+
+                def _calls(fn, name):
+                    return [n for n in ast.walk(fn)
+                            if isinstance(n, ast.Call)
+                            and isinstance(n.func, ast.Name)
+                            and n.func.id == name]
+                guard_calls = _calls(main_fn, "_require_gpu_devices")
+                self.assertEqual(len(guard_calls), 1)
+                # Before every _train_devices() site in main(): the count/"1"
+                # fallback there must never mask a CPU-only platform.
+                train_device_calls = _calls(main_fn, "_train_devices")
+                self.assertEqual(len(train_device_calls), 2)
+                self.assertLess(guard_calls[0].lineno,
+                                min(n.lineno for n in train_device_calls))
+                self.assertEqual(len(_calls(tree, "_train_devices")), 2)
+
+    def test_cpu_only_and_no_devices_fail_fast(self):
+        _text, ns = self._entry()
+        require = ns["_require_gpu_devices"]
+        cpu_cls, _cuda_cls, _tpu_cls, _TPU = self._fakes()
+        with self.assertRaises(SystemExit) as ctx:
+            require([cpu_cls()])
+        msg = str(ctx.exception)
+        self.assertIn("no GPU/TPU device visible", msg)
+        self.assertIn("devices seen=[CpuDevice(cpu)]", msg)
+        self.assertIn("platforms=['cpu']", msg)
+        with self.assertRaises(SystemExit) as ctx:
+            require([])
+        self.assertIn("platforms=[]", str(ctx.exception))
+
+    def test_gpu_tpu_and_mixed_devices_pass(self):
+        _text, ns = self._entry()
+        require = ns["_require_gpu_devices"]
+        cpu_cls, cuda_cls, tpu_cls, TPU = self._fakes()
+        self.assertEqual(len(require([cuda_cls()])), 1)
+        self.assertEqual(len(require([tpu_cls()])), 1)
+        self.assertEqual(len(require([TPU()])), 1)
+        self.assertEqual(len(require([cpu_cls(), cuda_cls()])), 2)
+
+    def test_default_path_uses_jax_devices_when_none(self):
+        import sys
+        import types
+
+        _text, ns = self._entry()
+        require = ns["_require_gpu_devices"]
+        cpu_cls, cuda_cls, tpu_cls, _TPU = self._fakes()
+        fake_jax = types.ModuleType("jax")
+        missing = object()
+        prev = sys.modules.get("jax", missing)
+        sys.modules["jax"] = fake_jax
+        try:
+            fake_jax.devices = lambda: [cpu_cls()]
+            with self.assertRaises(SystemExit):
+                require()
+            fake_jax.devices = lambda: [cuda_cls()]
+            self.assertEqual(len(require()), 1)
+            fake_jax.devices = lambda: [tpu_cls()]
+            self.assertEqual(len(require()), 1)
+        finally:
+            if prev is missing:
+                sys.modules.pop("jax", None)
+            else:
+                sys.modules["jax"] = prev
+
+
 @unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
                      "needs the jax backend (CPU jax is enough)")
 class SingleDeviceGradEquivalenceTest(unittest.TestCase):

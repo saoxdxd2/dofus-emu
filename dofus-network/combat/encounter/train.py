@@ -54,14 +54,27 @@ def _release_host_memory() -> None:
     A retry-until-beaten ladder runs many attempts in one process, and the
     salvaged kernel-v2 run leaked ~0.5-1.1GB of host RSS per attempt
     (2,086 -> 30,559MiB over 44 attempts) while the GPUs stayed healthy.
-    `gc.collect()` drops unreachable cycles left by rollout/eval buffers,
-    then glibc `malloc_trim(0)` returns the freed heap pages to the OS
-    instead of keeping them in the arena for the next attempt to re-fault.
-    Each step is guarded independently: no ctypes, no glibc, or no
-    `malloc_trim` symbol is a no-op for that step only, and neither step
-    may raise into training. JIT caches are deliberately left alone --
-    clearing them would thrash recompilation on every attempt.
+    Every `train()` call builds fresh jit/pmap closures (the rollout scan,
+    eval, baseline, adam/grad steps), and JAX keys its in-RAM
+    trace/executable caches partly on function identity -- so each
+    attempt's compiled artifacts are dead weight once the attempt ends,
+    yet the process-global caches retain them for the life of the process
+    (DESIGN H1: the retained-per-attempt leak). `jax.clear_caches()` at
+    the attempt boundaries (post-baseline + pre-return, once per helper
+    call) drops them; the next attempt recompiles, and the entry's disk
+    compilation cache absorbs most of that cost. Then `gc.collect()`
+    drops unreachable cycles left by rollout/eval buffers, and glibc
+    `malloc_trim(0)` returns the freed heap pages to the OS instead of
+    keeping them in the arena for the next attempt to re-fault. Each step
+    is guarded independently: no jax, no ctypes, no glibc, or no
+    `malloc_trim` symbol is a no-op for that step only, and no step may
+    raise into training.
     """
+    try:
+        if jax is not None:
+            jax.clear_caches()
+    except Exception:
+        pass
     try:
         gc.collect()
     except Exception:
@@ -281,7 +294,7 @@ def load_encounters(path: Path, samples: Optional[int] = None
     return tables, spec
 
 
-def _emp_has_kit(monster_ids, kits_mat) -> np.ndarray:
+def _emp_has_kit(monster_ids, kits_mat, spell_ids=None) -> np.ndarray:
     """Host-side per-actor empirical-kit presence, shape of `monster_ids`.
 
     True only where the actor is a real monster (`monster_id > 0`), its id is
@@ -289,15 +302,57 @@ def _emp_has_kit(monster_ids, kits_mat) -> np.ndarray:
     mass. Player slots (id 0), unknown ids and zero rows are all False, which
     is what routes those actors to the heuristic opponent in the empirical
     blend -- an unknown monster must fall back, never crash the gather.
+
+    When `spell_ids` (the same `[..., S]` table `empirical_actions` gathers
+    by) is given, row mass alone is not enough: at least one spell offered to
+    that actor must carry kit mass for its monster. A kit row disjoint from
+    the offered spells (Hell Mina 4318: kit 7488-7498 vs corpus 9253/9255/
+    9279) would otherwise make every offered spell `log(1e-9)` lose to the
+    pass logit, degenerating to a pass-only opponent instead of the
+    heuristic fallback. `train()` precomputes this once at kits-load, so the
+    overlap gather here is `[..., S]` once per run, never per step.
+    Without `spell_ids` the legacy row-mass semantics apply unchanged.
+
+    A device-resident (jax array) kits matrix -- the `train()` load path,
+    `load_empirical` returns device arrays -- takes the gather on device
+    and transfers only the small bool result to the host: `np.asarray`
+    on the whole dense [monster, spell] matrix would copy it host-side
+    (~282MiB at production shape) on every boss attempt just to compute
+    a `[..., ]` mask (DESIGN H3). Same semantics as the numpy path below;
+    the matrix's values and dtype are untouched either way.
     """
+    if jax is not None and isinstance(kits_mat, jax.Array):
+        mids_d = jnp.asarray(monster_ids)
+        if kits_mat.ndim != 2 or kits_mat.shape[0] == 0 or kits_mat.shape[1] == 0:
+            return np.zeros(mids_d.shape, dtype=bool)
+        in_range_d = (mids_d > 0) & (mids_d < kits_mat.shape[0])
+        clipped_d = jnp.clip(mids_d, 0, kits_mat.shape[0] - 1)
+        if spell_ids is None:
+            row_has_d = jnp.sum(kits_mat, axis=1) > 0
+            return np.asarray(in_range_d & row_has_d[clipped_d], dtype=bool)
+        sids_d = jnp.asarray(spell_ids)
+        if sids_d.ndim != mids_d.ndim + 1 or sids_d.shape[:-1] != mids_d.shape:
+            return np.zeros(mids_d.shape, dtype=bool)
+        in_cols_d = (sids_d >= 0) & (sids_d < kits_mat.shape[1])
+        clipped_sids_d = jnp.clip(sids_d, 0, kits_mat.shape[1] - 1)
+        overlap_d = (kits_mat[clipped_d[..., None], clipped_sids_d] > 0) & in_cols_d
+        return np.asarray(in_range_d & jnp.any(overlap_d, axis=-1), dtype=bool)
     mids = np.asarray(monster_ids)
     rows = np.asarray(kits_mat)
-    if rows.ndim != 2 or rows.shape[0] == 0:
+    if rows.ndim != 2 or rows.shape[0] == 0 or rows.shape[1] == 0:
         return np.zeros(mids.shape, dtype=bool)
-    row_has = rows.sum(axis=1) > 0
     in_range = (mids > 0) & (mids < rows.shape[0])
     clipped = np.clip(mids, 0, rows.shape[0] - 1)
-    return in_range & row_has[clipped]
+    if spell_ids is None:
+        row_has = rows.sum(axis=1) > 0
+        return in_range & row_has[clipped]
+    sids = np.asarray(spell_ids)
+    if sids.ndim != mids.ndim + 1 or sids.shape[:-1] != mids.shape:
+        return np.zeros(mids.shape, dtype=bool)
+    in_cols = (sids >= 0) & (sids < rows.shape[1])
+    clipped_sids = np.clip(sids, 0, rows.shape[1] - 1)
+    overlap = (rows[clipped[..., None], clipped_sids] > 0) & in_cols
+    return in_range & overlap.any(axis=-1)
 
 
 STOCHASTIC_TABLES = ("spell_dmg_min", "spell_dmg_max")
@@ -816,7 +871,8 @@ def _opponent_actions(state, tables, cfg, opponent: str,
 
     The empirical opponent blends per actor on the host-computed
     `emp_has_kit` table `train()` injects (real monster id present in the
-    kits matrix with a nonzero row): actors with a kit play
+    kits matrix with a nonzero row overlapping its offered spells): actors
+    with a usable kit play
     `opponent_empirical.empirical_actions`, everyone else -- player slots,
     unknown ids, corpora without the column, a missing kits file -- plays
     the heuristic. The presence checks are dict-shape only, so under jit
@@ -869,7 +925,7 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
     # gather is env.py -- slicing inside step/observe needs an env change).
     # `precomputed` below is the per-tables corpus-constant heuristic bundle,
     # built once per scan/chunk instead of per micro-step.
-    def body_fn(params, tables, precomputed=None):
+    def body_fn(params, tables, kits_mat_arg=None, precomputed=None):
         def body(carry, _):
             state, key = carry
             k1, k2 = jax.random.split(key)
@@ -884,7 +940,7 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
                 other, _ = _opponent_actions(state, tables, cfg, opponent, k2,
                                              masks=masks,
                                              precomputed=precomputed,
-                                             kits_mat=kits_mat)
+                                             kits_mat=kits_mat_arg)
                 use_other = state["acting_team"] == 1
                 acts = {k: jnp.where(use_other[:, None], other[k], acts[k])
                         for k in ("move", "spell", "target")}
@@ -927,7 +983,10 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         # shares the per-tables precompute bundle.
         pre = (_heuristic_precompute(tables)
                if opponent in ("heuristic", "empirical") else None)
-        (state, _), out = jax.lax.scan(body_fn(params, tables, pre),
+        # Fixed-length rollout: kept for API compatibility (callers pmap/jit
+        # it themselves); `train()` drives the chunked paths below, which
+        # thread the kits matrix as an explicit scan argument.
+        (state, _), out = jax.lax.scan(body_fn(params, tables, kits_mat, pre),
                                        (state0, key), None, length=length)
         out["winner"] = state["winner"]
         out["final_hp"] = state["hp"]
@@ -935,14 +994,20 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         out["final_round"] = state["round"]
         return out
 
-    def _scan_chunk(n, params, state, tables, key):
+    def _scan_chunk(n, params, state, tables, key, kits_mat_arg=None):
         # Outside the scan: the heuristic bundle is a function of the tables
         # only, so under the chunk jit/pmap it is computed once per chunk
         # invocation instead of once per micro-step inside the scan body.
+        # `kits_mat_arg` is threaded as an explicit argument (not captured
+        # as a closure constant, DESIGN H3): the empirical gather reads the
+        # same device-resident values, but the compiled scan does not embed
+        # the dense matrix as a per-compile constant, and one compiled
+        # executable serves every attempt whose kits shape/dtype match.
         pre = (_heuristic_precompute(tables)
                if opponent in ("heuristic", "empirical") else None)
-        (state, key), out = jax.lax.scan(body_fn(params, tables, pre),
-                                         (state, key), None, length=n)
+        (state, key), out = jax.lax.scan(
+            body_fn(params, tables, kits_mat_arg, pre),
+            (state, key), None, length=n)
         return state, key, out
 
     # Static-length scan, jitted once per chunk size (full chunk + remainder).
@@ -962,7 +1027,7 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         t = 0
         while t < length:
             n = min(chunk, length - t)
-            state, key, out = scan_jit(n, params, state, tables, key)
+            state, key, out = scan_jit(n, params, state, tables, key, kits_mat)
             outs.append(out)
             t += n
             # The one remaining host sync per chunk: the early-exit check.
@@ -1001,11 +1066,14 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         def run_chunk(n, params_, state_, tables_, key_):
             fn = _pmap_chunk_fns.get(n)
             if fn is None:
+                # Kits matrix is a replicated pmap argument (`in_axes=None`
+                # broadcasts the one device-resident matrix to every
+                # device), never a closure constant in the compiled scan.
                 fn = jax.pmap(
-                    lambda p, s, t, k, _n=n: _scan_chunk(_n, p, s, t, k),
-                    axis_name="data", in_axes=(None, 0, 0, 0))
+                    lambda p, s, t, k, km, _n=n: _scan_chunk(_n, p, s, t, k, km),
+                    axis_name="data", in_axes=(None, 0, 0, 0, None))
                 _pmap_chunk_fns[n] = fn
-            return fn(params_, state_, tables_, key_)
+            return fn(params_, state_, tables_, key_, kits_mat)
 
         state = state0
         outs = []
@@ -1390,7 +1458,10 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             opponent = "heuristic"
         else:
             kits_mat = _load_empirical_kits(kits_path)
-            emp_has = _emp_has_kit(np.asarray(tables["monster_id"]), kits_mat)
+            # Device tables + device kits: `_emp_has_kit` gathers on device
+            # and only the small bool mask crosses to the host (H3).
+            emp_has = _emp_has_kit(tables["monster_id"], kits_mat,
+                                   tables["spell_ids"])
             tables["emp_has_kit"] = jnp.asarray(emp_has)
             print(f"[empirical] kits {kits_path} shape={tuple(kits_mat.shape)} "
                   f"actors_with_kit={int(emp_has.sum())}/{emp_has.size}")
