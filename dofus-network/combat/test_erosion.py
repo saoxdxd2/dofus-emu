@@ -24,6 +24,7 @@ from dataclasses import replace
 
 import numpy as np
 
+from combat.encounter import train
 from combat.encounter.backend import XP
 from combat.encounter.env import Config, erosion_rate, initial_state, observe, step
 
@@ -306,6 +307,183 @@ class ObserveTests(unittest.TestCase):
             initial_state(spec_off, tables_off, cfg_off), tables_off, cfg_off)
         self.assertEqual(np.asarray(obs).shape, np.asarray(obs_off).shape)
         self.assertEqual(np.asarray(glob).shape, np.asarray(glob_off).shape)
+
+
+class EffectiveRewardTests(unittest.TestCase):
+    """Cap-draw partial credit reads EFFECTIVE denominators
+    (`w49-erosionvalue`): per fighter `max(base_max - erosion_total,
+    1)`, pooled per team summed-HP / summed-effective-max exactly as
+    the base-max fractions pooled before. Gate-off/absent erosion is
+    the legacy fraction bit for bit; wins, deaths, mutual death and
+    unfinished endings keep env semantics."""
+
+    BASE = [460.0, 460.0]
+
+    def _shaped(self, winner, acting, hp, erosion=None, cfg=CFG,
+                max_hp=None):
+        out = train.shaped_terminal_reward(
+            np.array([[winner]]), np.array([[acting]]),
+            np.array([hp], dtype=np.float32), cfg,
+            final_max_hp=(None if max_hp is None else
+                          np.array([max_hp], dtype=np.float32)),
+            final_erosion_total=(None if erosion is None else
+                                 np.array([erosion], dtype=np.float32)))
+        return float(np.asarray(out).reshape(-1)[0])
+
+    def test_cap_draw_fractions_use_effective_denominators(self):
+        # Task numbers: enemy base 460, erosion 230 -> eff 230, enemy
+        # HP clamped at that ceiling (230). Player 115/460 = 0.25.
+        # Eroded: clamp(0.25 - 230/230) = -0.75. No erosion:
+        # clamp(0.25 - 230/460) = -0.25 (the old base-max pin).
+        eroded = self._shaped(2, 0, [115, 230], [0, 230], max_hp=self.BASE)
+        plain = self._shaped(2, 0, [115, 230], [0, 0], max_hp=self.BASE)
+        self.assertAlmostEqual(eroded, -0.75, places=6)
+        self.assertAlmostEqual(plain, -0.25, places=6)
+        self.assertNotEqual(eroded, plain)
+        # Player-side erosion moves the acting fraction the same way:
+        # clamp(115/230 - 230/460) = 0 eroded vs -0.25 base.
+        self.assertAlmostEqual(
+            0.0, self._shaped(2, 0, [115, 230], [230, 0],
+                              max_hp=self.BASE), places=6)
+        # Acting team 1 mirrors on effective fractions: enemy
+        # 115/230 = 0.5 vs player 345/460 = 0.75 -> -0.25 eroded,
+        # vs clamp(115/460 - 0.75) = -0.5 on base denominators.
+        self.assertAlmostEqual(
+            -0.25, self._shaped(2, 1, [345, 115], [0, 230],
+                                max_hp=self.BASE), places=6)
+        self.assertAlmostEqual(
+            -0.5, self._shaped(2, 1, [345, 115], [0, 0],
+                               max_hp=self.BASE), places=6)
+
+    def test_effective_denominator_floors_at_one(self):
+        # Over-erosion past base: eff = max(460 - 530, 1) = 1, and a
+        # fighter clamped at that ceiling (hp 1) reads frac 1.0.
+        self.assertAlmostEqual(
+            -0.75, self._shaped(2, 0, [115, 1], [0, 530],
+                                max_hp=self.BASE), places=6)
+        np.testing.assert_allclose(
+            np.asarray(train._effective_max_hp(
+                np.array(self.BASE, dtype=np.float32),
+                np.array([0.0, 230.0], dtype=np.float32), CFG)),
+            [460.0, 230.0])
+
+    def test_erosion_false_and_absent_keep_legacy_pins(self):
+        cfg_off = replace(CFG, erosion=False)
+        # Gate off ignores a carried erosion array entirely...
+        self.assertAlmostEqual(
+            -0.25, self._shaped(2, 0, [115, 230], [0, 230], cfg=cfg_off,
+                                max_hp=self.BASE), places=6)
+        # ...absent erosion (legacy state/traj) is base verbatim...
+        self.assertAlmostEqual(
+            -0.25, self._shaped(2, 0, [115, 230], None,
+                                max_hp=self.BASE), places=6)
+        # ...and no max HP at all keeps the flat legacy -1 even when
+        # erosion is supplied.
+        self.assertEqual(
+            -1.0, self._shaped(2, 0, [115, 230], [0, 230], max_hp=None))
+
+    def test_win_death_mutual_unfinished_unchanged_by_erosion(self):
+        ero = [0, 230]
+        self.assertEqual(1.0, self._shaped(0, 0, [80, 0], ero,
+                                           max_hp=self.BASE))
+        self.assertEqual(-1.0, self._shaped(1, 0, [0, 20], ero,
+                                            max_hp=self.BASE))
+        self.assertEqual(1.0, self._shaped(1, 1, [0, 20], ero,
+                                           max_hp=self.BASE))
+        self.assertEqual(0.0, self._shaped(2, 0, [0, 0], ero,
+                                           max_hp=self.BASE))
+        self.assertEqual(-1.0, self._shaped(-1, 0, [80, 230], ero,
+                                            max_hp=self.BASE))
+
+    def test_stamp_final_producer_fields(self):
+        state = {
+            "winner": np.array([2], dtype=np.int32),
+            "hp": np.array([[115.0, 230.0]], dtype=np.float32),
+            "max_hp": np.array([self.BASE], dtype=np.float32),
+            "round": np.array([16], dtype=np.int32),
+            "erosion_total": np.array([[0.0, 230.0]], dtype=np.float32),
+        }
+        out = train._stamp_final({}, state, CFG)
+        # Base max stays the snapshot field; erosion rides alongside
+        # and consumers derive the effective denominator from it.
+        np.testing.assert_array_equal(np.asarray(out["final_max_hp"]),
+                                      np.asarray(state["max_hp"]))
+        np.testing.assert_array_equal(
+            np.asarray(out["final_erosion_total"]),
+            np.asarray(state["erosion_total"]))
+        # Gate off stamps no erosion key (mirroring env), and a
+        # legacy state without erosion_total stamps none either.
+        self.assertNotIn("final_erosion_total",
+                         train._stamp_final({}, state,
+                                            replace(CFG, erosion=False)))
+        legacy = {k: v for k, v in state.items() if k != "erosion_total"}
+        self.assertNotIn("final_erosion_total",
+                         train._stamp_final({}, legacy, CFG))
+
+    def _traj_fields(self, shape_tail):
+        T, B, N = shape_tail
+        return {
+            "obs": np.zeros((T, B, 4)), "glob": np.zeros((T, B, 2)),
+            "amask": np.zeros((T, B, N)),
+            "move": np.zeros((T, B), dtype=np.int32),
+            "spell": np.zeros((T, B), dtype=np.int32),
+            "target": np.zeros((T, B), dtype=np.int32),
+            "logp": np.zeros((T, B)), "value": np.zeros((T, B)),
+            "move_mask": np.zeros((T, B, 3), dtype=bool),
+            "spell_mask": np.zeros((T, B, 3), dtype=bool),
+            "target_mask": np.zeros((T, B, N), dtype=bool),
+            "actor_mask": np.ones((T, B, N), dtype=bool),
+            "team": np.zeros((T, B), dtype=np.int32),
+            "learned": np.ones((T, B), dtype=bool),
+            "done_before": np.zeros((T, B), dtype=bool),
+        }
+
+    def test_prepare_batch_single_device_branch_threads_erosion(self):
+        T, B, N = 2, 3, 2
+        traj = self._traj_fields((T, B, N))
+        traj.update({
+            "winner": np.array([2, 2, 0], dtype=np.int32),
+            "final_hp": np.array([
+                [115.0, 230.0],   # cap, erosion below -> -0.75
+                [115.0, 230.0],   # cap, no erosion -> -0.25
+                [10.0, 0.0],      # player win -> +1
+            ], dtype=np.float32),
+            "final_max_hp": np.array([self.BASE] * B, dtype=np.float32),
+            "final_erosion_total": np.array([
+                [0.0, 230.0], [0.0, 0.0], [0.0, 230.0],
+            ], dtype=np.float32),
+        })
+        batch = train.prepare_batch(traj, CFG)
+        self.assertNotIn("final_erosion_total", batch)
+        self.assertNotIn("final_max_hp", batch)
+        ret = np.asarray(batch["ret"]).reshape(T, B)
+        np.testing.assert_allclose(
+            ret, np.array([[-0.75, -0.25, 1.0]] * T), atol=1e-6)
+
+    def test_prepare_batch_pmap_branch_threads_erosion(self):
+        D, T, B, N = 2, 2, 2, 2
+        traj = {k: np.broadcast_to(v[None], (D,) + v.shape).copy()
+                for k, v in self._traj_fields((T, B, N)).items()}
+        traj.update({
+            "winner": np.array([[2, 2], [0, 2]], dtype=np.int32),
+            "final_hp": np.array([
+                [[115.0, 230.0], [115.0, 230.0]],   # cap+ero, cap plain
+                [[10.0, 0.0], [0.0, 0.0]],          # win, mutual death
+            ], dtype=np.float32),
+            "final_max_hp": np.array([[self.BASE, self.BASE]] * D,
+                                     dtype=np.float32),
+            "final_erosion_total": np.array([
+                [[0.0, 230.0], [0.0, 0.0]],
+                [[0.0, 230.0], [0.0, 230.0]],
+            ], dtype=np.float32),
+        })
+        batch = train.prepare_batch(traj, CFG)
+        self.assertNotIn("final_erosion_total", batch)
+        ret = np.asarray(batch["ret"]).reshape(D, T * B)
+        np.testing.assert_allclose(ret, np.array([
+            [-0.75, -0.25, -0.75, -0.25],
+            [1.0, 0.0, 1.0, 0.0],
+        ]), atol=1e-6)
 
 
 if __name__ == "__main__":
