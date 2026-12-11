@@ -1345,6 +1345,15 @@ def _rank_damage(row: dict) -> float:
 # pull 6/1042/3029; summon 181/1011); AP/MP variations cannot be typed without
 # the effects vocabulary.
 _KILL_IDS = {141}
+# Weapon-hit line: effect 100 is the "(Neutral damage)" id every weapon
+# class carries (`advisor/build_effect_map.py`'s curated weapon_damage
+# mapping) and the id on capture weapon rows (`is_weapon=True`, spell_id
+# 0, e.g. level 10461). No breed book carries it operator-side -- breed
+# kits are class spells only -- so an unpinned damage-ranked top-4 always
+# crowds the ~5.5-damage weapon row out; the player-kit pin below keeps
+# the weapon castable when the kit source actually carries it (harvested
+# kits, and the weapon row generate_encounters appends to class kits).
+_WEAPON_HIT_IDS = {100}
 # 1103 is ACTION_FIGHT_PUSH_NO_DAMAGE ("Pushes back #1 cell(s)", byte-identical
 # template to 5); 3029 is ACTION_CHARACTER_PULL_WITH_DAMAGE ("Attracts by #1
 # cell(s)"). Both classify in mechanics.NAMED_KIND too; the explicit sets keep
@@ -2841,7 +2850,8 @@ class FightAdapter:
         return [r for r, _cond in picked]
 
     def player_kit_pins(self, player_spells: List[dict]) -> List[int]:
-        """Retention pins for the player slot (slot 0): [kill?, heal?, summon?].
+        """Retention pins for the player slot (slot 0):
+        [kill?, heal?, summon?, weapon?, power-buff?].
 
         Kit policy (tools/generate_encounters.py passes the result as
         `pins={0: ...}` into `build`; enemy slots never receive these
@@ -2862,21 +2872,36 @@ class FightAdapter:
             its row really carries the heal column;
           * summon: a spell whose expanded level carries a summon
             effect (`_SUMMON_IDS`, the set `_summon_ids` prices bodies
-            from).
+            from);
+          * weapon: the weapon-hit spell -- a capture row flagged
+            `is_weapon`, or an expanded level carrying effect 100
+            (`_WEAPON_HIT_IDS`, neutral damage) with priced damage > 0.
+            Its rank is tiny beside class damage spells, so without the
+            pin the top-`cfg.spells` cut always evicts it and the kit
+            has no neutral/STR-line hit at all;
+          * power-buff: a spell whose expanded level prices
+            `buff_power > 0` (`mechanics.buff_columns_for_effects` --
+            effect 138, the %power characteristic). Its damage rank is
+            typically 0, so the same cut evicts it and the
+            `spell_buff_power` column reads all-zero on the player
+            slot even though the book (and the pricing) carry the buff.
 
         One spell may satisfy several categories (e.g. Enutrof 6821 is
         kill+summon); it is pinned once and frees the slot. Classes
         lacking a category reserve nothing; a kit with none of the
-        three returns [] and `apply_pins` then reproduces the legacy
-        damage-ranked top-`cfg.spells` kit bit for bit. Representative
-        per category: highest `_rank_damage`, ties to the lowest spell
-        id (heal: pure first, then highest raw heal, then rank).
+        five returns [] and `apply_pins` then reproduces the legacy
+        damage-ranked top-`cfg.spells` kit bit for bit. Pin order is
+        the truncation priority when categories exceed the slot cap
+        (weapon replaces the lowest-ranked damage spell first, the
+        power-buff next). Representative per category: highest
+        `_rank_damage`, ties to the lowest spell id (heal: pure first,
+        then highest raw heal, then rank).
         Player path only: this prices `player_spells` rows the same
         way `build`'s player branch does and never touches an enemy
         kit.
         """
         level_resolver = _level_resolver_for(self.levels)
-        kill_c, heal_c, summon_c = [], [], []
+        kill_c, heal_c, summon_c, weapon_c, buff_c = [], [], [], [], []
         for sp in player_spells or []:
             lv = self.levels.get(sp.get("spell_level_id"))
             if not lv:
@@ -2901,10 +2926,18 @@ class FightAdapter:
                                 -float(heal_raw), -rank, sid))
             if eff_ids & _SUMMON_IDS:
                 summon_c.append((-rank, sid))
+            if bool(sp.get("is_weapon")) or (eff_ids & _WEAPON_HIT_IDS
+                                             and rank > 0):
+                weapon_c.append((-rank, sid))
+            if buff_columns_for_effects(
+                    lvx.get("effects") or [])["buff_power"] > 0:
+                buff_c.append((-rank, sid))
         pins: List[int] = []
         for cand in (min(kill_c) if kill_c else None,
                      min(heal_c) if heal_c else None,
-                     min(summon_c) if summon_c else None):
+                     min(summon_c) if summon_c else None,
+                     min(weapon_c) if weapon_c else None,
+                     min(buff_c) if buff_c else None):
             if cand is not None and cand[-1] not in pins:
                 pins.append(cand[-1])
         return pins

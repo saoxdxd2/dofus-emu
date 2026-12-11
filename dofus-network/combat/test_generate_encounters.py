@@ -439,8 +439,15 @@ class KitPinTests(unittest.TestCase):
     direct-141 only in 8 of those (all but Sram/Cra/Pandawa). Heal
     (raw, incl. mixed heal+damage) in 6/16: Osamodas, Xelor, Ecaflip
     (7467, mixed only), Eniripsa, Sadida, Foggernaut. Summon in
-    13/16 (all but Feca/Sram/Iop). Feca carries none of the three, so
-    its pin list is empty and its kit is the legacy damage-top-4.
+    13/16 (all but Feca/Sram/Iop). The weapon (effect-100 line, spell
+    0) and power-buff (effect 138, priced `buff_power > 0`) categories
+    join the same pin list (w49-iopfix): no breed book carries effect
+    100, so GE appends the harvested weapon row to every class kit;
+    12/16 books carry a power-buff spell (Feca 422-class rows, Iop
+    8137 `Power`, Sram 68, ...). Feca carries none of
+    kill/heal/summon, so its pre-w49-iopfix pin list was empty and its
+    kit was the legacy damage-top-4 [9747, 8, 19, 9]; it now pins
+    weapon + power-buff ahead of the damage fill.
     """
 
     @classmethod
@@ -453,6 +460,7 @@ class KitPinTests(unittest.TestCase):
         cls.eca = _generate(tmp / "eca.npz", "Ecaflip", 8, mech=True)
         cls.eni = _generate(tmp / "eni.npz", "Eniripsa", 8, mech=True)
         cls.feca = _generate(tmp / "feca.npz", "Feca", 8, mech=False)
+        cls.iop = _generate(tmp / "iop.npz", "Iop", 8, mech=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -491,11 +499,41 @@ class KitPinTests(unittest.TestCase):
         self.assertTrue(bool((pack["spell_heal"][:, 0, :].max(axis=1) > 0).all()))
         self.assertTrue(bool((pack["spell_kill"][:, 0, :].max(axis=1) == 1.0).all()))
 
-    def test_unpinned_class_kit_unchanged_vs_base(self):
-        # Feca: no kill/heal/summon in book -> pins {} -> legacy kit.
-        # Fixture (every row): base f3924d6, seed 11, samples=8.
+    def test_weapon_and_power_buff_retained_iop_default(self):
+        # w49-iopfix, Iop at the GE default player level 20 (fixture:
+        # seed 11, samples=8, mech tables). Before this wave the
+        # damage-ranked top-4 was [8293, 8093, 8139, 8295] on every
+        # row: the weapon spell (id 0, effect-100 line, harvested
+        # `is_weapon` row) was dropped at kit construction (breed
+        # books carry class spells only) and the power-buff spell
+        # 8137 `Power` (effect 138) ranked 0 damage and was crowded
+        # out, so actor-0 `spell_buff_power` was all-zero. Now the
+        # weapon pin replaces the lowest-ranked damage spell and the
+        # power-buff pin the next: [0, 8137, 8293, 8093], with the
+        # 8137 slot carrying its priced buff_power (> 0).
+        ids = self._player_ids(self.iop)
+        want = np.tile(np.array([0, 8137, 8293, 8093]),
+                       (ids.shape[0], 1))
+        np.testing.assert_array_equal(ids, want)
+        for b, s in np.argwhere(ids == 8137):
+            self.assertGreater(
+                float(self.iop["spell_buff_power"][b, 0, s]), 0.0,
+                "8137 slot must carry nonzero spell_buff_power")
+        for b, s in np.argwhere(ids == 0):
+            self.assertGreater(float(self.iop["spell_damage"][b, 0, s]),
+                               0.0, "weapon slot must price damage > 0")
+            self.assertEqual(0.0, float(self.iop["spell_element"][b, 0, s]),
+                             "weapon-hit line is neutral (element 0)")
+
+    def test_unpinned_mechanics_class_kit_weapon_buff_diff_only(self):
+        # Feca: no kill/heal/summon in book. Pre-w49-iopfix fixture
+        # (every row): base f3924d6, seed 11, samples=8 -> legacy
+        # damage-top-4 [9747, 8, 19, 9]. The only diff now is the
+        # enumerated retention: weapon 0 replaces 9 (lowest-ranked
+        # damage spell), power-buff 20 replaces 19 (next) -- shared
+        # keys/shapes otherwise unchanged (retention-only diff).
         ids = self._player_ids(self.feca)
-        want = np.tile(np.array([9747, 8, 19, 9]), (ids.shape[0], 1))
+        want = np.tile(np.array([0, 20, 9747, 8]), (ids.shape[0], 1))
         np.testing.assert_array_equal(ids, want)
 
 
