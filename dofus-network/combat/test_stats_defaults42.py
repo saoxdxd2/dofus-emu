@@ -43,7 +43,13 @@ GENERATOR = DN / "tools" / "generate_encounters.py"
 # introduced pre-e663 by waves 7722f2f/a05a88e/54f35e8/0ff26f8/0d814a2/
 # b5b3f76. e663==main hash verified by hashtriage (80d930b0... bit-for-bit);
 # kitpins/slow-descent causation refuted (legacy build has no spell_ids key).
-LEGACY_SHA256 = "80d930b05f4e0e9e03222d8f07ff62e9eb07683a0523cface0d890c3e4234134"
+# w49-summonretain re-baseline: 119bf92 (effect-776 erosion tables in pack
+# builders) is the only post-hashfix commit touching build_dataset.py and
+# registered the additive spell_erosion_pct/spell_erosion_duration keys;
+# A/B verified by stash this wave -- base main and this diff hash
+# bit-identical (93a11332...), i.e. the summon-retention diff leaves the
+# legacy (regime=None) build byte-identical while the pin was stale.
+LEGACY_SHA256 = "93a113328f543f929778ebe136eff98e96d982bdabd0b346c8c6e288402e2c6a"
 
 EXPECTED_REGIME = {
     "ap_max": 12.0,
@@ -319,3 +325,91 @@ class BossShuffleTests(unittest.TestCase):
                 self.assertGreaterEqual(int(data["group"][b]),
                                         slot)  # allies=1: group >= offset+1
         self.assertEqual(seen, {1, 2, 3, 4})
+
+
+class BdSummonRetentionTests(unittest.TestCase):
+    """w49-summonretain (BD archetype path): regime/default player kits
+    retain one summon spell; legacy kits are untouched (hash above).
+
+    Rule as built (`build_dataset.pick_loadout`): regime only, the
+    representative is the highest-damage summon/double row (ties to the
+    lowest spell id, `_summon_representative`); it replaces the single
+    lowest-damage picked slot that is neither kill nor heal (kitpins
+    priority kill>heal>summon), in place -- slot count and archetype
+    focus survive. A summon row already picked by element frees the
+    slot (multi-category, pinned once). Summon bodies are priced in
+    `_fill_ally` from the graph join (`_bd_summon_line`), the BD mirror
+    of `live_adapter._summon_line`.
+    """
+
+    def _rows(self):
+        def row(sid, damage, heal=0.0, ally=False, **kw):
+            r = {"id": sid, "ap": 3.0, "rmin": 0.0, "rmax": 3.0,
+                 "damage": float(damage), "heal": float(heal),
+                 "element": 1, "ally": ally}
+            r.update(kw)
+            return r
+        return [
+            row(1, 100.0, kill=1.0),          # kill slot: never the victim
+            row(2, 80.0),
+            row(3, 60.0),                     # lowest non-kill damage: victim
+            row(4, 0.0, heal=50.0, ally=True),
+            row(5, 0.0, summon_ids=[999]),    # pure summon row
+        ]
+
+    def _picked_ids(self, rows, regime):
+        picked = build_dataset.pick_loadout(
+            rows, slots=4, rng=np.random.default_rng(0), level=10,
+            regime=regime)
+        self.assertEqual(4, len(picked))
+        return [r.get("id") for r in picked]
+
+    def test_regime_loadout_retains_summon_replacing_lowest_damage(self):
+        ids = self._picked_ids(self._rows(), regime="default")
+        self.assertEqual({1, 2, 4, 5}, set(ids))
+        # Kill (1) and heal (4) survive; the victim was 3 (lowest
+        # non-kill, non-heal damage), replaced in place by summon 5.
+        self.assertEqual(5, ids[2])
+
+    def test_legacy_loadout_unchanged_no_summon_pick(self):
+        ids = self._picked_ids(self._rows(), regime=None)
+        self.assertEqual({1, 2, 3, 4}, set(ids))
+
+    def test_summon_already_picked_by_damage_frees_slot(self):
+        rows = self._rows()
+        rows[4] = dict(rows[4], id=6, damage=90.0)
+        ids = self._picked_ids(rows, regime="default")
+        # 6 (damage 90) is already a damage pick, so retention frees its
+        # slot: the damage top-3 (1, 6, 2) plus the heal slot stand.
+        self.assertEqual({1, 2, 4, 6}, set(ids))
+
+    def test_real_loadouts_carry_summon_join(self):
+        by_name = {n: r for n, r in build_dataset.load_class_loadouts(60)}
+        for cls in ("Osamodas", "Foggernaut", "Rogue"):
+            self.assertTrue(
+                any(r.get("summon_ids") for r in by_name[cls]), cls)
+        self.assertTrue(
+            any(r.get("creates_double") and r["id"] == 74
+                for r in by_name["Sram"]),
+            "Sram double must join as retention-only creates_double")
+        for cls in ("Feca", "Iop"):
+            self.assertFalse(
+                any(r.get("summon_ids") or r.get("creates_double")
+                    for r in by_name[cls]), cls)
+
+    def test_bd_summon_line_prices_bodies(self):
+        bodies, hp_each, dmg_each = build_dataset._bd_summon_line(
+            [4763], 20)  # Osamodas 9643's joined species
+        self.assertEqual(1, bodies)
+        self.assertGreater(hp_each, 0.0)
+        self.assertGreaterEqual(dmg_each, 0.0)
+        self.assertEqual((0, 0.0, 0.0), build_dataset._bd_summon_line([], 20))
+
+    def test_regime_build_writes_player_summon_columns(self):
+        stats: dict = {}
+        data = build_dataset.build(
+            16, 3, level_min=60, level_max=60, regime="default",
+            stats=stats)
+        self.assertGreater(
+            int((data["spell_summon_bodies"][:, 0, :] > 0).sum()), 0)
+        self.assertGreater(stats.get("player_slots_with_a_summon", 0), 0)

@@ -438,9 +438,11 @@ class KitPinTests(unittest.TestCase):
     Sacrier, Pandawa (6997 via rider), Masqueraider, Foggernaut;
     direct-141 only in 8 of those (all but Sram/Cra/Pandawa). Heal
     (raw, incl. mixed heal+damage) in 6/16: Osamodas, Xelor, Ecaflip
-    (7467, mixed only), Eniripsa, Sadida, Foggernaut. Summon in
-    13/16 (all but Feca/Sram/Iop). Feca carries none of the three, so
-    its pin list is empty and its kit is the legacy damage-top-4.
+    (7467, mixed only), Eniripsa, Sadida, Foggernaut. Priced summon in
+    13/16 (all but Feca/Sram/Iop); Sram's double (74, effect 180) is
+    summon-RETENTION-only since w49-summonretain (no species priced).
+    Feca carries none of the three, so its pin list is empty and its kit
+    is the legacy damage-top-4.
     """
 
     @classmethod
@@ -498,6 +500,107 @@ class KitPinTests(unittest.TestCase):
         want = np.tile(np.array([9747, 8, 19, 9]), (ids.shape[0], 1))
         np.testing.assert_array_equal(ids, want)
 
+
+
+class DefaultSummonRetentionTests(unittest.TestCase):
+    """w49-summonretain: DEFAULT-tier (non-boss) player kits retain a
+    summon cast. Root cause for the shipped zero: the 112-pack regen
+    branch predated kitpins (`pins={}` on both GE paths at generation);
+    the pinned boss-only regen never regenerated the default tiers.
+    The GE code path itself pins both paths at HEAD -- these fixtures
+    pin that behaviour per class so a default path can never silently
+    lose it again, at the shipped default preset (`--stats-preset
+    default`, player level 20), classifier-verified:
+
+    * Osamodas/Foggernaut/Rogue: a priced summon row survives in every
+      board (`spell_summon_hp > 0` on the player slot -- the adapter's
+      own `_SUMMON_IDS` pricing, not a hand-picked spell id);
+    * Sram: spell 74 (effect 180, "Creates a double of the caster") is
+      in every kit -- retention-only (no species priced, so
+      `spell_summon_hp` stays 0 by design; see
+      `live_adapter._SUMMON_RETENTION_IDS`);
+    * slot budget invariant: exactly 4 player spell slots per board.
+    Feca (no kill/heal/summon in book) is already pinned byte-exact by
+    `KitPinTests.test_unpinned_class_kit_unchanged_vs_base`.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not (GG / "spawn_pools.jsonl").is_file() or not GG.joinpath("live_fights").is_dir():
+            raise unittest.SkipTest("game-graph data not present")
+        cls.tmp = tempfile.TemporaryDirectory(prefix="w49_summonretain_")
+        tmp = Path(cls.tmp.name)
+        cls.packs = {}
+        for class_name in ("Osamodas", "Sram", "Foggernaut", "Rogue"):
+            cls.packs[class_name] = _generate(
+                tmp / f"{class_name.lower()}_default.npz", class_name, 8,
+                mech=True, stats_preset="default")
+        # Builder-classifier check for Sram's double, from the shipped
+        # graph the adapter prices from (not a guessed id -> effect map).
+        cls.sram74_effects = set()
+        for line in (GG / "spells.jsonl").read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            sp = json.loads(line)
+            if int(sp["spell_id"]) == 74:
+                for lv in sp.get("levels") or []:
+                    for eff in lv.get("effects") or []:
+                        cls.sram74_effects.add(
+                            int(eff.get("effect_id") or eff.get("effectId") or -1))
+                break
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _player_ids(self, pack):
+        return pack["spell_ids"][:, 0, :]
+
+    def test_priced_summon_retained_in_default_kits(self):
+        for class_name in ("Osamodas", "Foggernaut", "Rogue"):
+            pack = self.packs[class_name]
+            ids = self._player_ids(pack)
+            self.assertEqual(4, ids.shape[1], class_name)
+            self.assertTrue(
+                bool((pack["spell_summon_hp"][:, 0, :] > 0).any(axis=1).all()),
+                f"{class_name} default kit lost its priced summon: {ids.tolist()}")
+
+    def test_sram_double_retained_in_default_kit(self):
+        # 180 is in the retention classifier; 74 must survive the
+        # damage-top-4 cut on every default board (it is also Sram's
+        # kill-rider pin, but retention must not depend on that).
+        self.assertIn(180, self.sram74_effects)
+        ids = self._player_ids(self.packs["Sram"])
+        self.assertEqual(4, ids.shape[1])
+        self.assertTrue(bool((ids == 74).any(axis=1).all()),
+                        f"Sram double 74 crowded out: {ids.tolist()}")
+        self.assertTrue(bool((ids != 0).all()),
+                        "default kit must fill all 4 slots with real spells")
+
+    def test_double_only_spell_is_summon_pinned(self):
+        # Synthetic pins unit: a pure-180 spell (no kill rider) is
+        # summon-pinned by `player_kit_pins` alongside a kill pin, in
+        # kitpins priority order (kill, summon). Before
+        # w49-summonretain the double-only spell pinned nothing.
+        from combat.encounter.live_adapter import FightAdapter
+        adapter = FightAdapter(Config(), mech_tables=True)
+        base = next(lv for lv in adapter.levels.values()
+                    if lv.get("spell_id") == 74)
+        kill_lv = dict(base, spell_id=9902, level_id=990002,
+                       effects=[{"effect_id": 141, "dice_num": 10,
+                                 "dice_side": 10, "value": 0, "duration": 0,
+                                 "delay": 0, "target_mask": "", "zone": "",
+                                 "triggers": "I"}])
+        dbl_lv = dict(base, spell_id=9901, level_id=990001,
+                      effects=[{"effect_id": 180, "dice_num": 0,
+                                "dice_side": 0, "value": 0, "duration": 0,
+                                "delay": 0, "target_mask": "", "zone": "",
+                                "triggers": "I"}])
+        adapter.levels = {990001: dbl_lv, 990002: kill_lv}
+        spells = [{"id": 9901, "spell_level_id": 990001},
+                  {"id": 9902, "spell_level_id": 990002}]
+        self.assertEqual([9902, 9901], adapter.player_kit_pins(spells))
+        self.assertEqual([], adapter.player_kit_pins([]))
 
 
 class BossFetchedGradeTests(unittest.TestCase):
