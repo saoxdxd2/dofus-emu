@@ -20,11 +20,13 @@ actually creates.
 from __future__ import annotations
 
 import argparse
+import copy
 import gc
 import json
 import os
 import pickle
 import time
+from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -86,6 +88,140 @@ def _release_host_memory() -> None:
         ctypes.CDLL("libc.so.6").malloc_trim(0)
     except (ImportError, OSError, AttributeError):
         pass
+
+
+# ---------------------------------------------------------------------------
+# Deterministic baseline cache (w49-opttrain)
+#
+# `train()` opens every attempt with a params-free heuristic-vs-heuristic
+# rollout over the full corpus (`_compute_baseline_row` below). The rollout
+# is deterministic (no RNG key anywhere in the baseline body), so repeated
+# attempts in one ladder process recompute bit-identical metrics for
+# 20-35s apiece. The cache below is in-process only (a ladder entry calls
+# `train()` repeatedly in one process) and bounded to 4 entries, FIFO
+# eviction (a hit does NOT refresh an entry's position).
+#
+# Key identity for the data file is the cheap resolved-path + size +
+# mtime_ns triple, NOT a content hash: staleness risk is a corpus file
+# replaced in place within the process lifetime while preserving both
+# size and mtime_ns (e.g. `cp -p` of a same-size rebuild), which would
+# serve the stale baseline until the process exits. The training rollouts
+# themselves always read the freshly loaded tables, so only the reported
+# baseline row can be stale in that pathological case; restart the
+# process (or touch the file to a new mtime) to invalidate.
+# ---------------------------------------------------------------------------
+
+_BASELINE_CACHE_MAX_ENTRIES = 4
+_baseline_cache: "OrderedDict[Any, Dict[str, Any]]" = OrderedDict()
+
+
+def _clear_baseline_cache() -> None:
+    _baseline_cache.clear()
+
+
+def _file_identity(path) -> Tuple[str, Optional[int], Optional[int]]:
+    """Cheap data-file identity: (resolved path, size, mtime_ns)."""
+    p = Path(path)
+    try:
+        resolved = str(p.resolve())
+    except OSError:
+        resolved = str(p)
+    try:
+        st = p.stat()
+    except OSError:
+        return (resolved, None, None)
+    return (resolved, int(st.st_size), int(st.st_mtime_ns))
+
+
+def _baseline_cache_key(*, data, samples, seed, opponent_arg, opponent,
+                        empirical_kits, cfg, length, n_boards):
+    """Everything the baseline row depends on, and nothing it does not.
+
+    Included: data-file identity (path+size+mtime_ns, see the staleness
+    note above), the --samples slice and loaded board count, the seed and
+    both the requested and resolved opponent choices, the empirical-kits
+    identity when the empirical opponent was requested, the full env
+    `Config` (allies/enemies/spells/max_rounds/sequential/stochastic/
+    dest_cell/...) and the rollout length derived from it.
+
+    Deliberately excluded: `--blind` (the baseline rollout never observes;
+    both sides are scripted), hidden/layers/`--init` (the baseline is
+    params-free), devices/minibatch/epochs/lr (training-loop knobs), and
+    the oversample weights (baseline covers the unsliced corpus).
+    Excluding the seed/opponent would also be numerics-safe today (the
+    body is deterministic heuristic-vs-heuristic), but they stay in the
+    key conservatively so a future baseline change that gains an RNG or
+    opponent dependence cannot silently serve cross-config rows.
+    """
+    kits_id = _file_identity(empirical_kits) if empirical_kits else None
+    return (
+        _file_identity(data),
+        None if samples is None else int(samples),
+        int(n_boards),
+        None if seed is None else int(seed),
+        str(opponent_arg),
+        str(opponent),
+        kits_id,
+        cfg,
+        int(length),
+    )
+
+
+def _cached_baseline_row(key, compute):
+    """Return `_compute_baseline_row`'s row for `key`, caching deep copies.
+
+    `compute` runs only on a miss. The stored entry and every returned
+    row are independent deep copies, so caller mutation of a returned
+    dict (or of the dict `compute` produced) can never poison the cache.
+    FIFO eviction at `_BASELINE_CACHE_MAX_ENTRIES`: hits do not reorder.
+    """
+    if key in _baseline_cache:
+        return copy.deepcopy(_baseline_cache[key])
+    row = compute()
+    _baseline_cache[key] = copy.deepcopy(row)
+    while len(_baseline_cache) > _BASELINE_CACHE_MAX_ENTRIES:
+        _baseline_cache.popitem(last=False)
+    return copy.deepcopy(row)
+
+
+def _resolve_eval_boards_mid(args) -> int:
+    """`--eval-boards-mid` with the CLI default for hand-built namespaces."""
+    raw = getattr(args, "eval_boards_mid", 256)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"--eval-boards-mid must be an integer, got {raw!r}")
+    if value < 0:
+        raise ValueError(
+            f"--eval-boards-mid must be >= 0 (0 = legacy full-corpus "
+            f"mid evals), got {value}")
+    return value
+
+
+def _eval_plan(it, iters, eval_every, eval_boards_mid, n_boards):
+    """(is_eval, is_full, n_eval_boards) for iteration `it`.
+
+    Intermediate evals (`it % eval_every == 0` and `it < iters`) run on
+    the first `eval_boards_mid` boards when that is > 0 and smaller than
+    the corpus; a subset covering the whole corpus is a full eval. The
+    final iteration always evaluates the full corpus, whatever
+    `eval_every` says, and `eval_boards_mid == 0` restores the legacy
+    full-corpus eval at every eval point.
+    """
+    n_boards = int(n_boards)
+    if eval_every is None or int(eval_every) <= 0:
+        is_eval = it == iters
+    else:
+        is_eval = (it % int(eval_every) == 0) or it == iters
+    if not is_eval:
+        return (False, False, 0)
+    if it == iters:
+        return (True, True, n_boards)
+    mid = int(eval_boards_mid or 0)
+    if mid <= 0:
+        return (True, True, n_boards)
+    n_eval = min(mid, n_boards)
+    return (True, n_eval >= n_boards, n_eval)
 
 
 def _heuristic_actions(state, tables, cfg, masks=None, precomputed=None):
@@ -1420,6 +1556,43 @@ def make_baseline_chunked_rollout(cfg: Config, length: int):
     return chunked
 
 
+def _compute_baseline_row(cfg: Config, length: int, state0, tables,
+                          group_np, boss_np, first_np) -> Dict[str, Any]:
+    """The uncached params-free baseline: both sides on the heuristic.
+
+    `group_np`/`boss_np`/`first_np` are the full-corpus board-grouping
+    arrays `train()` derives from spec/state0 (passed in so the caller
+    derives them once and reuses them for rollout/eval metrics). This is
+    the exact computation the pre-cache `train()` inlined; the caller
+    wraps it in `_cached_baseline_row`.
+    """
+    baseline = make_baseline_chunked_rollout(cfg, length)(state0, tables)
+    bw = np.asarray(baseline["winner"])
+    baseline_row = {
+        "baseline_heuristic_player_win": float((bw == 0).mean()),
+        "baseline_heuristic_enemy_win": float((bw == 1).mean()),
+        "baseline_heuristic_draw": float((bw == 2).mean()),
+        "baseline_rounds": float(np.asarray(baseline["round"]).mean()),
+    }
+    for group_size in range(1, cfg.enemies + 1):
+        baseline_row[f"baseline_heuristic_player_win_group{group_size}"] = \
+            _win_rate(group_np == group_size, bw)
+    baseline_row["baseline_heuristic_player_win_boss"] = _win_rate(boss_np, bw)
+    baseline_row["baseline_heuristic_player_win_non_boss"] = _win_rate(~boss_np, bw)
+    baseline_row["baseline_heuristic_player_win_first"] = _win_rate(first_np == 0, bw)
+    baseline_row["baseline_heuristic_player_win_second"] = _win_rate(first_np == 1, bw)
+    # Denominators, so a bucket's win rate is not read as stronger than it is:
+    # 17.8% over 9 boards and 17.8% over 900 are different facts.
+    baseline_row["baseline_boards"] = int(len(bw))
+    baseline_row["baseline_boards_boss"] = int(boss_np.sum())
+    baseline_row["baseline_boards_first"] = int((first_np == 0).sum())
+    baseline_row["baseline_boards_second"] = int((first_np == 1).sum())
+    for group_size in range(1, cfg.enemies + 1):
+        baseline_row[f"baseline_boards_group{group_size}"] = int(
+            (group_np == group_size).sum())
+    return baseline_row
+
+
 def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Config] = None):
     """Training-only terminal return: a round-cap draw is a loss, not a draw.
 
@@ -1587,6 +1760,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                  sequential_casts=bool(getattr(args, "sequential", False)),
                  stochastic_damage=bool(getattr(args, "stochastic_damage", False)),
                  dest_cell=bool(getattr(args, "dest_cell", False)))
+    eval_boards_mid = _resolve_eval_boards_mid(args)
     length = 2 * cfg.max_rounds
     if cfg.sequential_casts:
         # Worst-case micro-steps to the round cap: per round, both teams'
@@ -1795,14 +1969,6 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         rollout = chunked_rollout
         grad = jax.jit(jax.value_and_grad(loss_fn, has_aux=True))
 
-    baseline = make_baseline_chunked_rollout(cfg, length)(state0, tables)
-    bw = np.asarray(baseline["winner"])
-    baseline_row = {
-        "baseline_heuristic_player_win": float((bw == 0).mean()),
-        "baseline_heuristic_enemy_win": float((bw == 1).mean()),
-        "baseline_heuristic_draw": float((bw == 2).mean()),
-        "baseline_rounds": float(np.asarray(baseline["round"]).mean()),
-    }
     initial_alive = np.asarray(spec["alive"])
     group_np = (np.asarray(spec["group"]) if "group" in spec
                 else initial_alive[:, cfg.allies:].sum(axis=1).astype(np.int32))
@@ -1814,22 +1980,22 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     rule_kind_np = (np.asarray(spec["rule_kind"]) if "rule_kind" in spec else None)
     last_per_mob: Dict[str, Any] = {}
     last_per_rule: Dict[str, Any] = {}
-    for group_size in range(1, cfg.enemies + 1):
-        baseline_row[f"baseline_heuristic_player_win_group{group_size}"] = \
-            _win_rate(group_np == group_size, bw)
-    baseline_row["baseline_heuristic_player_win_boss"] = _win_rate(boss_np, bw)
-    baseline_row["baseline_heuristic_player_win_non_boss"] = _win_rate(~boss_np, bw)
-    baseline_row["baseline_heuristic_player_win_first"] = _win_rate(first_np == 0, bw)
-    baseline_row["baseline_heuristic_player_win_second"] = _win_rate(first_np == 1, bw)
-    # Denominators, so a bucket's win rate is not read as stronger than it is:
-    # 17.8% over 9 boards and 17.8% over 900 are different facts.
-    baseline_row["baseline_boards"] = int(len(bw))
-    baseline_row["baseline_boards_boss"] = int(boss_np.sum())
-    baseline_row["baseline_boards_first"] = int((first_np == 0).sum())
-    baseline_row["baseline_boards_second"] = int((first_np == 1).sum())
-    for group_size in range(1, cfg.enemies + 1):
-        baseline_row[f"baseline_boards_group{group_size}"] = int(
-            (group_np == group_size).sum())
+    # Params-free baseline, served from the in-process cache on a hit
+    # (see `_baseline_cache_key`); a miss computes exactly as before.
+    baseline_row = _cached_baseline_row(
+        _baseline_cache_key(
+            data=args.data,
+            samples=getattr(args, "samples", None),
+            seed=getattr(args, "seed", 1),
+            opponent_arg=getattr(args, "opponent", "heuristic"),
+            opponent=opponent,
+            empirical_kits=(getattr(args, "empirical_kits", None)
+                            if getattr(args, "opponent", None) == "empirical"
+                            else None),
+            cfg=cfg, length=length,
+            n_boards=int(state0["hp"].shape[0])),
+        lambda: _compute_baseline_row(cfg, length, state0, tables,
+                                      group_np, boss_np, first_np))
     print(json.dumps(baseline_row, sort_keys=True))
     # Attempt boundary (post-baseline): the baseline rollout's host buffers
     # are consumed, and on a retry this also trims the previous attempt's
@@ -1847,6 +2013,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     rollout_first_np = first_np[_roll_idx]
     rollout_player_slots = player_slots[_roll_idx]
     rollout_enemy_slots = enemy_slots[_roll_idx]
+    # Intermediate-eval subset (selection/logging only; training and the
+    # final full-corpus eval are untouched): the first `eval_boards_mid`
+    # boards of the eval corpus, sliced once here and reused at every mid
+    # eval so each mid eval sees the identical boards. Full state0/tables
+    # stay intact for the final eval and best-checkpoint selection.
+    n_boards_full = int(state0["hp"].shape[0])
+    mid_state0 = mid_tables = None
+    if 0 < eval_boards_mid < n_boards_full:
+        mid_state0 = jax.tree_util.tree_map(
+            lambda x: x[:eval_boards_mid], state0)
+        mid_tables = jax.tree_util.tree_map(
+            lambda x: x[:eval_boards_mid], tables)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1881,6 +2059,16 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     best_per_mob: Dict[str, Any] = {}
     best_per_rule: Dict[str, Any] = {}
     best_iter = 0
+    # Mid-eval fallback tracking: subset evals never set best_iter above;
+    # they only keep the best subset checkpoint so an attempt stopped
+    # (e.g. --max-minutes) before its first full eval still saves that
+    # checkpoint instead of falling through to the raw last weights.
+    best_mid_score: Optional[Tuple[int, float]] = None
+    best_mid_payload: Optional[Dict[str, Any]] = None
+    best_mid_per_mob: Dict[str, Any] = {}
+    best_mid_per_rule: Dict[str, Any] = {}
+    best_mid_iter = 0
+    last_eval_was_full = False
     t_train_start = time.time()
     for it in range(1, args.iters + 1):
         key, k_roll = jax.random.split(key)
@@ -2016,37 +2204,66 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         row["player_win_non_boss"] = _win_rate(~rollout_boss_np, win)
         row["player_win_first"] = _win_rate(rollout_first_np == 0, win)
         row["player_win_second"] = _win_rate(rollout_first_np == 1, win)
-        if it % args.eval_every == 0 or it == args.iters:
+        _is_eval, _eval_full, _n_eval = _eval_plan(
+            it, args.iters, args.eval_every, eval_boards_mid, n_boards_full)
+        if _is_eval:
+            if _eval_full:
+                _ev_state0, _ev_tables = state0, tables
+                _ev_group, _ev_boss = group_np, boss_np
+                _ev_first, _ev_monster, _ev_rule = first_np, monster_np, rule_kind_np
+            else:
+                _ev_state0, _ev_tables = mid_state0, mid_tables
+                _ev_group = group_np[:_n_eval]
+                _ev_boss = boss_np[:_n_eval]
+                _ev_first = first_np[:_n_eval]
+                _ev_monster = monster_np[:_n_eval]
+                _ev_rule = rule_kind_np[:_n_eval] if rule_kind_np is not None else None
             key, k_eval, k_heur = jax.random.split(key, 3)
-            final = eval_random(params, state0, tables, k_eval)
+            final = eval_random(params, _ev_state0, _ev_tables, k_eval)
             w = np.asarray(final["winner"])
             row["eval_random_player_win"] = float((w == 0).mean())
             row["eval_random_draw"] = float((w == 2).mean())
-            final = eval_heur(params, state0, tables, k_heur)
+            final = eval_heur(params, _ev_state0, _ev_tables, k_heur)
             w = np.asarray(final["winner"])
             row["eval_heuristic_player_win"] = float((w == 0).mean())
             row["eval_heuristic_draw"] = float((w == 2).mean())
-            row["eval_heuristic_player_win_boss"] = _win_rate(boss_np, w)
-            row["eval_heuristic_player_win_first"] = _win_rate(first_np == 0, w)
-            row["eval_heuristic_player_win_second"] = _win_rate(first_np == 1, w)
+            row["eval_heuristic_player_win_boss"] = _win_rate(_ev_boss, w)
+            row["eval_heuristic_player_win_first"] = _win_rate(_ev_first == 0, w)
+            row["eval_heuristic_player_win_second"] = _win_rate(_ev_first == 1, w)
             for group_size in range(1, cfg.enemies + 1):
                 row[f"eval_heuristic_player_win_group{group_size}"] = _win_rate(
-                    group_np == group_size, w)
-            last_per_mob = _per_mob_win_rates(monster_np, cfg.allies, w)
-            last_per_rule = _per_rule_win_rates(rule_kind_np, cfg.allies, w)
+                    _ev_group == group_size, w)
+            # Additive eval-shape markers (existing keys unchanged): rows
+            # consumers read extra keys tolerantly, and `eval_subset`
+            # separates subset metrics from full-corpus authority.
+            row["eval_boards"] = int(_n_eval)
+            row["eval_subset"] = bool(not _eval_full)
+            last_per_mob = _per_mob_win_rates(_ev_monster, cfg.allies, w)
+            last_per_rule = _per_rule_win_rates(_ev_rule, cfg.allies, w)
             _unb = _unbeaten_ids(last_per_mob)
-            print(f"[eval] unbeaten mobs iter {it}: {_unb} (n={len(_unb)})",
+            print(f"[eval] unbeaten mobs iter {it}: {_unb} (n={len(_unb)})"
+                  + ("" if _eval_full else f" subset_boards={_n_eval}"),
                   flush=True)
             row["mobs_total"] = len(last_per_mob)
             row["mobs_beaten"] = sum(1 for m in last_per_mob.values() if m["beaten"])
             score = (row["mobs_beaten"], float(row["eval_heuristic_player_win"]))
-            if best_score is None or score > best_score:
-                best_score = score
-                best_payload = checkpoint()
-                best_per_mob = last_per_mob
-                best_per_rule = last_per_rule
-                best_iter = it
+            if _eval_full:
+                # Sole best_iter/best-checkpoint authority: the final-iter
+                # (and any legacy full) eval. Mid subset evals never land here.
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_payload = checkpoint()
+                    best_per_mob = last_per_mob
+                    best_per_rule = last_per_rule
+                    best_iter = it
+            elif best_mid_score is None or score > best_mid_score:
+                best_mid_score = score
+                best_mid_payload = checkpoint()
+                best_mid_per_mob = last_per_mob
+                best_mid_per_rule = last_per_rule
+                best_mid_iter = it
             row["best_iter"] = best_iter
+            last_eval_was_full = _eval_full
         metrics.append(row)
         print(json.dumps(row, sort_keys=True))
         # Conditioned stops (user rule): stop as soon as the tier's win gate
@@ -2054,12 +2271,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         # shows no eval progress; never exceed a wall-clock budget. The final
         # checkpoint and --report-json are still written after the break, so
         # the ladder's advancement gate reads the true state.
-        all_beaten_now = bool(last_per_mob) and all(m["beaten"] for m in last_per_mob.values())
+        # "All mobs beaten" is a full-corpus claim: a subset eval must not
+        # trip it (last_per_mob then covers only the subset boards).
+        all_beaten_now = last_eval_was_full and bool(last_per_mob) and all(
+            m["beaten"] for m in last_per_mob.values())
         all_beaten_best = bool(best_per_mob) and all(m["beaten"] for m in best_per_mob.values())
         if getattr(args, "stop_all_mobs_beaten", False) and (all_beaten_now or all_beaten_best):
             print(f"[stop] all mobs beaten at iter {it}; conditioned stop")
             break
-        if args.patience_evals > 0 and (it % args.eval_every == 0 or it == args.iters):
+        # Patience also reads full-corpus win rates only: subset win rates
+        # are not comparable to the full-eval best, so mid evals neither
+        # reset nor exhaust the stale counter.
+        if args.patience_evals > 0 and _is_eval and last_eval_was_full:
             ev = row.get("eval_heuristic_player_win")
             if ev is not None:
                 if best_eval is None or ev > best_eval + 0.005:
@@ -2080,19 +2303,36 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             print(f"checkpoint {out} at {it}")
     # Save the BEST-eval checkpoint, not the last: late-iteration regressions
     # (enutrof 87->81 mobs) must not be what the ladder carries forward.
-    payload = best_payload if best_payload is not None else checkpoint()
-    report_per_mob = best_per_mob if best_per_mob else last_per_mob
-    report_per_rule = best_per_rule if best_per_rule else last_per_rule
+    # Fallback chain: full-eval best -> best mid-eval subset checkpoint
+    # (attempt stopped before any full eval) -> last weights (no eval at
+    # all, e.g. iters=0). `best_iter` stays full-only in every branch, so
+    # report consumers never read a subset row as the authoritative best.
+    if best_payload is not None:
+        payload = best_payload
+        selection = "best_eval"
+        _saved_desc = f"best iter {best_iter}"
+    elif best_mid_payload is not None:
+        payload = best_mid_payload
+        selection = "best_mid_eval"
+        _saved_desc = f"best mid-eval iter {best_mid_iter} (no full eval)"
+    else:
+        payload = checkpoint()
+        selection = "last"
+        _saved_desc = f"best iter {args.iters}"
+    report_per_mob = best_per_mob or best_mid_per_mob or last_per_mob
+    report_per_rule = best_per_rule or best_mid_per_rule or last_per_rule
     with out.open("wb") as fh:
         pickle.dump(payload, fh)
-    print(f"saved {out} (best iter {best_iter or args.iters})")
+    print(f"saved {out} ({_saved_desc})")
     if getattr(args, "report_json", ""):
         report = {
             "data": str(args.data),
             "out": str(out),
             "iters": int(args.iters),
-            "selection": "best_eval" if best_payload is not None else "last",
+            "selection": selection,
             "best_iter": best_iter,
+            "best_mid_iter": int(best_mid_iter),
+            "eval_boards_mid": int(eval_boards_mid),
             "mobs_total": len(report_per_mob),
             "mobs_beaten": sum(1 for m in report_per_mob.values() if m["beaten"]),
             "all_mobs_beaten": bool(report_per_mob) and all(
@@ -2172,6 +2412,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--devices", type=int, default=0,
                    help="local devices to pmap over (0 = all visible)")
     p.add_argument("--eval-every", type=int, default=5)
+    p.add_argument("--eval-boards-mid", type=int, default=256,
+                   help="boards for intermediate evals (iter %% eval-every, "
+                        "before the final iter): first N boards of the eval "
+                        "corpus, logged with eval_subset=true and excluded "
+                        "from best_iter/best-checkpoint selection; the final "
+                        "iter always evals the full corpus (0 = legacy "
+                        "full-corpus intermediate evals)")
     p.add_argument("--save-every", type=int, default=100,
                    help="write a checkpoint every N iterations (0 disables)")
     p.add_argument("--blind", default="",
