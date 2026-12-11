@@ -30,6 +30,18 @@ activations; the trunk call itself is the production one. `--layer` also accepts
 `ln_in`, `block{i}`, `block{i}_mlp1_in` and `block{i}_mlp1` (actor token 0), walked with
 model.trunk's own helpers.
 
+Board source follows the checkpoint (`wsp_read.board_source_info`): feat 49 keeps the
+cache_boards selfplay pipeline above bit-identical. A wider checkpoint (feat 81/99)
+cannot consume a selfplay board (legacy `board_encounter` emits feat-49 obs; the wide
+`enc1` matmul dies), so boards are encounter-pack rows (`train.load_encounters` on the
+pack the checkpoint's ``data`` names, `--pack-dir` override, seed-7 sample): per row
+`initial_state` + `observe` at acting team 0 with actor 0's pack AP/MP, the same masks
+and trunk call. A pack row has no solver teacher, so no gap taxonomy applies -- every
+collected board is labelled `encounter_no_teacher`, no class is invented to stand in
+for beam-vs-head, and a default run exits 2 with class counts (+source/dims,
+binding_errors) instead of an AUROC table or a binding traceback. That exit-2-with-
+counts is the defined encounter behaviour.
+
 Run:  python tools/wsp_detector.py --checkpoint P.pkl [--mark CLASS] [--boards N]
           [--layer NAME] [--seed S] [--control-seed S] [--json OUT.json]
 Exit 0 with a report table, or 2 with a JSON error on stderr listing class counts when the
@@ -73,6 +85,10 @@ GAP_TAXONOMY = (
     "wrong_target",
 )
 ALL_CLASSES = (OK_CLASS,) + GAP_TAXONOMY
+# Wide (encounter-pack) checkpoints: boards are collected and forwarded, but
+# there is no solver teacher, so this is the only honest label. It is
+# deliberately outside ALL_CLASSES/GAP_TAXONOMY: default_mark never picks it.
+ENCOUNTER_KIND = "encounter_no_teacher"
 LAYER_ALIASES = {"trunk": "trunk", "final": "trunk", "actors": "trunk"}
 _BLOCK_LAYER = re.compile(r"^block(\d+)(?:_(mlp1_in|mlp1))?$")
 
@@ -248,11 +264,17 @@ def activations_at_layer(params, obs, glob, attention, layer, heads=4) -> np.nda
                    f"{len(params['blocks'])} blocks")
 
 
-def collect_boards(boards_count, seed, checkpoint, layer, data_path=None):
+def collect_boards(boards_count, seed, checkpoint, layer, data_path=None,
+                   pack_dir=None):
     """Boards, gap kinds and layer activations, built the way wsp_program.cache_boards builds them.
 
     Returns (activations [n, dim] float64, kinds list[str], rows list[int], binding_errors int).
     Boards whose live-policy binding fails are skipped and counted in binding_errors.
+    For a wide checkpoint (feat != 49) boards are encounter-pack rows instead
+    (see module docstring): activations are collected the same way, kinds are
+    all ENCOUNTER_KIND, and a pack whose observed dims disagree with the
+    checkpoint raises ValueError before the loop (a wrong pack is not 96
+    identical binding errors).
     """
     from combat import plan_benchmark as pb
     from combat.battle_solver import BattleSolver
@@ -260,51 +282,102 @@ def collect_boards(boards_count, seed, checkpoint, layer, data_path=None):
     from combat.encounter.env import action_masks, initial_state, observe
     from combat.live_policy import LivePolicy
     from combat.plan_value import board_encounter
+    import wsp_read as wr
 
     checkpoint = pathlib.Path(checkpoint).resolve()
     payload = pickle.loads(checkpoint.read_bytes())
     cfg = config_from_payload(payload)
     heads = int(payload.get("heads", 4))
     policy = LivePolicy(checkpoint=checkpoint, beam_width=8, max_actions=2)
-    solver = BattleSolver(beam_width=8, max_actions=2)
-    data = np.load(str(pathlib.Path(data_path or pb.DEFAULT_DATA).resolve()))
-    cells = pb.load_map(pathlib.Path(pb.DEFAULT_MAP))
+    source = wr.board_source_info(payload, params=policy.params,
+                                  pack_dir=pack_dir, checkpoint=checkpoint)
+    encounter = source["source"] == "encounter_pack"
+    pack_tables = pack_spec = data = cells = solver = None
+    if encounter:
+        if not source["pack"]:
+            raise FileNotFoundError(
+                "encounter pack not found for checkpoint data %r "
+                "(feat_dim=%r); pass --pack-dir or set "
+                "$WSP_ENCOUNTER_PACK_DIR" % (source["data"], source["feat_dim"]))
+        pack_tables, pack_spec = wr.load_encounter_pack(source["pack"])
+        total = int(np.asarray(pack_spec["hp"]).shape[0])
+    else:
+        solver = BattleSolver(beam_width=8, max_actions=2)
+        data = np.load(str(pathlib.Path(data_path or pb.DEFAULT_DATA).resolve()))
+        cells = pb.load_map(pathlib.Path(pb.DEFAULT_MAP))
+        total = int(data["hp"].shape[0])
     rng = random.Random(seed)
-    sample = rng.sample(range(int(data["hp"].shape[0])),
-                         min(boards_count, int(data["hp"].shape[0])))
+    sample = rng.sample(range(total), min(boards_count, total))
+
+    if encounter and sample:
+        from combat.encounter.backend import XP
+        probe_tables, probe_spec = wr.encounter_row(pack_tables, pack_spec,
+                                                    sample[0])
+        _obs, _glob, _att = observe(initial_state(probe_spec, probe_tables, cfg),
+                                    probe_tables, cfg,
+                                    acting_team=XP.zeros((1,), dtype=XP.int32))
+        if (int(_obs.shape[-1]) != source["feat_dim"]
+                or int(_glob.shape[-1]) != source["global_dim"]):
+            raise ValueError(
+                "encounter pack %s observes feat/global %s/%s but checkpoint "
+                "expects %s/%s; refusing to report %d identical binding errors"
+                % (source["pack"], int(_obs.shape[-1]), int(_glob.shape[-1]),
+                   source["feat_dim"], source["global_dim"], len(sample)))
 
     activations, kinds, rows = [], [], []
     binding_errors = 0
     for row in sample:
-        board = pb.make_board(data, row, cells, rng)
-        if board is None or board.me is None or not board.enemies:
-            continue
-        candidates = solver.plan_candidates(board, 8)
-        if not candidates:
-            continue
-        best = max(candidates, key=lambda plan: plan.score)
-        cast = next((a for a in best.actions if getattr(a, "kind", "") == "cast"), None)
+        board = cast = None
+        slots = targets = []
+        if encounter:
+            tables, spec = wr.encounter_row(pack_tables, pack_spec, row)
+            ap0, mp0 = wr.encounter_actor_resources(spec)
+            rnd0 = 0
+        else:
+            board = pb.make_board(data, row, cells, rng)
+            if board is None or board.me is None or not board.enemies:
+                continue
+            candidates = solver.plan_candidates(board, 8)
+            if not candidates:
+                continue
+            best = max(candidates, key=lambda plan: plan.score)
+            cast = next((a for a in best.actions if getattr(a, "kind", "") == "cast"), None)
         try:
-            slots, player_rows = policy._bind_slots(board)
-            targets = policy._bind_targets(board)
-            tables, spec = board_encounter(board, policy._current_plan(board), cfg,
-                                           first_team=0, player_rows=player_rows, as_jax=False)
-            state = initial_state(spec, tables, cfg)
-            from combat.encounter.backend import XP, at
-            state["ap"] = at(state["ap"])[:, 0].set(float(max(0, board.my_ap)))
-            state["mp"] = at(state["mp"])[:, 0].set(float(max(0, board.my_mp)))
-            state["round"] = XP.asarray([int(board.round or 0)], dtype=XP.int32)
+            if encounter:
+                state = initial_state(spec, tables, cfg)
+                from combat.encounter.backend import XP, at
+                state["ap"] = at(state["ap"])[:, 0].set(ap0)
+                state["mp"] = at(state["mp"])[:, 0].set(mp0)
+                state["round"] = XP.asarray([rnd0], dtype=XP.int32)
+            else:
+                slots, player_rows = policy._bind_slots(board)
+                targets = policy._bind_targets(board)
+                tables, spec = board_encounter(board, policy._current_plan(board), cfg,
+                                               first_team=0, player_rows=player_rows, as_jax=False)
+                state = initial_state(spec, tables, cfg)
+                from combat.encounter.backend import XP, at
+                state["ap"] = at(state["ap"])[:, 0].set(float(max(0, board.my_ap)))
+                state["mp"] = at(state["mp"])[:, 0].set(float(max(0, board.my_mp)))
+                state["round"] = XP.asarray([int(board.round or 0)], dtype=XP.int32)
             masks = action_masks(state, tables, cfg)
             obs, glob, attention = observe(state, tables, cfg,
                                            acting_team=XP.zeros((1,), dtype=XP.int32))
             activation = activations_at_layer(policy.params, obs, glob, attention,
                                               layer, heads=heads)
-            logits, _ = policy._bundle(policy.params, spec, tables,
-                                       float(max(0, board.my_ap)), float(max(0, board.my_mp)),
-                                       int(board.round or 0))
+            if encounter:
+                logits, _ = policy._bundle(policy.params, spec, tables, ap0, mp0, rnd0)
+            else:
+                logits, _ = policy._bundle(policy.params, spec, tables,
+                                           float(max(0, board.my_ap)), float(max(0, board.my_mp)),
+                                           int(board.round or 0))
             _move, spell_slot, target_slot, _p, _v = policy._choose(logits, masks)
         except Exception:  # noqa: BLE001 - a binding failure skips one board, counted below
             binding_errors += 1
+            continue
+        if encounter:
+            kinds.append(ENCOUNTER_KIND)
+            activations.append(np.asarray(activation, dtype=np.float64).reshape(-1))
+            rows.append(int(row))
             continue
         spell_mask = np.asarray(masks["spell"])[0, 0].astype(bool)
         teacher_spell = cfg.spells
@@ -345,6 +418,9 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--control-seed", type=int, default=DEFAULT_CONTROL_SEED)
     ap.add_argument("--data", default=None, help="encounter table (default: plan_benchmark corpus)")
+    ap.add_argument("--pack-dir", default=None,
+                    help="encounter pack dir/file for a wide (feat != 49) checkpoint; "
+                         "default: dataset dir named by the checkpoint's data basename")
     ap.add_argument("--json", default=None)
     args = ap.parse_args(argv)
 
@@ -359,8 +435,25 @@ def main(argv=None) -> int:
         return _error({"error": f"unknown layer {args.layer!r} for this checkpoint",
                        "valid_layers": valid_layers(n_blocks)})
 
-    activations, kinds, rows, binding_errors = collect_boards(
-        args.boards, args.seed, checkpoint, layer, data_path=args.data)
+    import wsp_read as wr
+    source = wr.board_source_info(payload, pack_dir=args.pack_dir,
+                                  checkpoint=checkpoint)
+    source_fields = {"board_source": source, "feat_dim": source["feat_dim"],
+                     "global_dim": source["global_dim"]}
+    if source["source"] == "encounter_pack" and not source["pack"]:
+        return _error({"error": "encounter pack not found for checkpoint "
+                                f"data {source['data']!r}",
+                       "checkpoint": str(checkpoint),
+                       "hint": "pass --pack-dir <dataset dir> or set "
+                               "$WSP_ENCOUNTER_PACK_DIR", **source_fields})
+    try:
+        activations, kinds, rows, binding_errors = collect_boards(
+            args.boards, args.seed, checkpoint, layer, data_path=args.data,
+            pack_dir=args.pack_dir)
+    except (FileNotFoundError, ValueError) as exc:
+        return _error({"error": f"{type(exc).__name__}: {exc}",
+                       "checkpoint": str(checkpoint), "binding_errors": 0,
+                       **source_fields})
     counts = Counter(kinds)
     class_counts = {k: int(counts.get(k, 0)) for k in ALL_CLASSES}
     class_counts.update({k: int(v) for k, v in counts.items() if k not in class_counts})
@@ -371,12 +464,14 @@ def main(argv=None) -> int:
         if mark is None:
             return _error({"error": "no non-agree gap class present on these boards",
                            "class_counts": class_counts, "taxonomy": list(ALL_CLASSES),
-                           "checkpoint": str(checkpoint), "boards_collected": len(kinds)})
+                           "checkpoint": str(checkpoint), "boards_collected": len(kinds),
+                           "binding_errors": int(binding_errors), **source_fields})
     if counts.get(mark, 0) == 0:
         return _error({"error": f"mark class {mark!r} has no boards",
                        "mark": mark, "class_counts": class_counts,
                        "taxonomy": list(ALL_CLASSES),
-                       "checkpoint": str(checkpoint), "boards_collected": len(kinds)})
+                       "checkpoint": str(checkpoint), "boards_collected": len(kinds),
+                       "binding_errors": int(binding_errors), **source_fields})
 
     kinds_arr = np.array(kinds, dtype=object)
     marked = kinds_arr == mark
@@ -393,6 +488,7 @@ def main(argv=None) -> int:
             "mask_forced_excluded": int((mask_forced & ~marked).sum()),
             "class_counts": class_counts, "taxonomy": list(ALL_CLASSES),
             "checkpoint": str(checkpoint), "boards_collected": len(kinds),
+            "binding_errors": int(binding_errors), **source_fields,
             "hint": "raise --boards or pick a --mark class with enough boards"})
 
     summary = summarize_detector(activations[included], marked[included],
@@ -407,6 +503,8 @@ def main(argv=None) -> int:
         "activation_dim": int(activations.shape[1]),
         "seed": int(args.seed), "control_seed": int(args.control_seed),
         "boards_collected": len(kinds), "binding_errors": int(binding_errors),
+        "board_source": source, "feat_dim": source["feat_dim"],
+        "global_dim": source["global_dim"],
         "rows": rows, "kinds": kinds,
         "mark": mark, "taxonomy": list(ALL_CLASSES), "class_counts": class_counts,
         "n_marked": int(marked.sum()), "n_unmarked": int(unmarked.sum()),
@@ -434,7 +532,8 @@ def main(argv=None) -> int:
     print("wsp_detector (diagnostic only -- no weight edits, no implant)")
     print(f"checkpoint: {report['checkpoint']}")
     print(f"layer: {layer} (dim={report['activation_dim']})  boards: {len(kinds)} "
-          f"(binding_errors={binding_errors})")
+          f"(binding_errors={binding_errors})  board_source={source['source']} "
+          f"feat_dim={source['feat_dim']} global_dim={source['global_dim']}")
     print(f"mark: {mark}  marked={report['n_marked']}  unmarked={report['n_unmarked']}  "
           f"mask_forced_excluded={report['n_mask_forced_excluded_from_unmarked']}")
     print("class_counts: " + " ".join(f"{k}={v}" for k, v in class_counts.items() if v))
