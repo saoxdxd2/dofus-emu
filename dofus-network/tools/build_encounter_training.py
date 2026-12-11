@@ -22,6 +22,11 @@ Run: python3 tools/build_encounter_training.py [--tpu]
   v2 also bakes the attempt-iter taper (plateaued attempts >=3 run 32
   iters instead of 48; DOFUS_ATTEMPT_ITERS forces a constant at runtime);
   v1 renders keep the fixed 48-iter argv.
+  --stop-after-first-class (default off = legacy pair behaviour) bakes
+  STOP_AFTER_FIRST_CLASS=True: the entry exits cleanly right after the
+  FIRST class finishes its boss stage (no runtime env override), so a
+  pair kernel trains class #1 only and class #2 is relaunched separately
+  on newer code.
   Per-account pair kernels use
   --render-entry-to DIR (render-only, no dataset/metadata staging); the
   baked subset is still intersected at runtime with a DOFUS_ONLY_CLASSES
@@ -114,12 +119,21 @@ ONLY_CLASSES = __ONLY_CLASSES__
 # run 32 iters instead of 48 (see _attempt_iters); v1 renders bake False,
 # keep the fixed-48 argv, and ignore DOFUS_ATTEMPT_ITERS entirely. In v2
 # renders DOFUS_ATTEMPT_ITERS forces a constant.
+# Stop-after-first-class (w49-stopafter1): baked-only at render time
+# (like LADDER_ATTEMPT_TAPER's on/off itself -- no env var flips this
+# knob; DOFUS_ATTEMPT_ITERS only forces a value *inside* a taper-on
+# render). When True, main() breaks out of the class loop right after
+# the first class's boss stage completes cleanly (boss_completed gate:
+# a skipped/absent boss or any exception never triggers it, exceptions
+# propagate as before) and falls through to the summary write, next
+# class never trained. Default False = legacy pair behaviour.
 LADDER_ATTEMPTS_CAP = __TIER_ATTEMPTS_DEFAULT__
 LADDER_PROMOTE_DEFICIT = __PROMOTE_DEFICIT__
 LADDER_PLATEAU_PATIENCE = __PLATEAU_PATIENCE__
 LADDER_PLATEAU_MIN_ATTEMPTS = __PLATEAU_MIN_ATTEMPTS__
 LADDER_OVERSAMPLE_MAX_W = __OVERSAMPLE_MAX_W__
 LADDER_ATTEMPT_TAPER = __ATTEMPT_TAPER__
+STOP_AFTER_FIRST_CLASS = __STOP_AFTER_FIRST_CLASS__
 
 
 def _ladder_exit(history, *, mobs_total, all_beaten, tier_best_mobs,
@@ -539,9 +553,11 @@ def main() -> int:
     plateau_min_attempts = int(os.environ.get("DOFUS_PLATEAU_MIN_ATTEMPTS", str(LADDER_PLATEAU_MIN_ATTEMPTS)))
     oversample_max_w = float(os.environ.get("DOFUS_OVERSAMPLE_MAX_W", str(LADDER_OVERSAMPLE_MAX_W)))
     summary = {"jobs": [], "smoke": smoke, "mode": "ladder" if ladder else "flat",
-               "only_classes": list(_only) if _only is not None else None}
+               "only_classes": list(_only) if _only is not None else None,
+               "stop_after_first_class": bool(STOP_AFTER_FIRST_CLASS)}
     resources = []
-    for cls in classes:
+    for cls_idx, cls in enumerate(classes):
+        boss_completed = False
         if ladder:
             tiers = [(t, ladder[(cls, t)]) for t in TIERS if (cls, t) in ladder]
         else:
@@ -826,6 +842,10 @@ def main() -> int:
             resources.append(row)
             summary["jobs"].append(row)
             print(json.dumps(row), flush=True)
+            # Clean boss completion only: reached solely when the boss
+            # train_main call above returned (an exception propagates
+            # out of main() before this line, never swallowed).
+            boss_completed = True
         if last_ckpt is not None:
             final = out_dir / f"encounter_policy_{cls}.pkl"
             try:
@@ -833,6 +853,17 @@ def main() -> int:
                 print(f"[ladder] {cls}: final checkpoint {final} (from {last_ckpt.name})", flush=True)
             except Exception as e:
                 print(f"[ladder] {cls}: could not copy final checkpoint: {e!r}", flush=True)
+        # Stop-after-first-class (baked STOP_AFTER_FIRST_CLASS, no env):
+        # break only on the clean boss-completion path for class #1.
+        # Break (not return) so the resource/summary write below still
+        # runs and main() returns its legacy 0/1 from jobs on disk;
+        # no later class is trained. Skipped/absent boss (boss_ready
+        # False, DOFUS_BOSS=off, no boss pack) leaves boss_completed
+        # False and legacy next-class behaviour intact.
+        if STOP_AFTER_FIRST_CLASS and cls_idx == 0 and boss_completed:
+            print(f"[entry] STOP_AFTER_FIRST_CLASS: class {cls} boss stage finished; "
+                  "exiting cleanly for harvest/relaunch", flush=True)
+            break
     _res("final")
     # Resource summary must never fail the run: the class checkpoints are
     # already on disk by this point.
@@ -942,11 +973,14 @@ def _ladder_budget_constants(quota_hours=30.0, n_classes=2, enabled=True) -> dic
 
 
 def _render_entry(blobs: dict, tpu: bool = False, only_classes=None,
-                  quota_hours: float = 30.0, ladder_budget=None) -> str:
+                  quota_hours: float = 30.0, ladder_budget=None,
+                  stop_after_first_class: bool = False) -> str:
     """Render the entry. `ladder_budget` None/True bakes v2 constants
     from `quota_hours` and the baked class count (2-class pair fallback
     when only_classes is None); False bakes the v1 constants; a dict
-    overrides individual constants on top of the v2 set."""
+    overrides individual constants on top of the v2 set.
+    `stop_after_first_class` bakes STOP_AFTER_FIRST_CLASS (default
+    False = legacy pair behaviour, independent of ladder_budget)."""
     normalized = _normalize_only_classes(only_classes)
     n_classes = len(normalized) if normalized else 2
     if ladder_budget is None or ladder_budget is True:
@@ -966,18 +1000,21 @@ def _render_entry(blobs: dict, tpu: bool = False, only_classes=None,
             .replace("__PLATEAU_PATIENCE__", repr(int(consts["plateau_patience"])))
             .replace("__PLATEAU_MIN_ATTEMPTS__", repr(int(consts["plateau_min_attempts"])))
             .replace("__OVERSAMPLE_MAX_W__", repr(float(consts["oversample_max_w"])))
-            .replace("__ATTEMPT_TAPER__", repr(bool(consts["attempt_taper"]))))
+            .replace("__ATTEMPT_TAPER__", repr(bool(consts["attempt_taper"])))
+            .replace("__STOP_AFTER_FIRST_CLASS__", repr(bool(stop_after_first_class))))
 
 
 def render_entry_to_dir(target_dir, only_classes=None, tpu: bool = False,
                         blobs: dict | None = None, quota_hours: float = 30.0,
-                        ladder_budget=None) -> Path:
+                        ladder_budget=None,
+                        stop_after_first_class: bool = False) -> Path:
     """Render kaggle_entry.py into target_dir (created if needed) and
     return its path. Render-only: no dataset staging, no committed-entry
     or kernel-metadata writes -- per-account pair kernels (e.g.
     only_classes=("bellaphone", "cra")) are pushed from target_dir.
     `quota_hours`/`ladder_budget` bake the ladder-budget v2 constants
-    (defaults: 30h v2, see _render_entry)."""
+    (defaults: 30h v2, see _render_entry);
+    `stop_after_first_class` bakes STOP_AFTER_FIRST_CLASS."""
     if blobs is None:
         blobs = {}
         for name, path in MODULES:
@@ -989,7 +1026,9 @@ def render_entry_to_dir(target_dir, only_classes=None, tpu: bool = False,
     out = target / "kaggle_entry.py"
     out.write_text(_render_entry(blobs, tpu=tpu, only_classes=only_classes,
                                  quota_hours=quota_hours,
-                                 ladder_budget=ladder_budget), encoding="utf-8")
+                                 ladder_budget=ladder_budget,
+                                 stop_after_first_class=stop_after_first_class),
+                   encoding="utf-8")
     return out
 
 
@@ -1017,6 +1056,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="bake ladder-budget v2 (promote/plateau exits, "
                         "tier-best-copy retries, oversampling); "
                         "--no-ladder-budget-v2 renders v1 constants")
+    p.add_argument("--stop-after-first-class",
+                   action=argparse.BooleanOptionalAction, default=False,
+                   help="bake STOP_AFTER_FIRST_CLASS=True: entry exits "
+                        "cleanly after the first class's boss stage "
+                        "(default off = legacy pair behaviour; no env "
+                        "override at runtime)")
     return p
 
 
@@ -1026,7 +1071,8 @@ def main(argv=None) -> int:
     if args.render_entry_to:
         out = render_entry_to_dir(args.render_entry_to, only_classes=only_classes, tpu=args.tpu,
                                   quota_hours=args.quota_hours,
-                                  ladder_budget=args.ladder_budget_v2)
+                                  ladder_budget=args.ladder_budget_v2,
+                                  stop_after_first_class=args.stop_after_first_class)
         print(f"entry rendered: {out} only_classes={list(only_classes) if only_classes else None}")
         return 0
     import os as _os
@@ -1066,7 +1112,8 @@ def main(argv=None) -> int:
         blobs[name] = base64.b64encode(zlib.compress(path.read_bytes(), 9)).decode("ascii")
     entry = _render_entry(blobs, tpu=args.tpu, only_classes=only_classes,
                           quota_hours=args.quota_hours,
-                          ladder_budget=args.ladder_budget_v2)
+                          ladder_budget=args.ladder_budget_v2,
+                          stop_after_first_class=args.stop_after_first_class)
     (BUNDLE / "kaggle_entry.py").write_text(entry, encoding="utf-8")
 
     kernel_meta = kernel_metadata(tpu=args.tpu)
