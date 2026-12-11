@@ -1782,6 +1782,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     # heuristic opponent instead of failing the run.
     opponent = args.opponent
     kits_mat = None
+    kits_path = None
     if opponent == "empirical":
         kits_path = Path(getattr(args, "empirical_kits", None)
                          or DEFAULT_EMPIRICAL_KITS)
@@ -1989,7 +1990,11 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             seed=getattr(args, "seed", 1),
             opponent_arg=getattr(args, "opponent", "heuristic"),
             opponent=opponent,
-            empirical_kits=(getattr(args, "empirical_kits", None)
+            # Resolved kits_path, not the raw arg: a falsy
+            # --empirical-kits resolves to DEFAULT_EMPIRICAL_KITS in
+            # setup above, so raw-None/"" and explicit-default must
+            # (and now do) share one cache key.
+            empirical_kits=(kits_path
                             if getattr(args, "opponent", None) == "empirical"
                             else None),
             cfg=cfg, length=length,
@@ -2325,6 +2330,17 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         pickle.dump(payload, fh)
     print(f"saved {out} ({_saved_desc})")
     if getattr(args, "report_json", ""):
+        # Top-level mob counts are full-corpus claims and only a
+        # full-corpus eval selection (`best_eval`) may make them. A
+        # best-mid/last selection gates them to the safe 0/0/False
+        # shape: the builder's `_ladder_exit` returns BEATEN only on
+        # all_mobs_beaten and PROMOTE-THRESHOLD only when mobs_total
+        # is truthy (`mobs_total and tier_best >= total - deficit`),
+        # so 0/0 can neither exit beaten nor promote (plateau/cap
+        # stay attempt-count exits). Subset counts survive in
+        # mid_eval_mobs_* (best subset eval) only; per_mob/rules stay
+        # the saved checkpoint's detail, scoped by `selection`.
+        _full_selection = selection == "best_eval"
         report = {
             "data": str(args.data),
             "out": str(out),
@@ -2333,10 +2349,16 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             "best_iter": best_iter,
             "best_mid_iter": int(best_mid_iter),
             "eval_boards_mid": int(eval_boards_mid),
-            "mobs_total": len(report_per_mob),
-            "mobs_beaten": sum(1 for m in report_per_mob.values() if m["beaten"]),
-            "all_mobs_beaten": bool(report_per_mob) and all(
-                m["beaten"] for m in report_per_mob.values()),
+            "mobs_total": len(report_per_mob) if _full_selection else 0,
+            "mobs_beaten": (sum(1 for m in report_per_mob.values()
+                                 if m["beaten"])
+                            if _full_selection else 0),
+            "all_mobs_beaten": (_full_selection and bool(report_per_mob)
+                                and all(m["beaten"]
+                                        for m in report_per_mob.values())),
+            "mid_eval_mobs_total": len(best_mid_per_mob),
+            "mid_eval_mobs_beaten": sum(
+                1 for m in best_mid_per_mob.values() if m["beaten"]),
             "per_mob": report_per_mob,
             "rows": metrics,
         }
