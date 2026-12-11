@@ -68,16 +68,37 @@ PHYSICS_COLUMNS = (
 # (env.HOT_TABLES): generated packs must register them under the same flag.
 BUFF_COLUMNS = ("spell_buff_ap", "spell_buff_mp", "spell_buff_power",
                 "spell_buff_range", "spell_buff_resist", "spell_buff_shield",
-                "spell_buff_active")
+                "spell_buff_active", "spell_buff_duration")
 HOT_COLUMNS = ("spell_triggered_start_of_turn_heal",
                "spell_triggered_end_of_turn_heal")
+
+# Grid-alignment carriage + range boostability gate the adapter emits
+# under mech_tables=True (tools/generate_encounters.GRID_ALIGN_COLUMNS).
+GRID_ALIGN_COLUMNS = ("spell_test_los", "spell_cast_in_line",
+                      "spell_cast_in_diagonal", "spell_range_can_boost")
+
+# Teleport/swap/carry/throw/zone family + range-modifier amounts the
+# adapter emits under mech_tables=True
+# (tools/generate_encounters.TELEZONE_COLUMNS / RANGE_COLUMNS, env
+# ZONE_TABLES / BUFF_POOL_TABLES consumption): generated packs dropped
+# these at savez until registered (regenprep blocker 1).
+TELEZONE_COLUMNS = ("spell_teleport_kind", "spell_teleport_ref",
+                    "spell_swap", "spell_carry", "spell_throw",
+                    "spell_zone_kind", "spell_zone_radius",
+                    "spell_zone_damage", "spell_zone_spell",
+                    "spell_zone_endturn", "spell_zone_duration",
+                    "spell_zone_elem")
+RANGE_COLUMNS = ("spell_range_delta", "spell_range_spell_delta",
+                 "spell_range_spell", "spell_range_steal",
+                 "spell_range_lock", "spell_range_lock_spell")
 
 # Every optional column a --mech-tables generated pack carries. Kept apart
 # from OPTIONAL_MECH_COLUMNS above, which is shared with the build_dataset
 # parity pin at the bottom of this file (build_dataset emits the physics
 # columns but not the buff/HoT ones).
 GENERATED_MECH_COLUMNS = OPTIONAL_MECH_COLUMNS + CAST_LIMIT_COLUMNS \
-    + PHYSICS_COLUMNS + BUFF_COLUMNS + HOT_COLUMNS
+    + PHYSICS_COLUMNS + BUFF_COLUMNS + HOT_COLUMNS + GRID_ALIGN_COLUMNS \
+    + TELEZONE_COLUMNS + RANGE_COLUMNS
 
 # Columns whose pack shape carries a trailing element axis. Membership in
 # ELEM_COLUMNS is NOT this set: it also holds the scalar summon-damage and
@@ -277,6 +298,43 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
         for pack in (self.sram_mech, self.sadida_mech, self.feca_mech):
             self.assertEqual(0, int(np.count_nonzero(pack["spell_buff_active"])))
 
+    def test_mech_tables_carry_nonzero_telezone_range_buff_duration(self):
+        # Registration alone would pass with all-zero telezone/range
+        # columns; shipped kits carry priced teleport/range/buff rows,
+        # and the exact buff armed rounds reach the pack (w49-gereg).
+        hits = sum(int(np.count_nonzero(pack[k]))
+                   for pack in (self.sram_mech, self.sadida_mech,
+                                self.feca_mech)
+                   for k in TELEZONE_COLUMNS + RANGE_COLUMNS)
+        self.assertGreater(hits, 0,
+                           "telezone/range pricing must reach generated packs")
+        hits = sum(int(np.count_nonzero(pack["spell_buff_duration"]))
+                   for pack in (self.sram_mech, self.sadida_mech,
+                                self.feca_mech))
+        self.assertGreater(hits, 0,
+                           "spell_buff_duration must reach generated packs")
+
+    def test_mech_registration_is_additive_over_the_legacy_pack(self):
+        # Same seed/samples/class: --mech-tables adds exactly the
+        # optional mech columns over the legacy key set (no RNG draws,
+        # no board/kit divergence) -- the encounters and kits are the
+        # legacy ones, key for key. The mech-priced legacy spell
+        # columns (spell_damage / spell_dmg_min / spell_dmg_max /
+        # spell_ally) reprice under mech pricing by pre-existing
+        # design (TB/TE split, pure-buff ally flip) and are pinned
+        # equal only on the identity/board keys here.
+        mech, legacy = self.sram_mech_a, self.sram_legacy
+        self.assertEqual(set(LEGACY_KEYS) | set(GENERATED_MECH_COLUMNS),
+                         set(mech))
+        self.assertLessEqual(set(legacy), set(mech))
+        for key in legacy:
+            self.assertEqual(legacy[key].shape, mech[key].shape, key)
+        for key in ("spell_ids", "monster_id", "hp", "max_hp", "level",
+                    "group", "first_team", "_classes", "initiative",
+                    "alive", "spell_ap", "spell_rmin", "spell_rmax",
+                    "spell_element", "spell_heal"):
+            np.testing.assert_array_equal(mech[key], legacy[key], err_msg=key)
+
     def test_legacy_mode_key_set_is_the_pre_fix_set(self):
         self.assertEqual(LEGACY_KEYS, frozenset(self.sram_legacy))
         for col in GENERATED_MECH_COLUMNS:
@@ -438,16 +496,18 @@ class KitPinTests(unittest.TestCase):
     Sacrier, Pandawa (6997 via rider), Masqueraider, Foggernaut;
     direct-141 only in 8 of those (all but Sram/Cra/Pandawa). Heal
     (raw, incl. mixed heal+damage) in 6/16: Osamodas, Xelor, Ecaflip
-    (7467, mixed only), Eniripsa, Sadida, Foggernaut. Summon in
-    13/16 (all but Feca/Sram/Iop). The weapon (effect-100 line, spell
-    0) and power-buff (effect 138, priced `buff_power > 0`) categories
-    join the same pin list (w49-iopfix): no breed book carries effect
-    100, so GE appends the harvested weapon row to every class kit;
-    12/16 books carry a power-buff spell (Feca 422-class rows, Iop
-    8137 `Power`, Sram 68, ...). Feca carries none of
-    kill/heal/summon, so its pre-w49-iopfix pin list was empty and its
-    kit was the legacy damage-top-4 [9747, 8, 19, 9]; it now pins
-    weapon + power-buff ahead of the damage fill.
+    (7467, mixed only), Eniripsa, Sadida, Foggernaut. Priced summon in
+    13/16 (all but Feca/Sram/Iop); Sram's double (74, effect 180) is
+    summon-RETENTION-only since w49-summonretain (no species priced).
+    The weapon (effect-100 line, spell 0) and power-buff (effect 138,
+    priced `buff_power > 0`) categories join the same pin list
+    (w49-iopfix): no breed book carries effect 100, so GE appends the
+    harvested weapon row to every class kit; 12/16 books carry a
+    power-buff spell (Feca 422-class rows, Iop 8137 `Power`, Sram 68,
+    ...). Feca carries none of kill/heal/summon, so its
+    pre-w49-iopfix pin list was empty and its kit was the legacy
+    damage-top-4 [9747, 8, 19, 9]; it now pins weapon + power-buff
+    ahead of the damage fill.
     """
 
     @classmethod
@@ -536,6 +596,111 @@ class KitPinTests(unittest.TestCase):
         want = np.tile(np.array([0, 20, 9747, 8]), (ids.shape[0], 1))
         np.testing.assert_array_equal(ids, want)
 
+
+
+class DefaultSummonRetentionTests(unittest.TestCase):
+    """w49-summonretain: DEFAULT-tier (non-boss) player kits retain a
+    summon cast. Root cause for the shipped zero: the 112-pack regen
+    branch predated kitpins (`pins={}` on both GE paths at generation);
+    the pinned boss-only regen never regenerated the default tiers.
+    The GE code path itself pins both paths at HEAD -- these fixtures
+    pin that behaviour per class so a default path can never silently
+    lose it again, at the shipped default preset (`--stats-preset
+    default`, player level 20), classifier-verified:
+
+    * Osamodas/Foggernaut/Rogue: a priced summon row survives in every
+      board (`spell_summon_hp > 0` on the player slot -- the adapter's
+      own `_SUMMON_IDS` pricing, not a hand-picked spell id);
+    * Sram: spell 74 (effect 180, "Creates a double of the caster") is
+      in every kit -- retention-only (no species priced, so
+      `spell_summon_hp` stays 0 by design; see
+      `live_adapter._SUMMON_RETENTION_IDS`);
+    * slot budget invariant: exactly 4 player spell slots per board.
+    Feca (no kill/heal/summon in book) is already pinned byte-exact by
+    `KitPinTests.test_unpinned_mechanics_class_kit_weapon_buff_diff_only`.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not (GG / "spawn_pools.jsonl").is_file() or not GG.joinpath("live_fights").is_dir():
+            raise unittest.SkipTest("game-graph data not present")
+        cls.tmp = tempfile.TemporaryDirectory(prefix="w49_summonretain_")
+        tmp = Path(cls.tmp.name)
+        cls.packs = {}
+        for class_name in ("Osamodas", "Sram", "Foggernaut", "Rogue"):
+            cls.packs[class_name] = _generate(
+                tmp / f"{class_name.lower()}_default.npz", class_name, 8,
+                mech=True, stats_preset="default")
+        # Builder-classifier check for Sram's double, from the shipped
+        # graph the adapter prices from (not a guessed id -> effect map).
+        cls.sram74_effects = set()
+        for line in (GG / "spells.jsonl").read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            sp = json.loads(line)
+            if int(sp["spell_id"]) == 74:
+                for lv in sp.get("levels") or []:
+                    for eff in lv.get("effects") or []:
+                        cls.sram74_effects.add(
+                            int(eff.get("effect_id") or eff.get("effectId") or -1))
+                break
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _player_ids(self, pack):
+        return pack["spell_ids"][:, 0, :]
+
+    def test_priced_summon_retained_in_default_kits(self):
+        for class_name in ("Osamodas", "Foggernaut", "Rogue"):
+            pack = self.packs[class_name]
+            ids = self._player_ids(pack)
+            self.assertEqual(4, ids.shape[1], class_name)
+            self.assertTrue(
+                bool((pack["spell_summon_hp"][:, 0, :] > 0).any(axis=1).all()),
+                f"{class_name} default kit lost its priced summon: {ids.tolist()}")
+
+    def test_sram_double_retained_in_default_kit(self):
+        # 180 is in the retention classifier; 74 must survive the
+        # damage-top-4 cut on every default board (it is also Sram's
+        # kill-rider pin, but retention must not depend on that).
+        self.assertIn(180, self.sram74_effects)
+        ids = self._player_ids(self.packs["Sram"])
+        self.assertEqual(4, ids.shape[1])
+        self.assertTrue(bool((ids == 74).any(axis=1).all()),
+                        f"Sram double 74 crowded out: {ids.tolist()}")
+        # w49-iopfix dedupe: spell 0 is the retained weapon row GE
+        # appends to every class kit (not padding), so the pre-iopfix
+        # "(ids != 0).all()" fill assertion is replaced by the weapon
+        # pin's presence alongside the summon pin.
+        self.assertTrue(bool((ids == 0).any(axis=1).all()),
+                        f"weapon spell 0 crowded out: {ids.tolist()}")
+
+    def test_double_only_spell_is_summon_pinned(self):
+        # Synthetic pins unit: a pure-180 spell (no kill rider) is
+        # summon-pinned by `player_kit_pins` alongside a kill pin, in
+        # kitpins priority order (kill, summon). Before
+        # w49-summonretain the double-only spell pinned nothing.
+        from combat.encounter.live_adapter import FightAdapter
+        adapter = FightAdapter(Config(), mech_tables=True)
+        base = next(lv for lv in adapter.levels.values()
+                    if lv.get("spell_id") == 74)
+        kill_lv = dict(base, spell_id=9902, level_id=990002,
+                       effects=[{"effect_id": 141, "dice_num": 10,
+                                 "dice_side": 10, "value": 0, "duration": 0,
+                                 "delay": 0, "target_mask": "", "zone": "",
+                                 "triggers": "I"}])
+        dbl_lv = dict(base, spell_id=9901, level_id=990001,
+                      effects=[{"effect_id": 180, "dice_num": 0,
+                                "dice_side": 0, "value": 0, "duration": 0,
+                                "delay": 0, "target_mask": "", "zone": "",
+                                "triggers": "I"}])
+        adapter.levels = {990001: dbl_lv, 990002: kill_lv}
+        spells = [{"id": 9901, "spell_level_id": 990001},
+                  {"id": 9902, "spell_level_id": 990002}]
+        self.assertEqual([9902, 9901], adapter.player_kit_pins(spells))
+        self.assertEqual([], adapter.player_kit_pins([]))
 
 
 class BossFetchedGradeTests(unittest.TestCase):

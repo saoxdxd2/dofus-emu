@@ -1225,9 +1225,16 @@ def buff_columns_for_effects(effects, caster_level=None,
     """Buff amounts one cast grants, per heuristic column (normal effects).
 
     Returns `buff_ap`/`buff_mp`/`buff_power`/`buff_range` scalars,
-    `buff_resist` a 5-vector in ELEMENTS order, and `buff_shield` from
-    `shield_points_for_effects` (1040 flat / 1039 %HP / 2849 %level; a %
-    family without its caster input prices 0, never a guessed unit).
+    `buff_resist` a 5-vector in ELEMENTS order, `buff_duration` the armed
+    rounds for the buff/range pools (env `spell_buff_duration`), and
+    `buff_shield` from `shield_points_for_effects` (1040 flat / 1039 %HP /
+    2849 %level; a % family without its caster input prices 0, never a
+    guessed unit). `buff_duration` is the last *priced* buff row's own
+    `duration` verbatim (-1 permanent included, mirroring
+    `state_duration` / `erosion_duration`): sentinel (amount 0) and
+    range-gated rows price nothing and do not win; a spell pricing no
+    buff row keeps 0.0, which the env reads as "fall back to
+    `spell_duration`".
     Multiple rows of a family sum, like shield. Unknown/negative families
     price 0 (see the set notes above). `range_can_boost=False` (explicit
     only; absent prices as before) gates the range family to 0, mirroring
@@ -1245,6 +1252,7 @@ def buff_columns_for_effects(effects, caster_level=None,
     out: Dict[str, Any] = {
         "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0, "buff_range": 0.0,
         "buff_resist": [0.0] * 5,
+        "buff_duration": 0.0,
         "buff_shield": shield_points_for_effects(
             effects, caster_level, caster_max_hp),
     }
@@ -1265,6 +1273,11 @@ def buff_columns_for_effects(effects, caster_level=None,
         amount = _shield_base_roll(effect)
         if amount <= 0:
             continue
+        # A range row gated off prices no pool, so its duration must not
+        # win the armed-rounds slot either (the branch below re-checks).
+        if eid in BUFF_RANGE_EFFECTS and range_can_boost is False:
+            continue
+        out["buff_duration"] = float(int(effect.get("duration") or 0))
         if slot >= 0:
             out["buff_resist"][slot] += amount
         elif slot == -1:
@@ -1377,6 +1390,7 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
         "buff_ap": buff["buff_ap"], "buff_mp": buff["buff_mp"],
         "buff_power": buff["buff_power"], "buff_range": buff["buff_range"],
         "buff_resist": list(buff["buff_resist"]),
+        "buff_duration": buff.get("buff_duration", 0.0),
         "buff_shield": buff["buff_shield"],
         "element": dominant,
         "per_element": per_element,
@@ -1575,6 +1589,9 @@ def encode_official(spell: Dict[str, Any]) -> Dict[str, Any]:
            # Erosion bonus off the prose lines above (776; 0 where no
            # line says "N% Erosion").
            "erosion_pct": erosion_pct, "erosion_duration": erosion_duration,
+           # No buff amounts price from prose: explicit 0 (= the env's
+           # spell_duration fallback at the arm site), never a guess.
+           "buff_duration": 0.0,
            "element": dominant,
            "per_element": per_element, "kinds": kinds, "kind_total": sum(kinds),
            "amounts": amounts,
@@ -1775,6 +1792,7 @@ def mechanic_columns(level: Dict[str, Any],
                 "buff_power": buff["buff_power"],
                 "buff_range": buff["buff_range"],
                 "buff_resist": list(buff["buff_resist"]),
+                "buff_duration": buff.get("buff_duration", 0.0),
                 "buff_shield": buff["buff_shield"]})
     # Erosion bonus (776) off the same expanded list; exec-carried
     # rows lump onto the parent (the range/buff attribution residual).
@@ -1884,6 +1902,15 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
     _erosion_fb = (erosion_columns_for_effects(rec.get("effects") or [])
                    if rec.get("effects") is not None
                    and rec.get("erosion_pct") is None else None)
+    # Buff-duration fallback, same shape: an explicit record key wins
+    # (`encode_level` always carries one, 0.0 included); a level-shaped
+    # record carrying raw `effects` but no key prices the last priced
+    # buff row's duration off those rows; anything else (official prose,
+    # which prices no buff amounts) reads honest 0 -- the env then
+    # falls back to `spell_duration`, exactly as before this column.
+    _buff_dur_fb = (buff_columns_for_effects(rec.get("effects") or [])
+                    if rec.get("effects") is not None
+                    and rec.get("buff_duration") is None else None)
     if rec.get("effects") is not None:
         split, computed = _triggered_state_and_partition(rec)
         tick = (split[1] or split[2]) if split else None
@@ -1959,6 +1986,13 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         "buff_power": float(rec.get("buff_power") or 0.0),
         "buff_range": float(rec.get("buff_range") or 0.0),
         "buff_resist": [float(x) for x in (rec.get("buff_resist") or [0.0] * 5)],
+        # Exact buff armed rounds off the record (last priced buff row,
+        # -1 permanent included: `-1.0 or 0.0` keeps -1.0), else the
+        # effects fallback above, else honest 0 (= env spell_duration
+        # fallback at the arm site).
+        "buff_duration": float(rec.get("buff_duration")
+                               if rec.get("buff_duration") is not None
+                               else (_buff_dur_fb or {}).get("buff_duration", 0.0) or 0.0),
         "buff_shield": float(rec.get("buff_shield") or 0.0),
     }
     for key in TRIGGERED_STATE_KEYS:

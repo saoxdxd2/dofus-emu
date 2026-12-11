@@ -4696,6 +4696,94 @@ class BuffPoolEnvTests(unittest.TestCase):
                 state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0), tables, cfg)
                 self.assertEqual(12.0, float(np.asarray(state["ap"])[0, 0]))
 
+    def test_sequential_ap_mp_buff_refill_exceeds_sheet_and_expires(self):
+        # Seq twin of test_ally_ap_gain_arms_and_refills: sheet AP12/MP6
+        # must refill to 15/10 next turn (12 is the sheet, not a cap),
+        # and a duration-2 self-buff must expire on the team schedule
+        # (one more holder turn), not one holder turn later.
+        spec, tables, cfg = self._pool_board(sequential=True, duration=2.0)
+        spec["mp_max"] = XP.asarray([[6.0, 6.0]])
+        self._set(tables, "spell_buff_ap", 0, 1, 3.0)
+        self._set(tables, "spell_buff_mp", 0, 1, 4.0)
+        state = initial_state(spec, tables, cfg)
+        state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0), tables, cfg)
+        self.assertEqual(3.0, self._pl(state, "ap_mod"))
+        self.assertEqual(4.0, self._pl(state, "mp_mod"))
+        self.assertEqual(1.0, self._pl(state, "mod_rounds"))
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
+                     tables, cfg)
+        self.assertEqual(15.0, float(np.asarray(state["ap"])[0, 0]),
+                         "12 sheet + 3 buff must refill above 12")
+        self.assertEqual(10.0, float(np.asarray(state["mp"])[0, 0]),
+                         "6 sheet + 4 buff must refill above 6")
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
+                     tables, cfg)
+        self.assertEqual(0.0, self._pl(state, "ap_mod"),
+                         "duration-2 buff expires at the holder's acted flip")
+        self.assertEqual(0.0, self._pl(state, "mp_mod"))
+        self.assertEqual(0.0, self._pl(state, "mod_rounds"))
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
+                     tables, cfg)
+        self.assertEqual(12.0, float(np.asarray(state["ap"])[0, 0]))
+        self.assertEqual(6.0, float(np.asarray(state["mp"])[0, 0]))
+
+    def test_sequential_enemy_ap_mp_drain_floors_and_expires(self):
+        # Seq twin of the team drain: -4 AP / -8 MP for duration 2 bites
+        # for exactly two holder turns (floored at 0), then refills sheet.
+        spec, tables, cfg = self._pool_board(sequential=True, duration=2.0,
+                                             first_team=1)
+        spec["mp_max"] = XP.asarray([[6.0, 6.0]])
+        self._set(tables, "spell_ally", 1, 2, False)
+        self._set(tables, "spell_damage", 1, 2, 0.0)
+        self._set(tables, "spell_ap_delta", 1, 2, -4.0)
+        self._set(tables, "spell_mp_delta", 1, 2, -8.0)
+        self._set(tables, "spell_duration", 1, 2, 2.0)
+        state = initial_state(spec, tables, cfg)
+        state = step(state, self._acts(cfg, cfg.spells, 0, 2, 0), tables, cfg)
+        self.assertEqual(8.0, float(np.asarray(state["ap"])[0, 0]))
+        self.assertEqual(0.0, float(np.asarray(state["mp"])[0, 0]),
+                         "drain refill floors at 0, never negative")
+        self.assertEqual(-4.0, self._pl(state, "ap_mod"))
+        self.assertEqual(-8.0, self._pl(state, "mp_mod"))
+        self.assertEqual(2.0, self._pl(state, "mod_rounds"))
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
+                     tables, cfg)  # holder turn 1 passes
+        self.assertEqual(1.0, self._pl(state, "mod_rounds"))
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
+                     tables, cfg)  # enemy pass -> holder turn 2 refill
+        self.assertEqual(8.0, float(np.asarray(state["ap"])[0, 0]))
+        self.assertEqual(0.0, float(np.asarray(state["mp"])[0, 0]))
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
+                     tables, cfg)  # holder turn 2 passes: expires here
+        self.assertEqual(0.0, self._pl(state, "ap_mod"),
+                         "duration-2 drain expires after two holder turns")
+        self.assertEqual(0.0, self._pl(state, "mp_mod"))
+        state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
+                     tables, cfg)
+        self.assertEqual(12.0, float(np.asarray(state["ap"])[0, 0]))
+        self.assertEqual(6.0, float(np.asarray(state["mp"])[0, 0]))
+
+    def test_sequential_ap_mp_permanent_never_expires(self):
+        # Guard pin: -1 permanent mod_rounds never decrements/expires in
+        # the seq twin (refill stays 15/10 across holder turns).
+        spec, tables, cfg = self._pool_board(sequential=True, duration=-1.0)
+        spec["mp_max"] = XP.asarray([[6.0, 6.0]])
+        self._set(tables, "spell_buff_ap", 0, 1, 3.0)
+        self._set(tables, "spell_buff_mp", 0, 1, 4.0)
+        state = initial_state(spec, tables, cfg)
+        state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0), tables, cfg)
+        self.assertEqual(-1.0, self._pl(state, "mod_rounds"))
+        for _ in range(2):
+            state = step(state, self._acts(cfg, cfg.spells, 0,
+                                           cfg.spells, 0), tables, cfg)
+            self.assertEqual(15.0, float(np.asarray(state["ap"])[0, 0]))
+            self.assertEqual(10.0, float(np.asarray(state["mp"])[0, 0]))
+            self.assertEqual(-1.0, self._pl(state, "mod_rounds"))
+            state = step(state, self._acts(cfg, cfg.spells, 0,
+                                           cfg.spells, 0), tables, cfg)
+            self.assertEqual(3.0, self._pl(state, "ap_mod"))
+            self.assertEqual(4.0, self._pl(state, "mp_mod"))
+
     def test_death_clears_all_pools(self):
         spec, tables, cfg = self._pool_board(player_hp=50.0, first_team=1)
         state = dict(initial_state(spec, tables, cfg))

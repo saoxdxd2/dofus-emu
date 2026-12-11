@@ -1388,6 +1388,15 @@ _BEST_ELEMENT_STEAL_ID = 1207
 # byte-identical to both (see `mechanics.NAMED_KIND`). 180/405 are not here:
 # different shipped texts, different semantics, and no species payload priced.
 _SUMMON_IDS = {181, 1011, 1008}
+# Retention-only summon category for `player_kit_pins` (w49-summonretain):
+# 180 "Creates a double of the caster" (Sram 74, the only breed-book carrier)
+# and 405 "Kills and replaces with a summon" (no breed-book carrier in the
+# shipped census) are summon-shaped casts doctrinally, but price no species
+# body -- `_summon_ids`/`_apply_summon_columns` stay on `_SUMMON_IDS` above,
+# so a retained double/replace row carries zero summon columns exactly as
+# today. Retention only: the pin guarantees the cast is in the kit; the env
+# still has no double/replace physics to apply.
+_SUMMON_RETENTION_IDS = _SUMMON_IDS | {180, 405}
 # Shield grants (kind `other` in mechanics; amount rides the explicit id
 # set) and priced buff grants (`mechanics.BUFF_EFFECT_IDS`: AP/MP/range/
 # power/%resist) compete for kit slots like summons: a priced shield/buff
@@ -1539,6 +1548,7 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "zone_endturn": 0.0, "zone_duration": 0.0, "zone_elem": 0.0,
            "aura": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
            "cast_in_diagonal": 0.0,
+           "buff_duration": 0.0,
            "erosion_pct": 0.0, "erosion_duration": 0.0}
     expanded = _expand_effects(level_row, level_row.get("effects") or [],
                                level_resolver)
@@ -1567,6 +1577,7 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
                 "buff_power": buff["buff_power"],
                 "buff_range": buff["buff_range"],
                 "buff_resist": list(buff["buff_resist"]),
+                "buff_duration": buff.get("buff_duration", 0.0),
                 "buff_shield": buff["buff_shield"]})
     # Erosion bonus (776) off the same expanded list (see
     # `mechanics.erosion_columns_for_effects`); exec-carried rows lump
@@ -1756,6 +1767,11 @@ def _apply_buff_columns(row: dict, mech: dict) -> dict:
     row["buff_power"] = float(mech.get("buff_power", 0.0) or 0.0)
     row["buff_range"] = float(mech.get("buff_range", 0.0) or 0.0)
     row["buff_resist"] = [float(x) for x in (mech.get("buff_resist") or [0.0] * 5)]
+    # Exact buff armed rounds (last priced buff row's duration, -1
+    # permanent verbatim -- `-1.0 or 0.0` keeps -1.0): the buff/range
+    # pools arm from this when carried, else fall back to `duration`.
+    # 0.0 on a row pricing no buff row, so the fallback is preserved.
+    row["buff_duration"] = float(mech.get("buff_duration", 0.0) or 0.0)
     row["buff_shield"] = float(mech.get(
         "buff_shield", mech.get("shield_points", 0.0)) or 0.0)
     if (row["buff_ap"] > 0 or row["buff_mp"] > 0 or row["buff_power"] > 0
@@ -1992,6 +2008,7 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_buff_power", "buff_power"),
     ("spell_buff_range", "buff_range"),
     ("spell_buff_shield", "buff_shield"),
+    ("spell_buff_duration", "buff_duration"),
     ("spell_summon_bodies", "summon_bodies"),
     ("spell_summon_hp", "summon_hp"),
     ("spell_summon_damage", "summon_damage"),
@@ -2871,8 +2888,11 @@ class FightAdapter:
             (damage == 0) is preferred when the book has one, because
             its row really carries the heal column;
           * summon: a spell whose expanded level carries a summon
-            effect (`_SUMMON_IDS`, the set `_summon_ids` prices bodies
-            from);
+            effect (`_SUMMON_RETENTION_IDS`: the `_SUMMON_IDS` set
+            `_summon_ids` prices bodies from, plus the retention-only
+            double/replace ids 180/405 -- Sram's double, spell 74, is
+            summon-retained here while pricing no body, see
+            `_SUMMON_RETENTION_IDS`);
           * weapon: the weapon-hit spell -- a capture row flagged
             `is_weapon`, or an expanded level carrying effect 100
             (`_WEAPON_HIT_IDS`, neutral damage) with priced damage > 0.
@@ -2924,7 +2944,7 @@ class FightAdapter:
             if heal_raw > 0:
                 heal_c.append((0 if dmg_raw == 0 else 1,
                                 -float(heal_raw), -rank, sid))
-            if eff_ids & _SUMMON_IDS:
+            if eff_ids & _SUMMON_RETENTION_IDS:
                 summon_c.append((-rank, sid))
             if bool(sp.get("is_weapon")) or (eff_ids & _WEAPON_HIT_IDS
                                              and rank > 0):
@@ -3181,6 +3201,16 @@ class FightAdapter:
                 "buff_shield", lambda r: r.get("buff_shield", 0.0))
             tables["spell_buff_active"] = np.zeros(
                 (1, n, cfg.spells, n), dtype=np.float32)
+            # Exact buff armed rounds (`env.BUFF_POOL_TABLES`): the last
+            # priced buff row's own duration per spell (see
+            # `mechanics.buff_columns_for_effects`), -1 permanent
+            # verbatim. 0 on rows pricing no buff row, which the env
+            # reads as the `spell_duration` fallback -- so a mech pack
+            # carrying this key plays bit-identically wherever the buff
+            # duration equals the fallback, and exactly where it differs
+            # (e.g. shipped spell 884: buff MP 1 turn, spell_duration 3).
+            tables["spell_buff_duration"] = table(
+                "buff_duration", lambda r: r.get("buff_duration", 0.0))
             # Summon pool columns (`env.SUMMON_TABLES`): bodies / HP each /
             # damage each, priced in `_summon_line` from the graph grades.
             # Physics AND input off the same presence gate, like every column
