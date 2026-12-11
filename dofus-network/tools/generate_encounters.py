@@ -614,7 +614,8 @@ def main() -> int:
         # Every optional column the adapter emits under mech_tables=True
         # (live_adapter.FightAdapter.build): the five MECH_TABLES observe()
         # widens on, the TB/TE tick columns, the state-id columns, the
-        # summon columns, the physics-only shield column, the w35/w36
+        # summon columns, the physics-only shield column, the
+        # physics-only erosion columns (effect 776), the w35/w36
         # PHYSICS_COLUMNS, the BUFF_COLUMNS and the HOT_COLUMNS. Registering
         # only the five left generated packs
         # without ticks/state/summons even though the adapter computed them.
@@ -626,6 +627,7 @@ def main() -> int:
                     "spell_state_remove", "spell_state_duration",
                     "spell_summon_bodies", "spell_summon_hp",
                     "spell_summon_damage", "spell_shield",
+                    "spell_erosion_pct", "spell_erosion_duration",
                     "spell_damage_elem",
                     "spell_triggered_start_of_turn_elem",
                     "spell_triggered_end_of_turn_elem",

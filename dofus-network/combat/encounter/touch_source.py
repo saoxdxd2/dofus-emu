@@ -230,12 +230,14 @@ class TouchData:
         rows.sort(key=lambda r: (-r["damage"], -r["heal"],
                                  -any(r.get(k) for k in ("kill", "push", "ap_delta",
                                                          "mp_delta", "summon_ids"))
-                                 or -(r.get("shield_points", 0.0) > 0)))
+                                 or -(r.get("shield_points", 0.0) > 0)
+                                 or -(r.get("erosion_pct", 0.0) > 0)))
         empty = {"ap": 6.0, "rmin": 0.0, "rmax": 0.0, "damage": 0.0,
                  "damage_elem": [0.0] * 5,
                  "heal": 0.0, "element": 0, "ally": False,
                  "kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0,
-                 "duration": 0.0, "shield_points": 0.0, "summon_ids": [],
+                 "duration": 0.0, "shield_points": 0.0,
+                 "erosion_pct": 0.0, "erosion_duration": 0.0, "summon_ids": [],
                  "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
                  "state_add": 0.0, "state_remove": 0.0, "state_duration": 0.0,
                  "max_cast_turn": 0.0, "max_cast_target": 0.0,
@@ -482,6 +484,10 @@ class TouchData:
                                 or columns.get("triggered_end_of_turn"))
                         or bool(columns.get("state_add") or columns.get("state_remove"))
                         or bool(mechanics & {"state_add", "state_remove"})
+                        # A priced 776 row retains the slot the same
+                        # way (pure erosion rows carry no damage/heal
+                        # line; timed rows skip the instant loop).
+                        or columns.get("erosion_pct", 0.0) > 0
                         or columns.get("shield_points", 0.0) > 0)
         if damage <= 0.0 and heal <= 0.0 and not has_mechanic:
             return None
