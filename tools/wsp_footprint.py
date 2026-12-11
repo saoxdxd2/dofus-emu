@@ -608,18 +608,23 @@ def main(argv=None):
     if args.boards < 1 or args.topk < 0:
         ap.error("--boards must be >= 1 and --topk >= 0")
 
-    from combat.encounter.checkpoint import load_params_config
-    base_params, base_cfg = load_params_config(pathlib.Path(args.checkpoint))
-    edits = load_edits_spec(args.edits) if args.edits else None
-    edited_params, arm_note = load_arm(base_params, base_cfg,
-                                       arm_path=args.arm, edits=edits)
     try:
+        from combat.encounter.checkpoint import load_params_config
+        base_params, base_cfg = load_params_config(pathlib.Path(args.checkpoint))
+        edits = load_edits_spec(args.edits) if args.edits else None
+        edited_params, arm_note = load_arm(base_params, base_cfg,
+                                           arm_path=args.arm, edits=edits)
         records, meta = collect_footprint(args.checkpoint, edited_params,
                                           args.boards, seed=args.seed,
                                           data_path=args.data, map_path=args.map,
                                           pack_dir=args.pack_dir)
     except FileNotFoundError as exc:
-        raise SystemExit(str(exc)) from exc
+        # Missing-asset boundary (checkpoint/arm/data/pack): clean exit 2
+        # naming the path, aligned with wsp_detector -- never a traceback.
+        print(json.dumps({"error": f"FileNotFoundError: {exc}",
+                          "checkpoint": str(args.checkpoint)}, indent=1),
+              file=sys.stderr)
+        return 2
     if not records:
         raise SystemExit("no usable boards (attempted %d, errors %d, first: %s)"
                          % (meta["boards_attempted"], meta["errors"],

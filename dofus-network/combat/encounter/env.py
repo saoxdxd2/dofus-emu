@@ -2503,10 +2503,16 @@ def _rule_start_of_turn(hp, max_hp, alive, team, starting, rule_kind, rule_p1,
     hp = jnp.where(revive[:, None] & slot, revive_hp[:, None], hp)
     alive = hp > 0.0
     rule_progress = jnp.where(fire, 0.0, rule_progress)
+    if pool_bodies is not None:
+        # Summons do not resurrect (w49-smallfix): the strike intercept can
+        # wipe the revived owner's pool_hp while leaving pool_bodies
+        # untouched, and the final death-clear keys on alive-after-revive,
+        # so without this the revived row kept bodies over a zero pool.
+        pool_bodies = jnp.where(revive[:, None] & slot, 0.0, pool_bodies)
 
     return {"hp": hp, "alive": alive, "rule_window": rule_window,
             "rule_progress": rule_progress, "res_strip": res_strip,
-            "strip_rounds": strip_rounds}
+            "strip_rounds": strip_rounds, "pool_bodies": pool_bodies}
 
 
 def _rule_ap_trigger(ap, alive, team, starting, rule_kind, rule_p1, rule_p2,
@@ -3748,6 +3754,8 @@ def step(state: Dict[str, jax.Array],
         rule_progress = jnp.where(run[:, None], start["rule_progress"], rule_progress)
         res_strip = jnp.where(run[:, None, None], start["res_strip"], res_strip)
         strip_rounds = jnp.where(run[:, None], start["strip_rounds"], strip_rounds)
+        if pool_bodies is not None:
+            pool_bodies = jnp.where(run[:, None], start["pool_bodies"], pool_bodies)
 
     if has_dot_eot:
         # The ending team's turn close: a TE-poisoned actor takes its tick at
@@ -5112,6 +5120,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         rule_progress = jnp.where(run[:, None], start["rule_progress"], rule_progress)
         res_strip = jnp.where(run[:, None, None], start["res_strip"], res_strip)
         strip_rounds = jnp.where(run[:, None], start["strip_rounds"], strip_rounds)
+        if pool_bodies is not None:
+            pool_bodies = jnp.where(run[:, None], start["pool_bodies"], pool_bodies)
 
     if has_dot_eot:
         # A team flip is the ending team's turn close: the TE timer ticks for

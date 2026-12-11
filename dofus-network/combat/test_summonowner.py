@@ -270,6 +270,54 @@ class RulesOwnerTests(unittest.TestCase):
         self.assertEqual(row(state, "pool_bodies"), [0.0, 0.0, 0.0, 0.0])
 
 
+class ReviveBodiesTests(unittest.TestCase):
+    """Strike-kill + same-flip revive (w49-smallfix): summons do not resurrect.
+
+    The turn-end strike's intercept wipes the defending owner's pool_hp
+    while leaving pool_bodies untouched; the dealt remainder kills that
+    owner, and the incoming team's revive holder brings it back at the
+    same flip. Dead-before-strike deaths are already zeroed by the
+    pre-strike clear, but this death lands after it, and the final
+    death-clear keys on alive-after-revive -- so bodies-over-zero-pool
+    survived unless revive itself clears the revived row.
+    """
+
+    HUGE = {"ap": 3, "rmin": 1, "rmax": 12, "ally": True,
+            "bodies": 2, "summon_hp": 100, "summon_damage": 200}  # pool 200/400
+
+    def _strike_kill_revive(self, cfg, turnfn):
+        kits = {0: [self.HUGE], 2: [SUMMON2], 3: [SUMMON2]}
+        spec, tables = make([500.0, 500.0, 50.0, 500.0],
+                            max_hp=[500.0] * 4, kits=kits,
+                            rule={3: ("revive", 1, 0.5, 0)})
+        state = initial_state(spec, tables, cfg)
+        # T1 (enemies): slot2 summons (200 HP / 60 dmg / 2 bodies).
+        state = turnfn(state, tables, cfg, {2: (0, 2)})
+        self.assertEqual(row(state, "pool_bodies")[2], 2.0)
+        self.assertEqual(row(state, "pool_hp")[2], 200.0)
+        # T2 (allies): slot0 summons a 400-dmg swarm. Its strike (swing
+        # 400, each 200) is intercepted slot-order by slot2's pool
+        # (intercept 200 wipes pool_hp, bodies untouched) and the dealt
+        # 100 kills slot2 (50 HP); slot3's revive brings slot2 back at
+        # the same flip.
+        state = turnfn(state, tables, cfg, {0: (0, 0)})
+        self.assertTrue(bool(np.asarray(state["alive"])[0, 2]),
+                        "slot2 was not revived same-flip (pin vacuous)")
+        self.assertGreater(row(state, "hp")[2], 0.0)
+        self.assertEqual(row(state, "pool_hp")[2], 0.0,
+                         "intercept did not wipe slot2's pool (pin vacuous)")
+        self.assertEqual(row(state, "pool_bodies")[2], 0.0,
+                         "revived owner kept bodies over a zero pool")
+        # Only the revived row clears: slot0's standing swarm survives.
+        self.assertEqual(row(state, "pool_bodies"), [2.0, 0.0, 0.0, 0.0])
+
+    def test_team_twin_strike_kill_revive_clears_bodies(self):
+        self._strike_kill_revive(CFG, team_turn)
+
+    def test_sequential_twin_strike_kill_revive_clears_bodies(self):
+        self._strike_kill_revive(replace(CFG, sequential_casts=True), seq_turn)
+
+
 class TwinParityTests(unittest.TestCase):
     """Scripted summon fight, identical in both step twins: summon ->
     absorb -> caster killed by KILL -> pool gone -> strikes stop."""

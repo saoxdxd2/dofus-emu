@@ -450,7 +450,9 @@ def main(argv=None) -> int:
         activations, kinds, rows, binding_errors = collect_boards(
             args.boards, args.seed, checkpoint, layer, data_path=args.data,
             pack_dir=args.pack_dir)
-    except (FileNotFoundError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - board-collection boundary only: the
+        # encounter probe `observe` (outside the per-board binding try) and any
+        # other collection failure must exit 2 with JSON, never a traceback.
         return _error({"error": f"{type(exc).__name__}: {exc}",
                        "checkpoint": str(checkpoint), "binding_errors": 0,
                        **source_fields})
