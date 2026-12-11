@@ -425,23 +425,42 @@ _SPELL_BASE_FEAT = 9
 _MECH_FEAT = 5
 _SUMMON_FEAT = 3
 _RULE_FEAT = len(RULE_KINDS) + 2
+_CELL_FEAT = 5
 _GLOB_BASE = 9
 _POOL_GLOB = 4
 _RULE_GLOB = 4
 
-# An observation layout is `(has_rules, has_mech, has_summons, has_powervec)`. At the default
-# 4 spells the widths are: legacy 49/9, mech 69/9, boss 67/13, summon 61/13, boss+mech 87/13,
-# boss+summon 79/17, mech+summon 81/13, boss+mech+summon 99/17, powervec 53/9 (every other
-# layout likewise +4 feat with powervec, globals unchanged). The pool globals sit BEFORE the
-# rule globals in `observe`'s glob list, so widening boss -> boss+summon must move the old
-# rule rows from 9..12 to 13..16, not append after them. A 3-tuple reads as powervec=False.
+# An observation layout is `(has_rules, has_mech, has_summons, has_powervec[,
+# has_cell_obs])`. At the default 4 spells the widths are: legacy 49/9, mech 69/9,
+# boss 67/13, summon 61/13, boss+mech 87/13, boss+summon 79/17, mech+summon 81/13,
+# boss+mech+summon 99/17, powervec 53/9 (every other layout likewise +4 feat with
+# powervec, globals unchanged), and every cell_obs variant +5 feat with globals
+# unchanged (54/9, 86/13, ...). The pool globals sit BEFORE the rule globals in
+# `observe`'s glob list, so widening boss -> boss+summon must move the old rule rows
+# from 9..12 to 13..16, not append after them. A 3-tuple reads as powervec=False
+# (and cell=False). Canonical form mirrors `class_registry._canon_layout`: a layout
+# without the cell flag stays the legacy 4-tuple, so every pre-S6 layout tuple
+# compares equal unchanged; only cell layouts carry the fifth flag.
+def _canon_layout(flags) -> Tuple[bool, ...]:
+    """Canonical layout tuple for 3-5 flags (trailing cell=False drops)."""
+    five = (tuple(bool(v) for v in flags) + (False,) * 5)[:5]
+    return five if five[4] else five[:4]
+
+
+def _flags5(layout: Tuple[bool, ...]) -> Tuple[bool, bool, bool, bool, bool]:
+    """A layout spelling as the full 5-flag tuple (short forms pad False)."""
+    canon = _normalize_layout(layout)
+    return tuple(canon) + (False,) * (5 - len(canon))
+
+
 _ALL_LAYOUTS = tuple(
-    (rules, mech, summons, powervec)
+    _canon_layout((rules, mech, summons, powervec, cell))
+    for cell in (False, True)
     for rules in (False, True) for mech in (False, True)
     for summons in (False, True) for powervec in (False, True))
 
 
-def _normalize_layout(layout) -> Tuple[bool, bool, bool, bool]:
+def _normalize_layout(layout) -> Tuple[bool, ...]:
     if isinstance(layout, dict):
         def pick(*names):
             for name in names:
@@ -455,24 +474,26 @@ def _normalize_layout(layout) -> Tuple[bool, bool, bool, bool]:
             raise ValueError(
                 f"observation layout dict needs rules/mech/summons keys, got {layout!r}")
         powervec = pick("powervec", "power_vec", "power")
-        return got + (False if powervec is None else powervec,)
+        cell = pick("cell", "cell_obs", "has_cell", "cellobs")
+        return _canon_layout(got + (False if powervec is None else powervec,
+                                     False if cell is None else cell))
     try:
         items = tuple(layout)
     except TypeError:
         raise ValueError(
-            "observation layout must be (has_rules, has_mech, has_summons[, has_powervec]), "
+            "observation layout must be (has_rules, has_mech, has_summons"
+            "[, has_powervec[, has_cell_obs]]), "
             f"got {layout!r}") from None
-    if len(items) == 3:
-        items = items + (False,)
-    if len(items) != 4:
+    if len(items) not in (3, 4, 5):
         raise ValueError(
-            "observation layout must be (has_rules, has_mech, has_summons[, has_powervec]), "
+            "observation layout must be (has_rules, has_mech, has_summons"
+            "[, has_powervec[, has_cell_obs]]), "
             f"got {layout!r}")
-    return tuple(bool(v) for v in items)
+    return _canon_layout(tuple(bool(v) for v in items))
 
 
-def _layout_name(layout: Tuple[bool, bool, bool, bool]) -> str:
-    rules, mech, summons, powervec = _normalize_layout(layout)
+def _layout_name(layout: Tuple[bool, ...]) -> str:
+    rules, mech, summons, powervec, cell = _flags5(layout)
     parts = []
     if rules:
         parts.append("boss-rules")
@@ -482,25 +503,28 @@ def _layout_name(layout: Tuple[bool, bool, bool, bool]) -> str:
         parts.append("summon")
     if powervec:
         parts.append("powervec")
+    if cell:
+        parts.append("cell")
     return "+".join(parts) if parts else "legacy"
 
 
-def _layout_dims(layout: Tuple[bool, bool, bool, bool],
+def _layout_dims(layout: Tuple[bool, ...],
                  spells: int) -> Tuple[int, int]:
-    rules, mech, summons, powervec = _normalize_layout(layout)
+    rules, mech, summons, powervec, cell = _flags5(layout)
     per_spell = (_SPELL_BASE_FEAT + (_MECH_FEAT if mech else 0)
                  + (_SUMMON_FEAT if summons else 0))
     actor = _ACTOR_BASE_FEAT + ((_POWER_VEC_FEAT - _POWER_FEAT) if powervec else 0)
     feat = (actor + spells * per_spell
-            + (_RULE_FEAT if rules else 0))
+            + (_RULE_FEAT if rules else 0)
+            + (_CELL_FEAT if cell else 0))
     glob = _GLOB_BASE + (_POOL_GLOB if summons else 0) + (_RULE_GLOB if rules else 0)
     return feat, glob
 
 
-def _feat_segments(layout: Tuple[bool, bool, bool, bool],
+def _feat_segments(layout: Tuple[bool, ...],
                    spells: int) -> Tuple[Tuple[Any, int], ...]:
     """`(key, width)` actor-feature blocks in `env.observe` order for one layout."""
-    rules, mech, summons, powervec = _normalize_layout(layout)
+    rules, mech, summons, powervec, cell = _flags5(layout)
     # The base block is split at the power slot (offset 7) so widening it to
     # five per-element slots scatters the resists +4 and leaves the four new
     # power rows zero instead of shifting every later block by hand.
@@ -515,12 +539,20 @@ def _feat_segments(layout: Tuple[bool, bool, bool, bool],
             segments.append((("spell", s, "mech"), _MECH_FEAT))
         if summons:
             segments.append((("spell", s, "summon"), _SUMMON_FEAT))
+    if cell:
+        # S6 own-cell block: end-appended after the spell block (every legacy
+        # feature keeps its index), presence-gated on the `cell_obs` marker.
+        segments.append((("cell",), _CELL_FEAT))
     return tuple(segments)
 
 
-def _glob_segments(layout: Tuple[bool, bool, bool, bool]) -> Tuple[Tuple[Any, int], ...]:
-    """`(key, width)` global blocks in `env.observe` order: base, pool, then rules."""
-    rules, mech, summons, _powervec = _normalize_layout(layout)
+def _glob_segments(layout: Tuple[bool, ...]) -> Tuple[Tuple[Any, int], ...]:
+    """`(key, width)` global blocks in `env.observe` order: base, pool, then rules.
+
+    The cell block adds no globals, so a cell layout's segments are its
+    non-cell counterpart's, byte for byte.
+    """
+    rules, mech, summons, _powervec, _cell = _flags5(layout)
     segments = [(("glob_base",), _GLOB_BASE)]
     if summons:
         segments.append((("glob_pool",), _POOL_GLOB))
@@ -529,18 +561,22 @@ def _glob_segments(layout: Tuple[bool, bool, bool, bool]) -> Tuple[Tuple[Any, in
     return tuple(segments)
 
 
-def _observe_layout(tables, state) -> Tuple[bool, bool, bool, bool]:
+def _observe_layout(tables, state) -> Tuple[bool, ...]:
     """The layout `env.observe` emits for this corpus/state.
 
     Mirrors observe's own presence gates: rules come from `"rule_kind" in state`, the mech and
     summon spell blocks from complete table groups (a partial group emits nothing), the
-    pool globals ride on the summon tables via `initial_state`'s `pool_hp`, and per-element
-    power from a 3-D `state["power"]`.
+    pool globals ride on the summon tables via `initial_state`'s `pool_hp`, per-element
+    power from a 3-D `state["power"]`, and the own-cell block from the `"cell_obs" in state`
+    marker alone (never `"cell" in state`: grid physics stamps cells on packs that keep
+    their legacy width), exactly as `class_registry.emitted_layout` reads it. The result
+    is canonical: a markerless state reads as the legacy 4-tuple.
     """
-    return ("rule_kind" in state,
-            all(k in tables for k in MECH_TABLES),
-            all(k in tables for k in SUMMON_TABLES),
-            getattr(state.get("power"), "ndim", 2) == 3)
+    return _canon_layout(("rule_kind" in state,
+                          all(k in tables for k in MECH_TABLES),
+                          all(k in tables for k in SUMMON_TABLES),
+                          getattr(state.get("power"), "ndim", 2) == 3,
+                          "cell_obs" in state))
 
 
 def _scatter_rows(old_w: np.ndarray, source_segments, target_segments,
@@ -589,9 +625,12 @@ def _pad_init_observation(payload: Dict[str, Any], feat_dim: int,
     rules), so the old 9->13 appends stay appends and boss -> boss+summon moves the rule
     rows past the new pool block.
 
-    The layouts are `(has_rules, has_mech, has_summons, has_powervec)` (3-tuples read as
-    powervec=False; widening to powervec turns the actor block's single power slot at
-    offset 7 into five per-element slots and shifts the resists after it by +4).
+    The layouts are `(has_rules, has_mech, has_summons, has_powervec[, has_cell_obs])`
+    (3-tuples read as powervec=False and cell=False; widening to powervec turns the actor
+    block's single power slot at offset 7 into five per-element slots and shifts the resists
+    after it by +4; widening to cell_obs appends the 5-row own-cell block after the spell
+    blocks -- zero rows, globals untouched -- so a salvaged legacy checkpoint grafts onto a
+    cell corpus with identical outputs on block-zero observations).
     `target_layout` should be
     passed by callers that know the corpus (`_observe_layout`); `source_layout`/`spells` are
     inferred from the checkpoint widths and its spell head when omitted. Inference refuses
@@ -650,7 +689,10 @@ def _pad_init_observation(payload: Dict[str, Any], feat_dim: int,
             for tgt in tgt_options:
                 if _layout_dims(tgt, n_spells) != (feat_dim, global_dim):
                     continue
-                if all((not s) or t for s, t in zip(src, tgt)):
+                # Compare full 5-flag tuples: plain zip would truncate a
+                # 4-tuple source or target and let a dropped cell block
+                # (cell -> legacy) through as a superset.
+                if all((not s) or t for s, t in zip(_flags5(src), _flags5(tgt))):
                     candidates.append((n_spells, src, tgt))
     if not candidates:
         raise ValueError(

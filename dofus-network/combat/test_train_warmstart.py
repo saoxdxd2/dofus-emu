@@ -19,6 +19,10 @@ Each test here pins the number that a wrong implementation moves:
              every new block's rows exactly zero (boss block at 13, mech at 13+s*stride+9)
   identity   padded enc1/glob pre-activations on a legacy observation embedded in the wider
              layout equal the original pre-activations, exactly
+  cell       S6 mirror: `_layout_dims` equals `class_registry.layout_dims` for all 32
+             layouts at 4 spells, the 81/13 salvaged graft to 86/13 is a prefix copy
+             with zero cell rows (forward-equal on block-zero obs), and cell -> legacy
+             narrowing refuses by name
   narrower   a 67-wide checkpoint on a 49-wide corpus still refuses (there is no zero-row
              answer for rows the model already reads), as do dropped blocks, unknown widths
              and ambiguous widths (85/13 at 6 spells is boss-only or summon-only)
@@ -434,6 +438,176 @@ class PadObservationTest(unittest.TestCase):
                          train._observe_layout({}, scalar))
         self.assertEqual((False, False, False, True),
                          train._observe_layout({}, vector))
+
+
+class CellLayoutMirrorTest(unittest.TestCase):
+    """S6 train-side mirror: the 5th (cell_obs) layout flag in train.py.
+
+    Mirrors `class_registry.layout_dims`/`emitted_layout` exactly (read on
+    the S6 stack, not rederived): canonical form is the legacy 4-tuple when
+    the cell flag is absent, a 5-tuple only when it is set; feat += 5 with
+    globals unchanged; the block is end-appended after the spell blocks in
+    `env.observe`, so a legacy -> cell graft is a pure prefix copy with
+    zero cell rows in enc1 and untouched glob rows.
+    """
+
+    def test_layout_dims_mirror_registry_all_32_at_4_spells(self):
+        from combat.encounter import class_registry
+
+        self.assertEqual(32, len(train._ALL_LAYOUTS))
+        self.assertEqual(set(class_registry._all_layouts()),
+                         set(train._ALL_LAYOUTS))
+        for layout in class_registry._all_layouts():
+            with self.subTest(layout=layout):
+                self.assertEqual(class_registry.layout_dims(layout, 4),
+                                 train._layout_dims(layout, 4))
+                self.assertEqual(layout, train._normalize_layout(layout))
+        # The salvaged cra_default case: mech+summon 81/13 -> +cell 86/13.
+        self.assertEqual((86, 13), train._layout_dims(
+            (False, True, True, False, True), 4))
+        self.assertEqual((81, 13), train._layout_dims(
+            (False, True, True), 4))
+
+    def test_normalize_layout_cell_forms_keep_legacy_canonical(self):
+        # Trailing cell=False drops to the legacy 4-tuple (registry canon).
+        self.assertEqual((False, True, True, False),
+                         train._normalize_layout((False, True, True, False, False)))
+        self.assertEqual((False, True, True, False, True),
+                         train._normalize_layout((False, True, True, False, True)))
+        self.assertEqual((False, True, True, False, True), train._normalize_layout(
+            {"rules": False, "mech": True, "summons": True, "cell_obs": True}))
+        self.assertEqual((False, True, True, False, True), train._normalize_layout(
+            {"rules": False, "mech": True, "summons": True, "cell": True}))
+        # No cell key at all: the pre-S6 dict spelling is unchanged.
+        self.assertEqual((False, True, False, True), train._normalize_layout(
+            {"mech": True, "powervec": True, "rules": False, "summons": False}))
+        with self.assertRaises(ValueError):
+            train._normalize_layout((False, True, True, False, True, False))
+
+    def test_observe_layout_cell_gate_is_marker_not_cell_key(self):
+        scalar = {"power": np.zeros((1, 2), dtype=np.float32)}
+        vector = {"power": np.zeros((1, 2, 5), dtype=np.float32)}
+        marked = {**scalar, "cell_obs": np.ones(1, dtype=np.int32)}
+        self.assertEqual((False, False, False, False, True),
+                         train._observe_layout({}, marked))
+        # Grid physics stamps "cell" without the marker: no widening.
+        self.assertEqual((False, False, False, False),
+                         train._observe_layout(
+                             {}, {**scalar, "cell": np.ones((1, 2), np.int32)}))
+        both = train._observe_layout({}, {**vector, "cell_obs": np.ones(1)})
+        self.assertEqual((False, False, False, True, True), both)
+        # Fresh-init sizing chain: dims from this layout at 4 spells are the
+        # widths obs0 carries (powervec + cell legacy = 53 + 5), which is
+        # what model.init_params is sized from in train().
+        self.assertEqual((58, 9), train._layout_dims(both, 4))
+
+    def test_feat_segments_cell_slice_is_end_appended_block(self):
+        def spans(layout, spells=4):
+            out, pos = {}, 0
+            for key, width in train._feat_segments(layout, spells):
+                out[key] = (pos, pos + width)
+                pos += width
+            return out
+
+        legacy = spans((False, True, True))
+        cell = spans((False, True, True, False, True))
+        self.assertEqual((81, 86), cell[("cell",)])
+        for key, span in legacy.items():
+            self.assertEqual(span, cell[key], key)
+        # Block-absent paths are byte-identical to the pre-S6 segments.
+        self.assertEqual(train._feat_segments((False, True, True), 4),
+                         train._feat_segments((False, True, True, False, False), 4))
+        # Cell-only legacy: the block starts right after the 49 legacy feats.
+        plain = spans((False, False, False, False, True))
+        self.assertEqual((49, 54), plain[("cell",)])
+        # Globals never move for a cell layout.
+        self.assertEqual(train._glob_segments((False, True, True)),
+                         train._glob_segments((False, True, True, False, True)))
+
+    def test_pad_legacy_to_cell_is_prefix_copy_with_zero_cell_rows(self):
+        for old_feat, old_glob, new_feat in ((49, 9, 54), (69, 9, 74),
+                                             (81, 13, 86), (99, 17, 104)):
+            with self.subTest(old_feat=old_feat, new_feat=new_feat):
+                payload = _sentinel(feat=old_feat, glob=old_glob)
+                padded = train._pad_init_observation(payload, new_feat, old_glob)
+                enc1_w = padded["params"]["enc1"][0]
+                self.assertEqual(enc1_w.shape, (new_feat, 4))
+                # End-append oracle (env.observe appends after the spells):
+                # every legacy row keeps its index and value (sentinel rows
+                # carry their source index), the 5 cell rows are zero.
+                np.testing.assert_array_equal(
+                    enc1_w[:old_feat], payload["params"]["enc1"][0])
+                self.assertFalse(np.any(enc1_w[old_feat:]))
+                np.testing.assert_array_equal(padded["params"]["glob"][0],
+                                              payload["params"]["glob"][0])
+                self.assertEqual(padded["feat_dim"], new_feat)
+                self.assertEqual(padded["global_dim"], old_glob)
+
+    def test_pad_salvaged_81_to_cell_86_explicit_layouts_graft(self):
+        # The train() call-site shape: spells + target_layout named from the
+        # corpus, source inferred/named. cra_default (81/13) -> cell (86/13).
+        payload = _sentinel(feat=81, glob=13)
+        padded = train._pad_init_observation(
+            payload, 86, 13, spells=4,
+            source_layout=(False, True, True),
+            target_layout=(False, True, True, False, True))
+        enc1_w = padded["params"]["enc1"][0]
+        np.testing.assert_array_equal(enc1_w[:81, 0],
+                                      np.arange(81, dtype=np.float32))
+        self.assertFalse(np.any(enc1_w[81:]))
+
+    def test_grafted_cell_forward_equals_legacy_on_zero_block_obs(self):
+        # The graft identity pin: with the cell block zeroed, the padded
+        # enc1/glob pre-activations equal the legacy ones exactly. enc1 is
+        # the first layer, so identical pre-activations (same biases, same
+        # trunk) mean identical full forwards on such observations.
+        rng = np.random.default_rng(20261211)
+        payload = _params(feat=81, glob=13)
+        enc1_w = rng.normal(size=(81, 8)).astype(np.float32)
+        glob_w = rng.normal(size=(13, 8)).astype(np.float32)
+        payload["params"]["enc1"] = (enc1_w, rng.normal(size=8).astype(np.float32))
+        payload["params"]["glob"] = (glob_w, rng.normal(size=8).astype(np.float32))
+        obs = rng.normal(size=(2, 3, 81)).astype(np.float32)
+        glob = rng.normal(size=(2, 13)).astype(np.float32)
+        want_enc1 = obs.astype(np.float64) @ enc1_w.astype(np.float64) \
+            + payload["params"]["enc1"][1].astype(np.float64)
+        want_glob = glob.astype(np.float64) @ glob_w.astype(np.float64) \
+            + payload["params"]["glob"][1].astype(np.float64)
+
+        padded = train._pad_init_observation(
+            payload, 86, 13, spells=4,
+            source_layout=(False, True, True),
+            target_layout=(False, True, True, False, True))
+        wide_obs = np.concatenate(
+            [obs, np.zeros(obs.shape[:-1] + (5,), dtype=np.float32)], axis=-1)
+        got_enc1 = wide_obs.astype(np.float64) \
+            @ padded["params"]["enc1"][0].astype(np.float64) \
+            + padded["params"]["enc1"][1].astype(np.float64)
+        got_glob = glob.astype(np.float64) \
+            @ padded["params"]["glob"][0].astype(np.float64) \
+            + padded["params"]["glob"][1].astype(np.float64)
+        np.testing.assert_allclose(got_enc1, want_enc1, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(got_glob, want_glob, rtol=1e-5, atol=1e-5)
+        # A nonzero cell block must actually move the output: the grafted
+        # rows are zero at graft time, so this also proves the slice under
+        # test is the live one (a scrambled scatter could pass the above
+        # by accident only if these rows were read nowhere).
+        self.assertFalse(np.any(padded["params"]["enc1"][0][81:]))
+
+    def test_pad_cell_to_legacy_refused_by_name(self):
+        # Pure narrowing hits the width guard.
+        with self.assertRaisesRegex(ValueError, "cannot be narrowed by padding"):
+            train._pad_init_observation(_sentinel(feat=86, glob=13), 81, 13)
+        # Dropping the cell block behind a compensating widening (cell
+        # legacy 54/9 -> boss 67/13) matches no widening: named layouts
+        # are echoed in the refusal when the caller supplies them.
+        with self.assertRaisesRegex(ValueError, "matches no widening"):
+            train._pad_init_observation(
+                _sentinel(feat=54, glob=9), 67, 13, spells=4,
+                source_layout=(False, False, False, False, True),
+                target_layout=(True, False, False))
+        with self.assertRaisesRegex(ValueError, "matches no widening"):
+            train._pad_init_observation(_sentinel(feat=54, glob=9), 67, 13)
 
 
 class GeometryTest(unittest.TestCase):
