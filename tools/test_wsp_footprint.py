@@ -58,6 +58,10 @@ def _find_asset(rel):
 REAL_CHECKPOINT = _find_asset("dofus-network/models/encounter_selfplay.pkl")
 REAL_MAP = _find_asset("dofus-network/data/maps/100139008.json")
 REAL_DATA = _find_asset("dofus-network/data/game_graph/encounters_gen.npz")
+# Wide (feat 81) encounter checkpoint: ancestor walk also reaches $HOME,
+# where the salvaged warmstart staging lives.
+CRA_WARMSTART = _find_asset(
+    "kaggle-out/backup-tmp/final-dataset-staging/warmstart_cra_default.pkl")
 
 
 def synthetic_board():
@@ -305,6 +309,58 @@ class RealCheckpointTests(unittest.TestCase):
         self.assertAlmostEqual(armed["summary"]["kl"]["move"]["mean"],
                                moved["kl"]["move"]["mean"], places=6)
         self.assertEqual(armed["summary"]["flips"], moved["flips"])
+
+
+class BoardSourceGateTests(unittest.TestCase):
+    """Footprint shares wsp_read's gate: width decides, data name does not."""
+
+    def test_feat49_selfplay_feat81_encounter(self):
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import wsp_read as wr
+
+        def fake(feat, glob):
+            z = lambda shape: np.zeros(shape, dtype=np.float32)  # noqa: E731
+            return {"enc1": (z((feat, 4)), z(4)), "glob": (z((glob, 4)), z(4))}
+
+        enc_data = "/kaggle/input/x/enc_cra_default.npz"
+        self.assertEqual(
+            wr.board_source_info({"feat_dim": 49, "global_dim": 9,
+                                  "data": enc_data},
+                                 params=fake(49, 9))["source"], "selfplay")
+        self.assertEqual(
+            wr.board_source_info({"feat_dim": 81, "global_dim": 13,
+                                  "data": enc_data},
+                                 params=fake(81, 13))["source"],
+            "encounter_pack")
+
+
+@unittest.skipUnless(CRA_WARMSTART,
+                     "cra warmstart not found under any ancestor checkout")
+class EncounterCheckpointTests(unittest.TestCase):
+    def test_identity_on_wide_checkpoint_is_exactly_zero_kl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "identity.json"
+            with redirect_stdout(io.StringIO()):
+                code = fp.main(["--checkpoint", str(CRA_WARMSTART),
+                                "--boards", "8", "--json", str(out)])
+            self.assertEqual(code, 0)
+            document = json.loads(out.read_text(encoding="utf-8"))
+        summary = document["summary"]
+        self.assertEqual(summary["board_source"]["source"], "encounter_pack")
+        self.assertEqual(summary["feat_dim"], 81)
+        self.assertEqual(summary["global_dim"], 13)
+        self.assertEqual(document["config"]["board_source"]["source"],
+                         "encounter_pack")
+        self.assertEqual(summary["boards_attempted"], 8)
+        self.assertGreater(summary["boards_used"], 0)
+        self.assertEqual(summary["errors"], 0)
+        for head in ("move", "spell", "target", "total"):
+            self.assertEqual(summary["kl"][head]["mean"], 0.0, head)
+            self.assertEqual(summary["kl"][head]["max"], 0.0, head)
+        self.assertEqual(summary["flips"],
+                         {"move": 0, "spell": 0, "target": 0, "any": 0})
+        self.assertEqual(summary["value_delta_abs"]["max"], 0.0)
 
 
 if __name__ == "__main__":

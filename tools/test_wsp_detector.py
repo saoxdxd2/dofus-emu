@@ -74,6 +74,15 @@ class DetectorMathTests(unittest.TestCase):
             "wrong_spell_teacher_legal")
         self.assertIsNone(det.default_mark({"agree": 10}))
 
+    def test_default_mark_never_picks_encounter_kind(self):
+        # Encounter-pack boards carry no solver teacher: the kind is outside
+        # the gap taxonomy, so a default run must fall through to exit 2
+        # with counts rather than separating a class nobody labelled.
+        self.assertIsNone(det.default_mark(
+            {"agree": 10, det.ENCOUNTER_KIND: 12}))
+        self.assertNotIn(det.ENCOUNTER_KIND, det.ALL_CLASSES)
+        self.assertNotIn(det.ENCOUNTER_KIND, det.GAP_TAXONOMY)
+
     def test_layer_names(self):
         self.assertEqual(det.canonical_layer("final", 2), "trunk")
         self.assertEqual(det.canonical_layer("block1_mlp1", 2), "block1_mlp1")
@@ -121,6 +130,51 @@ class RealCheckpointSmokeTests(unittest.TestCase):
             self.assertEqual(len(report["direction"]), report["activation_dim"])
             self.assertIn("auroc", report["real"])
             self.assertIn("auroc", report["control"])
+
+
+def _find_cra_warmstart():
+    rel = "kaggle-out/backup-tmp/final-dataset-staging/warmstart_cra_default.pkl"
+    for root in Path(__file__).resolve().parents:
+        candidate = root / rel
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+CRA_WARMSTART = _find_cra_warmstart()
+
+
+@unittest.skipUnless(CRA_WARMSTART,
+                     "cra warmstart not found under any ancestor checkout")
+class EncounterCheckpointTests(unittest.TestCase):
+    """Wide checkpoint: defined behaviour is clean exit 2 with counts.
+
+    Boards are pack rows with no solver teacher, so no mark class applies;
+    the run must collect them binding-free (binding_errors == 0) and exit 2
+    listing encounter_no_teacher counts -- never a matmul traceback.
+    """
+
+    def _run(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = det.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cra_warmstart_exits_2_with_encounter_counts(self):
+        code, _out, err = self._run(
+            ["--checkpoint", str(CRA_WARMSTART), "--boards", "16"])
+        self.assertEqual(code, 2)
+        self.assertNotIn("matmul", err)
+        self.assertNotIn("Traceback", err)
+        document = json.loads(err)
+        self.assertEqual(document["binding_errors"], 0)
+        self.assertEqual(document["feat_dim"], 81)
+        self.assertEqual(document["global_dim"], 13)
+        self.assertEqual(document["board_source"]["source"], "encounter_pack")
+        self.assertGreaterEqual(
+            document["class_counts"][det.ENCOUNTER_KIND], det.MIN_BOARDS)
+        self.assertEqual(document["class_counts"][det.ENCOUNTER_KIND],
+                         document["boards_collected"])
 
 
 if __name__ == "__main__":

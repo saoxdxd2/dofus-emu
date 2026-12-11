@@ -16,6 +16,16 @@ a `BattleSolver` per board, but it emits no solver-gap class (only best-plan
 damage/kills), so footprint deliberately does not rebuild or call a solver:
 there is no solver-gap column, by design, not by omission.
 
+Board source follows the checkpoint (`wsp_read.board_source_info`): feat 49
+keeps that selfplay path bit-identical; a wider checkpoint (feat 81/99)
+samples rows (seed 7) from the encounter pack its ``data`` names, loaded
+via `train.load_encounters`, and bundles each pack row's tables/spec at
+actor 0 (its pack AP/MP) -- the legacy `board_encounter` default would
+emit feat-49 obs and die in the wide `enc1` matmul. Encounter pick labels
+are generic (`spell<slot>`/`target<slot>`: a pack row has no bound slot
+names). The JSON config/summary carries ``board_source`` + feat/global
+dims; `--pack-dir` overrides pack resolution.
+
 Masks are the production `action_masks` returned by `_bundle`. They do not
 depend on the weights, so base and edited masks are identical by
 construction on a board (counted and reported as a sanity field); a head
@@ -70,6 +80,7 @@ import argparse
 import json
 import os
 import pathlib
+import pickle
 import random
 import sys
 
@@ -78,6 +89,9 @@ BRAIN = REPO / "dofus-network"
 os.environ.setdefault("DOFUS_FIGHT_BACKEND", "numpy")
 if str(BRAIN) not in sys.path:
     sys.path.insert(0, str(BRAIN))
+_TOOLS = str(pathlib.Path(__file__).resolve().parent)
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
 
 import numpy as np  # noqa: E402
 
@@ -440,38 +454,64 @@ def _pick_labels(record, slots, targets, spells, n_moves):
 
 
 def collect_footprint(checkpoint, edited_params, boards, seed=7,
-                      data_path=None, map_path=None):
+                      data_path=None, map_path=None, pack_dir=None):
     """Run base and edited bundles over the wsp_read board sample.
 
     Returns (records, meta) with `attempted`/`errors`/`first_error` beside
     the usable per-board records, mirroring `wsp_read.behaviour`'s
-    skip-and-record handling instead of dying on one board.
+    skip-and-record handling instead of dying on one board. Wide
+    checkpoints (feat != 49) sample encounter-pack rows instead (see the
+    module docstring); the sampling call is the same Random(seed).sample.
     """
     from combat import plan_benchmark as pb
     from combat.live_policy import LivePolicy
     from combat.plan_value import board_encounter
+    import wsp_read as wr
 
     checkpoint = pathlib.Path(checkpoint)
+    payload = pickle.loads(checkpoint.read_bytes())
     policy = LivePolicy(checkpoint=checkpoint, beam_width=16, max_actions=3)
     cfg = policy.cfg
-    data = np.load(str(data_path or pb.DEFAULT_DATA))
-    cells = pb.load_map(pathlib.Path(map_path or pb.DEFAULT_MAP))
+    source = wr.board_source_info(payload, params=policy.params,
+                                  pack_dir=pack_dir, checkpoint=checkpoint)
+    encounter = source["source"] == "encounter_pack"
+    pack_tables = pack_spec = None
+    if encounter:
+        if not source["pack"]:
+            raise FileNotFoundError(
+                "encounter pack not found for checkpoint data %r "
+                "(feat_dim=%r); pass --pack-dir or set "
+                "$WSP_ENCOUNTER_PACK_DIR" % (source["data"], source["feat_dim"]))
+        pack_tables, pack_spec = wr.load_encounter_pack(source["pack"])
+        total = int(np.asarray(pack_spec["hp"]).shape[0])
+        data = cells = None
+    else:
+        data = np.load(str(data_path or pb.DEFAULT_DATA))
+        cells = pb.load_map(pathlib.Path(map_path or pb.DEFAULT_MAP))
+        total = int(data["hp"].shape[0])
     rng = random.Random(seed)
-    sample = rng.sample(range(int(data["hp"].shape[0])),
-                        min(int(boards), int(data["hp"].shape[0])))
+    sample = rng.sample(range(total), min(int(boards), total))
     records, errors = [], []
     for board_index, row in enumerate(sample):
-        board = pb.make_board(data, row, cells, rng)
-        if board is None:
-            continue
+        board = None
+        if not encounter:
+            board = pb.make_board(data, row, cells, rng)
+            if board is None:
+                continue
         try:
-            slots, player_rows = policy._bind_slots(board)
-            targets = policy._bind_targets(board)
-            tables, spec = board_encounter(
-                board, policy._current_plan(board), cfg, first_team=0,
-                player_rows=player_rows, as_jax=False)
-            ap, mp, rnd = (float(max(0, board.my_ap)),
-                           float(max(0, board.my_mp)), int(board.round or 0))
+            if encounter:
+                tables, spec = wr.encounter_row(pack_tables, pack_spec, row)
+                slots, targets = [], []
+                ap, mp = wr.encounter_actor_resources(spec)
+                rnd = 0
+            else:
+                slots, player_rows = policy._bind_slots(board)
+                targets = policy._bind_targets(board)
+                tables, spec = board_encounter(
+                    board, policy._current_plan(board), cfg, first_team=0,
+                    player_rows=player_rows, as_jax=False)
+                ap, mp, rnd = (float(max(0, board.my_ap)),
+                               float(max(0, board.my_mp)), int(board.round or 0))
             logits_b, masks_b = policy._bundle(policy.params, spec, tables, ap, mp, rnd)
             logits_e, masks_e = policy._bundle(edited_params, spec, tables, ap, mp, rnd)
         except Exception as exc:  # noqa: BLE001 - localise, do not hide
@@ -507,8 +547,13 @@ def collect_footprint(checkpoint, edited_params, boards, seed=7,
         records.append(record)
     meta = {"boards_attempted": len(sample), "boards_used": len(records),
             "errors": len(errors), "first_error": errors[0] if errors else None,
-            "data": str(data_path or pb.DEFAULT_DATA),
-            "map": str(map_path or pb.DEFAULT_MAP), "seed": int(seed)}
+            "data": (source["pack"] if encounter
+                     else str(data_path or pb.DEFAULT_DATA)),
+            "map": (None if encounter
+                    else str(map_path or pb.DEFAULT_MAP)),
+            "board_source": source,
+            "feat_dim": source["feat_dim"], "global_dim": source["global_dim"],
+            "seed": int(seed)}
     return records, meta
 
 
@@ -555,6 +600,9 @@ def main(argv=None):
     ap.add_argument("--topk", type=int, default=10)
     ap.add_argument("--data", default=None, help="encounter table (default: plan_benchmark)")
     ap.add_argument("--map", default=None, help="map JSON (default: plan_benchmark)")
+    ap.add_argument("--pack-dir", default=None,
+                    help="encounter pack dir/file for a wide (feat != 49) checkpoint; "
+                         "default: dataset dir named by the checkpoint's data basename")
     ap.add_argument("--json", default=None, help="write full document to this path")
     args = ap.parse_args(argv)
     if args.boards < 1 or args.topk < 0:
@@ -565,22 +613,32 @@ def main(argv=None):
     edits = load_edits_spec(args.edits) if args.edits else None
     edited_params, arm_note = load_arm(base_params, base_cfg,
                                        arm_path=args.arm, edits=edits)
-    records, meta = collect_footprint(args.checkpoint, edited_params,
-                                      args.boards, seed=args.seed,
-                                      data_path=args.data, map_path=args.map)
+    try:
+        records, meta = collect_footprint(args.checkpoint, edited_params,
+                                          args.boards, seed=args.seed,
+                                          data_path=args.data, map_path=args.map,
+                                          pack_dir=args.pack_dir)
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from exc
     if not records:
         raise SystemExit("no usable boards (attempted %d, errors %d, first: %s)"
                          % (meta["boards_attempted"], meta["errors"],
                             meta["first_error"]))
     summary, top = summarize(records, args.topk)
     summary.update({"boards_attempted": meta["boards_attempted"],
-                    "errors": meta["errors"], "first_error": meta["first_error"]})
+                    "errors": meta["errors"], "first_error": meta["first_error"],
+                    "board_source": meta["board_source"],
+                    "feat_dim": meta["feat_dim"],
+                    "global_dim": meta["global_dim"]})
     document = _rounded({
         "summary": summary,
         "config": {"checkpoint": str(args.checkpoint),
                    "arm": args.arm, "edits": edits, "arm_note": arm_note,
                    "boards_requested": args.boards, "seed": args.seed,
                    "topk": args.topk, "data": meta["data"], "map": meta["map"],
+                   "board_source": meta["board_source"],
+                   "feat_dim": meta["feat_dim"],
+                   "global_dim": meta["global_dim"],
                    "backend": os.environ.get("DOFUS_FIGHT_BACKEND")},
         "topk": top,
         "boards": records,
