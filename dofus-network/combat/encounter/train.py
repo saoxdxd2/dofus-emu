@@ -24,6 +24,7 @@ import gc
 import json
 import pickle
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -39,6 +40,7 @@ except ImportError:  # the installed interpreter has no jax (see combat/encounte
     jnp = np
 
 from combat.encounter import model
+from combat.encounter.checkpoint import dest_cell_from_payload
 from combat.encounter.env import (MECH_TABLES, RULE_KINDS, SUMMON_TABLES,
                                   Config, _dest_raw_from_abs, action_masks,
                                   initial_state, observe, sample_actions,
@@ -841,10 +843,16 @@ def _opponent_actions(state, tables, cfg, opponent: str,
                    for k in ("move", "spell", "target")}
         if "dest" in heur:
             # S5 dual-decode: the empirical opponent carries no dest
-            # (absent -> legacy move path in `step`); kit rows ride
-            # the heuristic dest (own-cell/no-op off kind1/zone rows),
-            # non-kit rows are the heuristic's own.
-            blended["dest"] = heur["dest"]
+            # (absent -> legacy move path in `step`); kit rows take
+            # their own-cell raw dest (no destination instruction --
+            # the S5 no-op the rollout opponent blend below uses for
+            # dest-less opponents), and only non-kit rows ride the
+            # heuristic dest computed for the heuristic's own spell.
+            # Riding heur["dest"] on kit rows paired the empirical
+            # spell/target with a dest named for a different cast.
+            _cell = state.get("cell", jnp.full_like(state["team"], -1))
+            _own_dest = _dest_raw_from_abs(_cell, _cell)
+            blended["dest"] = jnp.where(has, _own_dest, heur["dest"])
         return blended, state["acting_team"] == 0
     if masks is None:
         masks = action_masks(state, tables, cfg)
@@ -1415,6 +1423,13 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     if args.init:
         with Path(args.init).open("rb") as fh:
             init_payload = pickle.load(fh)
+        # Param-tree presence is the dest flag: resuming a dest
+        # checkpoint without --dest-cell must not train legacy and
+        # re-stamp dest_cell=False over params carrying the head.
+        # OR (never clear) so explicit --dest-cell still works and a
+        # legacy checkpoint leaves the flag exactly as given.
+        if dest_cell_from_payload(init_payload):
+            cfg = replace(cfg, dest_cell=True)
         init_params = init_payload["params"]
         want_feat, want_glob = int(obs0.shape[-1]), int(glob0.shape[-1])
         _check_init_geometry(init_payload, args.hidden, args.layers, cfg.n_spells)

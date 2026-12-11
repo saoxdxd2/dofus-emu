@@ -23,9 +23,9 @@ from typing import Dict
 from combat.encounter.backend import XP as jnp, at, jax
 
 from combat.encounter.env import (Config, LIMIT_TABLES, _HEAL_POWER_INDEX,
-                                  _as_pairwise, _dest_raw_from_abs,
-                                  _dist_legacy, _grid_ctx, _grid_pair,
-                                  _grid_pair_matrix, _power_row_pick,
+                                  _as_pairwise, _dest_abs_table,
+                                  _dest_raw_from_abs, _dist_legacy, _grid_ctx,
+                                  _grid_pair, _grid_pair_matrix, _power_row_pick,
                                   _vec_or_scalar, action_masks, dist_summary)
 
 
@@ -1065,7 +1065,30 @@ def _heuristic_dest(state, tables, cfg, ctx, spell, target):
     intended = jnp.where(kind1, near_tgt, intended)
     raw = _dest_raw_from_abs(own, intended)
     own_raw = _dest_raw_from_abs(own, own)
-    return jnp.where(raw >= 0, raw, own_raw).astype(jnp.int32)
+    # Unrepresentable intended displacement: own-cell is the
+    # no-instruction dest for walk/kind1 rows (`step` reads
+    # dest == start as legacy walk / teleport no-op). It is NOT
+    # absent for zone rows: `_zone_cast_apply` takes any walkable
+    # decoded dest as the placement centre, so own-cell spawned the
+    # zone at the caster's feet. For a zone row the absent
+    # representation is a dest_mask-masked raw -- the first raw
+    # whose decoded absolute cell is -1 (off-lattice), the same
+    # exclusion `_dest_mask` applies. `_dest_abs_from_raw` decodes
+    # it to abs -1, which the zone spawn reads as "no dest" and
+    # falls back to the S4 target-cell centre. (Raw -1 would decode
+    # the same way but sits outside the 560 mask/logit axis every
+    # gather consumer indexes; the masked raw is always in-axis.
+    # No masked raw exists only for the centre-point actor, where
+    # every lattice target is representable, so the -1 there is
+    # unreachable for a lattice target.)
+    dest = jnp.where(raw >= 0, raw, own_raw)
+    abs_tab = _dest_abs_table(own)                            # [B, N, 560]
+    masked_any = jnp.any(abs_tab < 0, axis=2)
+    masked_raw = jnp.argmin(jnp.where(abs_tab < 0, cand, 9999),
+                            axis=2).astype(jnp.int32)
+    zone_absent = jnp.where(masked_any, masked_raw, jnp.int32(-1))
+    dest = jnp.where(zone & (raw < 0), zone_absent, dest)
+    return dest.astype(jnp.int32)
 
 
 def jax_one_hot(values: jax.Array, depth: int) -> jax.Array:

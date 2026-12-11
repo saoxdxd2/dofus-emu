@@ -320,6 +320,17 @@ class DestSamplingTests(DestBoard, unittest.TestCase):
         lp, ent = model.factor_logp(logits, masks, acts, cfg, dest_cell=True)
         self.assertTrue(np.all(np.isfinite(np.asarray(lp))))
         self.assertTrue(np.all(np.isfinite(np.asarray(ent))))
+        # Numeric (not finiteness-only): the sampled total logp equals
+        # factor_logp's, and the dest delta equals on both sides.
+        np.testing.assert_allclose(np.asarray(acts["logp"]), np.asarray(lp),
+                                   rtol=1e-5, atol=1e-5)
+        leg_logits = {k: v for k, v in logits.items() if k != "dest"}
+        leg_masks = {k: v for k, v in masks.items() if k != "dest"}
+        leg = sample_actions(jax.random.PRNGKey(3), leg_logits, leg_masks, cfg)
+        lp_leg, _ = model.factor_logp(leg_logits, leg_masks, leg, cfg)
+        np.testing.assert_allclose(
+            np.asarray(acts["logp"]) - np.asarray(leg["logp"]),
+            np.asarray(lp) - np.asarray(lp_leg), rtol=1e-5, atol=1e-5)
 
     def test_observe_width_unchanged_by_dest_flag(self):
         arena, aid, base, cells, spec, tables, cfg = self._pair(
@@ -416,6 +427,158 @@ class DestTrainTests(DestBoard, unittest.TestCase):
         self.assertEqual((4, 2), batch["dest"].shape)
         self.assertEqual((4, 2, 560), batch["dest_mask"].shape)
 
+    def test_checkpoint_roundtrip_serves_dest_and_legacy_off(self):
+        # A saved dest checkpoint must reload with cfg.dest_cell=True
+        # (mask/logits live), a pre-dest payload with False untouched.
+        import pickle
+        import tempfile
+        from pathlib import Path
+
+        import jax
+        from combat.encounter import model
+        from combat.encounter.checkpoint import (load_params_config,
+                                                 save_params_config)
+        arena, aid, base, cells, spec, tables, cfg = self._pair(
+            999904, dest=True)
+        st = initial_state(spec, tables, cfg)
+        obs, glob, amask = observe(st, tables, cfg)
+        params = model.init_params(jax.random.PRNGKey(0), obs.shape[-1],
+                                   glob.shape[-1], cfg, hidden=8, layers=1)
+        self.assertIn("dest", params)
+        cfg_off = Config(allies=1, enemies=1, spells=3, max_rounds=8,
+                         dest_cell=False)
+        legacy = model.init_params(jax.random.PRNGKey(0), obs.shape[-1],
+                                   glob.shape[-1], cfg_off, hidden=8,
+                                   layers=1)
+        self.assertNotIn("dest", legacy)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = save_params_config(Path(tmp) / "dest.pkl", params, cfg)
+            loaded, got_cfg = load_params_config(path)
+            # Pre-S5 payload shape: no dest head, no dest_cell key anywhere.
+            old_cfg = {k: v for k, v in dict(cfg.__dict__).items()
+                       if k != "dest_cell"}
+            old_path = Path(tmp) / "legacy.pkl"
+            old_path.write_bytes(pickle.dumps({
+                "params": jax.tree_util.tree_map(np.asarray, legacy),
+                "config": old_cfg}))
+            loaded_leg, got_leg = load_params_config(old_path)
+        self.assertTrue(got_cfg.dest_cell)
+        for got, want in zip(loaded["dest"], params["dest"]):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+        masks = action_masks(st, tables, got_cfg)
+        self.assertIn("dest", masks)
+        self.assertTrue(np.asarray(masks["dest"])[0, 0].any())
+        logits = model.forward(loaded, obs, glob, amask,
+                               dest_cell=got_cfg.dest_cell)
+        self.assertIn("dest", logits)
+        got_acts = sample_actions(jax.random.PRNGKey(7), logits, masks,
+                                  got_cfg)
+        self.assertTrue(np.all(np.take_along_axis(
+            np.asarray(masks["dest"]), np.asarray(got_acts["dest"])[..., None],
+            axis=2)[..., 0][np.asarray(masks["actor"])]))
+        self.assertFalse(got_leg.dest_cell)
+        self.assertNotIn("dest", loaded_leg)
+        self.assertNotIn("dest", action_masks(st, tables, got_leg))
+
+    def test_train_init_dest_ckpt_without_flag_resumes_dest(self):
+        # --init a dest checkpoint WITHOUT --dest-cell: the run must
+        # enable cfg.dest_cell from the payload, keep the checkpoint's
+        # head verbatim (no graft redraw), and re-stamp dest on save.
+        import pickle
+        import tempfile
+        from pathlib import Path
+
+        import jax
+        from combat.encounter import model, train
+        from combat.encounter.checkpoint import load_params_config
+        B, N, S = 1, 2, 2
+        data = {k: np.zeros((B, N, S), dtype=np.float32)
+                for k in train.TABLE_KEYS}
+        data["spell_ap"][:] = 1.0
+        data["spell_damage"][:] = 10.0
+        data["spell_rmax"][:] = 9.0
+        data["spell_rmin"][:] = 1.0
+        data["spell_element"] = np.zeros((B, N, S), dtype=np.int32)
+        data["spell_ally"] = np.zeros((B, N, S), dtype=bool)
+        data.update({
+            "hp": np.full((B, N), 20.0, dtype=np.float32),
+            "max_hp": np.full((B, N), 20.0, dtype=np.float32),
+            "ap_max": np.full((B, N), 3.0, dtype=np.float32),
+            "mp_max": np.full((B, N), 3.0, dtype=np.float32),
+            "power": np.zeros((B, N), dtype=np.float32),
+            "res": np.zeros((B, N, 5), dtype=np.float32),
+            "dist": np.ones((B, N), dtype=np.float32),
+            "initiative": np.ones((B, N), dtype=np.float32),
+            "alive": np.ones((B, N), dtype=bool),
+            "first_team": np.zeros((B,), dtype=np.int32),
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            corpus = tmp / "enc.npz"
+            np.savez(corpus, **data)
+            tables, spec = train.load_encounters(corpus, 1)
+            cfgd = Config(allies=1, enemies=1, spells=2, max_rounds=2,
+                          dest_cell=True)
+            st0 = initial_state(spec, tables, cfgd)
+            obs, glob, _ = observe(st0, tables, cfgd)
+            init_params = model.init_params(
+                jax.random.PRNGKey(0), obs.shape[-1], glob.shape[-1], cfgd,
+                hidden=8, layers=1)
+            init = tmp / "init.pkl"
+            init.write_bytes(pickle.dumps({
+                "params": jax.tree_util.tree_map(np.asarray, init_params),
+                "config": dict(cfgd.__dict__), "hidden": 8, "layers": 1,
+                "dest_cell": True}))
+            out = tmp / "out.pkl"
+            args = train.build_parser().parse_args([
+                "--data", str(corpus), "--out", str(out),
+                "--init", str(init), "--allies", "1", "--enemies", "1",
+                "--spells", "2", "--max-rounds", "2", "--hidden", "8",
+                "--layers", "1", "--iters", "0", "--samples", "1",
+                "--seed", "3"])  # deliberately no --dest-cell
+            self.assertFalse(args.dest_cell)
+            payload = train.train(args)
+            loaded, loaded_cfg = load_params_config(out)
+        self.assertTrue(payload["dest_cell"])
+        self.assertTrue(payload["config"]["dest_cell"])
+        self.assertEqual(set(init_params), set(payload["params"]))
+        for got, want in zip(payload["params"]["dest"], init_params["dest"]):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+        self.assertTrue(loaded_cfg.dest_cell)
+        for got, want in zip(loaded["dest"], init_params["dest"]):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+    def test_empirical_kit_row_dest_is_own_cell(self):
+        # Empirical blend: kit rows take own-cell raw dest (no
+        # instruction); only non-kit rows ride the heuristic dest.
+        import jax
+        from combat.encounter.heuristic import heuristic_actions
+        from combat.encounter.train import _opponent_actions
+        arena, aid, base, cells, spec, tables, cfg = self._pair(
+            999905, dest=True)
+        for a in (0, 1):
+            self._set(tables, "spell_damage", a, 0, 50.0)
+            self._set(tables, "spell_teleport_kind", a, 0, 1.0)
+        tables["monster_id"] = XP.asarray(np.array([[2, 0]], dtype=np.int32))
+        tables["spell_ids"] = XP.asarray(
+            np.array([[[21, 22, 23], [11, 12, 13]]], dtype=np.int32))
+        tables["emp_has_kit"] = XP.asarray(np.array([[True, False]]))
+        kits = np.zeros((3, 32), dtype=np.float32)
+        kits[2, 21] = 0.9
+        kits[2, 22] = 0.1
+        st = initial_state(spec, tables, cfg)
+        heur = heuristic_actions(st, tables, cfg)
+        own0 = self._raw(cells[0], cells[0])
+        # Discriminator: the heuristic's kind1 dest for the kit actor
+        # is not its own cell, so own-cell below cannot be the gold.
+        self.assertNotEqual(own0, int(np.asarray(heur["dest"])[0, 0]))
+        got, _ = _opponent_actions(st, tables, cfg, "empirical",
+                                   jax.random.PRNGKey(5),
+                                   kits_mat=XP.asarray(kits))
+        self.assertEqual(own0, int(np.asarray(got["dest"])[0, 0]))
+        self.assertEqual(int(np.asarray(heur["dest"])[0, 1]),
+                         int(np.asarray(got["dest"])[0, 1]))
+
     def test_pairwise_inert_identity(self):
         import jax
         from combat.encounter import model
@@ -469,6 +632,74 @@ class DestHeuristicTests(DestBoard, unittest.TestCase):
         out2 = heuristic_actions(initial_state(spec2, tables2, cfg2),
                                  tables2, cfg2)
         self.assertEqual({"move", "spell", "target"}, set(out2))
+
+    def test_heuristic_zone_far_corner_not_at_caster_feet(self):
+        # Aligned pair (26,7)->(19,0): displacement (-7,-7) is absent
+        # from the 560-offset set, so the zone intended centre (the
+        # target cell) is unrepresentable from the caster. The
+        # heuristic must return a dest_mask-masked raw decoding to
+        # abs -1 (the zone spawn's absent representation), and the
+        # cast must spawn nothing at the caster's cell.
+        from combat.encounter.heuristic import heuristic_actions
+        self.assertEqual((26, 7), ga.cell_point(7))
+        self.assertEqual((19, 0), ga.cell_point(0))
+        arena, aid = self._install(999906)
+        cells = [7, 0]
+        self.assertLess(int(np.asarray(_dest_raw_from_abs(
+            XP.asarray(cells[0]), XP.asarray(cells[1])))), 0)
+        spec, tables, cfg = self._board(cells, aid, dest=True, zone=True)
+        self._set(tables, "spell_damage", 0, 0, 50.0)
+        self._set(tables, "spell_zone_kind", 0, 0, 1.0)
+        self._set(tables, "spell_zone_damage", 0, 0, 10.0)
+        self._set(tables, "spell_zone_radius", 0, 0, 0.0)
+        self._set(tables, "spell_rmax", 0, 0, 60.0)
+        st = initial_state(spec, tables, cfg)
+        out = heuristic_actions(st, tables, cfg)
+        self.assertEqual(0, int(np.asarray(out["spell"])[0, 0]))
+        self.assertEqual(1, int(np.asarray(out["target"])[0, 0]))
+        raw = int(np.asarray(out["dest"])[0, 0])
+        self.assertNotEqual(self._raw(cells[0], cells[0]), raw)
+        decoded = int(np.asarray(_dest_abs_from_raw(
+            XP.asarray([cells[0]]), XP.asarray([raw])))[0])
+        self.assertEqual(-1, decoded)
+        masks = action_masks(st, tables, cfg)
+        self.assertFalse(bool(np.asarray(masks["dest"])[0, 0, raw]))
+        st2 = step(st, out, tables, cfg)
+        kinds = np.asarray(st2["zone_kind_cell"])[0]
+        self.assertEqual(0, int(kinds[cells[0]]))
+
+
+class DestBenchmarkConfigTests(unittest.TestCase):
+    def test_benchmark_config_from_saved_dest_and_legacy(self):
+        # benchmark.config_from_saved dropped dest_cell (the silently-dead
+        # dest class fixed for checkpoint.config_from_payload in S5fix1):
+        # a dest checkpoint benchmarked through it served with dest off.
+        from combat.encounter.benchmark import config_from_saved
+        # Declared in the saved config dict (train writes cfg.__dict__).
+        got = config_from_saved({"dest_cell": True},
+                                Config(allies=2, dest_cell=False))
+        self.assertTrue(got.dest_cell)
+        self.assertEqual(2, got.allies)  # fallback geometry untouched
+        # Full payload: param-tree presence wins even when undeclared,
+        # exactly checkpoint.dest_cell_from_payload's contract.
+        dest_payload = {
+            "params": {"dest": (np.zeros((8, 560), np.float32),
+                                np.zeros((560,), np.float32))},
+            "config": {},
+        }
+        self.assertTrue(config_from_saved(dest_payload, Config()).dest_cell)
+        # Declared top-level on a full payload also counts.
+        declared = {"params": {}, "config": {}, "dest_cell": True}
+        self.assertTrue(config_from_saved(declared, Config()).dest_cell)
+        # Legacy payloads: no head, no declaration -> False unchanged,
+        # even under a dest-on fallback (dest is a fact about the params,
+        # not a benchmark override knob like the dice flags).
+        self.assertFalse(config_from_saved({}, Config()).dest_cell)
+        legacy = {"params": {"enc1": (np.zeros((1, 1), np.float32),)},
+                  "config": {"allies": 3}}
+        got = config_from_saved(legacy, Config(dest_cell=True))
+        self.assertFalse(got.dest_cell)
+        self.assertEqual(3, got.allies)
 
 
 if __name__ == "__main__":
