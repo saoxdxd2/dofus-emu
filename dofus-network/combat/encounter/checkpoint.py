@@ -10,9 +10,10 @@ Dest-cell contract: the flag is param-tree presence. A params dict carrying
 a `dest` head (alias `dest_cell`) *is* a dest checkpoint; `dest_cell` in the
 payload is the declared copy of that fact, checked against it on load. A
 declared-but-absent head is a broken contract and refused; an undeclared
-head still counts (old writers never declared anything). `Config` has no
-`dest_cell` field yet (env.py is the follow-up), so the flag rides the
-payload and the params, never the reconstructed config.
+head still counts (old writers never declared anything).
+`config_from_payload` folds the same fact into `Config.dest_cell`, so a
+loaded dest checkpoint serves with the dest mask/logits live instead of
+silently reverting to the legacy (flag-off) decode.
 """
 
 from __future__ import annotations
@@ -117,6 +118,11 @@ def config_from_payload(payload: Dict[str, Any]) -> Config:
         # the keys keep the pre-flag behaviour (False).
         sequential_casts=bool(saved.get("sequential_casts", False)),
         stochastic_damage=bool(saved.get("stochastic_damage", False)),
+        # Param-tree presence is the flag (see module docstring): a dest
+        # checkpoint reconstructed without this served every consumer
+        # (live_policy/es/preflight/labels/plan_benchmark) with dest off.
+        # Legacy payloads have no head and no declaration -> False.
+        dest_cell=dest_cell_from_payload(payload),
     )
 
 
