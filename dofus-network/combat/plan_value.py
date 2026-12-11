@@ -38,18 +38,34 @@ TABLE_KEYS = ("spell_ap", "spell_rmin", "spell_rmax", "spell_damage",
               "spell_heal", "spell_element", "spell_ally")
 
 # --- observation layouts (mirrors `train._normalize_layout/_layout_dims`) --
-# A layout is `(has_rules, has_mech, has_summons, has_powervec)`. At the
-# default 4 spells the widths are: legacy 49/9, mech 69/9, boss 67/13,
+# A layout is `(has_rules, has_mech, has_summons, has_powervec[, has_cell_obs])`.
+# At the default 4 spells the widths are: legacy 49/9, mech 69/9, boss 67/13,
 # summon 61/13, boss+mech 87/13, boss+summon 79/17, mech+summon 81/13,
-# boss+mech+summon 99/17, powervec variants +4 feat (53/9, 73/9, ...).
+# boss+mech+summon 99/17, powervec variants +4 feat (53/9, 73/9, ...), and
+# every cell_obs variant +5 feat with globals unchanged (54/9, 58/9, ...).
+# Canonical form: no cell flag -> the legacy 4-tuple, so every pre-S6
+# layout spelling/result compares equal unchanged.
 # `env.observe` presence-gates the widening: the mech block rides on all
 # `MECH_TABLES`, the summon block (+ pool globals) on all `SUMMON_TABLES`,
-# the rule block (+ rule globals) on `rule_kind` in the spec, and the
-# per-element power block on a 3-D `power` spec array. Allocating exactly
+# the rule block (+ rule globals) on `rule_kind` in the spec, the
+# per-element power block on a 3-D `power` spec array, and the own-cell
+# block on the `cell_obs` spec marker. Allocating exactly
 # the table set the layout names is what makes a 69/87-wide checkpoint
 # servable; allocating the legacy set for a wide checkpoint (or vice
 # versa) scores a different observation than the one it was trained on.
 LEGACY_LAYOUT = (False, False, False, False)
+
+
+def _canon_layout(flags) -> Tuple[bool, ...]:
+    """Canonical layout tuple for 3-5 flags (trailing cell=False drops)."""
+    five = (tuple(bool(v) for v in flags) + (False,) * 5)[:5]
+    return five if five[4] else five[:4]
+
+
+def _flags5(layout, spells: int = 4) -> Tuple[bool, bool, bool, bool, bool]:
+    """A layout spelling as the full 5-flag tuple (short forms pad False)."""
+    canon = normalize_layout(layout, spells)
+    return tuple(canon) + (False,) * (5 - len(canon))
 
 #: TB/TE tick columns. `env` gates them on the individual table names (no
 #: named tuple), and `live_adapter` emits them under its mech block, so the
@@ -82,8 +98,9 @@ _LAYOUT_NAMES = {
 
 def layout_dims(layout, spells: int = 4) -> Tuple[int, int]:
     """(per-actor features, globals) `env.observe` emits for `layout`."""
-    rules, mech, summons, powervec = normalize_layout(layout, spells)
+    rules, mech, summons, powervec, cell = _flags5(layout, spells)
     feat = 13 + (4 if powervec else 0) + (18 if rules else 0) \
+        + (5 if cell else 0) \
         + int(spells) * (9 + (5 if mech else 0) + (3 if summons else 0))
     glob = 9 + (4 if summons else 0) + (4 if rules else 0)
     return feat, glob
@@ -91,7 +108,8 @@ def layout_dims(layout, spells: int = 4) -> Tuple[int, int]:
 
 def _all_layouts():
     return tuple(
-        (rules, mech, summons, powervec)
+        _canon_layout((rules, mech, summons, powervec, cell))
+        for cell in (False, True)
         for rules in (False, True) for mech in (False, True)
         for summons in (False, True) for powervec in (False, True))
 
@@ -121,12 +139,13 @@ def layout_for_width(width, spells: int = 4):
 
 
 def normalize_layout(value, spells: int = 4):
-    """Canonical `(rules, mech, summons, powervec)` for any layout spelling.
+    """Canonical layout for any layout spelling.
 
     Accepts None (legacy), a `(feat, glob)` pair or bare feat count (via
-    `layout_for_width`), a 3-/4-tuple of flags, a train-style dict
-    (`rules`/`mech`/`summons`/`powervec`), or a name (`"mech"`,
-    `"boss+mech"`, `"49/9"`). Unknown widths raise `ValueError`: serving a
+    `layout_for_width`), a 3-/4-/5-tuple of flags, a train-style dict
+    (`rules`/`mech`/`summons`/`powervec`/`cell_obs`), or a name (`"mech"`,
+    `"boss+mech"`, `"49/9"`, any of those with a `+cell` suffix, or plain
+    `"cell"`). Unknown widths raise `ValueError`: serving a
     checkpoint under a guessed layout would score a different observation.
     """
     if value is None:
@@ -142,29 +161,39 @@ def normalize_layout(value, spells: int = 4):
         return lay
     if isinstance(value, str):
         text = value.strip().lower()
+        cell = False
+        if text == "cell":
+            return (False, False, False, False, True)
+        if text.endswith("+cell"):
+            cell = True
+            text = text[:-len("+cell")]
+        base = None
         if text in _LAYOUT_NAMES:
-            return _LAYOUT_NAMES[text]
-        if "/" in text:
+            base = _LAYOUT_NAMES[text]
+        elif "/" in text:
             feat, glob = text.split("/", 1)
-            lay = layout_for_width((int(feat), int(glob)), spells)
-            if lay is not None:
-                return lay
+            base = layout_for_width((int(feat), int(glob)), spells)
         elif text.isdigit():
-            return normalize_layout(int(text), spells)
+            base = normalize_layout(int(text), spells)
+        if base is not None:
+            return _canon_layout(tuple(base) + (cell,))
         raise ValueError(f"unknown observation layout {value!r}")
     if isinstance(value, dict):
         if any(k in value for k in ("rules", "has_rules", "boss_rules",
                                      "mech", "has_mech", "mechanics",
-                                     "summons", "has_summons", "summon")):
+                                     "summons", "has_summons", "summon",
+                                     "cell", "cell_obs", "has_cell")):
             def pick(*names, default=False):
                 for name in names:
                     if name in value:
                         return bool(value[name])
                 return default
-            return (pick("rules", "has_rules", "boss_rules"),
-                    pick("mech", "has_mech", "mechanics"),
-                    pick("summons", "has_summons", "summon"),
-                    pick("powervec", "power_vec", "power"))
+            return _canon_layout(
+                (pick("rules", "has_rules", "boss_rules"),
+                 pick("mech", "has_mech", "mechanics"),
+                 pick("summons", "has_summons", "summon"),
+                 pick("powervec", "power_vec", "power"),
+                 pick("cell", "cell_obs", "has_cell", "cellobs")))
         feat = value.get("feat", value.get("width", value.get("obs_width",
                        value.get("feat_dim"))))
         if feat is not None:
@@ -183,9 +212,8 @@ def normalize_layout(value, spells: int = 4):
                 f"no observation layout emits {items[0]}/{items[1]} at "
                 f"spells={spells}")
         return lay
-    if len(items) in (3, 4):
-        flags = tuple(bool(v) for v in items)
-        return flags + (False,) * (4 - len(flags))
+    if len(items) in (3, 4, 5):
+        return _canon_layout(tuple(bool(v) for v in items))
     raise ValueError(f"observation layout must be a width, flags, name or "
                      f"dict, got {value!r}")
 
@@ -232,7 +260,7 @@ def wide_table_keys(layout) -> Tuple[str, ...]:
     change no observation width, and `initial_state` creates their state
     from mere presence, zero columns staying inert.
     """
-    _rules, mech, summons, _powervec = normalize_layout(layout)
+    _rules, mech, summons, _powervec, _cell = _flags5(layout)
     keys = ["spell_dmg_min", "spell_dmg_max", "spell_ids"]
     if mech:
         keys += list(MECH_TABLES)
@@ -267,7 +295,8 @@ def wide_table_keys(layout) -> Tuple[str, ...]:
     keys += list(IMMUNITY_TABLES)
     keys += list(COOLDOWN_MOD_TABLES)
     keys += list(SELF_TABLES)
-    # The `rules` flag changes only the spec (rule columns), never tables.
+    # The `rules` flag changes only the spec (rule columns), never tables;
+    # the `cell` flag likewise (cell/cell_obs spec columns, no table keys).
     return tuple(keys)
 
 
@@ -823,14 +852,16 @@ def _allocate_encounter(cfg: Config, batch: int, obs_width=None,
     same keys, same order, same dtypes. A widened layout appends the wide
     table families after the legacy seven (see `wide_table_keys`), a
     per-element `power` spec when powervec, `monster_id`/`boss` spec
-    columns on every widened layout, and the `rule_*` spec columns when
-    the layout carries boss rules -- the presence gates `env.observe` and
-    `env.initial_state` key on, so the emitted observation width matches
-    the checkpoint that declared `obs_width`.
+    columns on every widened layout, the `rule_*` spec columns when
+    the layout carries boss rules, and `cell`/`cell_obs` spec columns
+    when it carries the own-cell block -- the presence gates
+    `env.observe` and `env.initial_state` key on, so the emitted
+    observation width matches the checkpoint that declared `obs_width`.
     """
     lay = normalize_layout(
         layout if layout is not None else obs_width, cfg.spells)
-    rules, _mech, _summons, powervec = lay
+    rules, _mech, _summons, powervec, cell = \
+        tuple(lay) + (False,) * (5 - len(lay))
     n = cfg.n_actors
     tables = {key: np.zeros((batch, n, cfg.spells), dtype=np.float32)
               for key in TABLE_KEYS if key not in ("spell_element", "spell_ally")}
@@ -871,6 +902,13 @@ def _allocate_encounter(cfg: Config, batch: int, obs_width=None,
             spec["rule_p1"] = np.zeros((batch, n), dtype=np.float32)
             spec["rule_p2"] = np.zeros((batch, n), dtype=np.float32)
             spec["rule_p3"] = np.zeros((batch, n), dtype=np.float32)
+        if cell:
+            # Own-cell block carriage (S6): per-actor cells (-1 padding)
+            # beside the batch marker the presence gate keys on. Written
+            # per row by `_fill_encounter`; absent layouts allocate no
+            # cell keys at all, so their spec stays byte-identical.
+            spec["cell"] = np.full((batch, n), -1, dtype=np.int32)
+            spec["cell_obs"] = np.ones((batch,), dtype=np.int32)
     return tables, spec
 
 
@@ -942,6 +980,10 @@ def _fill_encounter(board: Board, plan: TurnPlan, cfg: Config,
 
     player_cell = int(plan.final_cell)
     if player is not None:
+        if "cell" in spec:
+            # Cell-layout carriage: slot 0 is the board after `plan`,
+            # so it carries the plan's landing cell.
+            spec["cell"][index, 0] = player_cell
         hp[index, 0] = float(plan.final_hp.get(player.id, player.hp))
         max_hp[index, 0] = float(max(1, player.max_hp))
         ap_max[index, 0] = float(max(1, player.max_ap or board.my_ap))
@@ -962,6 +1004,8 @@ def _fill_encounter(board: Board, plan: TurnPlan, cfg: Config,
         fill_rows(0, rows)
 
     for offset, fighter in enumerate(enemies[:cfg.enemies], start=1):
+        if "cell" in spec:
+            spec["cell"][index, offset] = int(fighter.cell)
         hp[index, offset] = float(plan.final_hp.get(fighter.id, fighter.hp))
         max_hp[index, offset] = float(max(1, fighter.max_hp))
         ap_max[index, offset] = float(max(1, fighter.max_ap or fighter.ap))

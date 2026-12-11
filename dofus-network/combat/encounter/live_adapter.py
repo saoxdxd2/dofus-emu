@@ -3400,7 +3400,9 @@ class FightAdapter:
         # Grid mode (opt-in by presence): emit per-actor cell + arena_id only
         # when every slotted actor carries a recorded cell and an arena can be
         # resolved. Missing cell/map => no grid keys => pairwise replay/step,
-        # which is the documented fallback.
+        # which is the documented fallback. A grid spec also stamps the S6
+        # `cell_obs` marker, so grid packs carry the own-cell obs block;
+        # pairwise specs never do.
         cells = np.full((1, n), -1, dtype=np.int32)
         all_cells = True
         for idx, actor in enumerate(actors):
@@ -3423,6 +3425,7 @@ class FightAdapter:
                 _ga.get_arena(map_id, with_los=True)
                 spec["cell"] = cells
                 spec["arena_id"] = np.asarray([map_id], dtype=np.int32)
+                spec["cell_obs"] = np.ones((1,), dtype=np.int32)
             except Exception:
                 pass
         slot_spells = {ai: [r["spell_id"] for r in rows] for ai, rows in slots.items()}

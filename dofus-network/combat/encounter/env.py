@@ -69,10 +69,11 @@ _POINT_MIN_XY = _grid_arenas.POINT_MIN
 
 # Dest-cell raw-index semantics (S5 STEP-0 decision, option (b)
 # relative-offset decode): the 560 dest logits are NOT absolute cell
-# ids. `observe` carries no cell/coordinate/arena feature (actor head
-# `observe` below: same/alive/hp/ap/mp ratios, the nearest-enemy
-# distance scalar, initiative, power/resist; spell feats; side-mean
-# globals), so an absolute-id head is provably blind -- two boards
+# ids. `observe` legacy carries no cell/coordinate/arena feature
+# (actor head `observe` below: same/alive/hp/ap/mp ratios, the
+# nearest-enemy distance scalar, initiative, power/resist; spell
+# feats; side-mean globals), so an absolute-id head is provably
+# blind -- two boards
 # with identical obs but actors translated on different arenas share
 # one distribution over ids meaning different cells (w49-nnmore
 # SPEC SS2.1). Raw index k instead denotes the point-space
@@ -490,6 +491,57 @@ def _grid_ctx(state):
             "wstack": state["arena_walk_stack"],
             "nstack": state["arena_neigh_stack"],
             "row_valid": arena >= 0}
+
+
+def _cell_block(state, cfg, blind=()):
+    """[B, N, 5] own-cell block: [own_x, own_y, dx, dy, cell_valid].
+
+    The S6 presence-gated block `observe` end-appends iff the state carries
+    the `cell_obs` spec marker (stamped by `initial_state` from the spec,
+    rules-style -- never on `"cell" in state` alone, so grid-physics packs
+    keep their legacy width). `own_x/y` are the actor's lattice point
+    normalised by the point canvas (`_POINT_MIN_XY`, `POINT_W`/`POINT_H`);
+    `dx/dy` are the signed point-space displacement to the nearest living
+    enemy (the `dist_summary` enemy mask: alive, opposing team, valid
+    cell), Manhattan-selected on `_POINTS_XP` so training and serving
+    share one definition with no arena-stack dependency, scaled by
+    `cfg.max_dist` and clipped to [-1, 1]. Invalid own cell (-1 padding),
+    a missing `cell` column, or no living enemy read exact zeros in the
+    affected slots: (0, 0) displacement unambiguously means "none", since
+    co-location is impossible. `"cell"` in `blind` zeroes the block (the
+    ablation knob), widths unchanged.
+    """
+    team = state["team"]
+    batch, n = team.shape
+    if "cell" in state:
+        cell = jnp.asarray(state["cell"]).astype(jnp.int32)
+    else:
+        cell = jnp.full((batch, n), -1, dtype=jnp.int32)
+    valid = (cell >= 0) & (cell <= 559)
+    clip = jnp.clip(cell, 0, 559)
+    px = _POINTS_XP[clip, 0].astype(jnp.float32)
+    py = _POINTS_XP[clip, 1].astype(jnp.float32)
+    own_x = (px - float(_POINT_MIN_XY[0])) / float(max(_grid_arenas.POINT_W - 1, 1))
+    own_y = (py - float(_POINT_MIN_XY[1])) / float(max(_grid_arenas.POINT_H - 1, 1))
+    enemy = (state["alive"][:, None, :] & valid[:, None, :]
+             & (team[:, None, :] != team[:, :, None]))
+    dx_all = (_POINTS_XP[clip, 0][:, None, :] - _POINTS_XP[clip, 0][:, :, None]).astype(jnp.float32)
+    dy_all = (_POINTS_XP[clip, 1][:, None, :] - _POINTS_XP[clip, 1][:, :, None]).astype(jnp.float32)
+    manhattan = jnp.abs(dx_all) + jnp.abs(dy_all)
+    has_enemy = jnp.any(enemy, axis=2)
+    nearest = jnp.argmin(jnp.where(enemy, manhattan, 1e9), axis=2)
+    dx = jnp.take_along_axis(dx_all, nearest[:, :, None], axis=2)[:, :, 0]
+    dy = jnp.take_along_axis(dy_all, nearest[:, :, None], axis=2)[:, :, 0]
+    scale = float(cfg.max_dist) if float(cfg.max_dist) else 1.0
+    dx = jnp.clip(dx / scale, -1.0, 1.0) * has_enemy.astype(jnp.float32)
+    dy = jnp.clip(dy / scale, -1.0, 1.0) * has_enemy.astype(jnp.float32)
+    block = jnp.stack([own_x, own_y, dx, dy,
+                       valid.astype(jnp.float32)], axis=-1)
+    block = jnp.where(valid[:, :, None], block,
+                      jnp.zeros_like(block)).astype(jnp.float32)
+    if "cell" in blind:
+        block = block * 0.0
+    return block
 
 
 def _grid_pair(ctx, arena, ca, cb, stack_key="dstack", default=999):
@@ -1596,6 +1648,13 @@ def initial_state(spec: Dict[str, jax.Array],
         # Origin spell id of the current state-slot occupant, so a 406 can
         # dispel it by casting spell id (client removes by castingSpell.id).
         state["state_source"] = jnp.zeros((batch, cfg.n_actors))
+    if "cell_obs" in spec:
+        # S6 own-cell observation marker (presence-gated like rule_kind,
+        # references never value): forwarded into the state so `observe`
+        # end-appends the 5-dim cell block. Stamped by the allocation
+        # sites that build cell_obs packs; a spec without the key keeps
+        # its legacy width bit for bit, cell physics or not.
+        state["cell_obs"] = jnp.asarray(spec["cell_obs"]).astype(jnp.int32)
     if any(key in tables for key in (*DURATION_CUT_TABLES, *DISPEL_TABLES, *ROLL_CLAMP_TABLES, *STEAL_TABLES, *HOT_TABLES, *IMMUNITY_TABLES, *COOLDOWN_MOD_TABLES)):
         # Timers for the 1075/406/781-782/1044/HoT families, all physics-only.
         # *_source holds the origin casting spell id (from `spell_ids`) so 406
@@ -5000,7 +5059,7 @@ def observe(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
 
     `blind` zeroes named feature *blocks* while leaving the widths alone: `"mechanics"` clears the
     five kill/push/AP/MP/duration numbers per spell, `"summons"` the three body numbers, `"pool"` the
-    four swarm globals. This is the input-ablation knob, and it is not the same thing as zeroing the
+    four swarm globals, `"cell"` the five own-cell numbers (S6 block below). This is the input-ablation knob, and it is not the same thing as zeroing the
     table columns: `heuristic.py` prices an instant kill at 1e6 and `step` spends every one of those
     columns, so clearing the tables changes the world being played, while clearing the observation
     changes only what the network is told about it. Measured 2026-11-06: a corpus with the eight
@@ -5106,6 +5165,13 @@ def observe(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
     b, n, s_dim, f_dim = spell_feats.shape
     obs = jnp.concatenate(
         [base, spell_feats.reshape(b, n, s_dim * f_dim)], axis=-1)
+    # S6 own-cell block, end-appended after the spell block so every legacy
+    # feature keeps its index in every layout. Presence-gated on the
+    # `cell_obs` spec marker alone (never `"cell" in state`: grid physics
+    # stamps cells on packs that must keep their legacy width); a marked
+    # state without cells emits a zero block at the same width.
+    if "cell_obs" in state:
+        obs = jnp.concatenate([obs, _cell_block(state, cfg, blind)], axis=-1)
 
     ours = alive & same
     theirs = alive & ~same

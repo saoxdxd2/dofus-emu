@@ -237,12 +237,23 @@ action_layout_for_params = checkpoint_action_layout
 # Layout arithmetic mirrors `train._layout_dims` / `env.observe`'s presence
 # gates (kept local so this module stays importable without the training
 # stack; `plan_value` mirrors the same formulas for allocation). A layout is
-# `(has_rules, has_mech, has_summons, has_powervec)`; at 4 spells: legacy
-# 49/9, mech 69/9, boss 67/13, summon 61/13, boss+mech 87/13.
+# `(has_rules, has_mech, has_summons, has_powervec[, has_cell_obs])`; at 4
+# spells: legacy 49/9, mech 69/9, boss 67/13, summon 61/13, boss+mech 87/13,
+# and every cell_obs variant +5 feat (54/9, 74/9, 72/13, ...; globals
+# unchanged). Canonical form: a layout without the cell flag stays the
+# legacy 4-tuple, so every pre-S6 layout tuple compares equal unchanged;
+# only cell layouts carry the fifth flag.
 
-def _all_layouts() -> Tuple[Tuple[bool, bool, bool, bool], ...]:
+def _canon_layout(flags) -> Tuple[bool, ...]:
+    """Canonical layout tuple for 3-5 flags (trailing cell=False drops)."""
+    five = (tuple(bool(v) for v in flags) + (False,) * 5)[:5]
+    return five if five[4] else five[:4]
+
+
+def _all_layouts() -> Tuple[Tuple[bool, ...], ...]:
     return tuple(
-        (rules, mech, summons, powervec)
+        _canon_layout((rules, mech, summons, powervec, cell))
+        for cell in (False, True)
         for rules in (False, True) for mech in (False, True)
         for summons in (False, True) for powervec in (False, True))
 
@@ -250,12 +261,12 @@ def _all_layouts() -> Tuple[Tuple[bool, bool, bool, bool], ...]:
 def layout_dims(layout: Sequence[bool], spells: int = 4) -> Tuple[int, int]:
     """(per-actor features, globals) a layout emits at `spells` spell slots."""
     flags = tuple(bool(v) for v in layout)
-    if len(flags) == 3:
-        flags += (False,)
-    if len(flags) != 4:
-        raise ValueError(f"layout needs 3-4 flags, got {layout!r}")
-    rules, mech, summons, powervec = flags
+    if len(flags) < 3 or len(flags) > 5:
+        raise ValueError(f"layout needs 3-5 flags, got {layout!r}")
+    rules, mech, summons, powervec, cell = \
+        flags + (False,) * (5 - len(flags))
     feat = 13 + (4 if powervec else 0) + (18 if rules else 0) \
+        + (5 if cell else 0) \
         + int(spells) * (9 + (5 if mech else 0) + (3 if summons else 0))
     glob = 9 + (4 if summons else 0) + (4 if rules else 0)
     return feat, glob
@@ -294,22 +305,25 @@ def _key_set(keys) -> frozenset:
 
 
 def emitted_layout(table_keys, spec_keys=(), power_ndim: int = 2
-                   ) -> Tuple[bool, bool, bool, bool]:
+                   ) -> Tuple[bool, ...]:
     """Layout implied by an emitted table/spec set, `env.observe`-style.
 
     Presence gates exactly as the environment applies them: rules iff
     `rule_kind` is in the spec, mech iff every `MECH_TABLES` column is
     emitted, summons iff every `SUMMON_TABLES` column is, powervec iff the
-    spec `power` array is 3-D. Physics-only tables (triggered/state/limit/
-    buff/...) never widen the observation, so they do not enter the layout.
+    spec `power` array is 3-D, cell_obs iff the `cell_obs` marker is in
+    the spec (never on `cell` alone: grid physics stamps cells without
+    widening). Physics-only tables (triggered/state/limit/buff/...) never
+    widen the observation, so they do not enter the layout.
     """
     from combat.encounter.env import MECH_TABLES, SUMMON_TABLES
     tables = _key_set(table_keys)
     spec = _key_set(spec_keys)
-    return ("rule_kind" in spec,
-            all(key in tables for key in MECH_TABLES),
-            all(key in tables for key in SUMMON_TABLES),
-            int(power_ndim) == 3)
+    return _canon_layout(("rule_kind" in spec,
+                          all(key in tables for key in MECH_TABLES),
+                          all(key in tables for key in SUMMON_TABLES),
+                          int(power_ndim) == 3,
+                          "cell_obs" in spec))
 
 
 def admit_for_width(width, table_keys, spec_keys=(), spells: int = 4,

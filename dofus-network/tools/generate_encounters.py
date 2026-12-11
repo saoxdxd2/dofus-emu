@@ -561,6 +561,13 @@ def main() -> int:
         # `_pack_row_source` reads them off the spec like hp/power.
         for _ck in DEFAULT_REGIME_SPEC_KEYS:
             rows[_ck] = []
+    if args.grid:
+        # Grid-mode carriage off the adapter spec: per-actor cells, the
+        # arena id and the S6 `cell_obs` marker, registered only under
+        # --grid so legacy packs keep their exact key set.
+        # `_pack_row_source` reads them off the spec like hp/power.
+        for _gk in ("cell", "arena_id", "cell_obs"):
+            rows[_gk] = []
     meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [], "first_team": []}
     band_lo, band_hi = args.player_level - 5, args.player_level + 15
 

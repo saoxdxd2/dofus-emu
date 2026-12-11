@@ -242,6 +242,99 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual("generalist", self.policy.model_source)
 
 
+class CellObsLayoutTests(unittest.TestCase):
+    """S6: the 5th (cell_obs) layout flag. Legacy layouts keep their exact
+    widths and 4-tuple canonical form; cell layouts are +5 feat with the
+    same globals, collision-free against every legacy width at 4 spells,
+    and a cell checkpoint is admitted only on a cell binding."""
+
+    LEGACY64 = {49, 53, 61, 65, 67, 69, 71, 73, 79, 81, 83, 85, 87, 91, 99, 103}
+    CELL64 = {54, 58, 66, 70, 72, 74, 76, 78, 84, 86, 88, 90, 92, 96, 104, 108}
+
+    def test_width_enumeration_collision_free_at_4_spells(self):
+        from combat import plan_value
+
+        layouts = class_registry._all_layouts()
+        self.assertEqual(32, len(layouts))
+        dims = [class_registry.layout_dims(lay, 4) for lay in layouts]
+        self.assertEqual(32, len(set(dims)))                    # (feat, glob)
+        self.assertEqual(32, len({d[0] for d in dims}))         # feat alone
+        legacy = {d[0] for lay, d in zip(layouts, dims) if len(lay) == 4}
+        cell = {d[0] for lay, d in zip(layouts, dims) if len(lay) == 5}
+        self.assertEqual(self.LEGACY64, legacy)
+        self.assertEqual(self.CELL64, cell)
+        self.assertEqual({w + 5 for w in legacy}, cell)
+        self.assertFalse(legacy & cell)
+        # The plan_value mirror resolves the same widths to the same tuples.
+        for lay, (feat, glob) in zip(layouts, dims):
+            self.assertEqual(lay, plan_value.layout_for_width((feat, glob)))
+            self.assertEqual(lay, class_registry.layout_for_width((feat, glob)))
+
+    def test_layout_dims_formula_sane_at_spells_1_to_6(self):
+        from combat import plan_value
+
+        for spells in range(1, 7):
+            for lay in class_registry._all_layouts():
+                rules, mech, summons, powervec, cell = \
+                    tuple(lay) + (False,) * (5 - len(lay))
+                want = (13 + (4 if powervec else 0) + (18 if rules else 0)
+                        + (5 if cell else 0)
+                        + spells * (9 + (5 if mech else 0)
+                                    + (3 if summons else 0)),
+                        9 + (4 if summons else 0) + (4 if rules else 0))
+                self.assertEqual(want, class_registry.layout_dims(lay, spells))
+                self.assertEqual(want, plan_value.layout_dims(lay, spells))
+
+    def test_spellings_pad_the_cell_flag_false(self):
+        from combat import plan_value
+
+        self.assertEqual((True, False, False, False),
+                         plan_value.normalize_layout((True, False, False)))
+        self.assertEqual((True, False, False, False, True),
+                         plan_value.normalize_layout((True, False, False, False, True)))
+        self.assertEqual((True, False, False, False, True),
+                         plan_value.normalize_layout("boss+cell"))
+        self.assertEqual((False, False, False, False, True),
+                         plan_value.normalize_layout({"cell_obs": True}))
+        self.assertEqual((False, False, False, False),
+                         class_registry.layout_for_width((49, 9)))
+        self.assertEqual((False, False, False, False, True),
+                         class_registry.layout_for_width((54, 9)))
+
+    def test_cell_checkpoint_admitted_only_on_cell_layout(self):
+        from combat import plan_value
+
+        cfg = Config()
+        cell_tables, cell_spec = plan_value._allocate_encounter(
+            cfg, 1, obs_width=54)
+        legacy_tables, legacy_spec = plan_value._allocate_encounter(cfg, 1)
+        params54 = _synthetic_params(54, 9)
+        admitted, detail = class_registry.admit_checkpoint(
+            params54, cell_tables, cell_spec)
+        self.assertTrue(admitted, detail)
+        self.assertEqual("ok", detail["reason"])
+        self.assertEqual((False, False, False, False, True),
+                         detail["emitted_layout"])
+        with self.assertLogs("combat.encounter.class_registry",
+                             level="WARNING"):
+            admitted, detail = class_registry.admit_checkpoint(
+                params54, legacy_tables, legacy_spec)
+        self.assertFalse(admitted)
+        self.assertEqual("width_mismatch", detail["reason"])
+        self.assertEqual((54, 9), detail["width"])
+        self.assertEqual((49, 9), detail["emitted_width"])
+        # And the legacy direction: 49 admitted on legacy, refused on cell.
+        admitted, detail = class_registry.admit_checkpoint(
+            _synthetic_params(49, 9), legacy_tables, legacy_spec)
+        self.assertTrue(admitted, detail)
+        with self.assertLogs("combat.encounter.class_registry",
+                             level="WARNING"):
+            admitted, detail = class_registry.admit_checkpoint(
+                _synthetic_params(49, 9), cell_tables, cell_spec)
+        self.assertFalse(admitted)
+        self.assertEqual("width_mismatch", detail["reason"])
+
+
 def _spawn_poll_payload(*, enemy_hp, fight_id=77, publish_fight=True,
                         round_=3, my_id=1, enemy_id=42) -> dict:
     """One live poll in the warmup payload's shape, foe max_hp unpublished."""

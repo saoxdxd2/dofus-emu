@@ -1166,6 +1166,9 @@ def build(samples: int, seed: int, max_enemies: int = 4,
             arena_ids[b] = aid
         spec["cell"] = cells
         spec["arena_id"] = arena_ids
+        # S6 own-cell marker: a grid pack's spec carries it, so `observe`
+        # end-appends the 5-dim cell block; non-grid packs never stamp it.
+        spec["cell_obs"] = np.ones((samples,), dtype=np.int32)
     data = {**tables, **spec, "_classes": np.asarray(meta_classes)}
     if allies > 1:
         data["_party_classes"] = party_classes
