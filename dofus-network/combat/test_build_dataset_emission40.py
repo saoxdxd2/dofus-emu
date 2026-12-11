@@ -42,6 +42,7 @@ PRICED_ROW = {
     # w49 wave2 priced keys (CONTRACT_WAVE2 below): the Touch-row shape
     # the enemy write loop must flow into the wave2 tables.
     "buff_ap": 1.0, "buff_power": 4.0, "buff_resist": [0.0, 1.0, 0.0, 0.0, 2.0],
+    "buff_duration": 7.0,
     "range_delta": 3.0, "range_can_boost": 0.0,
     "teleport_kind": 2.0, "zone_kind": 1.0,
     "test_los": 1.0, "cast_in_diagonal": 1.0,
@@ -54,6 +55,7 @@ PRICED_ROW = {
 CONTRACT_WAVE2 = ("spell_buff_ap", "spell_buff_mp", "spell_buff_power",
                   "spell_buff_range", "spell_buff_resist",
                   "spell_buff_shield", "spell_buff_active",
+                  "spell_buff_duration",
                   "spell_range_delta", "spell_range_spell_delta",
                   "spell_range_spell", "spell_range_steal",
                   "spell_range_lock", "spell_range_lock_spell",
@@ -140,6 +142,10 @@ class ContractEmissionTests(unittest.TestCase):
             if col not in CONTRACT or key == "self_damage_elem":
                 continue
             self.assertEqual(want, float(tables[col][0, 0, 0]), col)
+        # Wave2 player-loop spot checks (the generic WAVE2 write):
+        # exact buff armed rounds + a telezone value off the priced row.
+        self.assertEqual(7.0, float(tables["spell_buff_duration"][0, 0, 0]))
+        self.assertEqual(2.0, float(tables["spell_teleport_kind"][0, 0, 0]))
         np.testing.assert_array_equal(
             tables["spell_self_damage_elem"][0, 0, 0],
             np.array([0, 0, 7, 0, 0], dtype=np.float32))

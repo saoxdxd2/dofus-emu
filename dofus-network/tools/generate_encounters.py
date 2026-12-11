@@ -95,9 +95,14 @@ PHYSICS_DEFAULTS = {col: (-1.0 if col == "spell_cooldown_set" else 0.0)
 # their exact key set. `spell_buff_resist` is the per-element vector
 # [B, N, S, 5]; `spell_buff_active` is per-target [B, N, S, N] (all-zero
 # from the adapter: no already-buffed state at row-build time).
+# `spell_buff_duration` [B, N, S] is the exact buff armed rounds (last
+# priced buff row's duration, -1 permanent verbatim; env reads 0 as its
+# spell_duration fallback), so a buff whose turns differ from the
+# mechanic-max spell_duration arms its own rounds in regen packs.
 BUFF_COLUMNS = (
     "spell_buff_ap", "spell_buff_mp", "spell_buff_power", "spell_buff_range",
     "spell_buff_resist", "spell_buff_shield", "spell_buff_active",
+    "spell_buff_duration",
 )
 HOT_COLUMNS = (
     "spell_triggered_start_of_turn_heal", "spell_triggered_end_of_turn_heal",
@@ -114,6 +119,28 @@ HOT_COLUMNS = (
 GRID_ALIGN_COLUMNS = (
     "spell_test_los", "spell_cast_in_line", "spell_cast_in_diagonal",
     "spell_range_can_boost",
+)
+
+# w49 telezone/range carriage (live_adapter emits the teleport/swap/
+# carry/throw/zone family and the range-modifier amounts only under
+# mech_tables=True, priced by mechanics.telezone_columns_for_effects /
+# range_columns_for_effects in mechanic_columns_jsonl). These were
+# never registered here, so --mech-tables packs silently dropped them
+# at savez and teleport/range mechanics stayed dead in generated packs
+# (regenprep blocker 1). Registered only under --mech-tables like every
+# other optional column, so legacy packs keep their exact key set;
+# values flow from the adapter tables through `_pack_row_source` in
+# both write loops (boss and non-boss) like every other mech column.
+# `spell_range_can_boost` already rides GRID_ALIGN_COLUMNS above.
+TELEZONE_COLUMNS = (
+    "spell_teleport_kind", "spell_teleport_ref", "spell_swap",
+    "spell_carry", "spell_throw", "spell_zone_kind", "spell_zone_radius",
+    "spell_zone_damage", "spell_zone_spell", "spell_zone_endturn",
+    "spell_zone_duration", "spell_zone_elem",
+)
+RANGE_COLUMNS = (
+    "spell_range_delta", "spell_range_spell_delta", "spell_range_spell",
+    "spell_range_steal", "spell_range_lock", "spell_range_lock_spell",
 )
 
 # w42/w49 player-stat ladder, slow-descent order: the user-declared
@@ -483,9 +510,19 @@ def main() -> int:
     # player loadout from first harvested fight
     first = json.loads(sorted((GG / "live_fights").glob("fight_*.json"))[0].read_text(encoding="utf-8"))
     player_spells = first.get("spells") or []
+    # The harvested kit's weapon row (capture spell_id 0, `is_weapon`,
+    # effect-100 weapon-hit line): breed books carry class spells only,
+    # so a `--class-name` kit built from the breed table alone silently
+    # drops the weapon spell the harvested character actually casts.
+    # `kit_for_level` re-appends this exact row (fallback: the
+    # spells.jsonl id-0 level row), and `player_kit_pins` retains it.
+    harvested_weapon = next(
+        (dict(sp) for sp in player_spells
+         if sp.get("is_weapon") or sp.get("id") == 0), None)
     class_spell_ids = None
     kit_cache = {}
     pins_cache = {}
+    by_spell = {}
 
     def player_pins_for(level, kit_rows):
         """Player-slot retention pins for a class kit at `level`.
@@ -493,9 +530,10 @@ def main() -> int:
         Returns {0: [...]} -- slot 0 is the player; enemy slots never
         receive pins (enemy generation is untouched). The pin list is
         `FightAdapter.player_kit_pins`'s retention policy (1 kill /
-        1 heal / 1 summon guaranteed within the 4-spell cap when the
-        class book carries that mechanic at this level; mixed
-        heal+damage spells count as heal-retained), cached per level
+        1 heal / 1 summon / 1 weapon / 1 power-buff guaranteed within
+        the 4-spell cap when the class book carries that mechanic at
+        this level, in that pin order; mixed heal+damage spells count
+        as heal-retained), cached per level
         because boss packs span levels 100..200. No class kit (the
         harvested level-20 character) -> {}: legacy packs unchanged.
         """
@@ -524,6 +562,27 @@ def main() -> int:
                              "ap_cost": lv.get("ap_cost"),
                              "min_range": lv.get("min_range"),
                              "range": lv.get("range")})
+            # Weapon retention at the source: breed books carry no
+            # weapon spell, so append the harvested kit's weapon row
+            # (spell_id 0, effect-100 line) verbatim when present,
+            # else the spells.jsonl id-0 level row at this level.
+            # `player_kit_pins` then guarantees it a slot; without the
+            # row here there is nothing for the pin to retain.
+            if all(r["id"] != 0 for r in rows):
+                if harvested_weapon is not None:
+                    rows.append(dict(harvested_weapon))
+                elif by_spell.get(0) and by_spell[0].get("levels"):
+                    sp0 = by_spell[0]
+                    elig0 = [lv for lv in sp0["levels"]
+                             if (lv.get("min_player_level") or 0) <= level]
+                    lv0 = (max(elig0, key=lambda x: x.get("min_player_level") or 0)
+                           if elig0 else sp0["levels"][0])
+                    rows.append({"id": 0, "name": "spell0", "level": 1,
+                                 "spell_level_id": lv0["level_id"],
+                                 "ap_cost": lv0.get("ap_cost"),
+                                 "min_range": lv0.get("min_range"),
+                                 "range": lv0.get("range"),
+                                 "is_weapon": True})
             kit_cache[level] = rows
         return kit_cache[level]
 
@@ -543,7 +602,9 @@ def main() -> int:
             if not line.strip():
                 continue
             sp = json.loads(line)
-            if sp["spell_id"] in class_spell_ids:
+            # id 0 rides along as the weapon-row fallback for
+            # `kit_for_level` when the harvested kit carries no weapon.
+            if sp["spell_id"] in class_spell_ids or sp["spell_id"] == 0:
                 by_spell[sp["spell_id"]] = sp
         player_spells = kit_for_level(args.player_level)
         print(f"class kit {args.class_name}: {len(player_spells)} spells at level {args.player_level}")
@@ -616,7 +677,10 @@ def main() -> int:
         # widens on, the TB/TE tick columns, the state-id columns, the
         # summon columns, the physics-only shield column, the
         # physics-only erosion columns (effect 776), the w35/w36
-        # PHYSICS_COLUMNS, the BUFF_COLUMNS and the HOT_COLUMNS. Registering
+        # PHYSICS_COLUMNS, the BUFF_COLUMNS and the HOT_COLUMNS, the
+        # GRID_ALIGN_COLUMNS, and the TELEZONE_COLUMNS + RANGE_COLUMNS
+        # (teleport/swap/carry/throw/zone + range-modifier amounts).
+        # Registering
         # only the five left generated packs
         # without ticks/state/summons even though the adapter computed them.
         # Gated on the flag exactly like the adapter, so legacy packs keep
@@ -635,7 +699,8 @@ def main() -> int:
                     "spell_max_cast_target", "spell_max_cast_fight",
                     "spell_initial_cooldown", "spell_global_cooldown",
                     "spell_min_cast_interval") + PHYSICS_COLUMNS \
-                + BUFF_COLUMNS + HOT_COLUMNS + GRID_ALIGN_COLUMNS:
+                + BUFF_COLUMNS + HOT_COLUMNS + GRID_ALIGN_COLUMNS \
+                + TELEZONE_COLUMNS + RANGE_COLUMNS:
             rows[_mk] = []
     _preset_regime = regime_for_stats_preset(args.stats_preset)
     if _preset_regime is not None:

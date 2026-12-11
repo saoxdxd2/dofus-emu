@@ -68,16 +68,37 @@ PHYSICS_COLUMNS = (
 # (env.HOT_TABLES): generated packs must register them under the same flag.
 BUFF_COLUMNS = ("spell_buff_ap", "spell_buff_mp", "spell_buff_power",
                 "spell_buff_range", "spell_buff_resist", "spell_buff_shield",
-                "spell_buff_active")
+                "spell_buff_active", "spell_buff_duration")
 HOT_COLUMNS = ("spell_triggered_start_of_turn_heal",
                "spell_triggered_end_of_turn_heal")
+
+# Grid-alignment carriage + range boostability gate the adapter emits
+# under mech_tables=True (tools/generate_encounters.GRID_ALIGN_COLUMNS).
+GRID_ALIGN_COLUMNS = ("spell_test_los", "spell_cast_in_line",
+                      "spell_cast_in_diagonal", "spell_range_can_boost")
+
+# Teleport/swap/carry/throw/zone family + range-modifier amounts the
+# adapter emits under mech_tables=True
+# (tools/generate_encounters.TELEZONE_COLUMNS / RANGE_COLUMNS, env
+# ZONE_TABLES / BUFF_POOL_TABLES consumption): generated packs dropped
+# these at savez until registered (regenprep blocker 1).
+TELEZONE_COLUMNS = ("spell_teleport_kind", "spell_teleport_ref",
+                    "spell_swap", "spell_carry", "spell_throw",
+                    "spell_zone_kind", "spell_zone_radius",
+                    "spell_zone_damage", "spell_zone_spell",
+                    "spell_zone_endturn", "spell_zone_duration",
+                    "spell_zone_elem")
+RANGE_COLUMNS = ("spell_range_delta", "spell_range_spell_delta",
+                 "spell_range_spell", "spell_range_steal",
+                 "spell_range_lock", "spell_range_lock_spell")
 
 # Every optional column a --mech-tables generated pack carries. Kept apart
 # from OPTIONAL_MECH_COLUMNS above, which is shared with the build_dataset
 # parity pin at the bottom of this file (build_dataset emits the physics
 # columns but not the buff/HoT ones).
 GENERATED_MECH_COLUMNS = OPTIONAL_MECH_COLUMNS + CAST_LIMIT_COLUMNS \
-    + PHYSICS_COLUMNS + BUFF_COLUMNS + HOT_COLUMNS
+    + PHYSICS_COLUMNS + BUFF_COLUMNS + HOT_COLUMNS + GRID_ALIGN_COLUMNS \
+    + TELEZONE_COLUMNS + RANGE_COLUMNS
 
 # Columns whose pack shape carries a trailing element axis. Membership in
 # ELEM_COLUMNS is NOT this set: it also holds the scalar summon-damage and
@@ -277,6 +298,43 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
         for pack in (self.sram_mech, self.sadida_mech, self.feca_mech):
             self.assertEqual(0, int(np.count_nonzero(pack["spell_buff_active"])))
 
+    def test_mech_tables_carry_nonzero_telezone_range_buff_duration(self):
+        # Registration alone would pass with all-zero telezone/range
+        # columns; shipped kits carry priced teleport/range/buff rows,
+        # and the exact buff armed rounds reach the pack (w49-gereg).
+        hits = sum(int(np.count_nonzero(pack[k]))
+                   for pack in (self.sram_mech, self.sadida_mech,
+                                self.feca_mech)
+                   for k in TELEZONE_COLUMNS + RANGE_COLUMNS)
+        self.assertGreater(hits, 0,
+                           "telezone/range pricing must reach generated packs")
+        hits = sum(int(np.count_nonzero(pack["spell_buff_duration"]))
+                   for pack in (self.sram_mech, self.sadida_mech,
+                                self.feca_mech))
+        self.assertGreater(hits, 0,
+                           "spell_buff_duration must reach generated packs")
+
+    def test_mech_registration_is_additive_over_the_legacy_pack(self):
+        # Same seed/samples/class: --mech-tables adds exactly the
+        # optional mech columns over the legacy key set (no RNG draws,
+        # no board/kit divergence) -- the encounters and kits are the
+        # legacy ones, key for key. The mech-priced legacy spell
+        # columns (spell_damage / spell_dmg_min / spell_dmg_max /
+        # spell_ally) reprice under mech pricing by pre-existing
+        # design (TB/TE split, pure-buff ally flip) and are pinned
+        # equal only on the identity/board keys here.
+        mech, legacy = self.sram_mech_a, self.sram_legacy
+        self.assertEqual(set(LEGACY_KEYS) | set(GENERATED_MECH_COLUMNS),
+                         set(mech))
+        self.assertLessEqual(set(legacy), set(mech))
+        for key in legacy:
+            self.assertEqual(legacy[key].shape, mech[key].shape, key)
+        for key in ("spell_ids", "monster_id", "hp", "max_hp", "level",
+                    "group", "first_team", "_classes", "initiative",
+                    "alive", "spell_ap", "spell_rmin", "spell_rmax",
+                    "spell_element", "spell_heal"):
+            np.testing.assert_array_equal(mech[key], legacy[key], err_msg=key)
+
     def test_legacy_mode_key_set_is_the_pre_fix_set(self):
         self.assertEqual(LEGACY_KEYS, frozenset(self.sram_legacy))
         for col in GENERATED_MECH_COLUMNS:
@@ -441,8 +499,15 @@ class KitPinTests(unittest.TestCase):
     (7467, mixed only), Eniripsa, Sadida, Foggernaut. Priced summon in
     13/16 (all but Feca/Sram/Iop); Sram's double (74, effect 180) is
     summon-RETENTION-only since w49-summonretain (no species priced).
-    Feca carries none of the three, so its pin list is empty and its kit
-    is the legacy damage-top-4.
+    The weapon (effect-100 line, spell 0) and power-buff (effect 138,
+    priced `buff_power > 0`) categories join the same pin list
+    (w49-iopfix): no breed book carries effect 100, so GE appends the
+    harvested weapon row to every class kit; 12/16 books carry a
+    power-buff spell (Feca 422-class rows, Iop 8137 `Power`, Sram 68,
+    ...). Feca carries none of kill/heal/summon, so its
+    pre-w49-iopfix pin list was empty and its kit was the legacy
+    damage-top-4 [9747, 8, 19, 9]; it now pins weapon + power-buff
+    ahead of the damage fill.
     """
 
     @classmethod
@@ -455,6 +520,7 @@ class KitPinTests(unittest.TestCase):
         cls.eca = _generate(tmp / "eca.npz", "Ecaflip", 8, mech=True)
         cls.eni = _generate(tmp / "eni.npz", "Eniripsa", 8, mech=True)
         cls.feca = _generate(tmp / "feca.npz", "Feca", 8, mech=False)
+        cls.iop = _generate(tmp / "iop.npz", "Iop", 8, mech=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -493,11 +559,41 @@ class KitPinTests(unittest.TestCase):
         self.assertTrue(bool((pack["spell_heal"][:, 0, :].max(axis=1) > 0).all()))
         self.assertTrue(bool((pack["spell_kill"][:, 0, :].max(axis=1) == 1.0).all()))
 
-    def test_unpinned_class_kit_unchanged_vs_base(self):
-        # Feca: no kill/heal/summon in book -> pins {} -> legacy kit.
-        # Fixture (every row): base f3924d6, seed 11, samples=8.
+    def test_weapon_and_power_buff_retained_iop_default(self):
+        # w49-iopfix, Iop at the GE default player level 20 (fixture:
+        # seed 11, samples=8, mech tables). Before this wave the
+        # damage-ranked top-4 was [8293, 8093, 8139, 8295] on every
+        # row: the weapon spell (id 0, effect-100 line, harvested
+        # `is_weapon` row) was dropped at kit construction (breed
+        # books carry class spells only) and the power-buff spell
+        # 8137 `Power` (effect 138) ranked 0 damage and was crowded
+        # out, so actor-0 `spell_buff_power` was all-zero. Now the
+        # weapon pin replaces the lowest-ranked damage spell and the
+        # power-buff pin the next: [0, 8137, 8293, 8093], with the
+        # 8137 slot carrying its priced buff_power (> 0).
+        ids = self._player_ids(self.iop)
+        want = np.tile(np.array([0, 8137, 8293, 8093]),
+                       (ids.shape[0], 1))
+        np.testing.assert_array_equal(ids, want)
+        for b, s in np.argwhere(ids == 8137):
+            self.assertGreater(
+                float(self.iop["spell_buff_power"][b, 0, s]), 0.0,
+                "8137 slot must carry nonzero spell_buff_power")
+        for b, s in np.argwhere(ids == 0):
+            self.assertGreater(float(self.iop["spell_damage"][b, 0, s]),
+                               0.0, "weapon slot must price damage > 0")
+            self.assertEqual(0.0, float(self.iop["spell_element"][b, 0, s]),
+                             "weapon-hit line is neutral (element 0)")
+
+    def test_unpinned_mechanics_class_kit_weapon_buff_diff_only(self):
+        # Feca: no kill/heal/summon in book. Pre-w49-iopfix fixture
+        # (every row): base f3924d6, seed 11, samples=8 -> legacy
+        # damage-top-4 [9747, 8, 19, 9]. The only diff now is the
+        # enumerated retention: weapon 0 replaces 9 (lowest-ranked
+        # damage spell), power-buff 20 replaces 19 (next) -- shared
+        # keys/shapes otherwise unchanged (retention-only diff).
         ids = self._player_ids(self.feca)
-        want = np.tile(np.array([9747, 8, 19, 9]), (ids.shape[0], 1))
+        want = np.tile(np.array([0, 20, 9747, 8]), (ids.shape[0], 1))
         np.testing.assert_array_equal(ids, want)
 
 
@@ -521,7 +617,7 @@ class DefaultSummonRetentionTests(unittest.TestCase):
       `live_adapter._SUMMON_RETENTION_IDS`);
     * slot budget invariant: exactly 4 player spell slots per board.
     Feca (no kill/heal/summon in book) is already pinned byte-exact by
-    `KitPinTests.test_unpinned_class_kit_unchanged_vs_base`.
+    `KitPinTests.test_unpinned_mechanics_class_kit_weapon_buff_diff_only`.
     """
 
     @classmethod
@@ -574,8 +670,12 @@ class DefaultSummonRetentionTests(unittest.TestCase):
         self.assertEqual(4, ids.shape[1])
         self.assertTrue(bool((ids == 74).any(axis=1).all()),
                         f"Sram double 74 crowded out: {ids.tolist()}")
-        self.assertTrue(bool((ids != 0).all()),
-                        "default kit must fill all 4 slots with real spells")
+        # w49-iopfix dedupe: spell 0 is the retained weapon row GE
+        # appends to every class kit (not padding), so the pre-iopfix
+        # "(ids != 0).all()" fill assertion is replaced by the weapon
+        # pin's presence alongside the summon pin.
+        self.assertTrue(bool((ids == 0).any(axis=1).all()),
+                        f"weapon spell 0 crowded out: {ids.tolist()}")
 
     def test_double_only_spell_is_summon_pinned(self):
         # Synthetic pins unit: a pure-180 spell (no kill rider) is

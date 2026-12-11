@@ -1345,6 +1345,15 @@ def _rank_damage(row: dict) -> float:
 # pull 6/1042/3029; summon 181/1011); AP/MP variations cannot be typed without
 # the effects vocabulary.
 _KILL_IDS = {141}
+# Weapon-hit line: effect 100 is the "(Neutral damage)" id every weapon
+# class carries (`advisor/build_effect_map.py`'s curated weapon_damage
+# mapping) and the id on capture weapon rows (`is_weapon=True`, spell_id
+# 0, e.g. level 10461). No breed book carries it operator-side -- breed
+# kits are class spells only -- so an unpinned damage-ranked top-4 always
+# crowds the ~5.5-damage weapon row out; the player-kit pin below keeps
+# the weapon castable when the kit source actually carries it (harvested
+# kits, and the weapon row generate_encounters appends to class kits).
+_WEAPON_HIT_IDS = {100}
 # 1103 is ACTION_FIGHT_PUSH_NO_DAMAGE ("Pushes back #1 cell(s)", byte-identical
 # template to 5); 3029 is ACTION_CHARACTER_PULL_WITH_DAMAGE ("Attracts by #1
 # cell(s)"). Both classify in mechanics.NAMED_KIND too; the explicit sets keep
@@ -1539,6 +1548,7 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "zone_endturn": 0.0, "zone_duration": 0.0, "zone_elem": 0.0,
            "aura": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
            "cast_in_diagonal": 0.0,
+           "buff_duration": 0.0,
            "erosion_pct": 0.0, "erosion_duration": 0.0}
     expanded = _expand_effects(level_row, level_row.get("effects") or [],
                                level_resolver)
@@ -1567,6 +1577,7 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
                 "buff_power": buff["buff_power"],
                 "buff_range": buff["buff_range"],
                 "buff_resist": list(buff["buff_resist"]),
+                "buff_duration": buff.get("buff_duration", 0.0),
                 "buff_shield": buff["buff_shield"]})
     # Erosion bonus (776) off the same expanded list (see
     # `mechanics.erosion_columns_for_effects`); exec-carried rows lump
@@ -1756,6 +1767,11 @@ def _apply_buff_columns(row: dict, mech: dict) -> dict:
     row["buff_power"] = float(mech.get("buff_power", 0.0) or 0.0)
     row["buff_range"] = float(mech.get("buff_range", 0.0) or 0.0)
     row["buff_resist"] = [float(x) for x in (mech.get("buff_resist") or [0.0] * 5)]
+    # Exact buff armed rounds (last priced buff row's duration, -1
+    # permanent verbatim -- `-1.0 or 0.0` keeps -1.0): the buff/range
+    # pools arm from this when carried, else fall back to `duration`.
+    # 0.0 on a row pricing no buff row, so the fallback is preserved.
+    row["buff_duration"] = float(mech.get("buff_duration", 0.0) or 0.0)
     row["buff_shield"] = float(mech.get(
         "buff_shield", mech.get("shield_points", 0.0)) or 0.0)
     if (row["buff_ap"] > 0 or row["buff_mp"] > 0 or row["buff_power"] > 0
@@ -1992,6 +2008,7 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_buff_power", "buff_power"),
     ("spell_buff_range", "buff_range"),
     ("spell_buff_shield", "buff_shield"),
+    ("spell_buff_duration", "buff_duration"),
     ("spell_summon_bodies", "summon_bodies"),
     ("spell_summon_hp", "summon_hp"),
     ("spell_summon_damage", "summon_damage"),
@@ -2850,7 +2867,8 @@ class FightAdapter:
         return [r for r, _cond in picked]
 
     def player_kit_pins(self, player_spells: List[dict]) -> List[int]:
-        """Retention pins for the player slot (slot 0): [kill?, heal?, summon?].
+        """Retention pins for the player slot (slot 0):
+        [kill?, heal?, summon?, weapon?, power-buff?].
 
         Kit policy (tools/generate_encounters.py passes the result as
         `pins={0: ...}` into `build`; enemy slots never receive these
@@ -2874,21 +2892,36 @@ class FightAdapter:
             `_summon_ids` prices bodies from, plus the retention-only
             double/replace ids 180/405 -- Sram's double, spell 74, is
             summon-retained here while pricing no body, see
-            `_SUMMON_RETENTION_IDS`).
+            `_SUMMON_RETENTION_IDS`);
+          * weapon: the weapon-hit spell -- a capture row flagged
+            `is_weapon`, or an expanded level carrying effect 100
+            (`_WEAPON_HIT_IDS`, neutral damage) with priced damage > 0.
+            Its rank is tiny beside class damage spells, so without the
+            pin the top-`cfg.spells` cut always evicts it and the kit
+            has no neutral/STR-line hit at all;
+          * power-buff: a spell whose expanded level prices
+            `buff_power > 0` (`mechanics.buff_columns_for_effects` --
+            effect 138, the %power characteristic). Its damage rank is
+            typically 0, so the same cut evicts it and the
+            `spell_buff_power` column reads all-zero on the player
+            slot even though the book (and the pricing) carry the buff.
 
         One spell may satisfy several categories (e.g. Enutrof 6821 is
         kill+summon); it is pinned once and frees the slot. Classes
         lacking a category reserve nothing; a kit with none of the
-        three returns [] and `apply_pins` then reproduces the legacy
-        damage-ranked top-`cfg.spells` kit bit for bit. Representative
-        per category: highest `_rank_damage`, ties to the lowest spell
-        id (heal: pure first, then highest raw heal, then rank).
+        five returns [] and `apply_pins` then reproduces the legacy
+        damage-ranked top-`cfg.spells` kit bit for bit. Pin order is
+        the truncation priority when categories exceed the slot cap
+        (weapon replaces the lowest-ranked damage spell first, the
+        power-buff next). Representative per category: highest
+        `_rank_damage`, ties to the lowest spell id (heal: pure first,
+        then highest raw heal, then rank).
         Player path only: this prices `player_spells` rows the same
         way `build`'s player branch does and never touches an enemy
         kit.
         """
         level_resolver = _level_resolver_for(self.levels)
-        kill_c, heal_c, summon_c = [], [], []
+        kill_c, heal_c, summon_c, weapon_c, buff_c = [], [], [], [], []
         for sp in player_spells or []:
             lv = self.levels.get(sp.get("spell_level_id"))
             if not lv:
@@ -2913,10 +2946,18 @@ class FightAdapter:
                                 -float(heal_raw), -rank, sid))
             if eff_ids & _SUMMON_RETENTION_IDS:
                 summon_c.append((-rank, sid))
+            if bool(sp.get("is_weapon")) or (eff_ids & _WEAPON_HIT_IDS
+                                             and rank > 0):
+                weapon_c.append((-rank, sid))
+            if buff_columns_for_effects(
+                    lvx.get("effects") or [])["buff_power"] > 0:
+                buff_c.append((-rank, sid))
         pins: List[int] = []
         for cand in (min(kill_c) if kill_c else None,
                      min(heal_c) if heal_c else None,
-                     min(summon_c) if summon_c else None):
+                     min(summon_c) if summon_c else None,
+                     min(weapon_c) if weapon_c else None,
+                     min(buff_c) if buff_c else None):
             if cand is not None and cand[-1] not in pins:
                 pins.append(cand[-1])
         return pins
@@ -3160,6 +3201,16 @@ class FightAdapter:
                 "buff_shield", lambda r: r.get("buff_shield", 0.0))
             tables["spell_buff_active"] = np.zeros(
                 (1, n, cfg.spells, n), dtype=np.float32)
+            # Exact buff armed rounds (`env.BUFF_POOL_TABLES`): the last
+            # priced buff row's own duration per spell (see
+            # `mechanics.buff_columns_for_effects`), -1 permanent
+            # verbatim. 0 on rows pricing no buff row, which the env
+            # reads as the `spell_duration` fallback -- so a mech pack
+            # carrying this key plays bit-identically wherever the buff
+            # duration equals the fallback, and exactly where it differs
+            # (e.g. shipped spell 884: buff MP 1 turn, spell_duration 3).
+            tables["spell_buff_duration"] = table(
+                "buff_duration", lambda r: r.get("buff_duration", 0.0))
             # Summon pool columns (`env.SUMMON_TABLES`): bodies / HP each /
             # damage each, priced in `_summon_line` from the graph grades.
             # Physics AND input off the same presence gate, like every column
