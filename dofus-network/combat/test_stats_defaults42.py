@@ -36,7 +36,14 @@ from combat.encounter import build_dataset  # noqa: E402
 GENERATOR = DN / "tools" / "generate_encounters.py"
 
 # Canonical probe: same construction as the pre-edit capture snippet.
-LEGACY_SHA256 = "040fce0e6e6451de00afa7618043895c5b70bf8d828747e979d87dd63270f7df"
+# w49-hashfix (hashtriage-verified): 57/57 keys unchanged -- all pre-existing
+# golden keys bit-identical w42->main (incl. _classes, stats, monster_ids,
+# pricing); only diff is 29 purely additive spell_* emission keys (buff_*,
+# carry, cast_in_*, range_*, swap, teleport_*, test_los, throw, zone_*)
+# introduced pre-e663 by waves 7722f2f/a05a88e/54f35e8/0ff26f8/0d814a2/
+# b5b3f76. e663==main hash verified by hashtriage (80d930b0... bit-for-bit);
+# kitpins/slow-descent causation refuted (legacy build has no spell_ids key).
+LEGACY_SHA256 = "80d930b05f4e0e9e03222d8f07ff62e9eb07683a0523cface0d890c3e4234134"
 
 EXPECTED_REGIME = {
     "ap_max": 12.0,
