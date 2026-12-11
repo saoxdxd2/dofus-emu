@@ -9,8 +9,9 @@ Run: python3 tools/build_encounter_training.py [--tpu]
   [--only-classes bellaphone,cra] [--render-entry-to DIR]
   --tpu writes the TPU kernel-metadata variant (enable_tpu, TpuV5E8) and an
   entry that trains on every visible JAX device at runtime; without it the
-  shipped GPU variant (single device) is written. The bundle is otherwise
-  identical.
+  shipped GPU variant is written (also every visible device at runtime
+  since w49-devicefix, DOFUS_TRAIN_DEVICES kill-switch). The bundle is
+  otherwise identical.
   --only-classes bakes a class subset into the entry (tiers default->real +
   boss per class, w46 retry-until-beaten semantics unchanged); default
   (unset) is every discovered class. Ladder-budget v2 (DESIGN.md §6/§8):
@@ -182,17 +183,42 @@ def _load_modules():
 
 
 def _train_devices():
-    """`--devices` for the trainer: every visible device on the TPU variant
-    (train.py splits minibatches across them), single device as shipped on
-    the GPU variant. The TPU flag is baked in by build_encounter_training.py
-    (`__TPU_MODE__`); the count itself is read at runtime, never hardcoded."""
+    """`--devices` for the trainer: every visible device at runtime on
+    both variants (train.py splits the global minibatch across them,
+    keeping loss memory flat), read at runtime, never hardcoded.
+    DOFUS_TRAIN_DEVICES is a kill-switch override on the GPU variant: a
+    valid int >=1 is clamped to the visible device count when jax reports
+    devices, else returned verbatim (legacy fallback when jax/devices are
+    unavailable); an invalid value (non-int or <1) is ignored and runtime
+    discovery runs. The TPU flag is baked in by
+    build_encounter_training.py (`__TPU_MODE__`); the TPU branch is
+    unchanged (runtime count, env not consulted)."""
     if __TPU_MODE__:
         try:
             import jax
             return str(max(1, len(jax.devices())))
         except Exception:
             return "1"
-    return "1"
+    _env_raw = os.environ.get("DOFUS_TRAIN_DEVICES")
+    if _env_raw is not None:
+        try:
+            _env = int(_env_raw)
+        except (TypeError, ValueError):
+            _env = None
+        if _env is not None and _env >= 1:
+            try:
+                import jax
+                _n = len(jax.devices())
+                if _n:
+                    return str(min(_env, _n))
+            except Exception:
+                pass
+            return str(_env)
+    try:
+        import jax
+        return str(max(1, len(jax.devices())))
+    except Exception:
+        return "1"
 
 
 def _require_gpu_devices(devices=None):
@@ -509,10 +535,10 @@ def main() -> int:
                         # wall-clock per attempt.
                         "--stop-all-mobs-beaten", "--patience-evals", "3",
                         "--max-minutes", "25",
-                        # Devices: TPU variant uses every visible device at
-                        # runtime (train.py splits the global minibatch across
-                        # them, keeping loss memory flat); GPU variant stays
-                        # single-device as shipped.
+                        # Devices: every visible device at runtime on both
+                        # variants (train.py splits the global minibatch across
+                        # them, keeping loss memory flat);
+                        # DOFUS_TRAIN_DEVICES kill-switch overrides/clamps.
                         "--devices", _train_devices(),
                         "--sequential", "--stochastic-damage"]
                 if current_init is not None:

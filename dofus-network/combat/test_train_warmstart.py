@@ -1181,6 +1181,128 @@ class DeviceGuardTemplateTest(unittest.TestCase):
                 sys.modules["jax"] = prev
 
 
+class DeviceDiscoveryTemplateTest(unittest.TestCase):
+    """w49-devicefix: GPU `_train_devices()` discovers devices at runtime.
+
+    The GPU entry hard-returned "1", overriding the trainer's
+    `--devices 0` = all-visible default, so every GPU kernel trained on
+    1 of 2 T4s. The rendered entry's `_train_devices` is exec'd for real
+    (like DeviceGuardTemplateTest) with a fake `jax` in sys.modules and a
+    controlled DOFUS_TRAIN_DEVICES env: discovery returns the visible
+    count (min 1, "1" on any jax failure), a valid env int >=1 is a
+    kill-switch clamped to the visible count when jax reports devices
+    and returned verbatim otherwise, and an invalid env is ignored.
+    The TPU branch is unchanged (runtime count, env not consulted).
+    """
+
+    def _builder(self):
+        import importlib.util
+        path = (Path(__file__).resolve().parent.parent
+                / "tools" / "build_encounter_training.py")
+        spec = importlib.util.spec_from_file_location(
+            "build_encounter_training_under_test", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _entry(self, tpu=False):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        entry_path = Path(td.name) / "kaggle_entry.py"
+        text = self._builder()._render_entry(
+            {"x": "e30="}, tpu=tpu, only_classes=("bellaphone", "cra"))
+        ns = {"__file__": str(entry_path),
+              "__name__": "devicediscovery_entry_under_test"}
+        exec(compile(text, str(entry_path), "exec"), ns)
+        return text, ns
+
+    _UNSET = object()
+
+    def _call(self, ns, *, devices, env=_UNSET):
+        """Call rendered _train_devices() with fake jax + controlled env.
+
+        devices: list returned by fake jax.devices(), or "raise" to make
+        it raise RuntimeError. env: _UNSET pops DOFUS_TRAIN_DEVICES,
+        otherwise sets it to the given string. Both restored after."""
+        import os
+        import sys
+        import types
+
+        train_devices = ns["_train_devices"]
+        fake_jax = types.ModuleType("jax")
+        if devices == "raise":
+            def _raise():
+                raise RuntimeError("no jax devices")
+            fake_jax.devices = _raise
+        else:
+            fake_jax.devices = lambda: list(devices)
+        missing = object()
+        prev_jax = sys.modules.get("jax", missing)
+        prev_env = os.environ.get("DOFUS_TRAIN_DEVICES", missing)
+        sys.modules["jax"] = fake_jax
+        try:
+            if env is self._UNSET:
+                os.environ.pop("DOFUS_TRAIN_DEVICES", None)
+            else:
+                os.environ["DOFUS_TRAIN_DEVICES"] = env
+            return train_devices()
+        finally:
+            if prev_jax is missing:
+                sys.modules.pop("jax", None)
+            else:
+                sys.modules["jax"] = prev_jax
+            if prev_env is missing:
+                os.environ.pop("DOFUS_TRAIN_DEVICES", None)
+            else:
+                os.environ["DOFUS_TRAIN_DEVICES"] = prev_env
+
+    def test_gpu_discovery_returns_visible_count_min_1(self):
+        _text, ns = self._entry(tpu=False)
+        cases = [
+            ([object(), object()], "2"),   # cuda x2 -> both T4s
+            ([object()], "1"),              # cpu/single -> 1
+            ([], "1"),                      # empty -> max(1, 0)
+            ("raise", "1"),                 # jax failure -> legacy "1"
+        ]
+        for devices, want in cases:
+            with self.subTest(devices="raise" if devices == "raise"
+                              else len(devices)):
+                self.assertEqual(self._call(ns, devices=devices), want)
+
+    def test_gpu_env_kill_switch_clamps_or_falls_back(self):
+        _text, ns = self._entry(tpu=False)
+        two = [object(), object()]
+        cases = [
+            # (env, devices, want)
+            ("1", two, "1"),       # kill-switch: force single device
+            ("5", two, "2"),       # clamp to visible count
+            ("2", two, "2"),
+            ("abc", two, "2"),     # non-int -> ignore env, discovery
+            ("0", two, "2"),       # <1 -> ignore env, discovery
+            ("-3", two, "2"),      # <1 -> ignore env, discovery
+            ("3", "raise", "3"),   # jax unavailable -> verbatim legacy
+            ("3", [], "3"),        # no devices reported -> verbatim
+            ("1", "raise", "1"),
+        ]
+        for env, devices, want in cases:
+            with self.subTest(env=env,
+                              devices="raise" if devices == "raise"
+                              else len(devices)):
+                self.assertEqual(
+                    self._call(ns, devices=devices, env=env), want)
+
+    def test_tpu_branch_unchanged_ignores_env(self):
+        text, ns = self._entry(tpu=True)
+        self.assertIn("if True:", text)
+        self.assertEqual(self._call(ns, devices=[object(), object()]), "2")
+        # Env kill-switch is a GPU-variant affordance: TPU still returns
+        # the runtime count verbatim.
+        self.assertEqual(
+            self._call(ns, devices=[object(), object()], env="1"), "2")
+        self.assertEqual(self._call(ns, devices="raise"), "1")
+        self.assertEqual(self._call(ns, devices=[]), "1")
+
+
 @unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
                      "needs the jax backend (CPU jax is enough)")
 class SingleDeviceGradEquivalenceTest(unittest.TestCase):
