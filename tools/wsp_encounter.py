@@ -38,6 +38,16 @@ and counted in the summary, and `original_actor0_spell_mask_any` records
 whether the unconditioned pack state masked actor 0 out entirely -- the
 mask-forced artefact a literal wsp_read reading would have classified.
 
+Pooled counts are a forced-actor0 counterfactual mixture: enemy-first pack
+rows (`pack_first_team=1`) are forced to `first_team=0` above and pooled with
+production-real player-first rows (`pack_first_team=0`), even though
+production would not query the policy on enemy-first pack-initial boards
+(the enemy acts first; actor 0 is not to act). The player-first subset
+(`pack_first_team=0`) is the production-real rate; read the pooled total only
+as the counterfactual mixture over both strata.
+`class_counts_by_pack_first_team` in the summary gives the per-class split
+by stratum so the two rates are never conflated.
+
 Classes are the `wsp_program.cache_boards` `outcome_rules` taxonomy, via
 `wsp_detector.classify_gap` (which mirrors it), mapped onto the heuristic
 teacher (`teacher_has_cast` = teacher spell is a real slot, not pass):
@@ -55,7 +65,15 @@ teacher (`teacher_has_cast` = teacher spell is a real slot, not pass):
                                      the taxonomy is complete and comparable.
 
 `mask_forced` sums the `*_masked` classes and `fixable_in_weight_space` sums
-`*_legal` plus `wrong_target`, as in `wsp_program`. Move is a separate axis,
+`*_legal` plus `wrong_target`, as in `wsp_program`. The heuristic teacher and
+the policy share masks here (the teacher is handed the same env masks
+the policy was queried under), so the `*_masked` classes and `mask_forced`
+are near-empty by construction and the legal/masked split audits only
+heuristic-vs-env mask consistency -- not independent beam-style mask forcing
+as in `wsp_program`, whose beam teacher is not handed the policy masks.
+Read `fixable_in_weight_space` likewise: it is the legal-teacher classes
+under shared masks, not beam-style independence, and must not be read as an
+independent-teacher fixable rate. Move is a separate axis,
 as there: `move_disagreements_teacher_legal/_masked` are counted alongside,
 never merged into the primary class. Pair legality (spell *and* target under
 the policy masks) is recorded per episode because the heuristic's buff
@@ -306,6 +324,22 @@ def summarise(episode_rows, error_rows, attempted, source, checkpoint, seed,
     counts = {kind: 0 for kind in ALL_CLASSES}
     for ep in episode_rows:
         counts[ep["class"]] = counts.get(ep["class"], 0) + 1
+    # Per-stratum split: pooled counts mix forced-actor0 counterfactual
+    # enemy-first rows (pack_first_team=1, forced to 0 above) with
+    # production-real player-first rows (pack_first_team=0).
+    counts_by_ft = {}
+    for ft in (0, 1):
+        stratum = {kind: 0 for kind in ALL_CLASSES}
+        for ep in episode_rows:
+            if ep["pack_first_team"] == ft:
+                stratum[ep["class"]] = stratum.get(ep["class"], 0) + 1
+        counts_by_ft[str(ft)] = stratum
+    if any(ep["pack_first_team"] is None for ep in episode_rows):
+        stratum = {kind: 0 for kind in ALL_CLASSES}
+        for ep in episode_rows:
+            if ep["pack_first_team"] is None:
+                stratum[ep["class"]] = stratum.get(ep["class"], 0) + 1
+        counts_by_ft["none"] = stratum
     move_disagree = [ep for ep in episode_rows if ep["move_mismatch"]]
     ranked = sorted(
         (ep for ep in episode_rows if ep["class"] != "agree"
@@ -341,11 +375,28 @@ def summarise(episode_rows, error_rows, attempted, source, checkpoint, seed,
                     "deterministic": True},
         "class_counts": counts,
         "class_counts_sum": int(sum(counts.values())),
+        "class_counts_by_pack_first_team": counts_by_ft,
+        "pack_first_team_totals": {
+            ft: int(sum(stratum.values()))
+            for ft, stratum in counts_by_ft.items()},
+        "pooled_counts_note": (
+            "pooled class_counts are a forced-actor0 counterfactual mixture: "
+            "enemy-first pack rows (pack_first_team=1) are forced to "
+            "first_team=0, while production would not query the policy on "
+            "enemy-first pack-initial boards; the player-first subset "
+            "(pack_first_team=0) is the production-real rate -- read the "
+            "per-stratum split in class_counts_by_pack_first_team"),
         "mask_forced": int(sum(v for k, v in counts.items()
                                if k.endswith("_masked"))),
         "fixable_in_weight_space": int(sum(
             v for k, v in counts.items()
             if k.endswith("_legal") or k == "wrong_target")),
+        "fixable_in_weight_space_note": (
+            "fixable = legal-teacher classes under shared masks (not "
+            "beam-style independence): heuristic teacher and policy share "
+            "masks, so *_masked/mask_forced classes are near-empty by "
+            "construction and the legal/masked split audits "
+            "heuristic-vs-env mask consistency only"),
         "teacher_spell_masked_out": int(sum(
             1 for ep in episode_rows if not ep["teacher_in_spell_mask"])),
         "teacher_pair_masked_out": int(sum(
