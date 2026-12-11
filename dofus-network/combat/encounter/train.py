@@ -1310,6 +1310,51 @@ def _opponent_actions(state, tables, cfg, opponent: str,
     return sample_random_actions(key, masks, cfg), state["acting_team"] == 0
 
 
+def _effective_max_hp(max_hp, erosion_total=None,
+                      cfg: Optional[Config] = None):
+    """Effective max HP: the denominator every train-side HP fraction
+    reads (`w49-erosionvalue`).
+
+    Env state keeps base `max_hp` immutable and accumulates permanent
+    `erosion_total`; the ceiling a fighter can actually be healed to /
+    killed through is `base - erosion_total` (env `_eff_max`, obs
+    `hp_ratio`). Cap-draw partial credit in `shaped_terminal_reward`
+    pooled summed `final_hp` over summed BASE max, so erosion progress
+    was invisible to the reward. Denominators are now
+    `max(base - erosion_total, 1)` per fighter, then pooled per team
+    exactly as before.
+
+    Legacy guards, bit for bit: no `erosion_total` (absent/legacy
+    state or hand-built trajectory) returns the base array unchanged,
+    and `cfg.erosion=False` ignores a carried erosion array entirely,
+    so gate-off denominators are the pre-erosion ones exactly."""
+    base = jnp.asarray(max_hp)
+    if erosion_total is None:
+        return base
+    if cfg is not None and not getattr(cfg, "erosion", True):
+        return base
+    return jnp.maximum(base - jnp.asarray(erosion_total), 1.0)
+
+
+def _stamp_final(out, state, cfg: Config):
+    """Stamp the terminal snapshot every rollout producer returns.
+
+    Shared by `rollout`/`chunked`/`pmap_chunked` (which previously
+    repeated these lines) so the three cannot drift on the
+    denominator fields `prepare_batch` reads: base `final_max_hp`
+    plus, on an erosion board, `final_erosion_total` -- consumers
+    derive effective denominators via `_effective_max_hp`, mirroring
+    env's derive-at-consumer ceiling. Gate-off or legacy states
+    carry no erosion key, exactly as env creates none."""
+    out["winner"] = state["winner"]
+    out["final_hp"] = state["hp"]
+    out["final_max_hp"] = state["max_hp"]
+    out["final_round"] = state["round"]
+    if "erosion_total" in state and getattr(cfg, "erosion", True):
+        out["final_erosion_total"] = state["erosion_total"]
+    return out
+
+
 def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple = (),
                  kits_mat=None):
     # Acting-actor slicing (w47): in sequential mode the policy heads and the
@@ -1383,11 +1428,7 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         # thread the kits matrix as an explicit scan argument.
         (state, _), out = jax.lax.scan(body_fn(params, tables, kits_mat, pre),
                                        (state0, key), None, length=length)
-        out["winner"] = state["winner"]
-        out["final_hp"] = state["hp"]
-        out["final_max_hp"] = state["max_hp"]
-        out["final_round"] = state["round"]
-        return out
+        return _stamp_final(out, state, cfg)
 
     def _scan_chunk(n, params, state, tables, key, kits_mat_arg=None):
         # Outside the scan: the heuristic bundle is a function of the tables
@@ -1444,10 +1485,7 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
                 zeros = (jnp.ones(shape, dtype=bool) if k == "done_before"
                          else jnp.zeros(shape, dtype=v.dtype))
                 out[k] = jnp.concatenate([v, zeros], axis=0)
-        out["winner"] = state["winner"]
-        out["final_hp"] = state["hp"]
-        out["final_max_hp"] = state["max_hp"]
-        out["final_round"] = state["round"]
+        _stamp_final(out, state, cfg)
         out["sim_steps"] = np.asarray(sim_steps, dtype=np.int32)
         return out
 
@@ -1495,10 +1533,7 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
                 zeros = (jnp.ones(shape, dtype=bool) if k == "done_before"
                          else jnp.zeros(shape, dtype=v.dtype))
                 out[k] = jnp.concatenate([v, zeros], axis=1)
-        out["winner"] = state["winner"]
-        out["final_hp"] = state["hp"]
-        out["final_max_hp"] = state["max_hp"]
-        out["final_round"] = state["round"]
+        _stamp_final(out, state, cfg)
         out["sim_steps"] = np.asarray(sim_steps, dtype=np.int32)
         return out
 
@@ -1708,7 +1743,7 @@ def _compute_baseline_row(cfg: Config, length: int, state0, tables,
 
 
 def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Config] = None,
-                           final_max_hp=None):
+                           final_max_hp=None, final_erosion_total=None):
     """Training-only terminal return: cap-draw partial credit (w49-stubbornfix2).
 
     `env.terminal_reward` is untouched (eval/heuristic semantics keep
@@ -1720,9 +1755,17 @@ def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Con
       nobody was killed: partial credit
       `clamp(acting_hp_frac - other_hp_frac, -1, 0)` when `final_max_hp`
       is available, where each side's fraction is its fighters' summed
-      final HP over summed max HP (per-actor slots only; summon pools
-      are a separate env field and are excluded). For the trained
-      player (team 0) this is exactly
+      final HP over summed EFFECTIVE max HP (per-actor slots only;
+      summon pools are a separate env field and are excluded).
+      Effective means `max(final_max_hp - final_erosion_total, 1)` per
+      fighter when `final_erosion_total` is carried and `cfg.erosion`
+      is on (`w49-erosionvalue`; real rollouts always carry it via
+      `_stamp_final`) -- the same ceiling obs `hp_ratio` reads, so
+      erosion progress moves this credit instead of being invisible
+      behind base-max denominators. Absent erosion, or
+      `cfg.erosion=False`, the denominator is `final_max_hp` verbatim
+      and the fraction is bit-identical to the pre-erosion pin. For
+      the trained player (team 0) this is exactly
       `clamp(player_hp_frac - enemy_hp_frac, -1, 0)`; team 1 mirrors it,
       keeping self-play symmetric. ~90% of stubborn non-wins are cap
       draws (e.g. 81% enemy HP left): the old flat -1 gave those episodes
@@ -1754,7 +1797,9 @@ def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Con
     cap_draw = (jnp.asarray(winner) == 2) & player_alive & enemy_alive
     if final_max_hp is None:
         return jnp.where(cap_draw, jnp.float32(-1.0), base).astype(jnp.float32)
-    final_max_hp = jnp.asarray(final_max_hp)
+    # Effective denominators (see docstring): a no-op returning the
+    # array verbatim when erosion is absent or `cfg.erosion=False`.
+    final_max_hp = _effective_max_hp(final_max_hp, final_erosion_total, cfg)
 
     def _frac(hp, max_hp):
         denom = jnp.sum(max_hp, axis=-1)
@@ -1790,8 +1835,15 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
         final_max_hp = traj.get("final_max_hp")
         if final_max_hp is not None:
             final_max_hp = final_max_hp[:, None, :, :]
+        # final_erosion_total is [D,B,N] like final_max_hp; absent on
+        # gate-off/legacy trajectories, where shaped_terminal_reward
+        # keeps the base denominators verbatim.
+        final_erosion_total = traj.get("final_erosion_total")
+        if final_erosion_total is not None:
+            final_erosion_total = final_erosion_total[:, None, :, :]
         ret = shaped_terminal_reward(
-            winner, team, final_hp, cfg, final_max_hp=final_max_hp).reshape(D, T * B)
+            winner, team, final_hp, cfg, final_max_hp=final_max_hp,
+            final_erosion_total=final_erosion_total).reshape(D, T * B)
         learned = _merge_time_device(traj["learned"])
         valid = (~_merge_time_device(traj["done_before"])) & learned
         flat["ret"] = ret
@@ -1821,8 +1873,15 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
     final_max_hp = traj.get("final_max_hp")
     if final_max_hp is not None:
         final_max_hp = final_max_hp[None, :, :]
+    # final_erosion_total is [B,N] like final_max_hp; absent on
+    # gate-off/legacy trajectories, where shaped_terminal_reward
+    # keeps the base denominators verbatim.
+    final_erosion_total = traj.get("final_erosion_total")
+    if final_erosion_total is not None:
+        final_erosion_total = final_erosion_total[None, :, :]
     ret = shaped_terminal_reward(
-        winner, team, final_hp, cfg, final_max_hp=final_max_hp).reshape(T * B)
+        winner, team, final_hp, cfg, final_max_hp=final_max_hp,
+        final_erosion_total=final_erosion_total).reshape(T * B)
     learned = traj["learned"].reshape(T * B)
     valid = (~traj["done_before"]).reshape(T * B) & learned
     flat["ret"] = ret
@@ -2321,7 +2380,11 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                    {_k: float(_means[_i + 1]) for _i, _k in enumerate(_aux_keys)})]
         win = np.asarray(traj["winner"]).reshape(-1)
         final_hp = np.asarray(traj["final_hp"]).reshape(-1, cfg.n_actors)
-        final_max = np.asarray(traj["final_max_hp"]).reshape(-1, cfg.n_actors)
+        # hp_left diagnostics read the same EFFECTIVE denominators as
+        # the reward (absent/gate-off erosion returns base verbatim).
+        final_max = np.asarray(_effective_max_hp(
+            traj["final_max_hp"], traj.get("final_erosion_total"),
+            cfg)).reshape(-1, cfg.n_actors)
         final_round = np.asarray(traj["final_round"]).reshape(-1)
         # The stacked losses' one host sync per iter (above): losses[-1] is
         # already the iteration-mean (loss, aux) as python floats, read back

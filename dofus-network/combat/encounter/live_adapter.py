@@ -1379,6 +1379,15 @@ _BEST_ELEMENT_STEAL_ID = 1207
 # byte-identical to both (see `mechanics.NAMED_KIND`). 180/405 are not here:
 # different shipped texts, different semantics, and no species payload priced.
 _SUMMON_IDS = {181, 1011, 1008}
+# Retention-only summon category for `player_kit_pins` (w49-summonretain):
+# 180 "Creates a double of the caster" (Sram 74, the only breed-book carrier)
+# and 405 "Kills and replaces with a summon" (no breed-book carrier in the
+# shipped census) are summon-shaped casts doctrinally, but price no species
+# body -- `_summon_ids`/`_apply_summon_columns` stay on `_SUMMON_IDS` above,
+# so a retained double/replace row carries zero summon columns exactly as
+# today. Retention only: the pin guarantees the cast is in the kit; the env
+# still has no double/replace physics to apply.
+_SUMMON_RETENTION_IDS = _SUMMON_IDS | {180, 405}
 # Shield grants (kind `other` in mechanics; amount rides the explicit id
 # set) and priced buff grants (`mechanics.BUFF_EFFECT_IDS`: AP/MP/range/
 # power/%resist) compete for kit slots like summons: a priced shield/buff
@@ -2869,8 +2878,11 @@ class FightAdapter:
             (damage == 0) is preferred when the book has one, because
             its row really carries the heal column;
           * summon: a spell whose expanded level carries a summon
-            effect (`_SUMMON_IDS`, the set `_summon_ids` prices bodies
-            from).
+            effect (`_SUMMON_RETENTION_IDS`: the `_SUMMON_IDS` set
+            `_summon_ids` prices bodies from, plus the retention-only
+            double/replace ids 180/405 -- Sram's double, spell 74, is
+            summon-retained here while pricing no body, see
+            `_SUMMON_RETENTION_IDS`).
 
         One spell may satisfy several categories (e.g. Enutrof 6821 is
         kill+summon); it is pinned once and frees the slot. Classes
@@ -2907,7 +2919,7 @@ class FightAdapter:
             if heal_raw > 0:
                 heal_c.append((0 if dmg_raw == 0 else 1,
                                 -float(heal_raw), -rank, sid))
-            if eff_ids & _SUMMON_IDS:
+            if eff_ids & _SUMMON_RETENTION_IDS:
                 summon_c.append((-rank, sid))
         pins: List[int] = []
         for cand in (min(kill_c) if kill_c else None,

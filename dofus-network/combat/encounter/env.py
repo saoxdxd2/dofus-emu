@@ -56,7 +56,11 @@ from combat.encounter import grid_arenas as _grid_arenas
 GRID_ALIGN_TABLES = ("spell_cast_in_line", "spell_cast_in_diagonal",
                      "spell_test_los")
 
-_GRID_MAX_STEPS = 16        # MP unroll cap for grid descent (mp_max <= 12 shipped)
+_GRID_MAX_STEPS = 16        # MP unroll cap for grid descent ONLY (mp_max <= 12 shipped):
+                            # the AP/MP refill itself (max(ap/mp_max + mod, 0) at the
+                            # turn boundary) is uncapped and may exceed sheet MP; a
+                            # grid walk's BFS budget is clipped here, so refill MP
+                            # above 16 is held in state but unrolled only 16 cells.
 _GRID_MAX_PUSH = 24         # slide unroll cap for grid push/pull
 # Flat slide-collision damage: user-declared default 50 (neutral element,
 # resist/shielded like a normal hit, no caster-power scaling -- the wall does
@@ -5302,14 +5306,18 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         range_spell_source = jnp.where(_dead, 0.0, range_spell_source)
     acted = (team == acting[:, None])
     _pb = flip[:, None] & acted
-    # ap/mp expiry keeps its legacy pre-decrement timing on the >=0 domain
-    # (zeroed at the flip after rounds reach 0, before that refill); a -1
-    # permanent timer is excluded and never decrements.
-    expired = _pb & (mod_rounds == 0.0)
-    ap_mod = jnp.where(expired, 0.0, ap_mod)
-    mp_mod = jnp.where(expired, 0.0, mp_mod)
+    # ap/mp expiry is post-decrement at this flip, exactly like the team
+    # body and `_pool_tick` below: checking rounds==0 before the decrement
+    # zeroed the mod one holder turn late, because the next refill flip
+    # belongs to the other team (`_pb` false for the holder there), so a
+    # duration-2 mod refilled for three holder turns. A -1 permanent
+    # timer is outside the >=0 expiry domain and never decrements.
+    _old_mod_rounds = mod_rounds
     mod_rounds = jnp.where(_pb & (mod_rounds > 0),
                            jnp.maximum(mod_rounds - 1, 0), mod_rounds)
+    expired = _pb & (_old_mod_rounds >= 0.0) & (mod_rounds <= 0.0)
+    ap_mod = jnp.where(expired, 0.0, ap_mod)
+    mp_mod = jnp.where(expired, 0.0, mp_mod)
     if has_pools:
         # Buff/range pools tick at the flip and expire the flip their rounds
         # reach 0 (post-decrement), the seq twin of the team acted tick.
