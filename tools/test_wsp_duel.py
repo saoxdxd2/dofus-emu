@@ -9,7 +9,11 @@ The laws under test:
   flips      a perturbed arm reports integer discordant counts and real
              outcome changes (win->draw lands in the transition matrix,
              not in McNemar's win<->loss discordants);
-  mcnemar    exact two-sided binomial p on (b, c), p = 1.0 at n = 0.
+  mcnemar    exact two-sided binomial p on (b, c), p = 1.0 at n = 0;
+  feat49     a synthetic feat-49 (selfplay) checkpoint is refused with a
+             clean SystemExit naming wsp_fight.py, with and without
+             --pack, and an unresolvable explicit --pack never falls
+             back to the checkpoint pack.
 
 Perturbation choice (measured during development, fogg-low seed 7,
 32 boards): `spell.bias[0] + 50` changed no outcome (0 flips; mean rounds
@@ -49,6 +53,7 @@ _spec = importlib.util.spec_from_file_location(
 duel = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(duel)
 
+import numpy as np  # noqa: E402
 import wsp_footprint as fp  # noqa: E402
 
 
@@ -72,6 +77,23 @@ IDENTITY_CHECKPOINT = FOGG_LOW or CRA_WARMSTART
 def _record(base_winner, arm_winner, base_rounds=10, arm_rounds=10):
     return {"base_winner": base_winner, "arm_winner": arm_winner,
             "base_rounds": base_rounds, "arm_rounds": arm_rounds}
+
+
+def _fake_params(feat, glob):
+    # The test_wsp_read/test_wsp_footprint fixture shape: checkpoint_obs_dims
+    # reads only enc1/glob row counts, which is all the feat-49 gate needs.
+    zeros = lambda shape: np.zeros(shape, dtype=np.float32)  # noqa: E731
+    return {"enc1": (zeros((feat, 4)), zeros(4)),
+            "glob": (zeros((glob, 4)), zeros(4))}
+
+
+def _feat49_payload():
+    # Minimal payload load_arm can carry (identical arm == identical
+    # config/geometry), with a feat-49/glob-9 tree: board_source_info
+    # gates it "selfplay" even though data names an encounter pack.
+    return {"params": _fake_params(49, 9), "config": {},
+            "feat_dim": 49, "global_dim": 9,
+            "data": "/kaggle/input/x/enc_cra_default.npz"}
 
 
 class OutcomeLawTests(unittest.TestCase):
@@ -127,6 +149,69 @@ class OutcomeLawTests(unittest.TestCase):
         self.assertAlmostEqual(summary["mean_rounds_delta"],
                                (14 + 9 + 24 + 24) / 4 - (10 + 18 + 11 + 24) / 4,
                                places=3)
+
+
+class Feat49GuardTests(unittest.TestCase):
+    """Feat-49 selfplay checkpoints never enter an encounter duel."""
+
+    def test_resolve_pack_refuses_selfplay_with_and_without_pack(self):
+        payload = _feat49_payload()
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "enc_cra_default.npz"
+            pack.write_bytes(b"")   # a real --pack file must not bypass
+            for pack_arg in (None, str(pack)):
+                with self.assertRaises(SystemExit) as caught:
+                    duel.resolve_pack(payload, payload["params"],
+                                      Path(tmp) / "feat49.pkl",
+                                      pack_arg=pack_arg)
+                message = str(caught.exception)
+                self.assertIn(
+                    "unsupported checkpoint format for encounter duel",
+                    message)
+                self.assertIn("tools/wsp_fight.py", message)
+                self.assertIn("selfplay", message)
+
+    def test_explicit_bad_pack_exits_naming_the_path(self):
+        # A wide (encounter) checkpoint with an explicit --pack that
+        # resolves nowhere must exit naming that path, never silently
+        # fall back to the checkpoint's own pack.
+        payload = {"params": _fake_params(81, 13), "config": {},
+                   "feat_dim": 81, "global_dim": 13,
+                   "data": "/kaggle/input/x/enc_cra_default.npz"}
+        with tempfile.TemporaryDirectory() as tmp:
+            given = Path(tmp) / "no_such_pack_dir"
+            with self.assertRaises(SystemExit) as caught:
+                duel.resolve_pack(payload, payload["params"],
+                                  Path(tmp) / "wide.pkl",
+                                  pack_arg=str(given))
+            self.assertIn(str(given), str(caught.exception))
+
+    def test_main_refuses_feat49_checkpoint_with_and_without_pack(self):
+        # Through load_arm geometry: the synthetic feat-49 checkpoint as
+        # its own arm survives config/geometry checks, then the guard
+        # fires before any pack is loaded or board is played.
+        from combat.encounter.backend import BACKEND
+
+        if BACKEND != "jax":
+            # run_duel checks the backend before resolve_pack; the
+            # resolve_pack test above pins the guard unconditionally.
+            self.skipTest("duel main needs the jax backend (%s)" % BACKEND)
+        payload = _feat49_payload()
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "feat49.pkl"
+            checkpoint.write_bytes(pickle.dumps(payload))
+            pack = Path(tmp) / "enc_cra_default.npz"
+            pack.write_bytes(b"")
+            for extra in ([], ["--pack", str(pack)]):
+                with self.assertRaises(SystemExit) as caught:
+                    duel.main(["--checkpoint", str(checkpoint),
+                               "--arm", str(checkpoint), "--boards", "1",
+                               "--seed", "7"] + extra)
+                message = str(caught.exception)
+                self.assertIn(
+                    "unsupported checkpoint format for encounter duel",
+                    message)
+                self.assertIn("tools/wsp_fight.py", message)
 
 
 def run_tool(tmp, name, checkpoint, arm_path, boards=32):
@@ -188,6 +273,16 @@ class RealPerturbedTests(unittest.TestCase):
             self.assertGreaterEqual(value, 0)
         self.assertGreater(summary["outcome_changes"], 0)
         self.assertLess(summary["arm_win_rate"], summary["base_win_rate"])
+        # Direction, not just movement: the pass-slot edit mostly stalls
+        # wins into round-cap draws, and at least one board flips all
+        # the way win->loss (discordant b = baseW_to_armL).
+        self.assertGreater(summary["transitions"]["win->draw"] * 2,
+                           summary["outcome_changes"],
+                           "win->draw (%d) is not a majority of "
+                           "outcome_changes (%d)"
+                           % (summary["transitions"]["win->draw"],
+                              summary["outcome_changes"]))
+        self.assertGreaterEqual(summary["flips"]["baseW_to_armL"], 1)
         self.assertEqual(sum(summary["transitions"].values()), 32)
         self.assertEqual(len(document["boards"]), 32)
 
