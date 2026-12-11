@@ -12,7 +12,9 @@ Pins, in order:
   res35 fixed) and every carried field, and enemy slots keep their
   grade's real wisdom/pa_dodge/pm_dodge (never regime values);
 * tools/generate_encounters: ladder order default->max->high->mid->
-  low->real, pre-existing tiers untouched, `default` resolves through
+  low->real, slow-descent tiers are DEFAULT_REGIME x factor (max
+  x0.90 / high x0.75 / mid x0.60 / low x0.45, round-half-up) with only
+  `real` keeping its harvested tuple, `default` resolves through
   the (power, res, hp_mult) tier channel to (150, 35, 4500/base_hp)
   and writes the declared sheet + carried keys onto a spec.
 """
@@ -211,11 +213,18 @@ class GeneratePresetTests(unittest.TestCase):
         self.assertEqual(self.gen.STATS_PRESET_LADDER,
                          ("default", "max", "high", "mid", "low", "real"))
 
-    def test_existing_tiers_untouched(self):
-        self.assertEqual(self.gen.stats_preset_tier("max"), (150, 30.0, 1.5))
-        self.assertEqual(self.gen.stats_preset_tier("high"), (60, 20.0, 1.2))
-        self.assertEqual(self.gen.stats_preset_tier("mid"), (20, 10.0, 1.0))
-        self.assertEqual(self.gen.stats_preset_tier("low"), (0, 5.0, 1.0))
+    def test_slow_descent_tiers(self):
+        # Slow-descent (tools/generate_encounters.py SLOW_DESCENT_FACTORS
+        # + _scaled_regime / stats_preset_tier): each reduced tier is
+        # DEFAULT_REGIME x factor, round-half-up -- max x0.90 of
+        # power150/res35 -> (135, 32), high x0.75 -> (113, 26),
+        # mid x0.60 -> (90, 21), low x0.45 -> (68, 16); with no base_hp
+        # the tier channel's hp_mult is 1.0. Only `real` keeps its
+        # harvested tuple (20, 0.0, 1.0).
+        self.assertEqual(self.gen.stats_preset_tier("max"), (135.0, 32.0, 1.0))
+        self.assertEqual(self.gen.stats_preset_tier("high"), (113.0, 26.0, 1.0))
+        self.assertEqual(self.gen.stats_preset_tier("mid"), (90.0, 21.0, 1.0))
+        self.assertEqual(self.gen.stats_preset_tier("low"), (68.0, 16.0, 1.0))
         self.assertEqual(self.gen.stats_preset_tier("real"), (20, 0.0, 1.0))
 
     def test_default_tier_resolves_to_spec(self):
