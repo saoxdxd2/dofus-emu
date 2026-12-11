@@ -538,6 +538,13 @@ def _fill_ally(b: int, a: int, level: int,
         # write is explicit so a future player shield row lands instead of
         # silently dropping, exactly like the enemy loop below.
         tables["spell_shield"][b, a, s] = float(row.get("shield_points", 0.0))
+        # Effect-776 erosion bonus off the row when typed (official
+        # prose rows: `columns_from_record` prices "N% Erosion" lines);
+        # written like shield so a future player 776 row lands instead
+        # of silently dropping. 0.0 = arms nothing (env base 10% only).
+        tables["spell_erosion_pct"][b, a, s] = float(row.get("erosion_pct", 0.0))
+        tables["spell_erosion_duration"][b, a, s] = float(
+            row.get("erosion_duration", 0.0))
 
         for key in ("damage_elem", "triggered_start_of_turn_elem",
                     "triggered_end_of_turn_elem", "buff_resist"):
@@ -767,6 +774,7 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                   "spell_summon_damage", "spell_triggered_start_of_turn",
                   "spell_triggered_end_of_turn", "spell_state_add",
                   "spell_state_remove", "spell_state_duration", "spell_shield",
+                  "spell_erosion_pct", "spell_erosion_duration",
                   "spell_max_cast_turn", "spell_max_cast_target",
                   "spell_max_cast_fight", "spell_initial_cooldown",
                   "spell_global_cooldown", "spell_min_cast_interval")
@@ -799,6 +807,7 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 "spell_summon_damage", "spell_triggered_start_of_turn",
                 "spell_triggered_end_of_turn", "spell_state_add",
                 "spell_state_remove", "spell_state_duration", "spell_shield",
+                "spell_erosion_pct", "spell_erosion_duration",
                 "spell_max_cast_turn", "spell_max_cast_target",
                 "spell_max_cast_fight", "spell_initial_cooldown",
                 "spell_global_cooldown", "spell_min_cast_interval"):
@@ -1023,6 +1032,13 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 # opens and pure shield rows become zero-effect casts.
                 tables["spell_shield"][b, slot, s] = float(
                     row.get("shield_points", 0.0))
+                # Effect-776 erosion bonus priced by touch.kit
+                # (`mechanic_columns` off the raw level; invented
+                # enemy lines carry none -> 0.0, arms nothing).
+                tables["spell_erosion_pct"][b, slot, s] = float(
+                    row.get("erosion_pct", 0.0))
+                tables["spell_erosion_duration"][b, slot, s] = float(
+                    row.get("erosion_duration", 0.0))
                 for key in ("damage_elem", "triggered_start_of_turn_elem",
                             "triggered_end_of_turn_elem", "buff_resist"):
                     vec = row.get(key)

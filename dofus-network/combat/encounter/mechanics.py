@@ -97,6 +97,14 @@ NAMED_KIND = {
     # image (steals borrow `damage` because env applies their damage half;
     # no existing kind applies a shield pool).
     1039: "other", 1040: "other", 2849: "other",
+    # Erosion bonus (776 "#1% Erosion", characteristic 75): the generic
+    # characteristic fallthrough (bonusType 0 -> sign +1) types it
+    # `stat_up`, which would price a victim-side debuff as a friendly
+    # stat gain -- the shield error in mirror image. Settled `other`
+    # here like the shield ids above; the amount rides the explicit
+    # `EROSION_EFFECTS` set below and arms the env's physics-only
+    # `spell_erosion_*` tables (env.EROSION_TABLES).
+    776: "other",
     # AP/MP steals: shipped templates are the unsigned "Steals #1{~1~2 to }#2
     # AP/MP" with bonusType 0, so the generic sign rule in `classify_effect`
     # (bonus 0 -> sign +1) typed 84/440 `ap_gain` and 77/441 `mp_gain` and
@@ -211,6 +219,17 @@ SHIELD_FLAT_EFFECTS = frozenset({1040})
 SHIELD_PCT_HP_EFFECTS = frozenset({1039})
 SHIELD_PCT_LEVEL_EFFECTS = frozenset({2849})
 SHIELD_EFFECTS = SHIELD_FLAT_EFFECTS | SHIELD_PCT_HP_EFFECTS | SHIELD_PCT_LEVEL_EFFECTS
+
+# Erosion-bonus id (776 ACTION_CHARACTER_BOOST_PERMANENT_DAMAGE_PERCENT,
+# "#1{~1~2 to }#2% Erosion", characteristic 75, forceMinMax): a cast
+# carrying it raises the TARGET's incoming-erosion rate by that many
+# percent points for the row's own duration (client script.js:86617/
+# :86632 add the rolled amount to `erosionPercentBonus`; :87161 prices
+# `(10 + bonus)/100`). Kind label `other` (see NAMED_KIND); amount +
+# duration ride `erosion_columns_for_effects` below into the env's
+# physics-only `spell_erosion_pct` / `spell_erosion_duration` tables.
+EROSION_EFFECT = 776
+EROSION_EFFECTS = frozenset({EROSION_EFFECT})
 
 # Effect 1200 "(best element)" is deliberately in neither set above: its element
 # depends on the caster's own stats, and row-building carries none (see
@@ -678,6 +697,39 @@ def shield_points_for_effects(effects, caster_level=None, caster_max_hp=None) ->
             if caster_level:
                 total += base * float(caster_level) / 100.0
     return total
+
+
+def erosion_columns_for_effects(effects) -> Dict[str, float]:
+    """Erosion-bonus percent points + duration one cast arms (effect 776).
+
+    Returns `{"erosion_pct", "erosion_duration"}` in percent points /
+    target turns -- the row keys the adapters stage into the env's
+    `spell_erosion_pct` / `spell_erosion_duration` tables. Pricing is
+    `_shield_base_roll`'s forceMinMax reading (`value + (lo+hi)/2`,
+    `hi == lo` when the side is 0, sentinel rows 0) in either key
+    convention: every shipped 776 row is a fixed side-0 amount (299
+    normal levels in both `class_SpellLevels` and `spells.jsonl`,
+    pcts 1-100, durations 1-5 plus five permanent -1 rows), so the
+    EV is the fixed `diceNum` (+ `value`, always 0 shipped). Multiple
+    776 rows on one level sum their percent points (the shield/
+    buff multiple-row rule; no shipped level carries two) and the
+    last priced row's duration wins verbatim (-1 permanent included,
+    mirroring `state_duration`). Crit lines are not blended: like
+    heal/shield, the normal line's amount is the row's.
+    """
+    out = {"erosion_pct": 0.0, "erosion_duration": 0.0}
+    for effect in effects or []:
+        eid = effect.get("effectId")
+        if eid is None:
+            eid = effect.get("effect_id")
+        if int(eid or -1) != EROSION_EFFECT:
+            continue
+        amount = _shield_base_roll(effect)
+        if amount <= 0:
+            continue
+        out["erosion_pct"] += amount
+        out["erosion_duration"] = float(int(effect.get("duration") or 0))
+    return out
 
 
 # Buff-grant families priced into `heuristic._buff_info`'s optional columns
@@ -1315,6 +1367,10 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
         # flat rows price without ctx, %level/%HP rows need the caster inputs.
         "shield_points": shield_points_for_effects(
             level.get("effects") or [], caster_level, caster_max_hp),
+        # Erosion bonus off the expanded normal list (776; see
+        # `erosion_columns_for_effects`): percent points + the row's
+        # own duration, carried for `columns_from_record` to emit.
+        **erosion_columns_for_effects(expanded),
         # Heuristic buff columns (see `buff_columns_for_effects`): positive
         # grants only, priced off the expanded normal list like the kinds
         # above; `buff_shield` reuses the shield_points pricing on that list.
@@ -1421,6 +1477,11 @@ _OFFICIAL_KIND = (
     (re.compile(r"movement points?", re.I), "mp_gain"),
 )
 _TURNS = re.compile(r"\((\d+) ?turns?\)", re.I)
+# Effect-776 prose ("15% Erosion (2 turns)"): percent points before the
+# noun, turns in the shared `_TURNS` tail. Recovery rows ("Recover 5%
+# eroded health", effects 3001/3003) say "eroded", not "Erosion", so the
+# noun form keeps them out.
+_EROSION_TEXT = re.compile(r"(\d+)%\s*Erosion\b", re.I)
 # The number a sentence pays with: "Steals 2 AP", "Pushback 4 cells". The "(3 turns)" tail is
 # duration, not magnitude, so it is removed before the first digit is taken.
 _AMOUNT = re.compile(r"(\d+)")
@@ -1447,6 +1508,8 @@ def encode_official(spell: Dict[str, Any]) -> Dict[str, Any]:
     per_element = [0.0] * len(ELEMENT_INDEX_LIST)
     damage = heal = 0.0
     duration = 0
+    erosion_pct = 0.0
+    erosion_duration = 0.0
     for group in ("normal_effects",):
         # One record describes one cast. The encyclopedia's `critical_effects` line is the same
         # cast on a crit, with its own numbers ("13 to 15" against "10 to 12", "Steals 20
@@ -1469,6 +1532,14 @@ def encode_official(spell: Dict[str, Any]) -> Dict[str, Any]:
             turns = _TURNS.search(text)
             if turns:
                 duration = max(duration, int(turns.group(1)))
+            # Effect-776 prose line: percent points sum across lines
+            # (the effect-row rule in `erosion_columns_for_effects`),
+            # the line's own "(N turns)" is the armed duration (last
+            # priced line wins, like `state_duration`).
+            erosion_line = _EROSION_TEXT.search(text)
+            if erosion_line:
+                erosion_pct += float(erosion_line.group(1))
+                erosion_duration = float(int(turns.group(1))) if turns else 0.0
             if not roll:
                 for pattern, kind in _OFFICIAL_KIND:
                     if pattern.search(text):
@@ -1501,6 +1572,9 @@ def encode_official(spell: Dict[str, Any]) -> Dict[str, Any]:
            "rmin": float(spell.get("min_range") or 0),
            "rmax": float(spell.get("max_range") or 0),
            "damage": damage, "heal": heal, "shield_points": 0.0,
+           # Erosion bonus off the prose lines above (776; 0 where no
+           # line says "N% Erosion").
+           "erosion_pct": erosion_pct, "erosion_duration": erosion_duration,
            "element": dominant,
            "per_element": per_element, "kinds": kinds, "kind_total": sum(kinds),
            "amounts": amounts,
@@ -1671,7 +1745,8 @@ def mechanic_columns(level: Dict[str, Any],
            "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
            "aura": 0.0, "zone_endturn": 0.0, "zone_duration": 0.0,
            "zone_elem": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
-           "cast_in_diagonal": 0.0}
+           "cast_in_diagonal": 0.0,
+           "erosion_pct": 0.0, "erosion_duration": 0.0}
     expanded = _expanded_effects(level, level_resolver)
     # Range-modifier family (see `range_columns_for_effects`): caster delta
     # gated on this level's explicit rangeCanBeBoosted, per-spell delta /
@@ -1701,6 +1776,9 @@ def mechanic_columns(level: Dict[str, Any],
                 "buff_range": buff["buff_range"],
                 "buff_resist": list(buff["buff_resist"]),
                 "buff_shield": buff["buff_shield"]})
+    # Erosion bonus (776) off the same expanded list; exec-carried
+    # rows lump onto the parent (the range/buff attribution residual).
+    out.update(erosion_columns_for_effects(expanded))
     for effect in expanded:
         eid = int(effect.get("effectId") or -1)
         kind = vocab.kind.get(eid) or classify_effect(
@@ -1798,6 +1876,14 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
 
     computed: Dict[str, float] = {}
     tick_duration = float(rec.get("triggered_duration") or 0.0) or None
+    # Erosion fallback, same shape as the tick/state `computed` read
+    # below: an explicit record key wins (`encode_level` /
+    # `encode_official` always carry theirs); a level-shaped record
+    # carrying raw `effects` but no keys prices 776 off the rows;
+    # anything else reads honest 0.
+    _erosion_fb = (erosion_columns_for_effects(rec.get("effects") or [])
+                   if rec.get("effects") is not None
+                   and rec.get("erosion_pct") is None else None)
     if rec.get("effects") is not None:
         split, computed = _triggered_state_and_partition(rec)
         tick = (split[1] or split[2]) if split else None
@@ -1812,6 +1898,14 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         # Official-prose records price no shield (encode_official sets 0):
         # the encyclopedia sentence carries no caster level/HP to scale %.
         "shield_points": float(rec.get("shield_points") or 0.0),
+        # Erosion bonus off the record (776): explicit keys win,
+        # else the effects fallback above, else honest 0.
+        "erosion_pct": float(rec.get("erosion_pct")
+                             if rec.get("erosion_pct") is not None
+                             else (_erosion_fb or {}).get("erosion_pct", 0.0) or 0.0),
+        "erosion_duration": float(rec.get("erosion_duration")
+                                  if rec.get("erosion_duration") is not None
+                                  else (_erosion_fb or {}).get("erosion_duration", 0.0) or 0.0),
         # The encyclopedia path carries prose, not effect ids: no duration-cut,
         # dispel-by-spell or roll-clamp row can be priced from it, so the
         # official corpus simply has no such casts (presence-gated env).

@@ -135,6 +135,7 @@ class MechanicColumnsJsonlTests(unittest.TestCase):
                           "mp_delta": 0.0, "duration": 0.0, "state_add_id": 0.0,
                           "state_add_duration": 0.0, "state_remove_id": 0.0,
                           "shield_points": 0.0,
+                          "erosion_pct": 0.0, "erosion_duration": 0.0,
                           "duration_cut": 0.0, "dispel_spell": 0.0,
                           "dispel_all": 0.0, "roll_clamp": 0.0,
                           "roll_clamp_duration": 0.0,
@@ -932,7 +933,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_start_of_turn_elem": (0.0, 0.0, 0.0, 0.0, 0.85 * 3.5 + 0.15 * 5.5),
              "triggered_end_of_turn_elem": (0.0,) * 5,
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
+             "state_remove_id": 0.0, "shield_points": 0.0, "erosion_pct": 0.0, "erosion_duration": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 1.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
@@ -975,7 +976,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_start_of_turn_elem": (0.0,) * 5,
              "triggered_end_of_turn_elem": (0.95 * 3.0 + 0.05 * 6.0, 0.0, 0.0, 0.0, 0.0),
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
+             "state_remove_id": 0.0, "shield_points": 0.0, "erosion_pct": 0.0, "erosion_duration": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 0.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
@@ -1019,7 +1020,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_start_of_turn_elem": (0.0,) * 5,
              "triggered_end_of_turn_elem": (0.0,) * 5,
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
+             "state_remove_id": 0.0, "shield_points": 0.0, "erosion_pct": 0.0, "erosion_duration": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 1.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
@@ -1064,7 +1065,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_start_of_turn_elem": (0.0, 0.0, 10.0, 0.0, 0.0),
              "triggered_end_of_turn_elem": (0.0,) * 5,
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
+             "state_remove_id": 0.0, "shield_points": 0.0, "erosion_pct": 0.0, "erosion_duration": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 1.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
@@ -1108,7 +1109,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
              "triggered_start_of_turn_elem": (0.0,) * 5,
              "triggered_end_of_turn_elem": (0.0, 0.95 * 23.0 + 0.05 * 45.5, 0.0, 0.0, 0.0),
              "state_add_id": 0.0, "state_add_duration": 0.0,
-             "state_remove_id": 0.0, "shield_points": 0.0, "summon_bodies": 0.0,
+             "state_remove_id": 0.0, "shield_points": 0.0, "erosion_pct": 0.0, "erosion_duration": 0.0, "summon_bodies": 0.0,
              "summon_hp": 0.0, "summon_damage": 0.0,
              "max_cast_turn": 0.0, "max_cast_target": 0.0,
              "max_cast_fight": 0.0, "initial_cooldown": 0.0,
@@ -1934,7 +1935,7 @@ class PositionalConditionRetentionTests(unittest.TestCase):
         extra = {"triggered_start_of_turn", "triggered_end_of_turn",
                  "triggered_start_of_turn_heal", "triggered_end_of_turn_heal",
                  "state_add_id", "state_add_duration", "state_remove_id",
-                 "shield_points",
+                 "shield_points", "erosion_pct", "erosion_duration",
                  "buff_ap", "buff_mp", "buff_power", "buff_range",
                  "buff_resist", "buff_shield",
                  "duration_cut", "dispel_spell", "dispel_all",
@@ -2168,7 +2169,7 @@ class SummonEmissionTests(unittest.TestCase):
                          "triggered_start_of_turn_heal",
                          "triggered_end_of_turn_heal",
                          "state_add_id", "state_add_duration", "state_remove_id",
-                         "shield_points",
+                         "shield_points", "erosion_pct", "erosion_duration",
                          "buff_ap", "buff_mp", "buff_power", "buff_range",
                          "buff_resist", "buff_shield",
                          "duration_cut", "dispel_spell", "dispel_all",
@@ -3151,6 +3152,9 @@ class ShieldPricingTests(unittest.TestCase):
         self.assertNotIn("spell_shield", tables)
         adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=False)
         self.assertNotIn("shield_points", adapter._rows_for_spell_ids([2908], 9)[0])
+        self.assertNotIn("erosion_pct", adapter._rows_for_spell_ids([2908], 9)[0])
+        self.assertNotIn("erosion_duration",
+                         adapter._rows_for_spell_ids([2908], 9)[0])
 
     def test_reduction_level_prices_zero_damage_in_live_path(self):
         # Spell 216 level 1076 carries only 105 ("Reduces damage by 4~4",

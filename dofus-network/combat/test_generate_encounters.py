@@ -38,6 +38,7 @@ OPTIONAL_MECH_COLUMNS = (
     "spell_triggered_end_of_turn", "spell_state_add", "spell_state_remove",
     "spell_state_duration", "spell_summon_bodies", "spell_summon_hp",
     "spell_summon_damage", "spell_shield",
+    "spell_erosion_pct", "spell_erosion_duration",
     "spell_damage_elem",
     "spell_triggered_start_of_turn_elem", "spell_triggered_end_of_turn_elem")
 

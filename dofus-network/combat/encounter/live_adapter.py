@@ -34,11 +34,13 @@ sys.path.insert(0, str(ROOT))
 from combat.encounter import env as enc_env  # noqa: E402
 from combat.encounter.env import Config  # noqa: E402
 from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
+                                        EROSION_EFFECTS,
                                         EXECUTE_SPELL_EFFECTS,
                                         RANGE_EFFECT_IDS,
                                         SHIELD_EFFECTS,
                                         TELEZONE_EFFECT_IDS,
                                         buff_columns_for_effects,
+                                        erosion_columns_for_effects,
                                         grid_align_columns_for_level,
                                         range_can_boost_of,
                                         range_columns_for_effects,
@@ -1394,6 +1396,7 @@ _SUMMON_IDS = {181, 1011, 1008}
 # retains by effect id alone, labelled unpriced in the feature vocab.
 _CONDITION_IDS = (_KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS
                   | _TIMER_DISPEL_CLAMP_IDS | set(SHIELD_EFFECTS)
+                  | set(EROSION_EFFECTS)
                   | set(BUFF_EFFECT_IDS) | set(RANGE_EFFECT_IDS)
                   | set(TELEZONE_EFFECT_IDS))
 # State identity by effect id, not by kind: 950's `value` is the state id it
@@ -1526,7 +1529,8 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
            "zone_endturn": 0.0, "zone_duration": 0.0, "zone_elem": 0.0,
            "aura": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
-           "cast_in_diagonal": 0.0}
+           "cast_in_diagonal": 0.0,
+           "erosion_pct": 0.0, "erosion_duration": 0.0}
     expanded = _expand_effects(level_row, level_row.get("effects") or [],
                                level_resolver)
     # Range-modifier family (see `mechanics.range_columns_for_effects`):
@@ -1555,6 +1559,10 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
                 "buff_range": buff["buff_range"],
                 "buff_resist": list(buff["buff_resist"]),
                 "buff_shield": buff["buff_shield"]})
+    # Erosion bonus (776) off the same expanded list (see
+    # `mechanics.erosion_columns_for_effects`); exec-carried rows lump
+    # onto the parent (the range/buff attribution residual).
+    out.update(erosion_columns_for_effects(expanded))
     # Cast-geometry carriage (grid-align): the graph level's own
     # need_los/cast_in_line/cast_in_diagonal fields, never effect-priced
     # (see `mechanics.grid_align_columns_for_level`).
@@ -1697,6 +1705,26 @@ def _apply_shield_columns(row: dict, mech: dict) -> dict:
     if row["shield_points"] > 0 and row.get("damage", 0.0) == 0 \
             and row.get("heal", 0.0) == 0:
         row["ally"] = True
+    return row
+
+
+def _apply_erosion_columns(row: dict, mech: dict) -> dict:
+    """Copy the effect-776 erosion bonus onto a build row, in place.
+
+    Callers gate this on `mech_tables=True` only, exactly like the
+    shield keys: off, rows carry no erosion keys and stay
+    bit-identical. Unlike `_apply_shield_columns` there is NO ally
+    flip: the env arms the bonus on the cast's chosen target, shipped
+    776 masks run both ways (victim 'A' Pressure-style rows and
+    caster-side 'C'/'a' rows in the graph), and no published decode
+    picks between them per row -- the row keeps the ally flag
+    `spell_row_from_level` priced (hostile unless heal-only), so a
+    shipped victim-debuff row arms its victim. The caster-masked
+    residual is the repo-wide unresolved mask decode (see the
+    `mechanics` module header), stated rather than guessed.
+    """
+    row["erosion_pct"] = float(mech.get("erosion_pct", 0.0) or 0.0)
+    row["erosion_duration"] = float(mech.get("erosion_duration", 0.0) or 0.0)
     return row
 
 
@@ -1948,6 +1976,8 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_state_remove", "state_remove_id"),
     ("spell_state_duration", "state_add_duration"),
     ("spell_shield", "shield_points"),
+    ("spell_erosion_pct", "erosion_pct"),
+    ("spell_erosion_duration", "erosion_duration"),
     ("spell_buff_ap", "buff_ap"),
     ("spell_buff_mp", "buff_mp"),
     ("spell_buff_power", "buff_power"),
@@ -2795,6 +2825,7 @@ class FightAdapter:
                 _apply_triggered_split(row, lvx, caster_ctx)
                 _apply_state_columns(row, mech)
                 _apply_shield_columns(row, mech)
+                _apply_erosion_columns(row, mech)
                 _apply_buff_columns(row, mech)
                 _apply_range_columns(row, lv, mech)
                 _apply_telezone_columns(row, mech)
@@ -2962,6 +2993,7 @@ class FightAdapter:
                             _apply_triggered_split(row, lvx, crit_ctx)
                             _apply_state_columns(row, mech)
                             _apply_shield_columns(row, mech)
+                            _apply_erosion_columns(row, mech)
                             _apply_buff_columns(row, mech)
                             _apply_range_columns(row, lv, mech)
                             _apply_telezone_columns(row, mech)
@@ -3082,6 +3114,16 @@ class FightAdapter:
             # non-shield row; absent entirely with mech_tables=False.
             tables["spell_shield"] = table(
                 "shield_points", lambda r: r.get("shield_points", 0.0))
+            # Erosion bonus (effect 776; physics-only like shield:
+            # env arms it on the cast target, `observe` never emits
+            # them -- `env.EROSION_TABLES`, not MECH_TABLES). Zero on
+            # every non-776 row; absent entirely with
+            # mech_tables=False, so legacy packs keep the exact key
+            # set and base-10% erosion only.
+            tables["spell_erosion_pct"] = table(
+                "erosion_pct", lambda r: r.get("erosion_pct", 0.0))
+            tables["spell_erosion_duration"] = table(
+                "erosion_duration", lambda r: r.get("erosion_duration", 0.0))
             # Heuristic buff columns (`heuristic._buff_info` reads them via
             # `tables.get`: any positive column signs the row an ally buff
             # and prices it per kind). Presence-gated on this same flag, so
