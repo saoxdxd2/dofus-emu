@@ -1459,5 +1459,121 @@ class EmpiricalOpponentTest(unittest.TestCase):
                 np.asarray(traj_emp[k]), np.asarray(traj_heur[k]), err_msg=k)
 
 
+class EntryBlobClosureTest(unittest.TestCase):
+    """Rendered entry blobs must close over every `combat.*` import.
+
+    The Kaggle entry execs zlib blobs under real module names in MODULES
+    order (`_load_modules`); a module referenced (top-level or lazily at
+    call time) but absent from MODULES crashes only on Kaggle, never in
+    the repo. w49 hole: `train` top-level-imports
+    `checkpoint.dest_cell_from_payload` but checkpoint was not bundled.
+    Pin: AST-scan every MODULES source; every `combat.*` import target
+    must resolve inside MODULES (the synthetic `combat` /
+    `combat.encounter` stub packages the loader creates are exempt), and
+    every MODULES-internal top-level import must appear earlier in
+    MODULES order (the loader execs in that order against stub packages
+    with `__path__ == []`, so a later top-level target is unfindable).
+    """
+
+    # Packages _load_modules synthesizes itself; never blob modules.
+    _STUB_PACKAGES = {"combat", "combat.encounter"}
+
+    def _builder(self):
+        import importlib.util
+        path = (Path(__file__).resolve().parent.parent
+                / "tools" / "build_encounter_training.py")
+        spec = importlib.util.spec_from_file_location(
+            "build_encounter_training_under_test", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _import_targets(self, mod_name, tree):
+        """`(target, in_function)` for every combat.* import in a module.
+
+        `from combat.encounter import X` targets `combat.encounter.X`
+        (X a submodule); `from combat.encounter.env import Y` targets
+        `combat.encounter.env` (Y an attribute). Relative imports resolve
+        against the importing module's package.
+        """
+        out = []
+
+        def visit(node, fn):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.Lambda)):
+                for child in ast.iter_child_nodes(node):
+                    visit(child, True)
+                return
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "combat" or alias.name.startswith("combat."):
+                        out.append((alias.name, fn))
+                return
+            if isinstance(node, ast.ImportFrom):
+                if node.level:
+                    pkg = mod_name.rpartition(".")[0]
+                    for _ in range(node.level - 1):
+                        pkg = pkg.rpartition(".")[0]
+                    base = ".".join(p for p in
+                                    (pkg, node.module or "") if p)
+                else:
+                    base = node.module or ""
+                if base == "combat" or base.startswith("combat."):
+                    if base in self._STUB_PACKAGES:
+                        for alias in node.names:
+                            if alias.name != "*":
+                                out.append((f"{base}.{alias.name}", fn))
+                    else:
+                        out.append((base, fn))
+                return
+            for child in ast.iter_child_nodes(node):
+                visit(child, fn)
+
+        visit(tree, False)
+        return out
+
+    def test_entry_blob_closure_is_complete_and_ordered(self):
+        builder = self._builder()
+        names = [name for name, _path in builder.MODULES]
+        name_set = set(names)
+        # The w49 hole by name, plus no duplicate / missing sources.
+        self.assertIn("combat.encounter.checkpoint", name_set)
+        self.assertEqual(len(names), len(name_set))
+        for _name, path in builder.MODULES:
+            self.assertTrue(Path(path).is_file(), f"missing source: {path}")
+        order = {name: i for i, name in enumerate(names)}
+
+        def resolves(target):
+            return (target in name_set
+                    or any(target.startswith(m + ".") for m in name_set)
+                    or any(m.startswith(target + ".") for m in name_set))
+
+        missing, misordered = [], []
+        for mod_name, path in builder.MODULES:
+            tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+            for target, in_fn in self._import_targets(mod_name, tree):
+                if target in self._STUB_PACKAGES:
+                    continue
+                if not resolves(target):
+                    missing.append(f"{mod_name} -> {target}")
+                    continue
+                # Top-level imports must already be loaded when the
+                # loader execs this blob; lazy in-function imports only
+                # need to be present somewhere in the closure.
+                if not in_fn:
+                    leaf = next((m for m in name_set
+                                 if target == m
+                                 or target.startswith(m + ".")), None)
+                    if leaf is not None and order[leaf] >= order[mod_name]:
+                        misordered.append(
+                            f"{mod_name} (#{order[mod_name]}) -> {leaf} "
+                            f"(#{order[leaf]})")
+        self.assertEqual(missing, [],
+                         "blob closure hole(s): " + "; ".join(missing))
+        self.assertEqual(misordered, [],
+                         "MODULES order breaks loader exec: "
+                         + "; ".join(misordered))
+
+
 if __name__ == "__main__":
     unittest.main()
