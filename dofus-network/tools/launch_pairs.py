@@ -19,6 +19,11 @@ follows the slot's remaining quota (30h->14, 10.67h->8 clamp floor);
 ``--quota-hours-slot0 H`` overrides slot 0 only. Per-slot dry-run output
 prints the baked ``ladder_attempts_cap`` parsed from the rendered entry.
 
+``--stop-after-first-class`` threads ``stop_after_first_class=True``
+into every slot's render (baked STOP_AFTER_FIRST_CLASS): each pair
+kernel trains its first class through boss, then exits cleanly for
+harvest/relaunch of the second class. Default off = legacy pairs.
+
 Dry-run is the default: render and verify only, then print the exact
 per-slot push commands. Pushing happens only with explicit ``--push`` and
 only via ``tools/kaggle_fallback.sh``'s ``kaggle_as <slot>`` (slot 0 =
@@ -186,6 +191,13 @@ def parse_ladder_attempts_cap(text: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def parse_stop_after_first_class(text: str) -> bool | None:
+    """Baked STOP_AFTER_FIRST_CLASS from rendered entry text, else None."""
+    m = re.search(r"^STOP_AFTER_FIRST_CLASS\s*=\s*(True|False)\s*$", text,
+                  re.MULTILINE)
+    return (m.group(1) == "True") if m else None
+
+
 def verify_entry(entry: Path, pair, builder) -> list[str]:
     """Per-entry checks: py_compile, ONLY_CLASSES line, _train_devices sites."""
     failures = []
@@ -285,6 +297,11 @@ def main(argv=None) -> int:
                    metavar="HOURS",
                    help="per-slot quota override for slot 0 only "
                         "(default: --quota-hours applies)")
+    p.add_argument("--stop-after-first-class", action="store_true",
+                   help="bake STOP_AFTER_FIRST_CLASS=True into every "
+                        "slot render: train first class through boss, "
+                        "then exit cleanly for harvest/relaunch "
+                        "(default: off, legacy pair behaviour)")
     args = p.parse_args(argv)
 
     flat = [c for pair in PAIRS for c in pair]
@@ -325,7 +342,8 @@ def main(argv=None) -> int:
         entry = builder.render_entry_to_dir(
             slot_dir, only_classes=pair,
             quota_hours=quota_for_slot(slot, args.quota_hours,
-                                       quota_overrides))
+                                       quota_overrides),
+            stop_after_first_class=args.stop_after_first_class)
         meta = builder.kernel_metadata(tpu=False)
         meta["id"] = f"{username}/{KERNEL_SLUG}"
         (slot_dir / "kernel-metadata.json").write_text(
@@ -341,12 +359,15 @@ def main(argv=None) -> int:
             failures[slot] = slot_failures
         else:
             rendered.append((slot, username, pair, slot_dir))
-            cap = parse_ladder_attempts_cap(entry.read_text(encoding="utf-8"))
+            entry_text = entry.read_text(encoding="utf-8")
+            cap = parse_ladder_attempts_cap(entry_text)
+            stop = parse_stop_after_first_class(entry_text)
             print(f"slot{slot} user={username} ({source}) "
                   f"classes={','.join(pair)} dir={slot_dir} "
                   f"entry_bytes={entry.stat().st_size} "
                   f"only_classes={list(builder._normalize_only_classes(pair))} "
                   f"ladder_attempts_cap={cap} "
+                  f"stop_after_first_class={stop} "
                   f"_train_devices_sites=2 OK")
 
     for slot, errs in sorted(failures.items()):

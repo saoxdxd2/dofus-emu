@@ -13,6 +13,10 @@ Pins, one per behaviour:
             iters, improving attempts keep 48, DOFUS_ATTEMPT_ITERS forces
             a constant, v1 renders keep fixed 48; replayed through the
             stub harness (boss site is attempt 1, so base/forced there)
+  stop      STOP_AFTER_FIRST_CLASS (w49-stopafter1) baked const: pair
+            replay trains class #1 through boss only when on (default
+            off trains both), single-class is a no-op, v1+stop still
+            stops, boss-off never fires the stop
   weights   _board_weights default 12/2/1 (BoardWeightsTest pins the
             explicit max_w=5 pass) + board=max + 30% mass cap; resample
             deterministic per seed, full coverage
@@ -90,7 +94,7 @@ class LadderAttemptCapTest(unittest.TestCase):
                 self.assertIn(want, text)
                 for ph in ("__TIER_ATTEMPTS_DEFAULT__", "__PROMOTE_DEFICIT__",
                            "__PLATEAU_PATIENCE__", "__PLATEAU_MIN_ATTEMPTS__",
-                           "__OVERSAMPLE_MAX_W__"):
+                           "__OVERSAMPLE_MAX_W__", "__STOP_AFTER_FIRST_CLASS__"):
                     self.assertNotIn(ph, text)
 
     def test_render_v2_constants_and_v1_optout(self):
@@ -105,6 +109,32 @@ class LadderAttemptCapTest(unittest.TestCase):
         self.assertIn("LADDER_PLATEAU_MIN_ATTEMPTS = 31", v1)
         # v1 opt-out keeps the legacy (unused) oversample bake at 5.0.
         self.assertIn("LADDER_OVERSAMPLE_MAX_W = 5.0", v1)
+
+    def test_render_bakes_stop_after_first_class(self):
+        b = _builder()
+        # Default off (legacy pair behaviour), on only when requested;
+        # independent of ladder_budget (v1 opt-out keeps stop=True).
+        self.assertIn("STOP_AFTER_FIRST_CLASS = False",
+                      b._render_entry({"x": "e30="}))
+        self.assertIn("STOP_AFTER_FIRST_CLASS = True",
+                      b._render_entry({"x": "e30="},
+                                      stop_after_first_class=True))
+        v1_stop = b._render_entry({"x": "e30="}, ladder_budget=False,
+                                  stop_after_first_class=True)
+        self.assertIn("STOP_AFTER_FIRST_CLASS = True", v1_stop)
+        self.assertIn("LADDER_ATTEMPT_TAPER = False", v1_stop)
+        self.assertIn("LADDER_ATTEMPTS_CAP = 30", v1_stop)
+        for text in (v1_stop, b._render_entry({"x": "e30="})):
+            self.assertNotIn("__STOP_AFTER_FIRST_CLASS__", text)
+            # Baked-only knob: no env lookup flips it (taper precedent:
+            # env may force iters inside a v2 render, never the baked
+            # on/off consts themselves).
+            self.assertNotIn('DOFUS_STOP_AFTER_FIRST_CLASS', text)
+        self.assertIn("STOP_AFTER_FIRST_CLASS", b.ENTRY_TEMPLATE)
+        # Builder CLI flag parses default-off / explicit-on.
+        self.assertFalse(b.build_parser().parse_args([]).stop_after_first_class)
+        self.assertTrue(b.build_parser().parse_args(
+            ["--stop-after-first-class"]).stop_after_first_class)
 
     def test_exit_labels_in_template_source(self):
         b = _builder()
@@ -365,20 +395,28 @@ class LadderEntryReplayTest(unittest.TestCase):
                 "DOFUS_OVERSAMPLE", "DOFUS_OVERSAMPLE_MAX_W", "DOFUS_BOSS",
                 "DOFUS_ATTEMPT_ITERS", "DOFUS_BOSS_ITERS")
 
-    def _run(self, seqs, tiers=("default", "real"), env=None, render_kw=None):
+    def _run(self, seqs, tiers=("default", "real"), env=None, render_kw=None,
+             classes=None):
+        # classes=None keeps the legacy single-CLS harness; a tuple adds
+        # per-class stub packs (seqs may key by tier alone -- shared script,
+        # per-(class,tier) attempt counters -- or by (class, tier)).
+        classes = tuple(classes) if classes else (self.CLS,)
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
         root = Path(td.name)
         dataset = root / "dataset"
         dataset.mkdir()
         paths = {}
-        for tier in list(tiers) + ["boss"]:
-            p = dataset / f"enc_{self.CLS}_{tier}.npz"
-            p.write_bytes(b"stub")
-            paths[tier] = p
+        for cls_name in classes:
+            for tier in list(tiers) + ["boss"]:
+                p = dataset / f"enc_{cls_name}_{tier}.npz"
+                p.write_bytes(b"stub")
+                paths[(cls_name, tier)] = p
         _text, ns = _entry_ns(root, **(render_kw or {}))
         state = {"calls": [], "boss_calls": [], "counters": {}}
-        tier_by_data = {str(paths[t]): t for t in tiers}
+        tier_by_data = {str(paths[(c, t)]): (c, t)
+                        for c in classes for t in tiers}
+        boss_by_data = {str(paths[(c, "boss")]): c for c in classes}
 
         def fake_train_main(argv):
             argv = list(argv)
@@ -390,20 +428,24 @@ class LadderEntryReplayTest(unittest.TestCase):
                    "data": opt("--data"), "out": opt("--out")}
             out_p, rep_p = Path(rec["out"]), Path(opt("--report-json"))
             if opt("--opponent") == "empirical":
+                rec.update(cls=boss_by_data[rec["data"]], tier="boss",
+                           attempt=1, mobs=0)
                 state["boss_calls"].append(rec)
                 out_p.write_bytes(b"boss-bytes")
                 rep_p.write_text(json.dumps(
                     {"mobs_beaten": 0, "mobs_total": 1, "all_mobs_beaten": False,
                      "per_mob": {}, "rows": [], "best_iter": 0, "rules": {}}))
                 return 0
-            tier = tier_by_data[rec["data"]]
-            n = state["counters"].get(tier, 0)
-            state["counters"][tier] = n + 1
-            seq = seqs[tier]
+            cls_name, tier = tier_by_data[rec["data"]]
+            ckey = (cls_name, tier)
+            n = state["counters"].get(ckey, 0)
+            state["counters"][ckey] = n + 1
+            seq = seqs.get(ckey, seqs[tier]) if (ckey in seqs or tier in seqs) \
+                else seqs[ckey]
             if n >= len(seq):
                 raise AssertionError(f"ladder overran scripted {tier} attempts")
             mobs, eval_pw, g1 = seq[n]
-            rec.update(tier=tier, attempt=n + 1, mobs=mobs)
+            rec.update(cls=cls_name, tier=tier, attempt=n + 1, mobs=mobs)
             state["calls"].append(rec)
             out_p.write_bytes(f"{tier}-att{n + 1}-mobs{mobs}".encode())
             per_mob = {str(i): {"boards": 1, "wins": 1 if i <= mobs else 0,
@@ -420,10 +462,11 @@ class LadderEntryReplayTest(unittest.TestCase):
 
         fake_mod = types.ModuleType("combat.encounter.train")
         fake_mod.main = fake_train_main
-        ns["_find_ladder_npzs"] = lambda: {(self.CLS, t): paths[t] for t in tiers}
+        ns["_find_ladder_npzs"] = lambda: {
+            (c, t): paths[(c, t)] for c in classes for t in tiers}
         ns["_find_class_npzs"] = lambda: (
-            [(f"{self.CLS}_{t}", paths[t]) for t in tiers]
-            + [(f"{self.CLS}_boss", paths["boss"])])
+            [(f"{c}_{t}", paths[(c, t)]) for c in classes for t in tiers]
+            + [(f"{c}_boss", paths[(c, "boss")]) for c in classes])
         ns["_find_warmstarts"] = lambda: {}
         ns["_find_init"] = lambda: None
         ns["_find_kits"] = lambda: None
@@ -586,6 +629,93 @@ class LadderEntryReplayTest(unittest.TestCase):
         self.assertEqual([self._iters_of(c)
                           for c in r["state"]["boss_calls"]], ["48"])
 
+    # --- stop-after-first-class (w49-stopafter1) ---------------------
+    STOP_CLS1, STOP_CLS2 = "w49stopa", "w49stopb"
+    STOP_LINE1 = ("[entry] STOP_AFTER_FIRST_CLASS: class w49stopa boss "
+                  "stage finished; exiting cleanly for harvest/relaunch")
+
+    def _run_pair(self, render_kw, env=None):
+        return self._run(
+            {"default": self.BEATEN, "real": self.BEATEN},
+            classes=(self.STOP_CLS1, self.STOP_CLS2),
+            render_kw=render_kw, env=env)
+
+    def test_stop_after_first_class_pair_only_first_trained(self):
+        r = self._run_pair({"only_classes": (self.STOP_CLS1, self.STOP_CLS2),
+                            "stop_after_first_class": True})
+        self.assertEqual(r["rc"], 0)
+        calls, boss = r["state"]["calls"], r["state"]["boss_calls"]
+        # Class #1 full ladder (default+real BEATEN) + boss, class #2 zero.
+        self.assertEqual([c["cls"] for c in calls],
+                         [self.STOP_CLS1, self.STOP_CLS1])
+        self.assertEqual([c["tier"] for c in calls], ["default", "real"])
+        self.assertEqual(len(boss), 1)
+        self.assertEqual(boss[0]["cls"], self.STOP_CLS1)
+        self.assertEqual(boss[0]["tier"], "boss")
+        all_calls = calls + boss
+        self.assertEqual([c for c in all_calls
+                          if c["cls"] == self.STOP_CLS2], [])
+        self.assertIn(self.STOP_LINE1, r["stdout"])
+        self.assertEqual(set(r["summary"]["ladder_exits"]), {self.STOP_CLS1})
+        self.assertTrue(r["summary"]["stop_after_first_class"])
+        self.assertEqual({j["class"] for j in r["summary"]["jobs"]},
+                         {self.STOP_CLS1})
+
+    def test_stop_off_default_both_classes_trained(self):
+        r = self._run_pair({"only_classes": (self.STOP_CLS1, self.STOP_CLS2)})
+        self.assertEqual(r["rc"], 0)
+        calls, boss = r["state"]["calls"], r["state"]["boss_calls"]
+        self.assertEqual([c["cls"] for c in calls],
+                         [self.STOP_CLS1, self.STOP_CLS1,
+                          self.STOP_CLS2, self.STOP_CLS2])
+        self.assertEqual([c["cls"] for c in boss],
+                         [self.STOP_CLS1, self.STOP_CLS2])
+        self.assertNotIn("STOP_AFTER_FIRST_CLASS:", r["stdout"])
+        self.assertFalse(r["summary"]["stop_after_first_class"])
+        self.assertEqual(set(r["summary"]["ladder_exits"]),
+                         {self.STOP_CLS1, self.STOP_CLS2})
+
+    def test_stop_after_first_class_single_class_completes(self):
+        # Harmless no-op: the sole class is also the last; run finishes
+        # normally (rc 0, boss trained, summary + final alias written).
+        r = self._run({"default": self.BEATEN, "real": self.BEATEN},
+                      render_kw={"stop_after_first_class": True})
+        self.assertEqual(r["rc"], 0)
+        self.assertEqual(len(r["state"]["calls"]), 2)
+        self.assertEqual(len(r["state"]["boss_calls"]), 1)
+        self.assertEqual(r["summary"]["ladder_exits"][self.CLS],
+                         {"default": "BEATEN", "real": "BEATEN"})
+        self.assertTrue((r["root"] / "out"
+                         / f"encounter_policy_{self.CLS}.pkl").is_file())
+
+    def test_stop_after_first_class_v1_optout_still_stops(self):
+        # v1 ladder: BEATEN is its own gate exit (promote/plateau baked
+        # off), boss admitted on it; baked stop is independent of
+        # ladder_budget, so it still exits after class #1's boss.
+        r = self._run_pair({"only_classes": (self.STOP_CLS1, self.STOP_CLS2),
+                            "ladder_budget": False,
+                            "stop_after_first_class": True})
+        self.assertEqual(r["rc"], 0)
+        self.assertEqual([c["cls"] for c in r["state"]["calls"]],
+                         [self.STOP_CLS1, self.STOP_CLS1])
+        self.assertEqual([c["cls"] for c in r["state"]["boss_calls"]],
+                         [self.STOP_CLS1])
+        self.assertIn(self.STOP_LINE1, r["stdout"])
+        self.assertEqual(r["summary"]["ladder_exits"][self.STOP_CLS1],
+                         {"default": "BEATEN", "real": "BEATEN"})
+
+    def test_stop_skipped_when_boss_stage_did_not_run(self):
+        # Clean-boss-completion gate: DOFUS_BOSS=off means no boss ran
+        # for class #1, so stop must not fire -- class #2 trains too.
+        r = self._run_pair({"only_classes": (self.STOP_CLS1, self.STOP_CLS2),
+                            "stop_after_first_class": True},
+                           env={"DOFUS_BOSS": "off"})
+        self.assertEqual(r["rc"], 0)
+        self.assertEqual(r["state"]["boss_calls"], [])
+        self.assertEqual({c["cls"] for c in r["state"]["calls"]},
+                         {self.STOP_CLS1, self.STOP_CLS2})
+        self.assertNotIn("STOP_AFTER_FIRST_CLASS:", r["stdout"])
+
 
 @unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
                      "needs the jax backend (CPU jax is enough)")
@@ -712,12 +842,14 @@ class LaunchQuotaTest(unittest.TestCase):
                                 quota_hours=30.0, **_kw):
             normalized = real._normalize_only_classes(only_classes)
             cap = real._ladder_attempt_cap(quota_hours, len(normalized))
+            stop = bool(_kw.get("stop_after_first_class", False))
             target = Path(target_dir)
             target.mkdir(parents=True, exist_ok=True)
             out = target / "kaggle_entry.py"
             out.write_text(
                 f"ONLY_CLASSES = {normalized!r}\n"
                 f"LADDER_ATTEMPTS_CAP = {cap}\n"
+                f"STOP_AFTER_FIRST_CLASS = {stop!r}\n"
                 "_train_devices()\n_train_devices()\n", encoding="utf-8")
             return out
 
@@ -777,6 +909,25 @@ class LaunchQuotaTest(unittest.TestCase):
                 self.assertIn(f"LADDER_ATTEMPTS_CAP = {want}", entry_text)
                 self.assertIn(f"slot{slots_arg}", out)
                 self.assertIn(f"ladder_attempts_cap={want}", out)
+
+    def test_stop_after_first_class_flag_threads_to_render(self):
+        # Stub builder bakes whatever stop_after_first_class launch_pairs
+        # passes it (real baking pinned in LadderAttemptCapTest); the
+        # flag must reach every slot render and print in dry-run.
+        self.assertTrue(self.lp.parse_stop_after_first_class(
+            "STOP_AFTER_FIRST_CLASS = True\n"))
+        self.assertFalse(self.lp.parse_stop_after_first_class(
+            "STOP_AFTER_FIRST_CLASS = False\n"))
+        self.assertIsNone(self.lp.parse_stop_after_first_class("x = 1\n"))
+        for extra, want in ((["--stop-after-first-class"], True),
+                            ([], False)):
+            with self.subTest(extra=extra):
+                rc, out, entry_text = self._run_main("0", extra)
+                self.assertEqual(rc, 0, out)
+                self.assertIn(f"STOP_AFTER_FIRST_CLASS = {want}", entry_text)
+                self.assertIn(f"stop_after_first_class={want}", out)
+                self.assertEqual(
+                    self.lp.parse_stop_after_first_class(entry_text), want)
 
 
 if __name__ == "__main__":
