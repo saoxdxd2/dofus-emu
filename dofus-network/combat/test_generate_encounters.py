@@ -112,12 +112,15 @@ def _generate(out: Path, class_name: str, samples: int, mech: bool,
         return {k: data[k] for k in data.files}
 
 
-def _generate_boss(out: Path, samples: int = 16, seed: int = 11) -> dict:
+def _generate_boss(out: Path, samples: int = 16, seed: int = 11,
+                   grid: bool = True) -> dict:
     """A Feca boss pack as staged: max tier, mech tables, grid arenas."""
     cmd = [sys.executable, str(GENERATOR), "--samples", str(samples),
            "--seed", str(seed), "--class-name", "Feca",
-           "--stats-preset", "max", "--mech-tables", "--grid",
+           "--stats-preset", "max", "--mech-tables",
            "--boss-pack", "--out", str(out)]
+    if grid:
+        cmd.append("--grid")
     subprocess.run(cmd, cwd=str(DN), check=True, capture_output=True, text=True)
     with np.load(out) as data:
         return {k: data[k] for k in data.files}
@@ -332,6 +335,9 @@ class BossShufflePackTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory(prefix="w44_boss_")
         cls.pack = _generate_boss(Path(cls.tmp.name) / "feca_boss.npz",
                                   samples=64)
+        cls.pack_nongrid = _generate_boss(
+            Path(cls.tmp.name) / "feca_boss_nongrid.npz", samples=8,
+            grid=False)
 
     @classmethod
     def tearDownClass(cls):
@@ -377,6 +383,35 @@ class BossShufflePackTests(unittest.TestCase):
         np.testing.assert_array_equal(pack["power"][:, 0], 150.0)
         np.testing.assert_array_equal(
             pack["res"][:, 0, :], np.full((b, 5), 30.0, dtype=np.float32))
+
+    def test_boss_grid_pack_carries_cell_and_arena_id(self):
+        # w49-gridfix: --grid boss packs must CONTAIN the adapter's grid
+        # keys (they were sampled and used for pairwise dist, then dropped
+        # at pack assembly -- 0 shipped boss packs carried them).
+        from combat.encounter.grid_arenas import arena_pool
+        pack = self.pack
+        cfg = Config()
+        b = pack["hp"].shape[0]
+        self.assertGreater(b, 0)
+        self.assertIn("cell", pack)
+        self.assertIn("arena_id", pack)
+        self.assertEqual((b, cfg.n_actors), pack["cell"].shape)
+        self.assertEqual((b,), pack["arena_id"].shape)
+        self.assertTrue(np.issubdtype(pack["cell"].dtype, np.integer))
+        self.assertTrue(np.issubdtype(pack["arena_id"].dtype, np.integer))
+        # Alive slots sit on real arena cells; dead/padding slots are -1.
+        self.assertTrue(bool((pack["cell"][pack["alive"]] >= 0).all()))
+        self.assertTrue(bool((pack["cell"][~pack["alive"]] == -1).all()))
+        self.assertTrue(bool((pack["arena_id"] >= 0).all()))
+        self.assertLessEqual({int(x) for x in pack["arena_id"]},
+                             set(arena_pool()))
+
+    def test_boss_nongrid_pack_omits_cell_and_arena_id(self):
+        # Grid keys are written only under --grid: a non-grid boss pack
+        # keeps its exact pre-fix key set (no cell/arena_id).
+        self.assertGreater(self.pack_nongrid["hp"].shape[0], 0)
+        self.assertNotIn("cell", self.pack_nongrid)
+        self.assertNotIn("arena_id", self.pack_nongrid)
 
 
 class BossFetchedGradeTests(unittest.TestCase):

@@ -566,9 +566,18 @@ def main() -> int:
         # arena id and the S6 `cell_obs` marker, registered only under
         # --grid so legacy packs keep their exact key set.
         # `_pack_row_source` reads them off the spec like hp/power.
+        # w49-gridfix coexists: it also registers cell/arena_id in `meta`
+        # below (fail-loud if the spec lacks them) and its int32 `out`
+        # write at pack assembly overwrites these row values with the
+        # identical spec values; `cell_obs` has no meta counterpart and
+        # ships only via this rows registration.
         for _gk in ("cell", "arena_id", "cell_obs"):
             rows[_gk] = []
-    meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [], "first_team": []}
+    # cell/arena_id stay empty (and unwritten) unless --grid: the adapter
+    # emits spec["cell"] [1, N] int32 / spec["arena_id"] [1] only when a map
+    # resolved, and both branches append from it under --grid below.
+    meta = {"level": [], "monster_id": [], "boss": [], "group": [], "_classes": [],
+            "first_team": [], "cell": [], "arena_id": []}
     band_lo, band_hi = args.player_level - 5, args.player_level + 15
 
     boss_table = []
@@ -757,6 +766,17 @@ def main() -> int:
             meta["group"].append(len(fighters) - 1)
             meta["_classes"].append(args.class_name or "Sram")
             meta["first_team"].append(first_team_of(spec, len(fighters)))
+            if args.grid:
+                if "cell" not in spec or "arena_id" not in spec:
+                    raise SystemExit(
+                        "w49-gridfix: --grid set but adapter spec lacks "
+                        "cell/arena_id (missing="
+                        f"{[k for k in ('cell', 'arena_id') if k not in spec]}, "
+                        f"map_id={_grid_map}); refusing silent pairwise fallback")
+                meta["cell"].append(
+                    np.asarray(spec["cell"], dtype=np.int32)[0])
+                meta["arena_id"].append(
+                    int(np.asarray(spec["arena_id"])[0]))
             continue
         pool = rng.choice(pools)
         n_en = min(rng.choices(size_choices, weights=size_weights)[0], len(pool["monster_ids"]), cfg.enemies)
@@ -861,6 +881,17 @@ def main() -> int:
         meta["group"].append(len(fighters) - 1)
         meta["_classes"].append(args.class_name or "Sram")
         meta["first_team"].append(first_team_of(spec, len(fighters)))
+        if args.grid:
+            if "cell" not in spec or "arena_id" not in spec:
+                raise SystemExit(
+                    "w49-gridfix: --grid set but adapter spec lacks "
+                    "cell/arena_id (missing="
+                    f"{[k for k in ('cell', 'arena_id') if k not in spec]}, "
+                    f"map_id={_grid_map}); refusing silent pairwise fallback")
+            meta["cell"].append(
+                np.asarray(spec["cell"], dtype=np.int32)[0])
+            meta["arena_id"].append(
+                int(np.asarray(spec["arena_id"])[0]))
 
     out = {k: np.stack(v) for k, v in rows.items()}
     out["spell_element"] = out["spell_element"].astype(np.int32)
@@ -873,6 +904,12 @@ def main() -> int:
     out["group"] = np.asarray(meta["group"], dtype=np.int32)
     out["_classes"] = np.asarray(meta["_classes"])
     out["first_team"] = np.asarray(meta["first_team"], dtype=np.int32)
+    # Grid keys written only under --grid (both branches fail loud above if
+    # the adapter spec lacked them), so non-grid packs keep their exact
+    # legacy key set.
+    if args.grid:
+        out["cell"] = np.asarray(meta["cell"], dtype=np.int32)
+        out["arena_id"] = np.asarray(meta["arena_id"], dtype=np.int32)
     # Provenance, not training input: a boss corpus must carry the fact that its player
     # stats above level 20 come from a placeholder curve, or a later win rate gets read
     # as a measurement of a real level-200 character.
