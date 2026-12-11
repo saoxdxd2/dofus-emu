@@ -523,5 +523,96 @@ class TrainOversampleIntegrationTest(unittest.TestCase):
             self.assertNotIn("oversample", report)
 
 
+class LaunchQuotaTest(unittest.TestCase):
+    """launch_pairs threaded quota: slot renders bake the quota cap and
+    the dry-run line prints it. Stub builder (no Kaggle): its render
+    derives the cap via the real builder formula from the quota_hours
+    launch_pairs passes, and verify_entry must pass on the stub entry."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        path = (Path(__file__).resolve().parent.parent
+                / "tools" / "launch_pairs.py")
+        spec = importlib.util.spec_from_file_location(
+            "launch_pairs_under_test", path)
+        cls.lp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.lp)
+        cls.real = _builder()
+
+    def _stub_builder(self):
+        lp, real = self.lp, self.real
+
+        def render_entry_to_dir(target_dir, only_classes=None,
+                                quota_hours=30.0, **_kw):
+            normalized = real._normalize_only_classes(only_classes)
+            cap = real._ladder_attempt_cap(quota_hours, len(normalized))
+            target = Path(target_dir)
+            target.mkdir(parents=True, exist_ok=True)
+            out = target / "kaggle_entry.py"
+            out.write_text(
+                f"ONLY_CLASSES = {normalized!r}\n"
+                f"LADDER_ATTEMPTS_CAP = {cap}\n"
+                "_train_devices()\n_train_devices()\n", encoding="utf-8")
+            return out
+
+        return types.SimpleNamespace(
+            render_entry_to_dir=render_entry_to_dir,
+            kernel_metadata=lambda tpu=False: dict(lp.EXPECTED_METADATA),
+            _normalize_only_classes=real._normalize_only_classes)
+
+    def _run_main(self, slots_arg, extra_argv):
+        lp = self.lp
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            out_root = root / "bundles"
+            argv = ["--slots", slots_arg, "--no-discover",
+                    "--out-root", str(out_root), *extra_argv]
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with mock.patch.object(lp, "ALLOWED_OUT_BASE", root), \
+                    mock.patch.object(lp, "load_builder",
+                                      return_value=self._stub_builder()), \
+                    contextlib.redirect_stdout(out_buf), \
+                    contextlib.redirect_stderr(err_buf):
+                rc = lp.main(argv)
+            entry_path = out_root / f"slot{slots_arg}" / "kaggle_entry.py"
+            entry_text = (entry_path.read_text(encoding="utf-8")
+                          if entry_path.is_file() else "")
+            return rc, out_buf.getvalue() + err_buf.getvalue(), entry_text
+
+    def test_quota_for_slot_override_and_cap_parse(self):
+        lp = self.lp
+        self.assertEqual(lp.quota_for_slot(0, 30.0, {0: 10.67}), 10.67)
+        self.assertEqual(lp.quota_for_slot(1, 30.0, {0: 10.67}), 30.0)
+        self.assertEqual(lp.quota_for_slot(0, 30.0), 30.0)
+        self.assertEqual(lp.quota_for_slot(0, 30.0, {}), 30.0)
+        self.assertEqual(lp.parse_ladder_attempts_cap(
+            "LADDER_ATTEMPTS_CAP = 8\n"), 8)
+        self.assertIsNone(lp.parse_ladder_attempts_cap("x = 1\n"))
+        # Direct clamp pins at the launch quotas (2-class pair).
+        self.assertEqual(self.real._ladder_attempt_cap(10.67, 2), 8)
+        self.assertEqual(self.real._ladder_attempt_cap(100, 2), 16)
+
+    def test_slot_quota_bakes_cap_and_dry_run_prints_it(self):
+        cases = [
+            # (slots, extra argv, want cap) -- slot0 renders
+            ("0", ["--quota-hours", "10.67"], 8),    # clamp floor
+            ("0", ["--quota-hours", "30"], 14),
+            ("0", ["--quota-hours", "100"], 16),     # clamp ceiling
+            ("0", [], 14),                           # omitted: unchanged
+            ("0", ["--quota-hours", "30",
+                   "--quota-hours-slot0", "10.67"], 8),  # slot0 override
+            ("1", ["--quota-hours", "30",
+                   "--quota-hours-slot0", "10.67"], 14),  # override != slot1
+        ]
+        for slots_arg, extra, want in cases:
+            with self.subTest(slots=slots_arg, extra=extra):
+                rc, out, entry_text = self._run_main(slots_arg, extra)
+                self.assertEqual(rc, 0, out)
+                self.assertIn(f"LADDER_ATTEMPTS_CAP = {want}", entry_text)
+                self.assertIn(f"slot{slots_arg}", out)
+                self.assertIn(f"ladder_attempts_cap={want}", out)
+
+
 if __name__ == "__main__":
     unittest.main()

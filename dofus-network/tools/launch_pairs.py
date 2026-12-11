@@ -13,6 +13,12 @@ Run (from the repo root; all paths below resolve from this file):
   python3 dofus-network/tools/launch_pairs.py --slots 3 # one slot, dry-run
   python3 dofus-network/tools/launch_pairs.py --push    # render+verify, then push
 
+Quota: ``--quota-hours H`` (default 30) is threaded into every slot's
+``render_entry_to_dir(quota_hours=H)`` so the baked ladder attempt cap
+follows the slot's remaining quota (30h->14, 10.67h->8 clamp floor);
+``--quota-hours-slot0 H`` overrides slot 0 only. Per-slot dry-run output
+prints the baked ``ladder_attempts_cap`` parsed from the rendered entry.
+
 Dry-run is the default: render and verify only, then print the exact
 per-slot push commands. Pushing happens only with explicit ``--push`` and
 only via ``tools/kaggle_fallback.sh``'s ``kaggle_as <slot>`` (slot 0 =
@@ -166,6 +172,20 @@ def run_push(slot: int, slot_dir: Path) -> int:
     return proc.returncode
 
 
+def quota_for_slot(slot: int, quota_hours: float,
+                   overrides: dict[int, float] | None = None) -> float:
+    """Quota for one slot: per-slot override dict wins, else the base."""
+    if overrides and overrides.get(slot) is not None:
+        return float(overrides[slot])
+    return float(quota_hours)
+
+
+def parse_ladder_attempts_cap(text: str) -> int | None:
+    """Baked LADDER_ATTEMPTS_CAP from rendered entry text, else None."""
+    m = re.search(r"^LADDER_ATTEMPTS_CAP\s*=\s*(\d+)\s*$", text, re.MULTILINE)
+    return int(m.group(1)) if m else None
+
+
 def verify_entry(entry: Path, pair, builder) -> list[str]:
     """Per-entry checks: py_compile, ONLY_CLASSES line, _train_devices sites."""
     failures = []
@@ -196,6 +216,9 @@ def verify_entry(entry: Path, pair, builder) -> list[str]:
             if baked != expected:
                 failures.append(
                     f"ONLY_CLASSES={baked!r} != expected {expected!r}")
+
+    if parse_ladder_attempts_cap(text) is None:
+        failures.append("LADDER_ATTEMPTS_CAP line missing/unparseable")
 
     # Call sites, not textual hits: the def line also contains the name, so
     # count AST Call nodes. The builder template passes --devices at exactly
@@ -254,6 +277,14 @@ def main(argv=None) -> int:
     p.add_argument("--no-discover", action="store_true",
                    help="skip `kaggle config view` discovery; use the known "
                         "slot->username mapping baked in above")
+    p.add_argument("--quota-hours", type=float, default=30.0, metavar="HOURS",
+                   help="quota hours threaded to render_entry_to_dir for "
+                        "every slot (default 30 -> LADDER_ATTEMPTS_CAP 14 "
+                        "for a 2-class pair, as before)")
+    p.add_argument("--quota-hours-slot0", type=float, default=None,
+                   metavar="HOURS",
+                   help="per-slot quota override for slot 0 only "
+                        "(default: --quota-hours applies)")
     args = p.parse_args(argv)
 
     flat = [c for pair in PAIRS for c in pair]
@@ -268,6 +299,9 @@ def main(argv=None) -> int:
         print(f"--out-root must be under {ALLOWED_OUT_BASE}: {out_root}",
               file=sys.stderr)
         return 1
+
+    quota_overrides = ({0: args.quota_hours_slot0}
+                       if args.quota_hours_slot0 is not None else {})
 
     builder = load_builder()
     slots = parse_slots(args.slots)
@@ -288,7 +322,10 @@ def main(argv=None) -> int:
             continue
         if slot_dir.is_dir():
             shutil.rmtree(slot_dir)
-        entry = builder.render_entry_to_dir(slot_dir, only_classes=pair)
+        entry = builder.render_entry_to_dir(
+            slot_dir, only_classes=pair,
+            quota_hours=quota_for_slot(slot, args.quota_hours,
+                                       quota_overrides))
         meta = builder.kernel_metadata(tpu=False)
         meta["id"] = f"{username}/{KERNEL_SLUG}"
         (slot_dir / "kernel-metadata.json").write_text(
@@ -304,10 +341,12 @@ def main(argv=None) -> int:
             failures[slot] = slot_failures
         else:
             rendered.append((slot, username, pair, slot_dir))
+            cap = parse_ladder_attempts_cap(entry.read_text(encoding="utf-8"))
             print(f"slot{slot} user={username} ({source}) "
                   f"classes={','.join(pair)} dir={slot_dir} "
                   f"entry_bytes={entry.stat().st_size} "
                   f"only_classes={list(builder._normalize_only_classes(pair))} "
+                  f"ladder_attempts_cap={cap} "
                   f"_train_devices_sites=2 OK")
 
     for slot, errs in sorted(failures.items()):
