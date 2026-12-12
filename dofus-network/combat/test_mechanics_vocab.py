@@ -16,7 +16,8 @@ from combat.encounter.mechanics import (DAMAGE_REDUCTION_EFFECTS, EXECUTE_DEFERR
                                         EXECUTE_SPELL_EFFECTS, KINDS, KIND_INDEX,
                                         SHIELD_EFFECTS, MechanicVocabulary,
                                         classify_effect, columns_from_record,
-                                        crit_probability, encode_level, encode_official,
+                                        crit_probability, effect_prices_kill,
+                                        encode_level, encode_official,
                                         lumped_damage, lumped_damage_by_elem,
                                         mechanic_columns, partition_damage,
                                         partition_damage_by_elem,
@@ -1142,3 +1143,81 @@ class TimerDispelClampVocabularyTests(unittest.TestCase):
         self.assertEqual((add["cooldown_mod_spell"], add["cooldown_mod"]), (50.0, 2.0))
         self.assertEqual((sub["cooldown_mod_spell"], sub["cooldown_mod"]), (50.0, -1.0))
         self.assertEqual((setv["cooldown_mod_spell"], setv["cooldown_set"]), (50.0, 3.0))
+
+
+class KillPricingPredicateTests(unittest.TestCase):
+    """w49-killpricefix: `effect_prices_kill` / `mechanic_columns` mask+delay gate.
+
+    Synthetic (labelled) raw-convention rows (the Touch pricer reads
+    `effectId`/`targetMask`; the jsonl twin reads `effect_id`/
+    `target_mask` through the same helper -- pinned against shipped
+    rows in `test_live_adapter_mech.KillPricingMaskDelayTests`). Parent
+    spell 7001 executes 7002 rank 1 via 1160 (the Double 74 -> 7629
+    frame): the executed 141 is a rider row, stamped at expansion.
+    """
+
+    @staticmethod
+    def _kill_row(mask, delay):
+        return {"effectId": 141, "diceNum": 0, "diceSide": 0, "value": 0,
+                "duration": 0, "delay": delay, "targetMask": mask}
+
+    def _columns(self, parent_effects, rider_effects=None):
+        levels = {}
+        resolver = None
+        if rider_effects is not None:
+            levels = {7002: [{"level_id": 9011, "spell_id": 7002,
+                              "effects": rider_effects}]}
+            resolver = lambda sid: levels.get(int(sid)) or []
+        level = {"spell_id": 7001, "level_id": 9001, "effects": parent_effects}
+        return mechanic_columns(level, MechanicVocabulary({}),
+                                level_resolver=resolver)
+
+    def _rider_columns(self, mask, delay):
+        parent = [{"effectId": 1160, "diceNum": 7002, "diceSide": 1,
+                   "value": 0, "duration": -1, "delay": 0,
+                   "targetMask": "a,U"}]
+        return self._columns(parent, [self._kill_row(mask, delay)])
+
+    def test_direct_rows_price_regardless_of_mask_and_delay(self):
+        # Direct leg is the pre-existing price, unchanged: a 141 on the
+        # priced level itself (Glutination `a,A`/0 shape and a delayed
+        # direct shape alike) prices kill 1.
+        self.assertEqual(1.0, self._columns(
+            [self._kill_row("a,A", 0)])["kill"])
+        self.assertEqual(1.0, self._columns(
+            [self._kill_row("a", 3)])["kill"])
+
+    def test_double_shaped_rider_prices_zero(self):
+        # 7629 shape: mask `a` (self-frame), delay 3 (fires on the
+        # double's death/explosion, not at cast) -> no kill price.
+        self.assertEqual(0.0, self._rider_columns("a", 3)["kill"])
+
+    def test_rider_requires_enemy_mask_and_zero_delay(self):
+        cases = [
+            (("A", 0), 1.0),          # victim-side mask, immediate
+            (("a,A", 0), 1.0),        # both-sides mask, immediate
+            (("a", 0), 0.0),          # self-mask
+            (("C", 0), 0.0),          # caster mask
+            (("a,P,F282", 0), 0.0),   # caster + state filters, no `A`
+            (("A", 1), 0.0),          # enemy mask but delayed
+            (("a,A", 10), 0.0),       # both-sides mask but delayed
+        ]
+        for (mask, delay), want in cases:
+            with self.subTest(mask=mask, delay=delay):
+                self.assertEqual(want, self._rider_columns(mask, delay)["kill"])
+
+    def test_unexpanded_exec_and_unclassified_rows_price_zero(self):
+        # No resolver: the 1160 row alone carries no 141 at all.
+        parent = [{"effectId": 1160, "diceNum": 7002, "diceSide": 1,
+                   "value": 0, "duration": -1, "delay": 0,
+                   "targetMask": "a,U"}]
+        self.assertEqual(0.0, self._columns(parent)["kill"])
+        # The helper itself: classification gates first, either key
+        # convention reads, non-dict rows never price.
+        rider = self._kill_row("a", 3)
+        rider["_exec_rider"] = True
+        self.assertFalse(effect_prices_kill(rider, True))
+        self.assertFalse(effect_prices_kill(self._kill_row("A", 0), False))
+        self.assertFalse(effect_prices_kill(None, True))
+        self.assertTrue(effect_prices_kill(
+            {"effect_id": 141, "delay": 0, "target_mask": "A"}, True))

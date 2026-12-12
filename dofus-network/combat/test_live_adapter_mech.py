@@ -2706,15 +2706,21 @@ class ExecuteSpellTests(unittest.TestCase):
 
     def test_summon_bearing_execs_1160_and_792(self):
         # 1160 witness: spell 426 level 2128 -- 1160 -> 3932 r1 summons
-        # species 3613 and kills (141); 1160 -> 4501 r1 grants AP (111).
-        # Parent-only: no kill, no summon, no ap_delta.
+        # species 3613 and carries a rider 141; 1160 -> 4501 r1 grants
+        # AP (111). Parent-only: no kill, no summon, no ap_delta.
+        # w49-killpricefix: the rider 141 (3932, mask
+        # `a,F115,F114,F116,F117,F42,F282`, delay 0) prices kill 0 -- a
+        # rider row prices kill only with an enemy-permitting mask (`A`
+        # token) at delay 0 (mechanics.effect_prices_kill); this mask is
+        # caster-side + state filters, so the kill this test pinned
+        # pre-wave is repriced (see KillPricingMaskDelayTests).
         lv426 = self.adapter.levels[2128]
         self.assertEqual(426, lv426["spell_id"])
         parent_mech = mechanic_columns_jsonl(lv426, self.vocab)
         self.assertEqual((0.0, 0.0), (parent_mech["kill"], parent_mech["ap_delta"]))
         row = self.adapter._rows_for_spell_ids([426], 1)[0]
         self.assertEqual(2128, level_for(self.adapter, 426, 1)["level_id"])
-        self.assertEqual((1.0, 1.0), (row["kill"], row["ap_delta"]))
+        self.assertEqual((0.0, 1.0), (row["kill"], row["ap_delta"]))
         self.assertEqual(self._expected_summon(2128, 1),
                          (row["summon_bodies"], row["summon_hp"],
                           row["summon_damage"]))
@@ -4587,6 +4593,128 @@ class GridAlignEmissionTests(unittest.TestCase):
         # Untyped rows (official player / invented enemy) read the
         # carriage default: boostable, never gated.
         self.assertTrue(bool((data["spell_range_can_boost"] == 1.0).all()))
+
+
+class KillPricingMaskDelayTests(unittest.TestCase):
+    """w49-killpricefix: mask/delay-aware rider kill pricing.
+
+    One shared predicate (`mechanics.effect_prices_kill`) gates the pack
+    `spell_kill` column, the enemy-kit kill retention and the player-kit
+    kill pin: direct 141 rows price as before; rider 141 rows
+    (792/1160-inlined) price only with an enemy-permitting mask (`A`
+    token) at delay 0. Witnesses are the shipped rows behind the
+    mobmechanics REPORT.md §B artifact (Sram Double 74 -> rider 7629,
+    141 mask `a` delay 3: the double's own death/explosion frame, not a
+    cast-time kill on the parent target; spells 391/462 carried the fake
+    kill pin) and its contrast (Greedoblop 1181's spell 1164
+    Glutination, direct 141 mask `a,A` delay 0: a real hostile kill).
+    """
+
+    DOUBLE_SPELL = 74        # 180 double + 1160 -> 7629 rider 141 a/delay3
+    GLUTINATION_SPELL = 1164  # direct 141 a,A delay0 (mob 1181's only spell)
+    RIDER_A_SPELL = 2261     # rider-only 141, mask `A`, delay 0 (no direct 141)
+    DIRECT_A_SPELL = 6821    # direct 141 mask `a,F4181` delay0 (Enutrof pin)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adapter = FightAdapter(Config())
+        cls.vocab = _mechanic_vocab()
+        # staticmethod: a bare function stored on the class binds `self`
+        # as its first argument (the ExecuteSpellTests pattern).
+        cls.resolver = staticmethod(_level_resolver_for(cls.adapter.levels))
+
+    def _expanded(self, spell_id):
+        lv = level_for(self.adapter, spell_id)
+        self.assertIsNotNone(lv, f"spell {spell_id} not in shipped table")
+        return _expanded_level_row(lv, self.resolver)
+
+    def _kill(self, spell_id):
+        lvx = self._expanded(spell_id)
+        mech = mechanic_columns_jsonl(lvx, self.vocab,
+                                      zone_level_resolver=self.resolver)
+        row = self.adapter._rows_for_spell_ids([spell_id], 1)[0]
+        return mech["kill"], row["kill"]
+
+    def test_double_delayed_self_rider_prices_no_kill(self):
+        # Shipped shape (verify the fixture, then the price): 7629's 141
+        # is mask `a`, delay 3 on every rank.
+        lv7629 = level_for(self.adapter, 7629)
+        rows141 = [e for e in (lv7629.get("effects") or [])
+                   if e["effect_id"] == 141]
+        self.assertTrue(rows141)
+        self.assertTrue(all(e["target_mask"] == "a" and e["delay"] == 3
+                            for e in rows141))
+        self.assertEqual((0.0, 0.0), self._kill(self.DOUBLE_SPELL))
+        # Retention follows pricing: no kill condition on the parent.
+        self.assertFalse(_spell_conditions(self._expanded(self.DOUBLE_SPELL),
+                                           self.vocab))
+
+    def test_glutination_direct_a_a_kill_still_prices(self):
+        lv1164 = level_for(self.adapter, self.GLUTINATION_SPELL)
+        rows141 = [e for e in (lv1164.get("effects") or [])
+                   if e["effect_id"] == 141]
+        self.assertTrue(rows141)
+        self.assertTrue(all(e["target_mask"] == "a,A" and e["delay"] == 0
+                            for e in rows141))
+        self.assertEqual((1.0, 1.0), self._kill(self.GLUTINATION_SPELL))
+        self.assertTrue(_spell_conditions(
+            self._expanded(self.GLUTINATION_SPELL), self.vocab))
+
+    def test_direct_kill_rows_still_price(self):
+        # Enutrof 6821: direct 141 (mask `a,F4181`) -- the shipped kill
+        # pin this wave must not move (186 is pinned likewise in
+        # MechanicColumnsJsonlTests.test_kill_spell_sets_kill).
+        self.assertEqual((1.0, 1.0), self._kill(self.DIRECT_A_SPELL))
+        self.assertEqual((1.0, 1.0), self._kill(KILL_SPELL))
+
+    def test_rider_kill_enemy_mask_delay0_still_prices(self):
+        # 2261 carries no direct 141 (shipped census) and reaches its
+        # 141 only as a rider with mask `A`, delay 0: the rider leg of
+        # the predicate keeps it priced -- mask-aware, not rider-blind.
+        lv2261 = level_for(self.adapter, self.RIDER_A_SPELL)
+        self.assertNotIn(141, [e["effect_id"]
+                               for e in (lv2261.get("effects") or [])])
+        rows141 = [e for e in (self._expanded(self.RIDER_A_SPELL)
+                               .get("effects") or [])
+                   if e["effect_id"] == 141]
+        self.assertTrue(rows141)
+        self.assertTrue(any("A" in {t.strip() for t in
+                                    e["target_mask"].split(",")}
+                            and e["delay"] == 0 for e in rows141))
+        self.assertEqual((1.0, 1.0), self._kill(self.RIDER_A_SPELL))
+
+    def test_player_kit_pins_double_not_kill_eligible(self):
+        # Synthetic parent (labelled) whose ONLY kill-shaped row is the
+        # shipped Double rider (1160 -> 7629 rank 1, no 180): with the
+        # predicate the book pins nothing -- the delayed self-frame
+        # rider is not a kill pin. Pre-fix this pinned spell 74 as kill.
+        adapter = FightAdapter(Config())
+        level_id = 990000001
+        while level_id in adapter.levels:
+            level_id += 1
+        spell_id = 424243
+        taken = {lv.get("spell_id") for lv in adapter.levels.values()}
+        while spell_id in taken:
+            spell_id += 1
+        adapter.levels[level_id] = {
+            "level_id": level_id, "spell_id": spell_id,
+            "min_player_level": 0, "ap_cost": 3, "min_range": 1, "range": 2,
+            "effects": [{"effect_id": 1160, "dice_num": 7629, "dice_side": 1,
+                         "value": 0, "duration": -1, "delay": 0,
+                         "target_mask": "a,U", "zone": "P"}]}
+        pins = adapter.player_kit_pins(
+            [{"spell_level_id": level_id, "id": spell_id}])
+        self.assertEqual([], pins)
+        # Shipped book: Glutination takes the kill pin (first); Double
+        # still pins, but on its summon leg (180 retention) -- unchanged.
+        lv74 = level_for(self.adapter, self.DOUBLE_SPELL)
+        lv1164 = level_for(self.adapter, self.GLUTINATION_SPELL)
+        pins = self.adapter.player_kit_pins([
+            {"spell_level_id": lv74["level_id"], "id": self.DOUBLE_SPELL},
+            {"spell_level_id": lv1164["level_id"],
+             "id": self.GLUTINATION_SPELL}])
+        self.assertEqual(self.GLUTINATION_SPELL, pins[0])
+        self.assertIn(self.DOUBLE_SPELL, pins)
 
 
 if __name__ == "__main__":
