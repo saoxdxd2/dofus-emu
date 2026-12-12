@@ -305,6 +305,172 @@ class TrapChainEnvTests(unittest.TestCase):
         self.assertEqual(5, int(self._zone_at(state, "zone_rounds", spot,
                                               slot=2)))
 
+    # -- amendment: spawn first-free (hole fill), never overwrite ---------
+
+    def _dest_acts(self, moves, spells, targets, dests):
+        a = self._acts(moves, spells, targets)
+        a["dest"] = XP.asarray([dests], dtype=np.int32)
+        return a
+
+    def _spawn_via_dest(self, state, tables, cfg, spot):
+        # Hostile zone cast on the enemy (slot1) with the S5 dest
+        # naming the empty spot (FIFO-test pattern), then a pass
+        # step back to team 0.
+        from combat.encounter.env import _dest_raw_from_abs
+        raw = int(np.asarray(_dest_raw_from_abs(
+            XP.asarray([self._cell(state, 0)], dtype=np.int32),
+            XP.asarray([spot], dtype=np.int32)))[0])
+        self.assertGreaterEqual(raw, 0, "spot not dest-representable")
+        state = step(state, self._dest_acts([1, 1], [0, 3], [1, 0],
+                                            [raw, 0]), tables, cfg)
+        state = step(state, self._dest_acts([1, 1], [3, 3], [0, 0],
+                                            [0, 0]), tables, cfg)
+        return state
+
+    def _hole_scenario(self, mid, sequential, seed_kw):
+        # Empty spot (3,0) carries only the slot-1 seed (slot 0 is a
+        # consumed-empty hole); a trap spawns onto it, then the
+        # caster pushes the enemy east onto the spot.
+        base = 210
+        arena, aid = self._install(mid)
+        spot = self._pt(base, 3, 0)
+        cells = [self._pt(base, 0, 0), self._pt(base, 1, 0)]
+        spec, tables, cfg = self._board(cells, aid, sequential=sequential,
+                                        dest_cell=True)
+        state = initial_state(spec, tables, cfg)
+        state = self._seed_zone(state, spot, slot=1, **seed_kw)
+        self._zone_spell(tables, kind=1.0, dmg=30.0, spell=555.0)
+        state = self._spawn_via_dest(state, tables, cfg, spot)
+        snap = {"kinds": [self._kind_at(state, spot, s) for s in range(4)],
+                "hp1": self._hp(state, 1),
+                "slot1_dmg": float(self._zone_at(state, "zone_dmg", spot,
+                                                 slot=1)),
+                "slot1_spell": int(self._zone_at(state, "zone_spell", spot,
+                                                 slot=1)),
+                "slot1_rounds": int(self._zone_at(state, "zone_rounds",
+                                                  spot, slot=1))}
+        self._set(tables, "spell_push", 0, 1, 5.0)
+        state = step(state, self._dest_acts([1, 1], [1, 3], [1, 0],
+                                            [0, 0]), tables, cfg)
+        return state, spot, snap
+
+    def test_spawn_fills_consumed_hole_glyph_intact_both_fire_on_entry(self):
+        # Reviewer probe: glyph in slot1 + slot0 consumed-empty,
+        # spawned trap must land slot0 (kinds [1,2,0,0]), not
+        # overwrite the glyph at the occupancy count. Push entry
+        # then fires the trap (30) and the 401 glyph tick (20) at
+        # the turn flip, glyph rounds 5->4. Both twins.
+        seed = dict(kind=2, owner=0, dmg=20.0, spell=444, endturn=0,
+                    rounds=5)
+        for sequential, mid in ((False, 999948), (True, 999949)):
+            with self.subTest(sequential=sequential):
+                state, spot, snap = self._hole_scenario(mid, sequential,
+                                                        seed)
+                self.assertEqual([1, 2, 0, 0], snap["kinds"],
+                                 "trap fills the slot-0 hole")
+                self.assertAlmostEqual(200.0, snap["hp1"])
+                self.assertAlmostEqual(20.0, snap["slot1_dmg"])
+                self.assertEqual(444, snap["slot1_spell"],
+                                 "glyph fields intact")
+                self.assertEqual(5, snap["slot1_rounds"])
+                self.assertEqual(spot, self._cell(state, 1))
+                self.assertAlmostEqual(150.0, self._hp(state, 1),
+                                       "trap 30 on entry + glyph 20 tick")
+                self.assertEqual([0, 2, 0, 0],
+                                 [self._kind_at(state, spot, s)
+                                  for s in range(4)])
+                self.assertEqual(4, int(self._zone_at(
+                    state, "zone_rounds", spot, slot=1)))
+
+    def test_spawn_fills_consumed_hole_trap_pair_both_fire_on_entry(self):
+        # Same hole with a trap in slot1: spawn -> kinds [1,1,0,0];
+        # entry fires both traps in slot order (30 + 40), both
+        # consumed. Both twins.
+        seed = dict(kind=1, owner=0, dmg=40.0, spell=999)
+        for sequential, mid in ((False, 999950), (True, 999951)):
+            with self.subTest(sequential=sequential):
+                state, spot, snap = self._hole_scenario(mid, sequential,
+                                                        seed)
+                self.assertEqual([1, 1, 0, 0], snap["kinds"])
+                self.assertAlmostEqual(200.0, snap["hp1"])
+                self.assertAlmostEqual(40.0, snap["slot1_dmg"])
+                self.assertEqual(999, snap["slot1_spell"],
+                                 "older trap not overwritten")
+                self.assertEqual(spot, self._cell(state, 1))
+                self.assertAlmostEqual(130.0, self._hp(state, 1),
+                                       "both traps fire on entry")
+                self.assertEqual([0, 0, 0, 0],
+                                 [self._kind_at(state, spot, s)
+                                  for s in range(4)])
+
+    def test_spawn_cover_hole_fires_only_newly_spawned_slot(self):
+        # Enemy standing on the holed cell (older trap dmg99 in
+        # slot1, slot0 empty): the spawned trap (25) fills slot0
+        # and spawn-cover fires ONLY that slot; the older trap
+        # stays armed untouched. Both twins.
+        for sequential, mid in ((False, 999952), (True, 999953)):
+            with self.subTest(sequential=sequential):
+                base = 210
+                arena, aid = self._install(mid)
+                spot = self._pt(base, 2, 0)
+                cells = [self._pt(base, 0, 0), spot]
+                spec, tables, cfg = self._board(
+                    cells, aid, sequential=sequential)
+                state = initial_state(spec, tables, cfg)
+                state = self._seed_zone(state, spot, kind=1, owner=0,
+                                        dmg=99.0, spell=999, slot=1)
+                self._zone_spell(tables, kind=1.0, dmg=25.0, spell=555.0)
+                state = step(state, self._acts([1, 1], [0, 3], [1, 0]),
+                             tables, cfg)
+                self.assertAlmostEqual(175.0, self._hp(state, 1),
+                                       "only the new slot-0 trap fires")
+                self.assertEqual([0, 1, 0, 0],
+                                 [self._kind_at(state, spot, s)
+                                  for s in range(4)])
+                self.assertAlmostEqual(99.0, float(self._zone_at(
+                    state, "zone_dmg", spot, slot=1)),
+                    "older trap survives spawn-cover")
+
+    def test_spawn_full_cell_dropped_newest_no_spawn_cover_fire(self):
+        # All 4 slots occupied under a standing enemy: the 5th
+        # spawn is dropped (newest) and spawn-cover fires nothing
+        # (sentinel only_slot), every seeded field unchanged.
+        # Both twins. (Glyph is 402 so no boundary tick lands in
+        # the spawn step.)
+        seeds = [dict(kind=1, owner=0, dmg=30.0, spell=111, slot=0),
+                 dict(kind=2, owner=0, dmg=20.0, spell=444, endturn=1,
+                      rounds=5, slot=1),
+                 dict(kind=3, owner=0, dmg=10.0, spell=2825, slot=2),
+                 dict(kind=1, owner=0, dmg=40.0, spell=222, slot=3)]
+        for sequential, mid in ((False, 999954), (True, 999955)):
+            with self.subTest(sequential=sequential):
+                base = 210
+                arena, aid = self._install(mid)
+                spot = self._pt(base, 2, 0)
+                cells = [self._pt(base, 0, 0), spot]
+                spec, tables, cfg = self._board(
+                    cells, aid, sequential=sequential)
+                state = initial_state(spec, tables, cfg)
+                for kw in seeds:
+                    state = self._seed_zone(state, spot, **kw)
+                self._zone_spell(tables, kind=1.0, dmg=99.0, spell=777.0)
+                state = step(state, self._acts([1, 1], [0, 3], [1, 0]),
+                             tables, cfg)
+                self.assertAlmostEqual(200.0, self._hp(state, 1),
+                                       "dropped spawn fires nothing")
+                self.assertEqual([1, 2, 3, 1],
+                                 [self._kind_at(state, spot, s)
+                                  for s in range(4)])
+                self.assertEqual([30.0, 20.0, 10.0, 40.0],
+                                 [float(self._zone_at(
+                                     state, "zone_dmg", spot, slot=s))
+                                  for s in range(4)],
+                                 "newest dropped; survivors unchanged")
+                self.assertEqual([111, 444, 2825, 222],
+                                 [int(self._zone_at(
+                                     state, "zone_spell", spot, slot=s))
+                                  for s in range(4)])
+
     # -- (2) bombs ---------------------------------------------------------
 
     def test_activate_bomb_chain_proximity_transitive_other_summoner_out(self):
