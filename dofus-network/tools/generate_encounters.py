@@ -363,6 +363,12 @@ def _pack_row_source(k, spec, tables, cfg):
     else:
         if k == "spell_buff_resist":
             shape = (1, cfg.n_actors, cfg.spells, 5)
+        elif k == "spell_kill_creatures":
+            # Env kill-gate F-id vector ([B, N, S, 8], 0-padded;
+            # mechanics.KILL_CREATURE_SLOTS) -- the `_elem` trailing-5
+            # fallback would mis-shape a pack whose adapter predates it.
+            from combat.encounter.mechanics import KILL_CREATURE_SLOTS
+            shape = (1, cfg.n_actors, cfg.spells, KILL_CREATURE_SLOTS)
         elif k == "spell_buff_active":
             shape = (1, cfg.n_actors, cfg.spells, cfg.n_actors)
         elif k.endswith("_elem"):
@@ -686,7 +692,9 @@ def main() -> int:
         # without ticks/state/summons even though the adapter computed them.
         # Gated on the flag exactly like the adapter, so legacy packs keep
         # the pre-fix key set and values byte for byte.
-        for _mk in ("spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
+        for _mk in ("spell_kill", "spell_kill_creatures", "spell_kill_enemy",
+                    "spell_kill_summoner", "spell_push", "spell_ap_delta",
+                    "spell_mp_delta",
                     "spell_duration", "spell_triggered_start_of_turn",
                     "spell_triggered_end_of_turn", "spell_state_add",
                     "spell_state_remove", "spell_state_duration",

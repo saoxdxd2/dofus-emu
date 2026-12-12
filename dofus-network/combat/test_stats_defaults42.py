@@ -62,7 +62,39 @@ GENERATOR = DN / "tools" / "generate_encounters.py"
 # 3192cb69... bit-for-bit (the previous pin), and all three keys are
 # all-zero float32 [8,5,4] in the legacy build, i.e. the diff leaves
 # every pre-existing array byte-identical while the pin was stale.
-LEGACY_SHA256 = "034c68115065b3a713d3e6085f2c472c3d960fa6a9484b3a5f714899d63b9616"
+# w49-killgate re-baseline (stacked w49-indirect): registered the additive
+# spell_kill_creatures/spell_kill_enemy/spell_kill_summoner keys in
+# build_dataset.build (effect-141 target-mask gate columns, written from
+# each row's kill_creatures/kill_enemy/kill_summoner in both loops).
+# A/B verified this wave: dropping the three new keys from the legacy
+# build hashes 034c6811... bit-for-bit (the previous pin), and all three
+# keys are all-zero in the legacy build (creatures [8,5,4,8] f32, scalars
+# [8,5,4] f32; the legacy fixture carries no priced enemy kill row), i.e.
+# the diff leaves every pre-existing array byte-identical while the pin
+# was stale. (Touch-priced enemy kits DO change under the same wave --
+# mechanic_columns now prices summon-replace 141s at kill=0 -- but the
+# legacy regime=None/no-touch build prices none of them.)
+# w49-killgate integration re-baseline (main moved 2829628->87dc50e
+# during flock queue: invisimpl+zoneshape landed): zoneshape registered
+# the additive all-zero spell_zone_shape key in the legacy build, so
+# current main alone hashes 77136afc... (main's 3192cb69 pin is stale
+# there; minus spell_zone_shape it hashes 3192cb69... bit-for-bit).
+# A/B on the merged tree: dropping spell_kill_* hashes 8121c180...,
+# dropping also spell_eroded_*/spell_splash_pct hashes 77136afc...
+# (current main actual), and dropping also spell_zone_shape hashes
+# 3192cb69... (the previous pin) -- every pre-existing array stays
+# byte-identical, all added keys are all-zero in the legacy build.
+# w49-killgate integration final re-baseline (main moved on again
+# during the flock queue: parryfix + w49indirect + w49confix landed,
+# main@06c79af): parry registered additive all-zero spell_parry_ap/
+# mp/duration/trigger_mask keys, so current main alone hashes
+# c83f6cdc... (its 034c6811 pin is stale there). A/B on the final
+# merged tree: dropping spell_kill_* hashes c83f6cdc... (current main
+# actual, bit-for-bit), dropping also spell_eroded_*/spell_splash_pct
+# hashes 41543974..., and dropping also spell_parry_*/spell_zone_shape
+# hashes 3192cb69... (the pre-parry/zoneshape pin) -- every
+# pre-existing array byte-identical, all added keys all-zero legacy.
+LEGACY_SHA256 = "e01bb0ac9189d4dce85e7a685d6d555e2ddb864fed5c0d09cf2bd514ecc0091b"
 
 EXPECTED_REGIME = {
     "ap_max": 12.0,

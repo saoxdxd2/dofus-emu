@@ -233,6 +233,25 @@ class Config:
 MECH_TABLES = ("spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
                "spell_duration")
 
+# Kill-mask gate columns (w49-killgate): the decoded `target_mask` of a
+# spell's priced 141 rows -- `spell_kill_creatures` [B, N, S, 8] the
+# `F<creatureId>` union (0-padded), `spell_kill_enemy` the A/M category
+# permit, `spell_kill_summoner` the `P` relation token. Physics-only like
+# the shield/state tables: deliberately NOT part of `MECH_TABLES`, so
+# `observe` never emits them and the observation width is unchanged.
+# Presence-gated in `step` (all three or the legacy unconditional kill):
+# a corpus predating them plays bit-for-bit as before. The client gates
+# 141 by this mask (`verifySpellEffectMask`, script.js:66354-66478) --
+# category token first (:66382-88), then `F` creature id (:66435-36) and
+# `P` summoner relation (:66448-49); the pre-gate env read none of it, so
+# summon-replace kills (`a,F3287` Harpooners: kill your OWN previous
+# summon of that creature) zeroed any legal non-ally target, boss
+# included (killsus REPORT.md). Spells tables never carried the mask
+# string (only spell_ally, spell-level) and `action_masks` legality
+# never decoded F/P tokens, so the gate lives at the kill site below.
+KILL_GATE_TABLES = ("spell_kill_creatures", "spell_kill_enemy",
+                    "spell_kill_summoner")
+
 # The three columns that say what a summon puts on the board: how many bodies, the HP of each, and
 # the strongest line of each body's own kit. They are physics *and* input off the same list, exactly
 # like `MECH_TABLES`: a corpus that predates them gets the old fight, bit for bit.
@@ -3454,6 +3473,16 @@ def initial_state(spec: Dict[str, jax.Array],
         # step carries them through the {**state} out dict untouched.
         for key in TACKLE_STATE_KEYS:
             state[key] = jnp.asarray(spec[key], dtype=jnp.float32)
+    if "monster_id" in spec:
+        # Actor creature/species ids (`creatureGenericId`, 0 = player or
+        # unresolved), carried for the kill gate's `F<id>` check
+        # (KILL_GATE_TABLES). Pack specs have carried `monster_id`
+        # [B, N] since packs2; a spec without it keeps the legacy
+        # species-less state -- the gate then reads species 0, so an
+        # F-token kill never fires and an A-token kill fires exactly as
+        # before (documented in `_kill_fires`). Static identity: step
+        # carries it through the {**state} out dict untouched.
+        state["monster_id"] = jnp.asarray(spec["monster_id"], dtype=jnp.int32)
     return state
 
 
@@ -3511,6 +3540,8 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("cast_in_diagonal", "spell_cast_in_diagonal", False),
             ("test_los", "spell_test_los", False),
             ("kill", "spell_kill", False),
+            ("kill_enemy", "spell_kill_enemy", 0.0),
+            ("kill_summoner", "spell_kill_summoner", 0.0),
             ("duration_cut", "spell_duration_cut", 0.0),
             ("dispel_spell", "spell_dispel_spell", 0.0),
             ("dispel_all", "spell_dispel_all", 0.0),
@@ -3581,6 +3612,12 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
     # `duration`); a carried 0 there falls back the same way at the arm site.
     out["buff_duration"] = (tables["spell_buff_duration"][b, i, idx]
                             if "spell_buff_duration" in tables else None)
+    # Kill-gate creature vector [B, K] (KILL_GATE_TABLES): gathered only
+    # when the corpus carries it, else None -- the `is not None` check at
+    # the kill sites mirrors `has_killgate` (tables), the Python branch
+    # that keeps the legacy trace bit-identical.
+    out["kill_creatures"] = (tables["spell_kill_creatures"][b, i, idx]
+                             if "spell_kill_creatures" in tables else None)
     # Same None-when-absent contract: the arm sites must tell a carried
     # 0 (spell carries no invisibility) from a pack with no invisibility
     # column at all (fall back to the effect-150 state_add route).
@@ -4061,6 +4098,70 @@ def _gather_target(field: jax.Array, target: jax.Array) -> jax.Array:
     """field [B, N, ...] -> [B, ...] at a per-row target index."""
     b = jnp.arange(field.shape[0])
     return field[b, target]
+
+
+def _kill_fires(landed, f, tgt, monster_id, has_killgate,
+                rule_kind=None, rule_window=None):
+    """Whether this cast's 141 kill actually fires on the target (both
+    step twins share this one gate, w49-killgate).
+
+    Base: `landed` (legal & non-ally) & `kill > 0`, exactly the pre-gate
+    kill block. With the gate tables present (`has_killgate`), the
+    spell's decoded mask (`KILL_GATE_TABLES`, mechanics.kill_mask_columns)
+    decides per `verifySpellEffectMask` (script.js:66354-66478):
+
+    * Category first (`:66382-88`: no token admitting the target's
+      category -> false before any detailed token is evaluated): an
+      opposing ACTOR target requires an `A`/`M` permit
+      (`kill_enemy`), whatever `F`/`P` tokens ride along -- the
+      summon-replace masks (`a,F3287`, `a,P,F4230`, `a,F4771,P`,
+      `a,P,F4763` &c) therefore never fire on a boss/enemy actor, even
+      one whose species happens to match an `F` id.
+    * Then `F<creatureId>`: when present, the target actor's
+      `monster_id` must be one of the spell's F ids (`:66435-36`;
+      multiple F tokens OR) -- the legit enemy form is `A,F<id>`.
+    * Then `P` (summoner relation, `:66448-49`): a `P` token blocks
+      actor targets outright (no opposing actor is the caster, the
+      caster's summon or a summon-of-summon; shipped census: 0 spells
+      mix an `A`/`M` token with `P`, so this never blocks a legit
+      shipped enemy kill). Self-`C` kills remain the documented loss
+      (`landed` already excludes ally/self casts).
+    Columns are unions over the spell's priced 141 rows, so the
+    conjunction is per-spell, not per-row; the shipped census above
+    (no spell mixes an enemy row with a `P`/`F`-own row) keeps that
+    dormant.
+    * Species-less state (`monster_id` absent, read as 0): an F-token
+      kill never fires (no actor matches); an A-token kill fires as
+      before. Legacy packs with NO gate tables (`has_killgate` False)
+      keep the unconditional pre-gate behaviour bit for bit -- the
+      documented fallback, so old packs do not change fights until
+      regen emits the gate columns.
+
+    Boss-rule invulnerability also blocks the kill (the pre-gate block
+    sat after `_rule_cast` and zeroed HP through an invuln window the
+    damage path respected; REPORT.md section 1): `rule_kind`/
+    `rule_window` are the step-local arrays, passed only under
+    `has_rules` so the no-rule trace stays identical."""
+    fire = landed & (f["kill"] > 0)
+    if has_killgate:
+        creatures = f["kill_creatures"]                      # [B, K], 0-padded
+        has_f = jnp.any(creatures > 0, axis=1)
+        if monster_id is not None:
+            species = _gather_target(monster_id, tgt)        # [B]
+        else:
+            species = jnp.zeros(creatures.shape[0], dtype=jnp.int32)
+        f_match = jnp.any((creatures > 0)
+                          & (creatures == species[:, None].astype(creatures.dtype)),
+                          axis=1)
+        enemy_ok = (f["kill_enemy"] > 0) & ~(f["kill_summoner"] > 0)
+        fire = fire & enemy_ok & jnp.where(has_f, f_match,
+                                           jnp.ones_like(f_match))
+    if rule_kind is not None:
+        invuln = (((_gather_target(rule_kind, tgt) == _R_INVULN)
+                   | (_gather_target(rule_kind, tgt) == _R_SUMMON_VULN))
+                  & (_gather_target(rule_window, tgt) <= 0.0))
+        fire = fire & ~invuln
+    return fire
 
 
 def _element_resist(res: jax.Array, target: jax.Array,
@@ -4586,6 +4687,8 @@ def step(state: Dict[str, jax.Array],
     mod_rounds = state.get("mod_rounds", jnp.zeros_like(ap))
 
     has_summons = all(key in tables for key in SUMMON_TABLES)
+    has_killgate = all(key in tables for key in KILL_GATE_TABLES)
+    kill_species = state.get("monster_id")
     if has_summons:
         pool_hp = state.get("pool_hp", jnp.zeros((batch, cfg.n_actors)))
         pool_dmg = state.get("pool_dmg", jnp.zeros((batch, cfg.n_actors)))
@@ -5923,9 +6026,17 @@ def step(state: Dict[str, jax.Array],
             if "spell_kill" in tables:
                 # "Tue la cible": the target dies whatever the health bar says. 46 boss species
                 # carry it, and no amount of HP arithmetic on a damage column expresses it.
+                # Mask-gated since w49-killgate (`_kill_fires`): an F-token
+                # summon-replace kill fires only on its designated creature,
+                # an A-token kill on any opposing actor, and neither fires
+                # through a boss-rule invuln window.
                 hp_after = _gather_target(hp, tgt)
                 hp = at(hp)[rows, tgt].set(
-                    jnp.where(landed & (f["kill"] > 0), 0.0, hp_after))
+                    jnp.where(_kill_fires(landed, f, tgt, kill_species,
+                                          has_killgate,
+                                          rule_kind if has_rules else None,
+                                          rule_window if has_rules else None),
+                              0.0, hp_after))
             if "spell_push" in tables:
                 # Pushback and attraction move the target, which is what makes a spell's range
                 # window and the walk that reaches it one coupled problem instead of two.
@@ -6837,6 +6948,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     mp_mod = state.get("mp_mod", jnp.zeros_like(mp))
     mod_rounds = state.get("mod_rounds", jnp.zeros_like(ap))
     has_summons = all(k in tables for k in SUMMON_TABLES)
+    has_killgate = all(k in tables for k in KILL_GATE_TABLES)
+    kill_species = state.get("monster_id")
     if has_summons:
         pool_hp = state.get("pool_hp", jnp.zeros((batch, n)))
         pool_dmg = state.get("pool_dmg", jnp.zeros((batch, n)))
@@ -7923,9 +8036,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 rule_window = jnp.where(trig, jnp.maximum(rule_window, rule_p2),
                                         rule_window)
         if "spell_kill" in tables:
+            # Seq twin of the team kill block: same `_kill_fires` gate.
             hp_after = _gather_target(hp, tgt)
             hp = at(hp)[rows, tgt].set(
-                jnp.where(landed & (f["kill"] > 0), 0.0, hp_after))
+                jnp.where(_kill_fires(landed, f, tgt, kill_species,
+                                      has_killgate,
+                                      rule_kind if has_rules else None,
+                                      rule_window if has_rules else None),
+                          0.0, hp_after))
         if "spell_push" in tables:
             if grid is not None:
                 _old_tgt_cell = cell[rows, tgt]

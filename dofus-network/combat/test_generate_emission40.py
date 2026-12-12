@@ -145,6 +145,12 @@ class _StubAdapter:
         self.mech_tables = bool(mech_tables)
         self.monsters = type(self).monsters
 
+    def player_kit_pins(self, kit_rows):
+        # The generator calls this on the adapter (kitpins wave); the
+        # stub pins nothing (pre-existing stub gap -- its absence errored
+        # StubPackEmissionTests setup before w49-killgate touched it).
+        return []
+
     def build(self, fighters, player_spells, pins=None, map_id=None):
         cfg, N, S = self.cfg, self.cfg.n_actors, self.cfg.spells
         z = lambda: np.zeros((1, N, S), dtype=np.float32)  # noqa: E731

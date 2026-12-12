@@ -42,11 +42,14 @@ from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
                                         SHIELD_EFFECTS,
                                         SPLASH_EFFECTS,
                                         TELEZONE_EFFECT_IDS,
+                                        KILL_CREATURE_SLOTS,
                                         buff_columns_for_effects,
+                                        effect_prices_kill,
                                         eroded_columns_for_effects,
                                         erosion_columns_for_effects,
                                         multiplier_columns_for_effects,
                                         grid_align_columns_for_level,
+                                        kill_mask_columns,
                                         parry_columns_for_effects,
                                         range_can_boost_of,
                                         range_columns_for_effects,
@@ -1483,13 +1486,28 @@ _CONDITION_KINDS = {"kill", "push", "pull", "summon", "ap_gain", "ap_loss",
 
 
 def _spell_conditions(level_row: dict, vocab=None, level_resolver=None) -> bool:
+    effects = _expand_effects(level_row, level_row.get("effects") or [],
+                              level_resolver)
     ids = {int(e.get("effect_id") or e.get("effectId") or -1)
-           for e in _expand_effects(level_row, level_row.get("effects") or [],
-                                    level_resolver)}
-    if ids & _CONDITION_IDS:
+           for e in effects if isinstance(e, dict)}
+    if ids & (_CONDITION_IDS - _KILL_IDS):
         return True
     kinds = getattr(vocab if vocab is not None else _mechanic_vocab(), "kind", {}) or {}
-    return any(kinds.get(eid) in _CONDITION_KINDS for eid in ids)
+    # Kill retention rides the same mask/delay-aware predicate as the
+    # `kill` column, enemy-gated (mechanics.effect_prices_kill,
+    # require_enemy=True): a summon-only kill (`a`/`P`/`F`-own, e.g.
+    # Harpooners 3212 `a,F3287`) no longer retains its kit as a kill
+    # condition -- it still retains via its sibling summon effect when
+    # it carries one. The vocabulary fallback below drops "kill" so it
+    # cannot re-retain one by kind alone (w49-killgate; the rider leg
+    # is w49-killpricefix).
+    if any(effect_prices_kill(
+            e, int(e.get("effect_id") or e.get("effectId") or -1) in _KILL_IDS
+            or kinds.get(int(e.get("effect_id") or e.get("effectId") or -1))
+            == "kill", mask=level_row.get("masks"), require_enemy=True)
+            for e in effects if isinstance(e, dict)):
+        return True
+    return any(kinds.get(eid) in (_CONDITION_KINDS - {"kill"}) for eid in ids)
 
 
 # ------------------------------------------------------------------ mech tables
@@ -1573,7 +1591,9 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
     """
     vocab = vocab if vocab is not None else _mechanic_vocab()
     kinds = getattr(vocab, "kind", {}) or {}
-    out = {"kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
+    out = {"kill": 0.0, "kill_creatures": [], "kill_enemy": 0.0,
+           "kill_summoner": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0,
+           "duration": 0.0,
            "state_add_id": 0.0, "state_add_duration": 0.0, "state_remove_id": 0.0,
            # Shield points at build: flat 1040 needs no ctx; %level (2849)
            # reads `caster_level`, %HP (1039) reads `caster_max_hp` -- both
@@ -1699,7 +1719,17 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
             out["state_remove_id"] = float(effect.get("value") or 0.0)
         amount = _roll_mean(effect)
         if eid in _KILL_IDS or kind == "kill":
-            out["kill"] = 1.0
+            # Mask/delay-aware kill pricing (mechanics.effect_prices_kill,
+            # the single shared predicate): enemy-permitting masks only
+            # (w49-killgate Design Z) -- summon-replace rows (`a,F3287`
+            # &c) price 0, as does an execute rider (792/1160-inlined)
+            # without an enemy mask at delay 0 (Double's delayed
+            # self-frame 7629 rider). The env gate still decides
+            # per-target on priced rows (`A,F<id>` &c).
+            if effect_prices_kill(effect, True,
+                                  mask=level_row.get("masks"),
+                                  require_enemy=True):
+                out["kill"] = 1.0
         elif eid in _PUSH_IDS or kind == "push":
             out["push"] += amount
         elif eid in _PULL_IDS or kind == "pull":
@@ -1712,6 +1742,14 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
             out["mp_delta"] -= amount
         elif kind in _MP_GAIN:
             out["mp_delta"] += amount
+    # Env kill-gate columns off the priced kill rows (mechanics.
+    # `kill_mask_columns`): priced = classified kill AND
+    # `effect_prices_kill`, so an unpriced rider gates nothing.
+    out.update(kill_mask_columns(
+        expanded,
+        lambda e: (int(e.get("effect_id") or -1) in _KILL_IDS
+                   or kinds.get(int(e.get("effect_id") or -1)) == "kill")
+        and effect_prices_kill(e, True, require_enemy=True)))
     return out
 
 
@@ -1836,6 +1874,9 @@ def _apply_splash_columns(row: dict, mech: dict) -> dict:
     side (shipped splash rows ride damaging casts).
     """
     row["splash_pct"] = float(mech.get("splash_pct", 0.0) or 0.0)
+    return row
+
+
 def _apply_parry_columns(row: dict, mech: dict) -> dict:
     """Copy the AP/MP parry deltas onto a build row, in place.
 
@@ -2993,7 +3034,10 @@ class FightAdapter:
                                           zone_level_resolver=level_resolver)
             row.update({"kill": mech["kill"], "push": mech["push"],
                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
-                        "duration": mech["duration"]})
+                        "duration": mech["duration"],
+                        "kill_creatures": mech["kill_creatures"],
+                        "kill_enemy": mech["kill_enemy"],
+                        "kill_summoner": mech["kill_summoner"]})
             if self.mech_tables:
                 # Split by trigger (I instant / TB tick / TE tick); only here --
                 # mech_tables=False above keeps the lumped row, exec riders
@@ -3031,9 +3075,16 @@ class FightAdapter:
         levels --
 
           * kill: a spell whose expanded (792/1160 rider-inlined) level
-            carries effect 141 (`_KILL_IDS`, the same id set
-            `mechanic_columns_jsonl` sets `kill=1.0` from -- 141 is the
-            only `NAMED_KIND` kill id);
+            carries an ENEMY-ELIGIBLE priced kill row
+            (`mechanics.effect_prices_kill` with `require_enemy=True` --
+            the mask must permit an opposing actor, and executed riders
+            additionally need delay 0; 141 is the only `NAMED_KIND` kill
+            id). Summon-only kills (`a`/`P`/`F`-own, e.g. Harpooners
+            3212 `a,F3287`) price `spell_kill=0` (w49-killgate Design Z:
+            the client category gate rejects opposing actors for them,
+            pools aside) and no longer pin AS KILLS; such a spell still
+            pins via the summon category when it carries a summon
+            effect;
           * heal: a spell whose RAW heal (`expected_damage`'s heal,
             before `spell_row_from_level` zeroes it on any spell that
             also deals damage) is > 0. Mixed heal+damage spells count
@@ -3092,7 +3143,14 @@ class FightAdapter:
             eff_ids = {int(e.get("effect_id") or e.get("effectId") or -1)
                        for e in (lvx.get("effects") or [])
                        if isinstance(e, dict)}
-            if eff_ids & _KILL_IDS:
+            # Kill pin eligibility is the enemy-eligible priced kill, not
+            # the bare id (see the docstring): direct 141 with an
+            # enemy-permitting (or unknown) mask, execute riders only
+            # with enemy mask + delay 0.
+            if any(effect_prices_kill(
+                    e, int(e.get("effect_id") or e.get("effectId") or -1)
+                    in _KILL_IDS, mask=lvx.get("masks"), require_enemy=True)
+                    for e in (lvx.get("effects") or []) if isinstance(e, dict)):
                 kill_c.append((-rank, sid))
             dmg_raw, _elem, heal_raw, _dmin, _dmax = expected_damage(lvx, None)
             if heal_raw > 0:
@@ -3200,7 +3258,10 @@ class FightAdapter:
                                 zone_level_resolver=level_resolver)
                             row.update({"kill": mech["kill"], "push": mech["push"],
                                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
-                                        "duration": mech["duration"]})
+                                        "duration": mech["duration"],
+                                        "kill_creatures": mech["kill_creatures"],
+                                        "kill_enemy": mech["kill_enemy"],
+                                        "kill_summoner": mech["kill_summoner"]})
                             # Split by trigger (I instant / TB tick / TE tick);
                             # only under mech_tables -- off keeps the lumped row.
                             _apply_triggered_split(row, lvx, crit_ctx)
@@ -3301,6 +3362,29 @@ class FightAdapter:
         # zero. Kit membership/selection is unchanged.
         if self.mech_tables:
             tables["spell_kill"] = table("kill", lambda r: r.get("kill", 0.0))
+            # Env kill-gate columns (physics-only like shield/state:
+            # `env.KILL_GATE_TABLES`, not MECH_TABLES, so `observe`
+            # width is unchanged). Summon-replace kills price
+            # `spell_kill=0` (Design Z, above); these columns carry the
+            # decoded `target_mask` of the PRICED rows the env gate
+            # fires on (creature ids padded with 0 to
+            # KILL_CREATURE_SLOTS, enemy/summoner flags). A
+            # row predating the gate keys reads the legacy permit
+            # (`kill_enemy` defaults to its own `kill`), so mixed kits
+            # degrade to pre-gate behaviour row-wise, never a block.
+            _kc = np.zeros((1, n, cfg.spells, KILL_CREATURE_SLOTS),
+                           dtype=np.float32)
+            for ai, rows in slots.items():
+                for si, r in enumerate(rows):
+                    for ci, cid in enumerate(
+                            (r.get("kill_creatures") or [])[:KILL_CREATURE_SLOTS]):
+                        _kc[0, ai, si, ci] = float(cid)
+            tables["spell_kill_creatures"] = _kc
+            tables["spell_kill_enemy"] = table(
+                "kill_enemy",
+                lambda r: r.get("kill_enemy", 1.0 if r.get("kill") else 0.0))
+            tables["spell_kill_summoner"] = table(
+                "kill_summoner", lambda r: r.get("kill_summoner", 0.0))
             tables["spell_push"] = table("push", lambda r: r.get("push", 0.0))
             tables["spell_ap_delta"] = table("ap_delta", lambda r: r.get("ap_delta", 0.0))
             tables["spell_mp_delta"] = table("mp_delta", lambda r: r.get("mp_delta", 0.0))

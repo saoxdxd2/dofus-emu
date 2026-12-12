@@ -566,6 +566,18 @@ EXECUTE_EXPANDABLE_EFFECTS = frozenset(
     eid for eid in EXECUTE_SPELL_FRAMES if eid not in EXECUTE_DEFERRED_EFFECTS)
 EXECUTE_SPELL_EFFECTS = frozenset(EXECUTE_SPELL_FRAMES)
 
+# Provenance stamp on execute-rider KILL rows (w49-killpricefix, ported and
+# extended by w49-killgate): expansion appends shallow copies of executed
+# levels' 141 rows carrying `EXEC_RIDER_TAG`, so the pricers can tell a
+# parent row from an inlined rider after flattening (row-builds expand
+# once and downstream pricers usually read the flat list with no resolver
+# left to re-derive provenance from -- see `effect_prices_kill`). Only 141
+# rows are stamped/copied: every other rider row passes through verbatim
+# (identity and equality preserved), and the kill predicates are the sole
+# consumers of the stamp.
+EXEC_RIDER_TAG = "_exec_rider"
+KILL_EFFECT_ID = 141
+
 
 def _int_field(row: Dict[str, Any], *keys: str, default: int = 0) -> int:
     for key in keys:
@@ -771,7 +783,12 @@ def resolve_executed_effects_framed(
             frame_inverted = victim_is_root_caster
             if EXECUTE_SPELL_FRAMES.get(eid) == "inverted":
                 frame_inverted = not victim_is_root_caster
-            (inverted_out if frame_inverted else out).extend(level_effects)
+            (inverted_out if frame_inverted else out).extend(
+                {**e, EXEC_RIDER_TAG: True}
+                if isinstance(e, dict)
+                and _int_field(e, "effectId", "effect_id", default=-1)
+                == KILL_EFFECT_ID else e
+                for e in level_effects)
             walk(level_effects, chain | {node}, next_flag, frame_inverted)
 
     walk(base, {root_node} if root_node is not None else set(), bool(critical),
@@ -1664,6 +1681,148 @@ def mask_code(target_mask: Any) -> int:
     return zlib.crc32(str(target_mask or "").encode()) % MASK_CODES if target_mask else -1
 
 
+# --- Kill-mask decode (w49-killgate) ---------------------------------------
+# Effect 141 ("kill the target") is gated in the client by `target_mask`
+# (`verifySpellEffectMask`, script.js:66354-66478): a category token must
+# admit the target (opposing monster `AM`, opposing summon `AIJ`, opposing
+# player `AHL`, allies `a...`, self `caC` -- :66382 regex filter, no match
+# -> false at :66388), then every detailed token must hold: `F<n>` creature
+# id (`:66435-36`, multiple F tokens OR together into `I.F`), `P` summoner
+# relation (`:66448-49`), `v<n>`/`V<n>` HP% (`:66451-55`). The mask used to
+# reach pricing only as the opaque `mask_code` hash above, so every 141
+# priced an unconditional enemy kill (killsus REPORT.md sections 1/4). The
+# helpers below decode exactly the tokens the env kill gate and the kit
+# pins need; `v`/`V` HP% tokens are deliberately not decoded here (5
+# shipped kill rows carry them, none in a player book -- REPORT.md
+# section 3 -- and the env has no HP%-kill pricing channel today).
+KILL_CREATURE_SLOTS = 8       # env `spell_kill_creatures` trailing width (max shipped F count is 6)
+_KILL_ENEMY_TOKENS = frozenset({"A", "M"})   # opposing-actor category tokens: A (any foe), M (enemy monster)
+
+
+def kill_mask_tokens(target_mask: Any) -> Tuple[str, ...]:
+    """Comma-split mask tokens with the client's `#` (all-states) marker and
+    per-token `*` (caster-side) prefix stripped (script.js:66374, :66409)."""
+    return tuple(tok.strip().lstrip("*")
+                 for tok in str(target_mask or "").replace("#", "").split(",")
+                 if tok.strip())
+
+
+def _mask_token_alpha(token: str) -> str:
+    alpha = ""
+    for ch in token:
+        if ch.isalpha():
+            alpha += ch
+        else:
+            break
+    return alpha
+
+
+def kill_mask_creature_ids(target_mask: Any) -> Tuple[int, ...]:
+    """`F<n>` creature ids in mask order (script.js `F` case: OR over tokens)."""
+    out = []
+    for tok in kill_mask_tokens(target_mask):
+        if _mask_token_alpha(tok) == "F":
+            digits = tok[1:]
+            if digits.isdigit():
+                out.append(int(digits))
+    return tuple(out)
+
+
+def kill_mask_permits_enemy(target_mask: Any) -> bool:
+    """True when a category token admits an opposing actor: `A` (any foe) or
+    `M` (enemy monster, script.js:66382 "AM" verbatim). Lowercase `a`/`m`
+    are the ally-side twins and never permit. A token like `AM` does not
+    count -- the client regex `^[AM][0-9]*$` rejects it as a category too."""
+    return any(_mask_token_alpha(tok) in _KILL_ENEMY_TOKENS
+               for tok in kill_mask_tokens(target_mask))
+
+
+def kill_mask_has_summoner(target_mask: Any) -> bool:
+    """True when a `P` token requires the summoner relation (script.js:66448:
+    target is self, own summon, or summon-of-summon of the caster)."""
+    return any(_mask_token_alpha(tok) == "P"
+               for tok in kill_mask_tokens(target_mask))
+
+
+def effect_prices_kill(effect: Dict[str, Any], classified_kill: bool,
+                       mask: Any = None, *, require_enemy: bool = False) -> bool:
+    """Whether one effect row already classified as a kill (effect 141, by
+    id or by vocabulary kind) prices the env's `kill`/`spell_kill` column.
+    The single mask/delay-aware predicate shared by both pricers
+    (`mechanic_columns`, `live_adapter.mechanic_columns_jsonl`), the
+    player-kit kill pin and the enemy-kit condition retention:
+
+    * Pricing AND pin/retention eligibility (`require_enemy=True`, the
+      mode every caller now uses -- w49-killgate addendum, Design Z per
+      the killsus fix direction): the mask must permit an ENEMY actor
+      (`kill_mask_permits_enemy` -- `A`/`M` category token; `v`/`V` HP%
+      riders on such a token, e.g. `A,V99`, still count, documented
+      residual). Summon-replace kills (`a`/`P`/`F`-own, e.g. foggernaut
+      3212 `a,F3287`) price `spell_kill=0`: in the env their only legal
+      target is the caster's own summon pool, never an opposing actor
+      (the client category gate rejects opposing targets before `F`/`P`
+      are even evaluated), so a retained 1.0 would only feed the policy
+      observation and the heuristic credit a kill that can never fire.
+      Rider rows (792/1160-inlined, stamped `EXEC_RIDER_TAG` by
+      expansion) additionally need `delay == 0` -- Sram Double's executed
+      7629 row (141, mask `a`, delay 3, the double's own death frame)
+      must not price a cast-time kill on the parent target
+      (w49-killpricefix). An empty/unknown mask keeps the legacy direct
+      permit (synthetic rows ship mask-less; riders still need an
+      explicit enemy token under the rule above). The env kill gate
+      (`env._kill_fires`) remains as the per-target defence for priced
+      rows whose mask restricts further (`A,F<id>`, any `P` token).
+    * `require_enemy=False` keeps the pre-gate direct-row permit for
+      callers that only ask "is this classified a kill at all".
+
+    `mask` is the fallback mask when the row itself carries none (either
+    key convention reads: `target_mask` jsonl / `targetMask` raw; callers
+    pass the spell/level row's `masks` field -- traced: jsonl levels carry
+    the mask per effect, so the fallback only fires on synthetic rows)."""
+    if not classified_kill or not isinstance(effect, dict):
+        return False
+    raw = (effect.get("target_mask") or effect.get("targetMask")
+           or mask or "")
+    if effect.get(EXEC_RIDER_TAG):
+        if _int_field(effect, "delay"):
+            return False
+        return kill_mask_permits_enemy(raw)
+    if require_enemy and str(raw).strip():
+        return kill_mask_permits_enemy(raw)
+    return True
+
+
+def kill_mask_columns(effects: Any, is_priced_kill: Any) -> Dict[str, Any]:
+    """Env kill-gate columns off the PRICED kill rows of one level:
+    `kill_creatures` (the `F<n>` union in first-seen order, capped at
+    `KILL_CREATURE_SLOTS` -- shipped max is 6), `kill_enemy` (any priced
+    row's mask permits an enemy actor) and `kill_summoner` (any priced
+    row carries `P`). `is_priced_kill(effect)` is the caller's classifier
+    ANDed with `effect_prices_kill`, so a delayed/self-frame rider 141
+    contributes nothing (its unpriced kill must not gate the direct row).
+    A priced row with an empty mask sets `kill_enemy` (unknown mask =
+    legacy permit, the pricer precedent above)."""
+    creatures: List[int] = []
+    enemy = 0.0
+    summoner = 0.0
+    for e in effects or []:
+        if not isinstance(e, dict) or not is_priced_kill(e):
+            continue
+        raw = e.get("target_mask") or e.get("targetMask") or ""
+        if not str(raw).strip():
+            enemy = 1.0
+            continue
+        for cid in kill_mask_creature_ids(raw):
+            if cid not in creatures and len(creatures) < KILL_CREATURE_SLOTS:
+                creatures.append(cid)
+        if kill_mask_permits_enemy(raw):
+            enemy = 1.0
+        if kill_mask_has_summoner(raw):
+            summoner = 1.0
+    return {"kill_creatures": creatures, "kill_enemy": enemy,
+            "kill_summoner": summoner}
+
+
 def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
                 elements: Tuple[str, ...] = ("neutral", "earth", "fire", "water",
                                              "air"),
@@ -2125,7 +2284,9 @@ def mechanic_columns(level: Dict[str, Any],
     mechanic-max duration above and zero ticks.
     """
     vocab = vocab or MechanicVocabulary({})
-    out = {"kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
+    out = {"kill": 0.0, "kill_creatures": [], "kill_enemy": 0.0,
+           "kill_summoner": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0,
+           "duration": 0.0,
            "shield_points": shield_points_for_effects(
                level.get("effects") or [], caster_level, caster_max_hp),
            "duration_cut": 0.0, "dispel_spell": 0.0, "dispel_all": 0.0,
@@ -2240,7 +2401,14 @@ def mechanic_columns(level: Dict[str, Any],
             out["cooldown_mod_spell"] = float(effect.get("diceNum") or 0)
             out["cooldown_set"] = float(effect.get("value") or 0)
         if kind == "kill":
-            out["kill"] = 1.0
+            # Mask/delay-aware kill pricing (see `effect_prices_kill`):
+            # enemy-permitting masks only -- summon-replace rows
+            # (`a,F3287` &c) and self-frame/delayed execute riders
+            # (Double 7629) price 0; the env gate still decides
+            # per-target on the priced rows (`A,F<id>` &c).
+            if effect_prices_kill(effect, True, mask=level.get("masks"),
+                                  require_enemy=True):
+                out["kill"] = 1.0
         elif kind == "push":
             out["push"] += amount
         elif kind == "pull":
@@ -2253,6 +2421,19 @@ def mechanic_columns(level: Dict[str, Any],
             out["mp_delta"] -= amount
         elif kind == "mp_gain":
             out["mp_delta"] += amount
+    # Env kill-gate columns off the priced kill rows (see
+    # `kill_mask_columns`): the `F<n>` creatures / enemy / summoner mask
+    # decode the env gate reads per cast. Priced = classified kill AND
+    # `effect_prices_kill`, so an unpriced rider contributes nothing.
+    def _is_priced_kill(e: Dict[str, Any]) -> bool:
+        eid = int(e.get("effectId") or -1)
+        kind_e = vocab.kind.get(eid) or classify_effect(
+            {"id": eid, "descriptionId": "", "category": 0, "bonusType": 0,
+             "characteristic": 0})
+        return kind_e == "kill" and effect_prices_kill(
+            e, True, require_enemy=True)
+
+    out.update(kill_mask_columns(expanded, _is_priced_kill))
     split, tick_state = _triggered_state_and_partition(level, level_resolver)
     out.update(tick_state)
     tick = (split[1] or split[2]) if split else None
@@ -2334,8 +2515,34 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         tick = (split[1] or split[2]) if split else None
         if tick_duration is None and tick:
             tick_duration = float(tick[2])
+    # Kill-gate fallback, same shape: explicit record keys win
+    # (`encode_level` carries them once its own pricers run); a
+    # level-shaped record carrying raw `effects` but no keys prices the
+    # gate columns off its priced 141 rows; anything else -- official
+    # prose, whose sentence carries no mask -- prices the legacy permit
+    # (`kill_enemy` = the kill itself: mask unknown, env gate passes
+    # exactly as the pre-gate fight did).
+    _kill_gate_fb = (kill_mask_columns(
+        rec.get("effects") or [],
+        lambda e: _int_field(e, "effectId", "effect_id", default=-1)
+        == KILL_EFFECT_ID and effect_prices_kill(e, True, require_enemy=True))
+        if rec.get("effects") is not None
+        and rec.get("kill_enemy") is None else None)
+    _kill_legacy_enemy = (1.0 if (k[KIND_INDEX["kill"]]
+                                  if KIND_INDEX["kill"] < len(k) else 0)
+                          else 0.0)
     out = {
         "kill": 1.0 if (k[KIND_INDEX["kill"]] if KIND_INDEX["kill"] < len(k) else 0) else 0.0,
+        "kill_creatures": (list(rec["kill_creatures"])
+                           if rec.get("kill_creatures") is not None
+                           else (_kill_gate_fb or {}).get("kill_creatures", [])),
+        "kill_enemy": float(rec["kill_enemy"]
+                            if rec.get("kill_enemy") is not None
+                            else (_kill_gate_fb or {}).get("kill_enemy",
+                                                          _kill_legacy_enemy)),
+        "kill_summoner": float(rec["kill_summoner"]
+                               if rec.get("kill_summoner") is not None
+                               else (_kill_gate_fb or {}).get("kill_summoner", 0.0)),
         "push": count("push") - count("pull"),
         "ap_delta": count("ap_gain") - count("ap_loss"),
         "mp_delta": count("mp_gain") - count("mp_loss"),
