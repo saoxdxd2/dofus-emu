@@ -40,6 +40,7 @@ from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
                                         SHIELD_EFFECTS,
                                         TELEZONE_EFFECT_IDS,
                                         buff_columns_for_effects,
+                                        effect_prices_kill,
                                         erosion_columns_for_effects,
                                         grid_align_columns_for_level,
                                         range_can_boost_of,
@@ -1475,13 +1476,25 @@ _CONDITION_KINDS = {"kill", "push", "pull", "summon", "ap_gain", "ap_loss",
 
 
 def _spell_conditions(level_row: dict, vocab=None, level_resolver=None) -> bool:
+    effects = _expand_effects(level_row, level_row.get("effects") or [],
+                              level_resolver)
     ids = {int(e.get("effect_id") or e.get("effectId") or -1)
-           for e in _expand_effects(level_row, level_row.get("effects") or [],
-                                    level_resolver)}
-    if ids & _CONDITION_IDS:
+           for e in effects if isinstance(e, dict)}
+    if ids & (_CONDITION_IDS - _KILL_IDS):
         return True
     kinds = getattr(vocab if vocab is not None else _mechanic_vocab(), "kind", {}) or {}
-    return any(kinds.get(eid) in _CONDITION_KINDS for eid in ids)
+    # Kill retention rides the same mask/delay-aware pricing predicate as
+    # the `kill` column (mechanics.effect_prices_kill): an unpriced
+    # self-frame/delayed rider 141 (Double 7629) no longer retains its
+    # parent as a kill condition, and the vocabulary fallback below drops
+    # "kill" so it cannot re-retain one by kind alone.
+    if any(effect_prices_kill(
+            e, int(e.get("effect_id") or e.get("effectId") or -1) in _KILL_IDS
+            or kinds.get(int(e.get("effect_id") or e.get("effectId") or -1))
+            == "kill")
+            for e in effects if isinstance(e, dict)):
+        return True
+    return any(kinds.get(eid) in (_CONDITION_KINDS - {"kill"}) for eid in ids)
 
 
 # ------------------------------------------------------------------ mech tables
@@ -1671,7 +1684,12 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
             out["state_remove_id"] = float(effect.get("value") or 0.0)
         amount = _roll_mean(effect)
         if eid in _KILL_IDS or kind == "kill":
-            out["kill"] = 1.0
+            # Mask/delay-aware kill pricing (mechanics.effect_prices_kill,
+            # the single shared predicate): direct 141 always; an execute
+            # rider (792/1160-inlined) only with enemy-permitting mask and
+            # delay 0 -- Double's delayed self-frame 7629 rider prices 0.
+            if effect_prices_kill(effect, True):
+                out["kill"] = 1.0
         elif eid in _PUSH_IDS or kind == "push":
             out["push"] += amount
         elif eid in _PULL_IDS or kind == "pull":
@@ -2914,9 +2932,12 @@ class FightAdapter:
         levels --
 
           * kill: a spell whose expanded (792/1160 rider-inlined) level
-            carries effect 141 (`_KILL_IDS`, the same id set
+            carries a *priced* kill row (`_KILL_IDS` through
+            `mechanics.effect_prices_kill`, the same id set and predicate
             `mechanic_columns_jsonl` sets `kill=1.0` from -- 141 is the
-            only `NAMED_KIND` kill id);
+            only `NAMED_KIND` kill id; direct 141 always prices, execute
+            riders only with enemy-permitting mask + delay 0, so Sram
+            Double's delayed self-frame rider does not pin as a kill);
           * heal: a spell whose RAW heal (`expected_damage`'s heal,
             before `spell_row_from_level` zeroes it on any spell that
             also deals damage) is > 0. Mixed heal+damage spells count
@@ -2975,7 +2996,14 @@ class FightAdapter:
             eff_ids = {int(e.get("effect_id") or e.get("effectId") or -1)
                        for e in (lvx.get("effects") or [])
                        if isinstance(e, dict)}
-            if eff_ids & _KILL_IDS:
+            # Kill pin eligibility is the priced kill, not the bare id:
+            # direct 141 always, execute riders only when they can kill
+            # the target at cast (mechanics.effect_prices_kill -- Sram
+            # Double's delayed self-frame rider no longer pins as a kill).
+            if any(effect_prices_kill(
+                    e, int(e.get("effect_id") or e.get("effectId") or -1)
+                    in _KILL_IDS)
+                    for e in (lvx.get("effects") or []) if isinstance(e, dict)):
                 kill_c.append((-rank, sid))
             dmg_raw, _elem, heal_raw, _dmin, _dmax = expected_damage(lvx, None)
             if heal_raw > 0:

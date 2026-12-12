@@ -391,6 +391,17 @@ EXECUTE_EXPANDABLE_EFFECTS = frozenset(
     eid for eid in EXECUTE_SPELL_FRAMES if eid not in EXECUTE_DEFERRED_EFFECTS)
 EXECUTE_SPELL_EFFECTS = frozenset(EXECUTE_SPELL_FRAMES)
 
+# Provenance stamp on execute-rider KILL rows: expansion appends shallow
+# copies of executed levels' 141 rows carrying `EXEC_RIDER_TAG`, so the
+# pricers can tell a parent row from an inlined rider after flattening
+# (row-builds expand once and downstream pricers usually read the flat
+# list with no resolver left to re-derive provenance from -- see
+# `effect_prices_kill`). Only 141 rows are stamped/copied: every other
+# rider row passes through verbatim (identity and equality preserved),
+# and the kill predicate is the sole consumer of the stamp.
+EXEC_RIDER_TAG = "_exec_rider"
+KILL_EFFECT_ID = 141
+
 
 def _int_field(row: Dict[str, Any], *keys: str, default: int = 0) -> int:
     for key in keys:
@@ -466,7 +477,10 @@ def resolve_executed_effects_framed(
     Returns `(expanded, inverted, skipped)`: `expanded` is the parent
     effects verbatim (execute rows included -- every downstream pricer
     already ignores exec ids) with each executed level's effects APPENDED
-    in encounter order, depth-first, EXCEPT rows whose victim is the
+    in encounter order, depth-first (appended 141 rows are copies stamped
+    `EXEC_RIDER_TAG` so kill pricing can tell rider from parent -- see
+    `effect_prices_kill`; all other rows pass through verbatim), EXCEPT
+    rows whose victim is the
     parent caster: a 1017 subtree (exec target = parent caster) goes to
     `inverted` instead, so no normal pricer can double-count it into
     parent-target damage. Frames compose along the walk by victim
@@ -596,7 +610,12 @@ def resolve_executed_effects_framed(
             frame_inverted = victim_is_root_caster
             if EXECUTE_SPELL_FRAMES.get(eid) == "inverted":
                 frame_inverted = not victim_is_root_caster
-            (inverted_out if frame_inverted else out).extend(level_effects)
+            (inverted_out if frame_inverted else out).extend(
+                {**e, EXEC_RIDER_TAG: True}
+                if isinstance(e, dict)
+                and _int_field(e, "effectId", "effect_id", default=-1)
+                == KILL_EFFECT_ID else e
+                for e in level_effects)
             walk(level_effects, chain | {node}, next_flag, frame_inverted)
 
     walk(base, {root_node} if root_node is not None else set(), bool(critical),
@@ -1308,6 +1327,45 @@ def mask_code(target_mask: Any) -> int:
     return zlib.crc32(str(target_mask or "").encode()) % MASK_CODES if target_mask else -1
 
 
+def effect_prices_kill(effect: Dict[str, Any], classified_kill: bool) -> bool:
+    """Whether one effect row already classified as a kill (effect 141, by
+    id or by vocabulary kind) prices the env's `kill`/`spell_kill` column.
+    The single mask/delay-aware predicate shared by both pricers
+    (`mechanic_columns`, `live_adapter.mechanic_columns_jsonl`), the
+    player-kit kill pin and the enemy-kit condition retention:
+
+    * Direct rows (141 on the priced level itself, untagged) price exactly
+      as before, whatever their mask/delay: the shipped direct-141 pins
+      ride this leg (Enutrof 6821's direct `a,F4181` row, spell 186's
+      direct `a,P,F282` row).
+    * Rider rows (792/1160-inlined, stamped `EXEC_RIDER_TAG` by expansion)
+      price ONLY when they can kill the target at cast: `delay == 0` AND
+      a target mask that permits enemy targeting. The mask decode is the
+      traced one the settled rows carry (the `live_adapter` ally-flip
+      notes over the shipped census): token `A` is the victim/enemy side
+      -- damage 96-100 and steals 91-95/320 wear it, 776's victim-`A`
+      rows are hostile -- while `a`/`C` are caster-side (117 wears `a`,
+      281/294/282 wear `C`, buff/heal rows wear `a`/`C`). So `a,A`
+      permits (Glutination 1164's direct-cast kill stays kill), bare
+      `a`/`C` and state-filter-only masks (`a,F115,...`, spell 426 via
+      rider 3932) do not. Delay > 0 rider rows fire turns later on their
+      own trigger, not at cast: Sram Double's executed 7629 row (141,
+      mask `a`, delay 3 -- the double's own death/explosion frame,
+      mobmechanics REPORT.md §B) must not price a cast-time kill on the
+      parent target (spells 391/462 carried exactly that fake pin).
+
+    Either key convention reads (`target_mask` jsonl / `targetMask` raw;
+    `delay` in both)."""
+    if not classified_kill or not isinstance(effect, dict):
+        return False
+    if not effect.get(EXEC_RIDER_TAG):
+        return True
+    if _int_field(effect, "delay"):
+        return False
+    mask = effect.get("target_mask") or effect.get("targetMask") or ""
+    return "A" in {tok.strip() for tok in str(mask).split(",")}
+
+
 def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
                 elements: Tuple[str, ...] = ("neutral", "earth", "fire", "water",
                                              "air"),
@@ -1846,7 +1904,10 @@ def mechanic_columns(level: Dict[str, Any],
             out["cooldown_mod_spell"] = float(effect.get("diceNum") or 0)
             out["cooldown_set"] = float(effect.get("value") or 0)
         if kind == "kill":
-            out["kill"] = 1.0
+            # Mask/delay-aware kill pricing (see `effect_prices_kill`):
+            # a self-frame/delayed execute rider (Double 7629) prices 0.
+            if effect_prices_kill(effect, True):
+                out["kill"] = 1.0
         elif kind == "push":
             out["push"] += amount
         elif kind == "pull":
