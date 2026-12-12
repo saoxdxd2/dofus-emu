@@ -241,7 +241,8 @@ class TouchData:
                  "duration": 0.0, "shield_points": 0.0,
                  "erosion_pct": 0.0, "erosion_duration": 0.0,
                  "eroded_pct": 0.0, "eroded_elem": 0.0, "splash_pct": 0.0,
-                 "summon_ids": [],
+                 "parry_ap": 0.0, "parry_mp": 0.0, "parry_duration": 0.0,
+                 "parry_trigger_mask": 0.0, "summon_ids": [],
                  "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
                  "state_add": 0.0, "state_remove": 0.0, "state_duration": 0.0,
                  "max_cast_turn": 0.0, "max_cast_target": 0.0,
@@ -496,6 +497,13 @@ class TouchData:
                         or columns.get("erosion_pct", 0.0) > 0
                         or columns.get("eroded_pct", 0.0) > 0
                         or columns.get("splash_pct", 0.0) > 0
+                        # A priced parry row (160-163) retains the same
+                        # way: spell 2965 is pure 162 with a duration,
+                        # so without this clause it would vanish from
+                        # the kit the moment 162 stopped pricing as an
+                        # ap_delta mechanic.
+                        or columns.get("parry_ap", 0.0) != 0
+                        or columns.get("parry_mp", 0.0) != 0
                         or columns.get("shield_points", 0.0) > 0)
         if damage <= 0.0 and heal <= 0.0 and not has_mechanic:
             return None

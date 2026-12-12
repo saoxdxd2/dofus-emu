@@ -37,6 +37,7 @@ from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
                                         ERODED_EFFECTS,
                                         EROSION_EFFECTS,
                                         EXECUTE_SPELL_EFFECTS,
+                                        PARRY_EFFECTS,
                                         RANGE_EFFECT_IDS,
                                         SHIELD_EFFECTS,
                                         SPLASH_EFFECTS,
@@ -48,6 +49,7 @@ from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
                                         erosion_columns_for_effects,
                                         grid_align_columns_for_level,
                                         kill_mask_columns,
+                                        parry_columns_for_effects,
                                         range_can_boost_of,
                                         range_columns_for_effects,
                                         resolve_executed_effects,
@@ -1459,7 +1461,7 @@ _SUMMON_RETENTION_IDS = _SUMMON_IDS | {180, 405}
 _CONDITION_IDS = (_KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS
                   | _TIMER_DISPEL_CLAMP_IDS | set(SHIELD_EFFECTS)
                   | set(EROSION_EFFECTS) | set(ERODED_EFFECTS)
-                  | set(SPLASH_EFFECTS)
+                  | set(SPLASH_EFFECTS) | set(PARRY_EFFECTS)
                   | set(BUFF_EFFECT_IDS) | set(RANGE_EFFECT_IDS)
                   | set(TELEZONE_EFFECT_IDS))
 # State identity by effect id, not by kind: 950's `value` is the state id it
@@ -1613,7 +1615,9 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "cast_in_diagonal": 0.0,
            "buff_duration": 0.0,
            "erosion_pct": 0.0, "erosion_duration": 0.0,
-           "eroded_pct": 0.0, "eroded_elem": 0.0, "splash_pct": 0.0}
+           "eroded_pct": 0.0, "eroded_elem": 0.0, "splash_pct": 0.0,
+           "parry_ap": 0.0, "parry_mp": 0.0, "parry_duration": 0.0,
+           "parry_trigger_mask": 0.0}
     expanded = _expand_effects(level_row, level_row.get("effects") or [],
                                level_resolver)
     # Range-modifier family (see `mechanics.range_columns_for_effects`):
@@ -1653,6 +1657,11 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
     # `mechanics.splash_columns_for_effects`).
     out.update(eroded_columns_for_effects(expanded))
     out.update(splash_columns_for_effects(expanded))
+    # Parry deltas (160-163) off the same expanded list (see
+    # `mechanics.parry_columns_for_effects`); the readiness mask reads
+    # each row's backfilled `triggers` field, exec-carried rows lump
+    # onto the parent (the same attribution residual).
+    out.update(parry_columns_for_effects(expanded))
     # Cast-geometry carriage (grid-align): the graph level's own
     # need_los/cast_in_line/cast_in_diagonal fields, never effect-priced
     # (see `mechanics.grid_align_columns_for_level`).
@@ -1859,6 +1868,27 @@ def _apply_splash_columns(row: dict, mech: dict) -> dict:
     side (shipped splash rows ride damaging casts).
     """
     row["splash_pct"] = float(mech.get("splash_pct", 0.0) or 0.0)
+    return row
+
+
+def _apply_parry_columns(row: dict, mech: dict) -> dict:
+    """Copy the AP/MP parry deltas onto a build row, in place.
+
+    Callers gate this on `mech_tables=True` only, exactly like the
+    erosion keys: off, rows carry no parry keys and stay bit-identical.
+    NO ally flip, on the erosion reasoning: the env arms the pool on
+    the cast's chosen target, shipped parry masks run both ways
+    (2965 `a,A`, Weakness `A`, Magic Protection `a,A`), and no
+    published decode picks between them per row -- the row keeps the
+    ally flag `spell_row_from_level` priced. Signed deltas ride
+    verbatim (160/161 positive, 162/163 negative); the readiness mask
+    is 0 on instant rows, so an instant parry arms an inert pool.
+    """
+    row["parry_ap"] = float(mech.get("parry_ap", 0.0) or 0.0)
+    row["parry_mp"] = float(mech.get("parry_mp", 0.0) or 0.0)
+    row["parry_duration"] = float(mech.get("parry_duration", 0.0) or 0.0)
+    row["parry_trigger_mask"] = float(
+        mech.get("parry_trigger_mask", 0.0) or 0.0)
     return row
 
 
@@ -2121,6 +2151,10 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_eroded_pct", "eroded_pct"),
     ("spell_eroded_elem", "eroded_elem"),
     ("spell_splash_pct", "splash_pct"),
+    ("spell_parry_ap", "parry_ap"),
+    ("spell_parry_mp", "parry_mp"),
+    ("spell_parry_duration", "parry_duration"),
+    ("spell_parry_trigger_mask", "parry_trigger_mask"),
     ("spell_buff_ap", "buff_ap"),
     ("spell_buff_mp", "buff_mp"),
     ("spell_buff_power", "buff_power"),
@@ -2976,6 +3010,7 @@ class FightAdapter:
                 _apply_erosion_columns(row, mech)
                 _apply_eroded_columns(row, mech)
                 _apply_splash_columns(row, mech)
+                _apply_parry_columns(row, mech)
                 _apply_buff_columns(row, mech)
                 _apply_range_columns(row, lv, mech)
                 _apply_telezone_columns(row, mech)
@@ -3196,6 +3231,7 @@ class FightAdapter:
                             _apply_erosion_columns(row, mech)
                             _apply_eroded_columns(row, mech)
                             _apply_splash_columns(row, mech)
+                            _apply_parry_columns(row, mech)
                             _apply_buff_columns(row, mech)
                             _apply_range_columns(row, lv, mech)
                             _apply_telezone_columns(row, mech)
@@ -3361,6 +3397,22 @@ class FightAdapter:
                 "eroded_elem", lambda r: r.get("eroded_elem", 0.0))
             tables["spell_splash_pct"] = table(
                 "splash_pct", lambda r: r.get("splash_pct", 0.0))
+            # AP/MP parry deltas (effects 160-163; physics-only like
+            # erosion: env arms a parry pool on the cast target and
+            # fires it on readiness hits -- `env.PARRY_TABLES`, not
+            # MECH_TABLES). Zero on every non-parry row; absent
+            # entirely with mech_tables=False, so legacy packs keep
+            # the exact key set and their (mispriced) ap_delta rows
+            # play out exactly as before.
+            tables["spell_parry_ap"] = table(
+                "parry_ap", lambda r: r.get("parry_ap", 0.0))
+            tables["spell_parry_mp"] = table(
+                "parry_mp", lambda r: r.get("parry_mp", 0.0))
+            tables["spell_parry_duration"] = table(
+                "parry_duration", lambda r: r.get("parry_duration", 0.0))
+            tables["spell_parry_trigger_mask"] = table(
+                "parry_trigger_mask",
+                lambda r: r.get("parry_trigger_mask", 0.0))
             # Heuristic buff columns (`heuristic._buff_info` reads them via
             # `tables.get`: any positive column signs the row an ally buff
             # and prices it per kind). Presence-gated on this same flag, so
