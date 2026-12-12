@@ -1116,6 +1116,36 @@ def zone_radius_of(effect: Dict[str, Any]) -> float:
     return 1.0 if zone[0].isalpha() and zone[0].isupper() else 0.0
 
 
+# Zone shape codes (`zone_shape`, emitted as `spell_zone_shape`): the
+# zone-string FIRST LETTER decoded per the client's EFFECT_SHAPES table
+# (client/beautified/script.js `getSpellEffectZone`, module 496 shape
+# fns `n/o/a/s/u/f`): `C`/`O` circle (Manhattan disc, fn `n`/`p->n`),
+# `X` orth cross (fn `o`), `+` diagonal cross (fn `a`), `G` square
+# (fn `s`, Chebyshev-filled), `P` point (no shape entry -> centre
+# fallback), `L`/`/` forward line in the caster->centre direction
+# (fn `u`), `T`/`-` both-ways line along (dir_y, -dir_x) (fn `f`).
+# 0 = legacy diamond: empty zone, `;NNN` specific-cell, and every
+# letter with no env raster this wave (`Q * # V U W R D Z B I l` --
+# shipped mostly on test/rare spells; the env's pre-existing BFS
+# diamond then applies exactly as before). Min-size ring tokens
+# (`C3,0,0` second token) stay uncarried, as `zone_radius_of` already
+# carries only the first size token; `C`/`O` rasterize as full discs.
+ZONE_SHAPE_BY_LETTER = {
+    "C": 1.0, "O": 1.0, "X": 2.0, "+": 3.0, "G": 4.0, "P": 5.0,
+    "L": 6.0, "/": 6.0, "T": 7.0, "-": 7.0,
+}
+
+
+def zone_shape_of(effect: Dict[str, Any]) -> float:
+    """Zone shape code of one effect row (see `ZONE_SHAPE_BY_LETTER`):
+    the zone string's first letter, 0.0 for empty/`;NNN`/undecoded
+    letters (the env legacy-diamond reading)."""
+    zone = _zone_string(effect).strip()
+    if not zone:
+        return 0.0
+    return ZONE_SHAPE_BY_LETTER.get(zone[0], 0.0)
+
+
 def _teleport_ref_of(effect: Dict[str, Any], eid: int) -> float:
     """Teleport payload verbatim: the `;NNN` cell for 2949 (its
     specific cell rides the zone string), else `diceNum`/`dice_num`
@@ -1169,6 +1199,7 @@ def telezone_columns_for_effects(effects,
     out: Dict[str, float] = {
         "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
         "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
+        "zone_shape": 0.0,
         "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
         "aura": 0.0, "zone_endturn": 0.0, "zone_duration": 0.0,
         "zone_elem": 0.0}
@@ -1189,6 +1220,7 @@ def telezone_columns_for_effects(effects,
         elif eid in ZONE_KIND_BY_EFFECT:
             out["zone_kind"] = ZONE_KIND_BY_EFFECT[eid]
             out["zone_radius"] = zone_radius_of(effect)
+            out["zone_shape"] = zone_shape_of(effect)
             # Winning-row timing columns: 402 alone is the ENDTURN
             # family (401/1091 price 0.0), and duration is this row's
             # own `duration` verbatim -- -1 permanent survives, unlike
@@ -1759,6 +1791,7 @@ def mechanic_columns(level: Dict[str, Any],
            "range_steal": 0.0, "range_lock": 0.0, "range_lock_spell": 0.0,
            "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
            "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
+           "zone_shape": 0.0,
            "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
            "aura": 0.0, "zone_endturn": 0.0, "zone_duration": 0.0,
            "zone_elem": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
@@ -1959,6 +1992,7 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         "throw": float(rec.get("throw") or 0.0),
         "zone_kind": float(rec.get("zone_kind") or 0.0),
         "zone_radius": float(rec.get("zone_radius") or 0.0),
+        "zone_shape": float(rec.get("zone_shape") or 0.0),
         "zone_damage": float(rec.get("zone_damage") or 0.0),
         "zone_spell": float(rec.get("zone_spell") or 0.0),
         "bomb_count": float(rec.get("bomb_count") or 0.0),
