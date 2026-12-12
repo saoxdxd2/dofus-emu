@@ -893,6 +893,12 @@ def _fill_ally(b: int, a: int, level: int,
         tables["spell_erosion_pct"][b, a, s] = float(row.get("erosion_pct", 0.0))
         tables["spell_erosion_duration"][b, a, s] = float(
             row.get("erosion_duration", 0.0))
+        # Eroded-HP damage (1092-1096) + shield splash (2850/2851),
+        # written like erosion so a typed row lands instead of
+        # silently dropping. 0.0 pays nothing (env gates on > 0).
+        tables["spell_eroded_pct"][b, a, s] = float(row.get("eroded_pct", 0.0))
+        tables["spell_eroded_elem"][b, a, s] = float(row.get("eroded_elem", 0.0))
+        tables["spell_splash_pct"][b, a, s] = float(row.get("splash_pct", 0.0))
         # Summon columns (w49-summonretain, regime packs only -- legacy
         # regime=None packs read the registered zeros bit for bit, like
         # the enemy Touch loop's writes below): priced here, not in
@@ -1144,6 +1150,7 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                   "spell_triggered_end_of_turn", "spell_state_add",
                   "spell_state_remove", "spell_state_duration", "spell_shield",
                   "spell_erosion_pct", "spell_erosion_duration",
+                  "spell_eroded_pct", "spell_eroded_elem", "spell_splash_pct",
                   "spell_max_cast_turn", "spell_max_cast_target",
                   "spell_max_cast_fight", "spell_initial_cooldown",
                   "spell_global_cooldown", "spell_min_cast_interval")
@@ -1177,6 +1184,7 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 "spell_triggered_end_of_turn", "spell_state_add",
                 "spell_state_remove", "spell_state_duration", "spell_shield",
                 "spell_erosion_pct", "spell_erosion_duration",
+                "spell_eroded_pct", "spell_eroded_elem", "spell_splash_pct",
                 "spell_max_cast_turn", "spell_max_cast_target",
                 "spell_max_cast_fight", "spell_initial_cooldown",
                 "spell_global_cooldown", "spell_min_cast_interval"):
@@ -1408,6 +1416,15 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                     row.get("erosion_pct", 0.0))
                 tables["spell_erosion_duration"][b, slot, s] = float(
                     row.get("erosion_duration", 0.0))
+                # Eroded-HP damage (1092-1096) + shield splash
+                # (2850/2851) priced by touch.kit's mechanic_columns;
+                # invented enemy lines carry none -> 0.0, pays nothing.
+                tables["spell_eroded_pct"][b, slot, s] = float(
+                    row.get("eroded_pct", 0.0))
+                tables["spell_eroded_elem"][b, slot, s] = float(
+                    row.get("eroded_elem", 0.0))
+                tables["spell_splash_pct"][b, slot, s] = float(
+                    row.get("splash_pct", 0.0))
                 for key in ("damage_elem", "triggered_start_of_turn_elem",
                             "triggered_end_of_turn_elem", "buff_resist"):
                     vec = row.get(key)

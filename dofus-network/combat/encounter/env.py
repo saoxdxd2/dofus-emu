@@ -271,6 +271,35 @@ SHIELD_TABLES = ("spell_shield",)
 # The bonus state itself (`erosion_bonus`/`erosion_rounds`) exists on
 # every erosion board so a hand-built state can carry a bonus directly.
 EROSION_TABLES = ("spell_erosion_pct", "spell_erosion_duration")
+# Eroded-HP damage (1092-1096; mechanics.ERODED_ELEMENT): a landed
+# hostile cast pays `spell_eroded_pct` percent of the target's
+# ALREADY-eroded HP (`erosion_total` after this cast's own hit has
+# been booked -- the client accumulates the same post-hit pool in
+# script.js:87163, `lifeLost*(10+bonus)/100 + erosionLifePoints +
+# spellErosionLifePoints`) as `spell_eroded_elem` damage through
+# resistance with NO caster-power scaling (the client's
+# `n(K, erosionPercent, resist, share)` takes the resist percent),
+# pool- then shield-absorbed like a direct hit and itself eroding
+# at the pre-shield booking point. Physics-only like erosion: NOT
+# in MECH_TABLES, `observe` never emits them and the width is
+# unchanged. Presence-gated on `spell_eroded_pct` AND the erosion
+# state existing (`cfg.erosion`): no table, no payment, and the
+# fight plays bit-for-bit as before. Best-element 1204 is not
+# carried (no caster-stat channel at row-build).
+ERODED_TABLES = ("spell_eroded_pct", "spell_eroded_elem")
+# Shield Splash (2850/2851; mechanics.SPLASH_EFFECTS): a landed hostile
+# cast grants its caster shield points equal to `spell_splash_pct`
+# percent of the fighter-bound damage that cast inflicts (HP loss +
+# shield spent on the target, post-resist; pool-absorbed damage does
+# not count, mirroring the steal heal-back's fighter-only booking),
+# paid once per landed cast beside the steal heal-back, after the
+# damage branch merges. No cap (the client's shieldPoints stat adds
+# uncapped, script.js:61382). Physics-only like shield: NOT in
+# MECH_TABLES, `observe` never emits it. Presence-gated on
+# `spell_splash_pct` AND a shield pool existing (`spell_shield`
+# carried, as every mech-gated builder emits beside it): no table,
+# no splash state, bit-for-bit as before.
+SPLASH_TABLES = ("spell_splash_pct",)
 # Contrat (Touch Sram spell 8731, 2 AP; traced in spells.jsonl all six
 # ranks + sub-spells 8729/8733/8735/8763 + class_SpellStates 887/891 +
 # class_Effects + client script.js damage calc):
@@ -2826,6 +2855,9 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("shield", "spell_shield", 0.0),
             ("erosion_pct", "spell_erosion_pct", 0.0),
             ("erosion_duration", "spell_erosion_duration", 0.0),
+            ("eroded_pct", "spell_eroded_pct", 0.0),
+            ("eroded_elem", "spell_eroded_elem", 0.0),
+            ("splash_pct", "spell_splash_pct", 0.0),
             ("max_cast_turn", "spell_max_cast_turn", 0.0),
             ("max_cast_target", "spell_max_cast_target", 0.0),
             ("max_cast_fight", "spell_max_cast_fight", 0.0),
@@ -3839,6 +3871,10 @@ def step(state: Dict[str, jax.Array],
             "push_reduction", jnp.zeros((batch, cfg.n_actors)))
     has_erosion = bool(getattr(cfg, "erosion", True))
     has_erosion_tables = "spell_erosion_pct" in tables
+    # Eroded-HP damage needs the erosion pool to exist; shield splash
+    # needs a shield pool to pay into (see ERODED/SPLASH_TABLES).
+    has_eroded = has_erosion and "spell_eroded_pct" in tables
+    has_splash = has_shield and "spell_splash_pct" in tables
     if has_erosion:
         # A resumed pre-erosion state default-fills zeros here and gains
         # the keys on the way out; erosion=False creates none and every
@@ -4329,6 +4365,13 @@ def step(state: Dict[str, jax.Array],
             legal = legal & ~cast_blocked
             cast_blocked = cast_blocked | (real & ~legal)
             landed = legal & ~f["ally"]
+            if has_splash:
+                # Shield-splash dealt capture (pre-branch fighter HP +
+                # shield standing): the gain below reads the fall
+                # across whichever damage branch (rules/no-rules)
+                # this repetition took.
+                _splash_hp_pre = hp[rows, tgt]
+                _splash_sh_pre = shield[rows, tgt]
             if has_rules:
                 # The rule path recomputes the damage per repetition: a strip applied by the
                 # previous hit, or a window the previous hit opened, must bite on this one.
@@ -4404,6 +4447,22 @@ def step(state: Dict[str, jax.Array],
                     eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
                                        hit - pool_absorb)
                     hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
+            if has_splash:
+                # Shield Splash (2850/2851): `splash_pct` percent of
+                # the fighter-bound damage this landed cast inflicted
+                # (target HP loss + shield spent across the branch
+                # above; pool-absorbed damage never reached the
+                # fighter and does not count) granted to the caster's
+                # shield pool, uncapped like the shield-arm add.
+                # Paid once per landed repetition, before the steal
+                # mend can move the caster's HP (the gain reads the
+                # target's fall only, so order vs steal is inert).
+                _splash_dealt = (jnp.maximum(_splash_hp_pre - hp[rows, tgt], 0.0)
+                                 + jnp.maximum(_splash_sh_pre - shield[rows, tgt], 0.0))
+                _splash_gain = jnp.where(
+                    landed & (f["splash_pct"] > 0.0),
+                    jnp.floor(_splash_dealt * f["splash_pct"] / 100.0), 0.0)
+                shield = at(shield)[rows, i].add(_splash_gain)
             if has_timer_family:
                 # Steal heal-back, paid exactly ONCE per landed hostile cast,
                 # here after the rules/no-rules damage branches merge (and
@@ -4574,6 +4633,45 @@ def step(state: Dict[str, jax.Array],
                     jnp.where(_earm, f["erosion_pct"], 0.0))
                 erosion_rounds = at(erosion_rounds)[rows, tgt].set(
                     _pool_rounds_after(erosion_rounds[rows, tgt], _earm, _edur))
+            if has_eroded:
+                # Eroded-HP damage (1092-1096): `eroded_pct`% of the
+                # target's erosion_total as it stands AFTER this
+                # cast's direct hit (and any 776 arm above -- the arm
+                # raises the rate, not the pool, so it cannot move
+                # the base), through the row element's resistance,
+                # no caster-power scaling (client :87163). Pool then
+                # shield absorb exactly like the direct hit; the paid
+                # nominal then erodes at the pre-shield booking point
+                # like any hit. A pure-1094 row (no direct damage)
+                # still pays on the pre-existing pool.
+                _epay_res = _element_resist(res_eff, tgt, f["eroded_elem"])
+                _epay_nom = jnp.floor(
+                    _gather_target(eroded, tgt) * f["eroded_pct"] / 100.0
+                    * (100.0 - _epay_res) / 100.0)
+                _epay = jnp.where(landed & (f["eroded_pct"] > 0.0),
+                                  jnp.maximum(_epay_nom, 0.0), 0.0)
+                _epool_abs = jnp.zeros_like(_epay)
+                if has_summons:
+                    _estand = jnp.where(hp[rows, tgt] > 0.0,
+                                        _gather_target(pool_hp, tgt), 0.0)
+                    _estrike = _gather_target(pool_dmg, tgt)
+                    _epool_abs = jnp.minimum(_epay, _estand)
+                    hp = at(hp)[rows, tgt].add(-(_epay - _epool_abs))
+                    pool_hp = at(pool_hp)[rows, tgt].add(-_epool_abs)
+                    pool_dmg = at(pool_dmg)[rows, tgt].set(
+                        _estrike * ((_estand - _epool_abs)
+                                    / jnp.maximum(_estand, 1.0)))
+                else:
+                    hp = at(hp)[rows, tgt].add(-_epay)
+                if has_shield:
+                    _es_stand = _gather_target(shield, tgt)
+                    _es_abs = jnp.minimum(
+                        jnp.maximum(_epay - _epool_abs, 0.0), _es_stand)
+                    hp = at(hp)[rows, tgt].add(_es_abs)
+                    shield = at(shield)[rows, tgt].set(_es_stand - _es_abs)
+                eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
+                                   _epay - _epool_abs)
+                hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
             if has_pools:
                 # Buff/range pools arm beside shield on the shield recipient
                 # (ally -> target, hostile -> caster): ADD + max-rounds, -1
@@ -5666,6 +5764,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         push_reduction_arr = state.get("push_reduction", jnp.zeros((batch, n)))
     has_erosion = bool(getattr(cfg, "erosion", True))
     has_erosion_tables = "spell_erosion_pct" in tables
+    # Eroded-HP damage needs the erosion pool to exist; shield splash
+    # needs a shield pool to pay into (see ERODED/SPLASH_TABLES).
+    has_eroded = has_erosion and "spell_eroded_pct" in tables
+    has_splash = has_shield and "spell_splash_pct" in tables
     if has_erosion:
         # Seq twin of the team entry block: default-fill zeros on a
         # resumed pre-erosion state, no keys at all when gated off.
@@ -6013,6 +6115,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             immune_match = (immunity_rounds[rows, tgt] > 0.0) & (immunity_spell_id[rows, tgt] == cast_spell_id) & (cast_spell_id >= 0.0)
             legal = legal & ~immune_match
         landed = legal & ~f["ally"]
+        if has_splash:
+            # Seq twin of the team splash capture: pre-branch fighter
+            # HP + shield standing on the target.
+            _splash_hp_pre = hp[rows, tgt]
+            _splash_sh_pre = shield[rows, tgt]
         if has_rules:
             out = _rule_cast(hp, max_hp, team, alive, dist, dist_legacy, power_eff[:, i], res_eff,
                              state["round"], acting, rule_kind, rule_p1, rule_p2,
@@ -6063,6 +6170,16 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
                                    hit - pool_absorb)
                 hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
+        if has_splash:
+            # Seq twin of the team Shield Splash payment: pct% of the
+            # fighter-bound fall across the branch above, granted to
+            # the caster's shield pool once per landed cast.
+            _splash_dealt = (jnp.maximum(_splash_hp_pre - hp[rows, tgt], 0.0)
+                             + jnp.maximum(_splash_sh_pre - shield[rows, tgt], 0.0))
+            _splash_gain = jnp.where(
+                landed & (f["splash_pct"] > 0.0),
+                jnp.floor(_splash_dealt * f["splash_pct"] / 100.0), 0.0)
+            shield = at(shield)[rows, i].add(_splash_gain)
         if has_timer_family:
             # Steal heal-back, paid exactly ONCE per landed hostile cast,
             # after the rules/no-rules damage branches merge (mirrors team).
@@ -6179,6 +6296,39 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.where(_earm, f["erosion_pct"], 0.0))
             erosion_rounds = at(erosion_rounds)[rows, tgt].set(
                 _pool_rounds_after(erosion_rounds[rows, tgt], _earm, _edur))
+        if has_eroded:
+            # Seq twin of the team eroded-HP payment: pct% of the
+            # post-direct-hit erosion_total through the row element's
+            # resistance, pool/shield absorbed like the direct hit,
+            # then eroded at the pre-shield booking point.
+            _epay_res = _element_resist(res_eff, tgt, f["eroded_elem"])
+            _epay_nom = jnp.floor(
+                _gather_target(eroded, tgt) * f["eroded_pct"] / 100.0
+                * (100.0 - _epay_res) / 100.0)
+            _epay = jnp.where(landed & (f["eroded_pct"] > 0.0),
+                              jnp.maximum(_epay_nom, 0.0), 0.0)
+            _epool_abs = jnp.zeros_like(_epay)
+            if has_summons:
+                _estand = jnp.where(hp[rows, tgt] > 0.0,
+                                    _gather_target(pool_hp, tgt), 0.0)
+                _estrike = _gather_target(pool_dmg, tgt)
+                _epool_abs = jnp.minimum(_epay, _estand)
+                hp = at(hp)[rows, tgt].add(-(_epay - _epool_abs))
+                pool_hp = at(pool_hp)[rows, tgt].add(-_epool_abs)
+                pool_dmg = at(pool_dmg)[rows, tgt].set(
+                    _estrike * ((_estand - _epool_abs)
+                                / jnp.maximum(_estand, 1.0)))
+            else:
+                hp = at(hp)[rows, tgt].add(-_epay)
+            if has_shield:
+                _es_stand = _gather_target(shield, tgt)
+                _es_abs = jnp.minimum(
+                    jnp.maximum(_epay - _epool_abs, 0.0), _es_stand)
+                hp = at(hp)[rows, tgt].add(_es_abs)
+                shield = at(shield)[rows, tgt].set(_es_stand - _es_abs)
+            eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
+                               _epay - _epool_abs)
+            hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
         if has_pools:
             # Buff/range pools arm beside shield on the shield recipient
             # (ally -> target, hostile -> caster): ADD + max-rounds, -1

@@ -98,7 +98,8 @@ RANGE_COLUMNS = ("spell_range_delta", "spell_range_spell_delta",
 # columns but not the buff/HoT ones).
 GENERATED_MECH_COLUMNS = OPTIONAL_MECH_COLUMNS + CAST_LIMIT_COLUMNS \
     + PHYSICS_COLUMNS + BUFF_COLUMNS + HOT_COLUMNS + GRID_ALIGN_COLUMNS \
-    + TELEZONE_COLUMNS + RANGE_COLUMNS
+    + TELEZONE_COLUMNS + RANGE_COLUMNS \
+    + ("spell_eroded_pct", "spell_eroded_elem", "spell_splash_pct")
 
 # Columns whose pack shape carries a trailing element axis. Membership in
 # ELEM_COLUMNS is NOT this set: it also holds the scalar summon-damage and
