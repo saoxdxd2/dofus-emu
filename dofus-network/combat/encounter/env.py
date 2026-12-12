@@ -187,6 +187,12 @@ class Config:
     # legacy boards get base erosion too. `erosion=False` reproduces the
     # pre-erosion fight bit for bit (no erosion state is created).
     erosion: bool = True
+    # Contrat/Contractueur (Sram spell 8731, Touch-specific; see the
+    # CONTRAT_* block below). Default True like erosion, but the state
+    # arrays only exist on boards carrying a `spell_ids` table (or a
+    # hand-carried contrat state): `contrat=False` reproduces the
+    # pre-Contrat fight bit for bit, creating no arrays at all.
+    contrat: bool = True
 
     @property
     def n_actors(self) -> int:
@@ -245,6 +251,57 @@ SHIELD_TABLES = ("spell_shield",)
 # The bonus state itself (`erosion_bonus`/`erosion_rounds`) exists on
 # every erosion board so a hand-built state can carry a bonus directly.
 EROSION_TABLES = ("spell_erosion_pct", "spell_erosion_duration")
+# Contrat (Touch Sram spell 8731, 2 AP; traced in spells.jsonl all six
+# ranks + sub-spells 8729/8733/8735/8763 + class_SpellStates 887/891 +
+# class_Effects + client script.js damage calc):
+# * 8731 applies state 887 (Contract) to the target and 891 (Contract
+#   Killer) to the caster (950 rows, duration -1 permanent in 8729r1);
+#   8763r1 (executed from 8729r1) carries effect 2814 dice_num=5,
+#   duration -1: "-5% Spell Resistance" on every rank. Client name:
+#   ACTION_CHARACTER_DEBOOST_RECEIVED_DAMAGE_PERCENT_MULTIPLIER_SPELLS
+#   (script.js:49351) -- the target's receivedDamageMultiplierSpells
+#   stat drops by 5, and _computeDamage (script.js:87072,87151) pays
+#   spell (non-weapon) damage at *(100 - res)/100 then *(S/100) with
+#   S = 100 - receivedMultiplier, i.e. a post-resist x1.05 on spell
+#   damage vs the Contract target. That x1.05 IS the sourced core
+#   amplification; no further caster/ally % exists in the sub-spell
+#   chain (the encyclopedia displays none -- the per-spell amplified
+#   dice lines on Sournoiserie/Mortel/Attaque Mortelle/Perfidie are
+#   builder-priced rows gated on states 887/891, a separate wave).
+# * Kill of the Contract target by the caster or an ally executes
+#   8735 (Fulfilled Contract): effect 111 dice_num=2 duration=2 on the
+#   caster -- "+2 AP" temporary for 2 turns, granted here through the
+#   ap_mod/mod_rounds pool (fidelity1's immediate-AP semantics are not
+#   in this base; the refill at the caster's next turns carries it).
+# * Recast on the same target, or cast on a new target while holding
+#   one, executes 8733 (Unfulfilled Contract): effect 1048 dice_num=20
+#   duration=2 on the caster (ACTION_CHARACTER_LIFE_POINTS_MALUS_
+#   PERCENT, script.js:49274) -- temporary HP loss of 20% of max HP
+#   for 2 caster turns (current HP -= floor(20% of base max), floored
+#   at 1 for a living caster, restored on the expiry tick; a stat
+#   malus in the client, never damage), plus effect 1035's +2 recast
+#   turns on spell 8731 (builder/cooldown-table territory, not here).
+# State (physics-only like erosion/shield: NOT in MECH_TABLES, observe
+# width unchanged): per target slot `contrat_source` (caster slot, -1
+# none) + `contrat_rounds` (-1 permanent as shipped; a positive value
+# ticks on the holder's acted boundary -- holder-acted anchoring, the
+# erosion-bonus precedent, since no source-anchored duration wave is
+# in this base), per caster slot `contractueur_target` (held target
+# slot, -1 none; one Contract per caster), and the recast penalty's
+# `contrat_hp_cut` amount + `contrat_hp_rounds` on the caster. The
+# x1.05 gates to spell-cast damage (instant casts and trap/glyph
+# zone payloads, whose owner is the caster) from the source's team;
+# env carries no weapon flag on spell rows, so weapon-vs-spell
+# exclusion stays builder follow-up (no table to gate on here).
+CONTRAT_SPELL_ID = 8731.0
+CONTRAT_SPELL_RESIST_PCT = 5.0
+CONTRAT_KILL_AP = 2.0
+CONTRAT_KILL_AP_ROUNDS = 2.0
+CONTRAT_RECAST_HP_PCT = 20.0
+CONTRAT_RECAST_HP_ROUNDS = 2.0
+CONTRAT_STATE_KEYS = ("contrat_source", "contrat_rounds",
+                      "contractueur_target", "contrat_hp_cut",
+                      "contrat_hp_rounds")
 # Per-element damage vectors, physics-only like the TB/TE/state tables:
 # `spell_damage_elem` [B, N, S, 5] is the instant cast's expected value in
 # each element (env order neutral/earth/fire/water/air), and the two
@@ -1437,7 +1494,8 @@ def _zone_clear_cells(zones, rows, cells_idx, mask):
 
 
 def _zone_trap_fire(hp, shield, zones, occ, occ_cell, extra, team,
-                    power_eff, res_eff):
+                    power_eff, res_eff, contrat_source=None,
+                    contrat_rounds=None):
     """One trap landing/spawn check for actor slot `occ` standing at
     `occ_cell` [B]: fires iff `extra` holds, the cell carries a trap,
     and the occupant is not on the owner's team. Pays the stored raw
@@ -1463,6 +1521,17 @@ def _zone_trap_fire(hp, shield, zones, occ, occ_cell, extra, team,
     pay = jnp.where(fire, jnp.maximum(
         jnp.floor(dmg_raw * (100.0 + pwr) / 100.0 * (100.0 - res) / 100.0),
         0.0), 0.0)
+    if contrat_source is not None:
+        # Contrat x1.05 (effect 2814): trap payloads are the owner's
+        # spells (non-weapon, indirect included), so the post-resist
+        # factor applies when the occupant's Contract source sits on
+        # the trap owner's team.
+        src = contrat_source[rows, occ_idx]
+        src_c = jnp.clip(src, 0, team.shape[1] - 1)
+        gated = ((src >= 0) & (contrat_rounds[rows, occ_idx] != 0.0)
+                 & (team[rows, src_c] == owner_team))
+        pay = jnp.where(fire, jnp.floor(pay * jnp.where(
+            gated, 100.0 + CONTRAT_SPELL_RESIST_PCT, 100.0) / 100.0), pay)
     if shield is not None:
         s_stand = shield[rows, occ_idx]
         s_abs = jnp.minimum(pay, s_stand)
@@ -1474,7 +1543,8 @@ def _zone_trap_fire(hp, shield, zones, occ, occ_cell, extra, team,
 
 
 def _zone_glyph_tick(hp, shield, zones, cell, boundary, want_endturn,
-                     team, power_eff, res_eff):
+                     team, power_eff, res_eff, contrat_source=None,
+                     contrat_rounds=None):
     """One glyph boundary tick over every occupant: `boundary` [B, N]
     is the caller's occupant mask (team + liveness + running/flip);
     pays each occupant standing on a glyph of the wanted phase
@@ -1503,6 +1573,20 @@ def _zone_glyph_tick(hp, shield, zones, cell, boundary, want_endturn,
     pay = jnp.where(tick, jnp.maximum(
         jnp.floor(dmg_raw * (100.0 + pwr) / 100.0 * (100.0 - res) / 100.0),
         0.0), 0.0)
+    if contrat_source is not None:
+        # Contrat x1.05, glyph twin of the trap-fire gate above
+        # (occupant source gathered per actor, owner team per cell).
+        _src = jnp.take_along_axis(
+            contrat_source[:, :, None], occ_idx[:, :, None], axis=1)[:, :, 0]
+        _src_c = jnp.clip(_src, 0, n - 1)
+        _src_team = jnp.take_along_axis(
+            team[:, :, None], _src_c[:, :, None], axis=1)[:, :, 0]
+        _rounds = jnp.take_along_axis(
+            contrat_rounds[:, :, None], occ_idx[:, :, None], axis=1)[:, :, 0]
+        _gated = ((_src >= 0) & (_rounds != 0.0)
+                  & (_src_team == owner_team))
+        pay = jnp.where(tick, jnp.floor(pay * jnp.where(
+            _gated, 100.0 + CONTRAT_SPELL_RESIST_PCT, 100.0) / 100.0), pay)
     if shield is not None:
         s_abs = jnp.minimum(pay, shield)
         shield = shield - s_abs
@@ -1526,19 +1610,22 @@ def _zone_glyph_tick(hp, shield, zones, cell, boundary, want_endturn,
 
 
 def _zone_trap_landings(hp, shield, zones, cell, landing_mask, team,
-                        power_eff, res_eff):
+                        power_eff, res_eff, contrat_source=None,
+                        contrat_rounds=None):
     """Trap-check every actor slot whose `landing_mask` [B, N] entry
     holds (a teleport/swap/carry/throw landing set), in slot order;
     each landing onto a trap cell pays and consumes it."""
     for j in range(cell.shape[1]):
         hp, shield, zones = _zone_trap_fire(
             hp, shield, zones, j, cell[:, j], landing_mask[:, j], team,
-            power_eff, res_eff)
+            power_eff, res_eff, contrat_source=contrat_source,
+            contrat_rounds=contrat_rounds)
     return hp, shield, zones
 
 
 def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
-                     res_eff, rows, i, tgt, f, landed, dest_row=None):
+                     res_eff, rows, i, tgt, f, landed, dest_row=None,
+                     contrat_source=None, contrat_rounds=None):
     """One landed cast's zone arms, after push/teleport positional
     application: spawn (kinds 1/2), dissipate (kinds 6/7); bomb
     kinds 3/4/5 are a documented no-op in v1 (their rows carry
@@ -1599,7 +1686,8 @@ def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
             axis=1)[:, 0]
         extra = at_shape & (hp[:, j] > 0.0)
         hp, shield, zones = _zone_trap_fire(
-            hp, shield, zones, j, occ_cell, extra, team, power_eff, res_eff)
+            hp, shield, zones, j, occ_cell, extra, team, power_eff, res_eff,
+            contrat_source=contrat_source, contrat_rounds=contrat_rounds)
     # Dissipate (kinds 6/7): clear stored cells of the dissipated
     # kind whose owner is on the target's team.
     kind_c, owner_c, dmg_c, elem_c, spell_c, endturn_c, rounds_c = zones
@@ -1760,6 +1848,20 @@ def initial_state(spec: Dict[str, jax.Array],
         state["erosion_total"] = jnp.zeros((batch, cfg.n_actors))
         state["erosion_bonus"] = jnp.zeros((batch, cfg.n_actors))
         state["erosion_rounds"] = jnp.zeros((batch, cfg.n_actors))
+    if getattr(cfg, "contrat", True) and "spell_ids" in tables:
+        # Contrat state (see the CONTRAT_* block): presence-gated on the
+        # spell-id carriage a 8731 cast is recognised through, so a
+        # board without `spell_ids` (and any legacied fixture) creates
+        # no arrays and plays bit-for-bit as before; `contrat=False`
+        # creates none either. A resumed hand-built state carrying the
+        # keys re-arms the gate in `step` (CONTRAT_STATE_KEYS).
+        state["contrat_source"] = jnp.full(
+            (batch, cfg.n_actors), -1, dtype=jnp.int32)
+        state["contrat_rounds"] = jnp.zeros((batch, cfg.n_actors))
+        state["contractueur_target"] = jnp.full(
+            (batch, cfg.n_actors), -1, dtype=jnp.int32)
+        state["contrat_hp_cut"] = jnp.zeros((batch, cfg.n_actors))
+        state["contrat_hp_rounds"] = jnp.zeros((batch, cfg.n_actors))
     if any(key in tables for key in BUFF_POOL_TABLES):
         # Buff/range pools beside shield (see BUFF_POOL_TABLES): resist is a
         # per-element vector like `res`, power/range scalars, one per-spell
@@ -2113,6 +2215,161 @@ def _pool_tick(rounds, pool, boundary):
     return new_rounds, jnp.where(expired, 0.0, pool)
 
 
+def _contrat_mult(contrat_source, contrat_rounds, team, rows, tgt, i):
+    """Spell-damage received multiplier [B] for actor `i` casting on
+    `tgt`: 1.05 while `tgt` carries an active Contrat whose source sits
+    on the attacker's team (the caster or an ally), else 1.0 -- the
+    effect-2814 x(100 - (-5))/100 post-resist factor (see CONTRAT_*).
+    `i` is a python slot int; `tgt`/`rows` are [B] index arrays."""
+    src = contrat_source[rows, tgt]
+    src_c = jnp.clip(src, 0, team.shape[1] - 1)
+    active = (src >= 0) & (contrat_rounds[rows, tgt] != 0.0)
+    gated = active & (team[rows, src_c] == team[rows, i])
+    # Percent points (105.0 gated / 100.0 plain), applied as
+    # floor(damage * pct / 100) at the sites: the float32 factor
+    # 1.05 itself floors 100 -> 104.99999 -> 104, the integer-scaled
+    # form is exact.
+    return jnp.where(gated, 100.0 + CONTRAT_SPELL_RESIST_PCT, 100.0)
+
+
+def _contrat_on_death(hp, ap_mod, mod_rounds, contrat_source,
+                      contrat_rounds, contractueur_target, team, rows,
+                      tgt, killer_team, alive_pre):
+    """Contract bookkeeping for a target that died this cast/landing.
+
+    Shared by the instant-cast sites (victim `tgt`, killer team = the
+    acting caster's) and the walk-landing trap site (victim = the
+    walking actor, killer team = the trap owner's). Any death of a
+    contracted target clears the Contract and the caster's
+    Contractueur link; a kill credited to the source's team grants
+    the caster the sourced temporary AP bonus (ap_mod pool, rounds
+    refreshed to CONTRAT_KILL_AP_ROUNDS via the pool rule). `tgt` is
+    a [B] index array or a python slot int; `alive_pre`/`killer_team`
+    are [B]. Returns the six mutated arrays (hp untouched)."""
+    src = contrat_source[rows, tgt]
+    src_c = jnp.clip(src, 0, hp.shape[1] - 1)
+    killed = (alive_pre & (hp[rows, tgt] <= 0.0) & (src >= 0)
+              & (contrat_rounds[rows, tgt] != 0.0))
+    credit = killed & (killer_team == team[rows, src_c])
+    ap_mod = at(ap_mod)[rows, src_c].add(
+        jnp.where(credit, CONTRAT_KILL_AP, 0.0))
+    mod_rounds = at(mod_rounds)[rows, src_c].set(
+        _pool_rounds_after(mod_rounds[rows, src_c], credit,
+                           CONTRAT_KILL_AP_ROUNDS))
+    contrat_source = at(contrat_source)[rows, tgt].set(
+        jnp.where(killed, -1, contrat_source[rows, tgt]))
+    contrat_rounds = at(contrat_rounds)[rows, tgt].set(
+        jnp.where(killed, 0.0, contrat_rounds[rows, tgt]))
+    holder = contractueur_target[rows, src_c]
+    contractueur_target = at(contractueur_target)[rows, src_c].set(
+        jnp.where(killed & (holder == tgt), -1, holder))
+    return (hp, ap_mod, mod_rounds, contrat_source, contrat_rounds,
+            contractueur_target)
+
+
+def _contrat_arm(hp, max_hp, contrat_source, contrat_rounds,
+                 contractueur_target, contrat_hp_cut, contrat_hp_rounds,
+                 rows, i, tgt, legal, cast_spell_id):
+    """Spell 8731 arming / recast / move semantics for one landed cast
+    by actor `i` on `tgt` (see the CONTRAT_* block for the traced
+    sub-spell payloads). Fresh cast applies Contrat (-1 permanent)
+    to the target and Contractueur to the caster, stealing the
+    target from any previous caster (whose link clears). Recast on
+    the held target removes the Contract and penalises the caster;
+    cast on a new target moves it (old cleared) with the same
+    penalty: current HP -= floor(20% of base max) (floored at 1 for
+    a living caster), tracked in `contrat_hp_cut` for the sourced
+    2-turn temporary, restored by `_contrat_boundary`."""
+    held = contractueur_target[rows, i]
+    is_c = legal & (cast_spell_id == CONTRAT_SPELL_ID)
+    same = is_c & (held == tgt)
+    apply = is_c & ~same
+    pen = is_c & (held >= 0)
+    old = jnp.clip(held, 0, hp.shape[1] - 1)
+    clr_old = pen & (contrat_source[rows, old] == i)
+    contrat_source = at(contrat_source)[rows, old].set(
+        jnp.where(clr_old, -1, contrat_source[rows, old]))
+    contrat_rounds = at(contrat_rounds)[rows, old].set(
+        jnp.where(clr_old, 0.0, contrat_rounds[rows, old]))
+    prev = contrat_source[rows, tgt]
+    prev_c = jnp.clip(prev, 0, hp.shape[1] - 1)
+    steal = apply & (prev >= 0) & (prev != i)
+    contractueur_target = at(contractueur_target)[rows, prev_c].set(
+        jnp.where(steal, -1, contractueur_target[rows, prev_c]))
+    amt = jnp.floor(max_hp[rows, i] * CONTRAT_RECAST_HP_PCT / 100.0)
+    hp_i = hp[rows, i]
+    hp = at(hp)[rows, i].set(jnp.where(
+        pen, jnp.where(hp_i > 0.0, jnp.maximum(hp_i - amt, 1.0), hp_i),
+        hp_i))
+    contrat_hp_cut = at(contrat_hp_cut)[rows, i].add(
+        jnp.where(pen, amt, 0.0))
+    contrat_hp_rounds = at(contrat_hp_rounds)[rows, i].set(
+        _pool_rounds_after(contrat_hp_rounds[rows, i], pen,
+                           CONTRAT_RECAST_HP_ROUNDS))
+    contrat_source = at(contrat_source)[rows, tgt].set(
+        jnp.where(apply, i, contrat_source[rows, tgt]))
+    contrat_rounds = at(contrat_rounds)[rows, tgt].set(
+        jnp.where(apply, -1.0, contrat_rounds[rows, tgt]))
+    contractueur_target = at(contractueur_target)[rows, i].set(
+        jnp.where(apply, tgt, jnp.where(same, -1, held)))
+    return (hp, contrat_source, contrat_rounds, contractueur_target,
+            contrat_hp_cut, contrat_hp_rounds)
+
+
+def _contrat_boundary(contrat_source, contrat_rounds,
+                      contractueur_target, contrat_hp_cut,
+                      contrat_hp_rounds, hp, eff_max, alive, acted):
+    """Acted-boundary tick for both contrat pools (team and sequential
+    twins share it; `acted` is the holder-team-acted mask, `eff_max`
+    the erosion-aware HP ceiling for the penalty restore).
+
+    Timed Contrat rounds (only a hand-carried state carries a finite
+    value -- 8731 arms permanent -1) decrement on the TARGET holder's
+    acted boundary and clear source + Contractueur link at 0. The
+    recast HP cut ticks on the CASTER's acted boundary (same mask:
+    acted is per-actor team equality) and restores its amount,
+    capped at `eff_max`, when its rounds expire. Death clears beside
+    the other pools: a dead target's Contract and a dead caster's
+    held link drop, and any holder link whose target is no longer
+    sourced by the holder is invalidated; a dead caster's HP cut
+    clears without restore."""
+    batch, n = contrat_source.shape
+    dec = acted & (contrat_rounds > 0.0)
+    new_rounds = jnp.where(dec, contrat_rounds - 1.0, contrat_rounds)
+    expired = dec & (new_rounds <= 0.0)
+    contrat_rounds = jnp.where(expired, 0.0, new_rounds)
+    contrat_source = jnp.where(expired, -1, contrat_source)
+    held_c = jnp.clip(contractueur_target, 0, n - 1)
+    held_expired = (contractueur_target >= 0) & jnp.take_along_axis(
+        expired[:, :, None], held_c[:, :, None], axis=1)[:, :, 0]
+    contractueur_target = jnp.where(held_expired, -1,
+                                    contractueur_target)
+    dec_hp = acted & (contrat_hp_rounds > 0.0)
+    new_hp_rounds = jnp.where(dec_hp, contrat_hp_rounds - 1.0,
+                              contrat_hp_rounds)
+    exp_hp = dec_hp & (new_hp_rounds <= 0.0)
+    hp = jnp.where(exp_hp & alive,
+                   jnp.minimum(hp + contrat_hp_cut, eff_max), hp)
+    contrat_hp_cut = jnp.where(exp_hp, 0.0, contrat_hp_cut)
+    contrat_hp_rounds = jnp.where(exp_hp, 0.0, new_hp_rounds)
+    dead = ~alive
+    src_c = jnp.clip(contrat_source, 0, n - 1)
+    src_dead = (contrat_source >= 0) & jnp.take_along_axis(
+        dead[:, :, None], src_c[:, :, None], axis=1)[:, :, 0]
+    contrat_source = jnp.where(dead | src_dead, -1, contrat_source)
+    contrat_rounds = jnp.where(dead | src_dead, 0.0, contrat_rounds)
+    held_src = jnp.take_along_axis(
+        contrat_source[:, :, None], held_c[:, :, None], axis=1)[:, :, 0]
+    holders = jnp.broadcast_to(jnp.arange(n)[None, :], (batch, n))
+    invalid = (contractueur_target >= 0) & ((held_src != holders)
+                                            | dead)
+    contractueur_target = jnp.where(invalid, -1, contractueur_target)
+    contrat_hp_cut = jnp.where(dead, 0.0, contrat_hp_cut)
+    contrat_hp_rounds = jnp.where(dead, 0.0, contrat_hp_rounds)
+    return (contrat_source, contrat_rounds, contractueur_target,
+            contrat_hp_cut, contrat_hp_rounds, hp)
+
+
 def erosion_rate(bonus):
     """Permanent fraction of one hit's HP-bound damage taken.
 
@@ -2368,7 +2625,8 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
                rule_kind, rule_p1, rule_p2, rule_p3, rule_window, res_strip,
                strip_rounds, boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
                pool_bodies, pool_cap, caster, tgt, f, legal, has_summons,
-               shield=None, eroded=None, erosion_bonus=None):
+               shield=None, eroded=None, erosion_bonus=None,
+               contrat_mult=None):
     """One landed cast's boss-rule physics, applied at the point of the event.
 
     Only called when the state carries `rule_kind`; the no-rule path keeps the
@@ -2434,6 +2692,10 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
     ratio_c = hp[rows, caster] / jnp.maximum(max_hp[rows, caster], 1.0)
     phase = (kind_c == _R_PHASE) & (ratio_c < rule_p1[:, caster])
     damage = jnp.where(phase, damage * rule_p2[:, caster], damage)
+    if contrat_mult is not None:
+        # Contrat x1.05 post-resist on the priced rule damage (floored
+        # once at the hit below, like the scalar path).
+        damage = jnp.floor(damage * contrat_mult / 100.0)
 
     heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
     hit = jnp.where(landed & ~invuln, jnp.maximum(damage, 0.0), 0.0)
@@ -2824,6 +3086,22 @@ def step(state: Dict[str, jax.Array],
             "erosion_bonus", jnp.zeros((batch, cfg.n_actors)))
         erosion_rounds = state.get(
             "erosion_rounds", jnp.zeros((batch, cfg.n_actors)))
+    has_contrat = bool(getattr(cfg, "contrat", True)) and (
+        "spell_ids" in tables
+        or any(key in state for key in CONTRAT_STATE_KEYS))
+    if has_contrat:
+        # Contrat pools (see the CONTRAT_* block): default-filled on a
+        # resumed pre-Contrat state, emitted on the way out below.
+        contrat_source = state.get("contrat_source", jnp.full(
+            (batch, cfg.n_actors), -1, dtype=jnp.int32))
+        contrat_rounds = state.get(
+            "contrat_rounds", jnp.zeros((batch, cfg.n_actors)))
+        contractueur_target = state.get("contractueur_target", jnp.full(
+            (batch, cfg.n_actors), -1, dtype=jnp.int32))
+        contrat_hp_cut = state.get(
+            "contrat_hp_cut", jnp.zeros((batch, cfg.n_actors)))
+        contrat_hp_rounds = state.get(
+            "contrat_hp_rounds", jnp.zeros((batch, cfg.n_actors)))
     has_teleport = ("spell_teleport_kind" in tables or "spell_swap" in tables
                     or "spell_carry" in tables or "spell_throw" in tables)
     has_zone = "spell_zone_kind" in tables
@@ -3120,13 +3398,30 @@ def step(state: Dict[str, jax.Array],
                 # divergence U2). A hold / no-cell-change walk and
                 # standing on a trap at turn start never fire.
                 _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+                if has_contrat:
+                    _ct_pre_hp = hp[rows, i]
+                    _ct_owner = zones[1][rows, jnp.clip(
+                        cell[rows, i], 0, _ZONE_CELLS - 1)]
                 hp, _zone_shield, zones = _zone_trap_fire(
                     hp, shield if has_shield else None, zones, i,
-                    cell[:, i], _walked, team, power_eff, res_eff)
+                    cell[:, i], _walked, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
+                        contrat_rounds=contrat_rounds if has_contrat else None)
                 if has_erosion:
                     eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
                 if has_shield:
                     shield = _zone_shield
+                if has_contrat:
+                    # Walk-into-trap kill of a contracted mover: credit
+                    # the trap owner's team (the network's core kill).
+                    (hp, ap_mod, mod_rounds, contrat_source,
+                     contrat_rounds,
+                     contractueur_target) = _contrat_on_death(
+                         hp, ap_mod, mod_rounds, contrat_source,
+                         contrat_rounds, contractueur_target, team,
+                         rows, i,
+                         team[rows, jnp.clip(_ct_owner, 0,
+                                             team.shape[1] - 1)],
+                         _ct_pre_hp > 0.0)
                 # G9: riders the sync carried onto a trap cell fire it
                 # on the RIDER (sync-delta mask, enemy-of-owner gate
                 # inside `_zone_trap_fire`, as the positional landings).
@@ -3137,7 +3432,8 @@ def step(state: Dict[str, jax.Array],
                 _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
                 hp, _zone_shield, zones = _zone_trap_landings(
                     hp, shield if has_shield else None, zones, cell,
-                    _rider_land, team, power_eff, res_eff)
+                    _rider_land, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
+                        contrat_rounds=contrat_rounds if has_contrat else None)
                 if has_erosion:
                     eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
                 if has_shield:
@@ -3173,6 +3469,9 @@ def step(state: Dict[str, jax.Array],
         # amount is computed once; only legality and the target's life are
         # re-read on each repetition.
         resist = _element_resist(res_eff, tgt, f["element"])
+        _cmult = (_contrat_mult(contrat_source, contrat_rounds, team,
+                                rows, tgt, i)
+                  if has_contrat else None)
         # Per-element power: damage/ticks read this spell element's slot
         # (neutral -> earth), heals the fire/intelligence slot. On a scalar
         # board both pickers return the legacy scalar, unchanged.
@@ -3204,6 +3503,11 @@ def step(state: Dict[str, jax.Array],
                 scalar_damage, f["damage_elem"])
         else:
             damage = scalar_damage
+        if _cmult is not None:
+            # Contrat x1.05, post-resist (effect 2814; see CONTRAT_*):
+            # floored once after the per-element floors, the client's
+            # applyMultiplier-then-truncate order.
+            damage = jnp.floor(damage * _cmult / 100.0)
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
         # Steal heal-back (82/91-95/1207): 50% of the steal component's
         # post-resist damage, capped at missing HP, paid to the caster. The
@@ -3283,7 +3587,7 @@ def step(state: Dict[str, jax.Array],
                                  shield if has_shield else None,
                                  eroded=eroded if has_erosion else None,
                                  erosion_bonus=(erosion_bonus if has_erosion
-                                                else None))
+                                                else None), contrat_mult=_cmult)
                 hp = out["hp"]
                 if has_erosion:
                     eroded = out["eroded"]
@@ -3784,7 +4088,8 @@ def step(state: Dict[str, jax.Array],
                         hp, _zone_shield, zones = _zone_trap_fire(
                             hp, shield if has_shield else None, zones,
                             tgt, cell[rows, tgt], _slid, team,
-                            power_eff, res_eff)
+                            power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
+                        contrat_rounds=contrat_rounds if has_contrat else None)
                         if has_erosion:
                             eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
                         if has_shield:
@@ -3800,7 +4105,8 @@ def step(state: Dict[str, jax.Array],
                         _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
                         hp, _zone_shield, zones = _zone_trap_landings(
                             hp, shield if has_shield else None, zones, cell,
-                            _rider_land, team, power_eff, res_eff)
+                            _rider_land, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
+                        contrat_rounds=contrat_rounds if has_contrat else None)
                         if has_erosion:
                             eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
                         if has_shield:
@@ -3853,7 +4159,8 @@ def step(state: Dict[str, jax.Array],
                     _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
                     hp, _zone_shield, zones = _zone_trap_landings(
                         hp, shield if has_shield else None, zones, cell,
-                        _landed_pos, team, power_eff, res_eff)
+                        _landed_pos, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
+                        contrat_rounds=contrat_rounds if has_contrat else None)
                     if has_erosion:
                         eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
                     if has_shield:
@@ -3866,7 +4173,9 @@ def step(state: Dict[str, jax.Array],
                 hp, _zone_shield, zones = _zone_cast_apply(
                     grid, zones, cell, hp,
                     shield if has_shield else None, team, power_eff,
-                    res_eff, rows, i, tgt, f, landed, dest_row=_dest_abs_i)
+                    res_eff, rows, i, tgt, f, landed, dest_row=_dest_abs_i,
+                contrat_source=contrat_source if has_contrat else None,
+                contrat_rounds=contrat_rounds if has_contrat else None)
                 if has_erosion:
                     eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
                 if has_shield:
@@ -3903,6 +4212,22 @@ def step(state: Dict[str, jax.Array],
                 mod_rounds = at(mod_rounds)[rows, tgt].set(
                     _pool_rounds_after(mod_rounds[rows, tgt],
                                        _ap_arm | _mp_arm, _mdur))
+            if has_contrat:
+                # Contrat kill credit + 8731 arm/recast/move, after every
+                # HP-moving block of this repetition (damage, kill-spell,
+                # push/trap landings, ap-delta) has run; see CONTRAT_*.
+                (hp, ap_mod, mod_rounds, contrat_source, contrat_rounds,
+                 contractueur_target) = _contrat_on_death(
+                     hp, ap_mod, mod_rounds, contrat_source,
+                     contrat_rounds, contractueur_target, team, rows,
+                     tgt, team[:, i], tgt_alive)
+                (hp, contrat_source, contrat_rounds, contractueur_target,
+                 contrat_hp_cut,
+                 contrat_hp_rounds) = _contrat_arm(
+                     hp, max_hp, contrat_source, contrat_rounds,
+                     contractueur_target, contrat_hp_cut,
+                     contrat_hp_rounds, rows, i, tgt, legal,
+                     cast_spell_id)
             if has_rules:
                 # AP spent this turn is what ap_spend_death reads at the turn boundary.
                 ap_spent = at(ap_spent)[:, i].add(jnp.where(legal, f["ap"], 0.0))
@@ -4042,7 +4367,8 @@ def step(state: Dict[str, jax.Array],
         _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
         hp, _zone_shield, zones = _zone_glyph_tick(
             hp, shield if has_shield else None, zones, cell, _ending_zone,
-            1, team, power_eff, res_eff)
+            1, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
+                        contrat_rounds=contrat_rounds if has_contrat else None)
         if has_erosion:
             eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
         if has_shield:
@@ -4090,7 +4416,8 @@ def step(state: Dict[str, jax.Array],
         _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
         hp, _zone_shield, zones = _zone_glyph_tick(
             hp, shield if has_shield else None, zones, cell,
-            _incoming_zone, 0, team, power_eff, res_eff)
+            _incoming_zone, 0, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
+                        contrat_rounds=contrat_rounds if has_contrat else None)
         if has_erosion:
             eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
         if has_shield:
@@ -4231,6 +4558,16 @@ def step(state: Dict[str, jax.Array],
         # like the buff pools above: one of the holder's turns spent.
         erosion_rounds, erosion_bonus = _pool_tick(
             erosion_rounds, erosion_bonus, acted)
+    if has_contrat:
+        # Contrat rounds + recast HP cut tick on the holder's acted
+        # boundary beside the erosion bonus; death clears inside.
+        (contrat_source, contrat_rounds, contractueur_target,
+         contrat_hp_cut, contrat_hp_rounds,
+         hp) = _contrat_boundary(
+             contrat_source, contrat_rounds, contractueur_target,
+             contrat_hp_cut, contrat_hp_rounds, hp,
+             _eff_max(max_hp, eroded) if has_erosion else max_hp,
+             alive, acted)
     ap = jnp.where(done[:, None], ap,
                    jnp.where(next_team_acts, jnp.maximum(state["ap_max"] + ap_mod, 0.0), 0.0))
     mp = jnp.where(done[:, None], mp,
@@ -4287,6 +4624,12 @@ def step(state: Dict[str, jax.Array],
         out["erosion_total"] = eroded
         out["erosion_bonus"] = erosion_bonus
         out["erosion_rounds"] = erosion_rounds
+    if has_contrat:
+        out["contrat_source"] = contrat_source
+        out["contrat_rounds"] = contrat_rounds
+        out["contractueur_target"] = contractueur_target
+        out["contrat_hp_cut"] = contrat_hp_cut
+        out["contrat_hp_rounds"] = contrat_hp_rounds
     if has_pools:
         out["resist_mod"] = resist_mod
         out["power_mod"] = power_mod
@@ -4447,6 +4790,21 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         eroded = state.get("erosion_total", jnp.zeros((batch, n)))
         erosion_bonus = state.get("erosion_bonus", jnp.zeros((batch, n)))
         erosion_rounds = state.get("erosion_rounds", jnp.zeros((batch, n)))
+    has_contrat = bool(getattr(cfg, "contrat", True)) and (
+        "spell_ids" in tables
+        or any(key in state for key in CONTRAT_STATE_KEYS))
+    if has_contrat:
+        # Contrat pools, seq twin of the team entry block.
+        contrat_source = state.get("contrat_source", jnp.full(
+            (batch, n), -1, dtype=jnp.int32))
+        contrat_rounds = state.get(
+            "contrat_rounds", jnp.zeros((batch, n)))
+        contractueur_target = state.get("contractueur_target", jnp.full(
+            (batch, n), -1, dtype=jnp.int32))
+        contrat_hp_cut = state.get(
+            "contrat_hp_cut", jnp.zeros((batch, n)))
+        contrat_hp_rounds = state.get(
+            "contrat_hp_rounds", jnp.zeros((batch, n)))
     has_teleport = ("spell_teleport_kind" in tables or "spell_swap" in tables
                     or "spell_carry" in tables or "spell_throw" in tables)
     has_zone = "spell_zone_kind" in tables
@@ -4631,13 +4989,30 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 # Trap on walk landing only (seq twin of the team
                 # hook): final cell, cell-changed walks only.
                 _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+                if has_contrat:
+                    _ct_pre_hp = hp[rows, i]
+                    _ct_owner = zones[1][rows, jnp.clip(
+                        cell[rows, i], 0, _ZONE_CELLS - 1)]
                 hp, _zone_shield, zones = _zone_trap_fire(
                     hp, shield if has_shield else None, zones, i,
-                    cell[:, i], _walked, team, power_eff, res_eff)
+                    cell[:, i], _walked, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
+                        contrat_rounds=contrat_rounds if has_contrat else None)
                 if has_erosion:
                     eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
                 if has_shield:
                     shield = _zone_shield
+                if has_contrat:
+                    # Walk-into-trap kill credit, seq twin of the team
+                    # site (owner team of the pre-fire cell).
+                    (hp, ap_mod, mod_rounds, contrat_source,
+                     contrat_rounds,
+                     contractueur_target) = _contrat_on_death(
+                         hp, ap_mod, mod_rounds, contrat_source,
+                         contrat_rounds, contractueur_target, team,
+                         rows, i,
+                         team[rows, jnp.clip(_ct_owner, 0,
+                                             team.shape[1] - 1)],
+                         _ct_pre_hp > 0.0)
                 # G9 seq twin: sync-delta rider landings fire on the rider.
                 _rider_land = ((cell != _pre_sync)
                                & grid["row_valid"][:, None]
@@ -4646,7 +5021,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
                 hp, _zone_shield, zones = _zone_trap_landings(
                     hp, shield if has_shield else None, zones, cell,
-                    _rider_land, team, power_eff, res_eff)
+                    _rider_land, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
+                        contrat_rounds=contrat_rounds if has_contrat else None)
                 if has_erosion:
                     eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
                 if has_shield:
@@ -4677,6 +5053,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                          & (tgt_cell >= 0))
             range_ok = jnp.where(g_applies, g_ok, range_ok)
         resist = _element_resist(res_eff, tgt, f["element"])
+        _cmult = (_contrat_mult(contrat_source, contrat_rounds, team,
+                                rows, tgt, i)
+                  if has_contrat else None)
         # Same per-element picks as the legacy body: spell element for
         # damage/ticks (neutral -> earth), fire slot for heals.
         spell_power = _power_for(power_eff, i, f["element"])
@@ -4718,6 +5097,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 scalar_damage, f["damage_elem"])
         else:
             damage = scalar_damage
+        if _cmult is not None:
+            # Contrat x1.05, post-resist (effect 2814; see CONTRAT_*):
+            # floored once after the per-element floors, the client's
+            # applyMultiplier-then-truncate order.
+            damage = jnp.floor(damage * _cmult / 100.0)
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
         # Steal heal-back channel, mirroring the team body: priced on
         # spell_steal_element (power and resist), paid once below.
@@ -4767,7 +5151,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                              shield if has_shield else None,
                              eroded=eroded if has_erosion else None,
                              erosion_bonus=(erosion_bonus if has_erosion
-                                            else None))
+                                            else None), contrat_mult=_cmult)
             hp = out["hp"]; rule_window = out["rule_window"]
             if has_erosion:
                 eroded = out["eroded"]
@@ -5178,7 +5562,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
                     hp, _zone_shield, zones = _zone_trap_fire(
                         hp, shield if has_shield else None, zones, tgt,
-                        cell[rows, tgt], _slid, team, power_eff, res_eff)
+                        cell[rows, tgt], _slid, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
+                        contrat_rounds=contrat_rounds if has_contrat else None)
                     if has_erosion:
                         eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
                     if has_shield:
@@ -5192,7 +5577,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
                     hp, _zone_shield, zones = _zone_trap_landings(
                         hp, shield if has_shield else None, zones, cell,
-                        _rider_land, team, power_eff, res_eff)
+                        _rider_land, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
+                        contrat_rounds=contrat_rounds if has_contrat else None)
                     if has_erosion:
                         eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
                     if has_shield:
@@ -5239,7 +5625,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
                 hp, _zone_shield, zones = _zone_trap_landings(
                     hp, shield if has_shield else None, zones, cell,
-                    _landed_pos, team, power_eff, res_eff)
+                    _landed_pos, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
+                        contrat_rounds=contrat_rounds if has_contrat else None)
                 if has_erosion:
                     eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
                 if has_shield:
@@ -5249,7 +5636,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             hp, _zone_shield, zones = _zone_cast_apply(
                 grid, zones, cell, hp, shield if has_shield else None,
                 team, power_eff, res_eff, rows, i, tgt, f, landed,
-                dest_row=_dest_abs_i)
+                dest_row=_dest_abs_i,
+                contrat_source=contrat_source if has_contrat else None,
+                contrat_rounds=contrat_rounds if has_contrat else None)
             if has_erosion:
                 eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
             if has_shield:
@@ -5277,6 +5666,21 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             mod_rounds = at(mod_rounds)[rows, tgt].set(
                 _pool_rounds_after(mod_rounds[rows, tgt],
                                    _ap_arm | _mp_arm, _mdur))
+        if has_contrat:
+            # Contrat kill credit + 8731 arm/recast/move, seq twin of
+            # the team site (after every HP-moving block of this cast).
+            (hp, ap_mod, mod_rounds, contrat_source, contrat_rounds,
+             contractueur_target) = _contrat_on_death(
+                 hp, ap_mod, mod_rounds, contrat_source,
+                 contrat_rounds, contractueur_target, team, rows,
+                 tgt, team[:, i], tgt_alive)
+            (hp, contrat_source, contrat_rounds, contractueur_target,
+             contrat_hp_cut,
+             contrat_hp_rounds) = _contrat_arm(
+                 hp, max_hp, contrat_source, contrat_rounds,
+                 contractueur_target, contrat_hp_cut,
+                 contrat_hp_rounds, rows, i, tgt, legal,
+                 cast_spell_id)
         if has_rules:
             ap_spent = at(ap_spent)[:, i].add(jnp.where(legal, f["ap"], 0.0))
         if has_limits:
@@ -5425,7 +5829,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
         hp, _zone_shield, zones = _zone_glyph_tick(
             hp, shield if has_shield else None, zones, cell, _ending_zone,
-            1, team, power_eff, res_eff)
+            1, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
+                        contrat_rounds=contrat_rounds if has_contrat else None)
         if has_erosion:
             eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
         if has_shield:
@@ -5468,7 +5873,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
         hp, _zone_shield, zones = _zone_glyph_tick(
             hp, shield if has_shield else None, zones, cell,
-            _incoming_zone, 0, team, power_eff, res_eff)
+            _incoming_zone, 0, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
+                        contrat_rounds=contrat_rounds if has_contrat else None)
         if has_erosion:
             eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
         if has_shield:
@@ -5588,6 +5994,16 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # holder turn, spent at the flip that closes it (`_pb`).
         erosion_rounds, erosion_bonus = _pool_tick(
             erosion_rounds, erosion_bonus, _pb)
+    if has_contrat:
+        # Contrat pools tick at the flip closing the holder's turn
+        # (`_pb`), seq twin of the team acted-boundary call.
+        (contrat_source, contrat_rounds, contractueur_target,
+         contrat_hp_cut, contrat_hp_rounds,
+         hp) = _contrat_boundary(
+             contrat_source, contrat_rounds, contractueur_target,
+             contrat_hp_cut, contrat_hp_rounds, hp,
+             _eff_max(max_hp, eroded) if has_erosion else max_hp,
+             alive, _pb)
     next_acting = jnp.where(flip, 1 - acting, acting)
     next_team_acts = (team == next_acting[:, None]) & alive
     ap = jnp.where(flip[:, None] & next_team_acts,
@@ -5663,6 +6079,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["erosion_total"] = eroded
         out["erosion_bonus"] = erosion_bonus
         out["erosion_rounds"] = erosion_rounds
+    if has_contrat:
+        out["contrat_source"] = contrat_source
+        out["contrat_rounds"] = contrat_rounds
+        out["contractueur_target"] = contractueur_target
+        out["contrat_hp_cut"] = contrat_hp_cut
+        out["contrat_hp_rounds"] = contrat_hp_rounds
     if has_pools:
         out["resist_mod"] = resist_mod
         out["power_mod"] = power_mod
