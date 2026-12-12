@@ -300,6 +300,73 @@ ERODED_TABLES = ("spell_eroded_pct", "spell_eroded_elem")
 # carried, as every mech-gated builder emits beside it): no table,
 # no splash state, bit-for-bit as before.
 SPLASH_TABLES = ("spell_splash_pct",)
+# AP/MP parry pools (effects 160-163; mechanics.PARRY_EFFECTS): a cast
+# carrying `spell_parry_ap`/`spell_parry_mp` (signed dodgePA/dodgePM
+# deltas, char27/28) arms a per-target pool -- `parry_ap`/`parry_mp`
+# summed deltas, `parry_rounds` holder turns (-1 permanent;
+# `spell_parry_duration`, falling back to `spell_duration`), and
+# `parry_trigger_mask`, the element bitmask (env order) priced from
+# the row's own client `triggers` readiness field (mechanics.
+# parry_trigger_mask: bare `D` = all elements, `DN|DE|DF|DA` on
+# spell 2965 = every element but Water, `I` instant = mask 0).
+# Physics-only like SHIELD_TABLES: NOT in MECH_TABLES, `observe`
+# never emits them and the width is unchanged. Presence-gated: no
+# parry table (and no parry state carried in), no pool arrays, and
+# the fight plays bit-for-bit as before -- a legacy pack whose 2965
+# row still prices `spell_ap_delta=-10` keeps that (mispriced) drain.
+#
+# TRIGGER SEMANTICS (the reactive half, instant-cast sites only):
+# when a parry holder is hit by a landed hostile instant cast whose
+# post-resist scalar damage is positive and whose dominant element
+# bit is set in the holder's mask, the ATTACKER takes the pool's
+# signed AP/MP deltas through the existing ap_mod/mp_mod machinery
+# (additive pool, immediate current-AP clamp, shared mod_rounds
+# refreshed to the pool's armed (original row) duration -- see
+# `_parry_on_hit`). Shipped triggered rows are all debuffs
+# (162/163), so the signed rule punishes; a hypothetical triggered
+# boost row would grant instead -- one rule, no sign special-case.
+# Fires once per cast repetition (the env's one scalar hit per cast;
+# a multi-element spell still fires once, on its dominant element),
+# evaluated BEFORE this cast's own parry arm (the erosion arm-after-
+# own-hit precedent, so a damage+parry cast cannot self-trigger).
+# Trap/glyph/zone payloads, TB/TE ticks, summon-pool strikes,
+# collision damage and boss-rule reflect do NOT fire it: the client
+# readiness field is a spell-damage trigger, and shipped triggered
+# parry rows are instant-cast rows (2965, 1064). The pool ticks and
+# expires on the holder's acted boundary like the buff pools; death
+# clears it. Instant (`I`) rows arm a mask-0 pool that never fires --
+# the env carries no dodgePA/PM roll for AP/MP loss (1079/1080 price
+# guaranteed here too), so their dodge modifier is documented inert.
+PARRY_TABLES = ("spell_parry_ap", "spell_parry_mp", "spell_parry_duration",
+                "spell_parry_trigger_mask")
+PARRY_STATE_KEYS = ("parry_ap", "parry_mp", "parry_rounds",
+                    "parry_duration", "parry_trigger_mask")
+# Invisibility (effect 150, w49-invisimpl per invisspec REPORT.md §1.5):
+# a dedicated rounds pool beside the erosion scalar pool, NOT the
+# effect-950 `state_id` slot (single/id-overwriting, holder-ticked) and
+# not a buff pool (invisibility is a boolean gate, not a stat delta).
+# `invis_rounds` > 0 counts the holder's own acted boundaries (the
+# `_pool_tick` anchor every shipped pool uses; the client's buff tick
+# is source-anchored -- U-I6 divergence accepted for v1 consistency),
+# -1 is permanent and never decrements, 0 is visible. `invis_level`
+# records the client state (1 INVISIBLE, 2 DETECTED, 3/0 visible) for
+# future detection rules: v1 arms level 1 only and every gate reads
+# `rounds != 0`, because the client gates treat DETECTED(2) exactly
+# like INVISIBLE(1) (isInvisibleInFight, script.js L151897-99).
+# Server-only sub-rules taken as v1 decisions (invisspec §3, no client
+# evidence either way): U-I1/U-I7 attacking or casting never reveals
+# (no reveal-on-cast/attack in v1); U-I2 DETECTED is never emitted (no
+# detection roll exists to model); U-I3 zones/glyphs/traps stay purely
+# cell-based; U-I5 the invisible actor's own walk is unrestricted.
+# Physics-only like SHIELD_TABLES: NOT in MECH_TABLES, `observe` never
+# emits the pool (policy-blind v1, invisspec §1.5). Presence-gated:
+# the pool exists iff a `spell_invis_duration` table is carried (or a
+# hand-built state already carries it, or a `spell_state_add` table
+# carries an effect-150 row -- the state_add route the arm site also
+# accepts, since mechanics does not emit this column yet); no pool,
+# no gates, legacy boards play bit for bit. 1075 duration-cut and
+# 951 remove-by-id do not touch this pool in v1 (erosion precedent).
+INVIS_TABLES = ("spell_invis_duration",)
 # Contrat (Touch Sram spell 8731, 2 AP; traced in spells.jsonl all six
 # ranks + sub-spells 8729/8733/8735/8763 + class_SpellStates 887/891 +
 # class_Effects + client script.js damage calc):
@@ -493,19 +560,25 @@ SELF_TABLES = ("spell_self_damage", "spell_self_damage_elem", "spell_self_heal")
 # present -- absent tables (or a pairwise board) create no arrays
 # and play bit-for-bit as before. Physics-only like the shield
 # tables: NOT in MECH_TABLES, `observe` never emits them, widths
-# unchanged. Spawn shape v1 is a diamond (arena BFS distance from
-# the center cell <= `spell_zone_radius`) -- the shipped zone-string
-# shape decode (`C3,0,0` ring vs disc, `X` cross, ...) is deferred;
-# radius is the first zone-string integer verbatim
-# (`mechanics.zone_radius_of`), sentinels included. Kind 3 (the
-# mechanics lump 1009/1190/1191) is the bomb mark: placement by this
-# spawn, detonation by stepping on a wall-valid mark or by an
-# own-bomb-at-center cast (see the zone helpers). Kinds 4/5
-# (1025/1026 force verbs) stay a documented no-op (unwired); the
+# unchanged. Spawn shape: `spell_zone_shape` (the zone string's first
+# letter, `mechanics.ZONE_SHAPE_BY_LETTER` -- client EFFECT_SHAPES fns)
+# selects the raster: 1 circle (Manhattan disc), 2 cross (`X` orth
+# rays), 3 diagonal cross (`+`), 4 square (`G` Chebyshev),
+# 5 point (`P`), 6 forward line (`L`/`/`, caster->centre direction),
+# 7 both-ways line (`T`/`-`, along (dir_y, -dir_x)); 0/absent =
+# legacy diamond (arena BFS distance from the center cell <=
+# `spell_zone_radius`), bit-identical to the pre-shape packs. Radius
+# is the first zone-string integer verbatim (`mechanics.zone_radius_of`),
+# sentinels included. Kind 3 (the mechanics lump 1009/1190/1191) is
+# the bomb mark: placement by this spawn, detonation by stepping on
+# a wall-valid mark or by an own-bomb-at-center cast (see the zone
+# helpers). Kinds 4/5 (1025/1026 force verbs) stay a documented
+# no-op (unwired); the
 # dissipate kinds (6/7) clear stored cells on a landed cast.
 ZONE_TABLES = ("spell_zone_kind", "spell_zone_radius", "spell_zone_damage",
                "spell_zone_spell", "spell_zone_endturn",
-               "spell_zone_duration", "spell_zone_elem")
+               "spell_zone_duration", "spell_zone_elem",
+               "spell_zone_shape")
 
 # Tackle (grid movement point loss; REPORT invisspec 2): per-actor fighter
 # stats `tackle_block` (on the tackler) / `tackle_evade` (on the mover),
@@ -784,14 +857,34 @@ def _grid_fit_batch(v, shape):
         arr.reshape((shape[0],) + (1,) * (len(shape) - 1)), shape)
 
 
-def _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx):
+def _invis_to(invis_rounds, team, viewer):
+    """Actors invisible TO `viewer` (invisspec §1.5, client
+    `isInvisibleInFight` L151897-99): rounds != 0 (positive finite or
+    the -1 permanent sentinel) and on the other team than the viewer.
+    `viewer` is a slot int or a per-row [B] slot array; returns a
+    [B, N] bool mask, or None when no invisibility pool is carried
+    (every caller then keeps its legacy occupancy bit for bit)."""
+    if invis_rounds is None:
+        return None
+    v = jnp.asarray(viewer)
+    if v.ndim == 0:
+        vt = team[:, int(v)]
+    else:
+        vt = team[jnp.arange(team.shape[0]), v.astype(jnp.int32)]
+    return (invis_rounds != 0.0) & (team != vt[:, None])
+
+
+def _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx,
+                     invis_to=None):
     """Dynamic actor LoS for broadcastable (caster cell, target cell) pairs:
     True unless a getLine segment cell (origin-exclusive, target-inclusive --
     grid_arenas.line_cells, mirrored step for step including the diagonal
     branch and the crossed-cell fixups) is occupied by an alive actor other than the
     caster and the target itself. `cell`/`alive` are [B, N] occupancy at the
     moment of the check (post-move cells at cast sites, pre-move cells of the
-    other actors during descent, whose own slot never blocks)."""
+    other actors during descent, whose own slot never blocks).
+    `invis_to` [B, N] (see `_invis_to`) drops actors invisible to the
+    caster from the segment test; None keeps every actor blocking."""
     ca_b, cb_b = jnp.broadcast_arrays(jnp.asarray(ca), jnp.asarray(cb))
     shape = ca_b.shape
     batch = shape[0]
@@ -820,6 +913,8 @@ def _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx):
     tail = (1,) * (len(shape) - 1)
     cell_a = cell.reshape((batch,) + tail + (n,))
     alive_a = alive.reshape((batch,) + tail + (n,))
+    if invis_to is not None:
+        alive_a = alive_a & ~invis_to.reshape((batch,) + tail + (n,))
     actor_idx = jnp.arange(n).reshape((1,) * len(shape) + (n,))
     caster_a = _grid_fit_batch(caster_idx, shape)
     target_a = _grid_fit_batch(target_idx, shape)
@@ -886,7 +981,7 @@ def _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx):
 
 
 def _grid_legality(ctx, arena, ca, cb, rmin, rmax, f, cell=None, alive=None,
-                   caster_idx=None, target_idx=None):
+                   caster_idx=None, target_idx=None, invis_to=None):
     """Full grid cast legality for one (caster cell, target cell) pair set:
     BFS range, static-LoS when the spell tests LoS, dynamic actor LoS on
     top of it (only when occupancy is passed -- grid sites), and
@@ -910,7 +1005,8 @@ def _grid_legality(ctx, arena, ca, cb, rmin, rmax, f, cell=None, alive=None,
     los = _grid_pair(ctx, arena, ca, cb, stack_key="lstack", default=False)
     if cell is not None and alive is not None and caster_idx is not None \
             and target_idx is not None:
-        dyn_ok = _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx)
+        dyn_ok = _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx,
+                                  invis_to=invis_to)
     else:
         dyn_ok = jnp.ones(shape, dtype=bool)
     los_ok = jnp.where(_grid_fit_batch(f["test_los"] > 0, shape),
@@ -957,7 +1053,8 @@ def _tackle_prep(ctx, cell, i, alive, team, carried_by, invis_rounds,
 
 def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
                      budget_steps, snap, f, rmin, rmax, carried_by=None,
-                     dest_cell=None, dest_on=None, tackle=None):
+                     dest_cell=None, dest_on=None, invis_rounds=None,
+                     team=None, tackle=None):
     """Exact reachable-cell search for actor slot i (replaces the greedy
     descent + freeze). BFS over walkable unoccupied cells (living actors
     other than the mover block cells, as in battle_solver.reachable) gives
@@ -1002,6 +1099,12 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
     start = cell[:, i]
     start_clip = jnp.clip(start, 0, 559)
     other = alive & (jnp.arange(n)[None, :] != i) & (cell >= 0)
+    _inv_i = _invis_to(invis_rounds, team, i) if team is not None else None
+    if _inv_i is not None:
+        # Invisible enemies of the mover hold no occupation (client
+        # removeActorOccupation): the BFS walks through their cells;
+        # invisible teammates still block, as on the client.
+        other = other & ~_inv_i
     if carried_by is not None:
         # Carried actors share the carrier's cell and are invisible to
         # occupancy (client getFighterByCellId skips carried fighters).
@@ -1080,7 +1183,7 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
     dist_ref = _grid_pair(ctx, arena_b, cand, ref_cell[:, None]).astype(jnp.int32)
     legal = _grid_legality(ctx, arena_b, cand, ref_cell[:, None], rmin, rmax, f,
                            cell=cell, alive=alive, caster_idx=i,
-                           target_idx=ref_idx)
+                           target_idx=ref_idx, invis_to=_inv_i)
     safe_dist = jnp.clip(dist_ref, 0, 999)
     legal_reach = reachable & legal
     has_legal = jnp.any(legal_reach, axis=1)
@@ -1191,6 +1294,7 @@ def _grid_move(ctx, cell, dist, i, tgt, alive, team, direction, budget,
                                       f, f["rmin"], f["rmax"],
                                       carried_by=carried_by,
                                       dest_cell=dest_cell, dest_on=dest_on,
+                                      invis_rounds=invis_rounds, team=team,
                                       tackle=tackle)
     # `_grid_exact_move` already returned the start cell on rows where
     # neither the legacy gate nor a reached dest applied, so admitting
@@ -1241,8 +1345,8 @@ def _apply_grid_collision(hp, shield, res, rows, tgt, collided):
     return hp, shield
 
 
-def _grid_slide(ctx, cell, i, tgt, push, landed, alive, chain=False,
-                zones=None):
+def _grid_slide(ctx, cell, i, tgt, push, landed, alive, team=None,
+                invis_rounds=None, chain=False, zones=None):
     """Push/pull on the arena: slide the victim cell-by-cell along the sign
     of the caster->victim point line (reversed for pull), stopping at the
     first off-lattice, unwalkable, occupied-by-living, or caster cell.
@@ -1305,6 +1409,13 @@ def _grid_slide(ctx, cell, i, tgt, push, landed, alive, chain=False,
     empty_chain = (jnp.zeros((batch, n), dtype=jnp.int32),
                    jnp.zeros((batch, n), dtype=bool),
                    jnp.zeros((batch, n), dtype=jnp.float32))
+    _occ_alive = alive
+    if team is not None and invis_rounds is not None:
+        # Actors invisible to the caster hold no occupation: a slide
+        # passes through their cells without colliding and they never
+        # enter a chain train (an invisible teammate of the caster
+        # still stops it -- `_invis_to` is viewer-relative).
+        _occ_alive = _occ_alive & ~_invis_to(invis_rounds, team, i)
     if not chain:
         cur = victim_cell
         curx, cury = vx, vy
@@ -1320,7 +1431,7 @@ def _grid_slide(ctx, cell, i, tgt, push, landed, alive, chain=False,
             p = ctx["wstack"].shape[0]
             walk = jnp.take(ctx["wstack"].reshape(-1),
                             jnp.clip(arena, 0, p - 1) * 560 + jnp.clip(nxt, 0, 559))
-            occ = jnp.any(alive & (jnp.arange(cell.shape[1])[None, :] != tgt[:, None])
+            occ = jnp.any(_occ_alive & (jnp.arange(cell.shape[1])[None, :] != tgt[:, None])
                           & (cell == nxt[:, None]), axis=1)
             valid = (applies & (step_no < steps) & inb & (nxt >= 0) & walk
                      & (nxt != caster_cell) & ~occ & ~stopped)
@@ -1352,7 +1463,7 @@ def _grid_slide(ctx, cell, i, tgt, push, landed, alive, chain=False,
         return cc, inb, walk
 
     def _occupant(work, at_cell):
-        mask = (alive & (work == at_cell[:, None])
+        mask = (_occ_alive & (work == at_cell[:, None])
                 & (idxs[None, :] != tgt[:, None]) & (idxs[None, :] != i))
         return (jnp.argmax(mask.astype(jnp.int32), axis=1).astype(jnp.int32),
                 jnp.any(mask, axis=1))
@@ -1467,15 +1578,19 @@ def _grid_mirror_cell(ctx, mover_cell, center_cell):
     return dest, valid
 
 
-def _grid_occupant(cell, alive, carried_by, dest, *exclude):
+def _grid_occupant(cell, alive, carried_by, dest, *exclude, invis_to=None):
     """First living, non-carried actor standing on `dest` [B], as (slot,
     found): argmax over the masked occupancy row (slide precedent), with
     per-row excluded slots (scalar int or [B] array). Carried actors are
-    invisible -- the carrier is the occupant of the shared cell."""
+    invisible -- the carrier is the occupant of the shared cell.
+    `invis_to` [B, N] (see `_invis_to`) additionally drops actors
+    invisible to the landing actor; None keeps the legacy read."""
     batch, n = cell.shape
     idx = jnp.arange(n)[None, :]
     mask = (alive & (carried_by < 0) & (cell == dest[:, None])
             & (cell >= 0) & (dest[:, None] >= 0))
+    if invis_to is not None:
+        mask = mask & ~invis_to
     for ex in exclude:
         ex_arr = jnp.asarray(ex)
         if ex_arr.ndim == 0:
@@ -1509,7 +1624,8 @@ def _grid_sync_carried(cell, carried_by):
 
 
 def _grid_teleport_apply(ctx, cell, prev_cell, turn_start_cell, carried_by,
-                         i, tgt, f, legal, alive, dest_row):
+                         i, tgt, f, legal, alive, dest_row, team=None,
+                         invis_rounds=None):
     """One cast's positional arms (swap -> teleport kind -> carry -> throw),
     threaded over the four grid arrays. Gate is `legal` (not `landed`):
     ally-masked teleport/swap rows must fire. `dest_row` is the S5 dest
@@ -1574,7 +1690,12 @@ def _grid_teleport_apply(ctx, cell, prev_cell, turn_start_cell, carried_by,
     origin = jnp.where(mover_is_tgt, ct, ci)
     swap_occ = is_k2 | is_k3 | is_k4 | is_k5
     any_kind = is_k1 | is_k2 | is_k3 | is_k4 | is_k5 | is_k6
-    occ, occ_found = _grid_occupant(cell, alive, carried_by, dest, mover)
+    # Occupation is viewer-relative to the MOVER (the landing actor):
+    # an occupant invisible to the mover does not block or displace.
+    _inv_mover = (_invis_to(invis_rounds, team, mover)
+                 if team is not None else None)
+    occ, occ_found = _grid_occupant(cell, alive, carried_by, dest, mover,
+                                    invis_to=_inv_mover)
     applied = base & any_kind & valid & (swap_occ | ~occ_found)
     cell = at(cell)[rows, mover].set(jnp.where(applied, dest, origin))
     # Read after the mover write: when no occupant was found the slot
@@ -1614,8 +1735,10 @@ def _grid_teleport_apply(ctx, cell, prev_cell, turn_start_cell, carried_by,
         landing = j0_cell
     else:
         landing = jnp.where(dest_row >= 0, dest_row.astype(jnp.int32), j0_cell)
+    _inv_thrower = (_invis_to(invis_rounds, team, i)
+                    if team is not None else None)
     _occ_t, occ_found_t = _grid_occupant(cell, alive, carried_by, landing,
-                                         j0, i)
+                                         j0, i, invis_to=_inv_thrower)
     throw_ok = (base & (f["throw"] > 0.0) & throw_found
                 & (landing >= 0)
                 & ((landing == j0_cell) | _grid_walkable_dest(ctx, landing))
@@ -2263,6 +2386,61 @@ def _zone_trap_landings(hp, shield, zones, cell, landing_mask, team,
     return hp, shield, zones
 
 
+def _zone_shape_mask(grid, center, caster_cell, radius, shape_rows):
+    """Geometric zone cells [B, 560] for one spawn, in lattice point
+    space (the client's `getSpellEffectZone` shape fns, module 496):
+    circle `C`/`O` = Manhattan disc, cross `X` = orth rays, `+` =
+    diagonal rays, square `G` = Chebyshev disc, point `P` = centre,
+    line `L`/`/` = forward ray along sign(centre - caster), `T`/`-`
+    = both-ways ray along (dir_y, -dir_x). `shape_rows` is the
+    per-batch `spell_zone_shape` code; code 0 (legacy) is NOT decided
+    here -- the caller keeps the arena-BFS diamond for it. Cells are
+    gated to walkable lattice cells per arena (client walkable flag);
+    unwalkable/off-lattice candidates never spawn. Shared by both
+    step twins via `_zone_cast_apply` (single implementation)."""
+    cand = jnp.arange(_ZONE_CELLS)
+    cen = jnp.clip(center, 0, _ZONE_CELLS - 1)
+    cas = jnp.clip(caster_cell, 0, _ZONE_CELLS - 1)
+    dx = _POINTS_XP[cand, 0][None, :] - _POINTS_XP[cen, 0][:, None]
+    dy = _POINTS_XP[cand, 1][None, :] - _POINTS_XP[cen, 1][:, None]
+    adx = jnp.abs(dx)
+    ady = jnp.abs(dy)
+    r = radius[:, None]
+    dirx = jnp.sign(_POINTS_XP[cen, 0] - _POINTS_XP[cas, 0])[:, None]
+    diry = jnp.sign(_POINTS_XP[cen, 1] - _POINTS_XP[cas, 1])[:, None]
+    fwd = (dx * dirx + dy * diry)
+    perp = jnp.abs(dx * diry - dy * dirx)
+    circle = (adx + ady) <= r
+    cross = ((dy == 0) & (adx <= r)) | ((dx == 0) & (ady <= r))
+    diag_cross = (adx == ady) & (adx <= r)
+    square = (jnp.maximum(adx, ady) <= r)
+    point = (dx == 0) & (dy == 0)
+    has_dir = ((dirx != 0) | (diry != 0))
+    line = (((perp == 0) & (fwd >= 0) & (fwd <= r * jnp.maximum(
+        jnp.abs(dirx) + jnp.abs(diry), 1)) & has_dir) | point)
+    # `T` both-ways along (dir_y, -dir_x): zero dir (centre == caster)
+    # degenerates to the centre, matching the client's sign vector.
+    tdx = diry
+    tdy = -dirx
+    tfwd = jnp.abs(dx * tdx + dy * tdy)
+    tperp = jnp.abs(dx * tdy - dy * tdx)
+    diag_line = (((tperp == 0) & (tfwd <= r * jnp.maximum(
+        jnp.abs(tdx) + jnp.abs(tdy), 1)) & has_dir) | point)
+    shape = shape_rows[:, None]
+    geom = jnp.where(shape == 1, circle,
+                     jnp.where(shape == 2, cross,
+                               jnp.where(shape == 3, diag_cross,
+                                         jnp.where(shape == 4, square,
+                                                   jnp.where(shape == 5, point,
+                                                             jnp.where(shape == 6, line,
+                                                                       diag_line))))))
+    p = grid["wstack"].shape[0]
+    walk = jnp.take(grid["wstack"].reshape(-1),
+                    jnp.clip(grid["arena"], 0, p - 1)[:, None] * _ZONE_CELLS
+                    + cand[None, :]).astype(bool)
+    return geom & walk
+
+
 def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
                      res_eff, rows, i, tgt, f, landed, dest_row=None,
                      contrat_source=None, contrat_rounds=None):
@@ -2272,24 +2450,25 @@ def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
     (1025/1026 force verbs) are a documented no-op (unwired).
 
     Spawn: center is the target actor's cell as it stands now;
-    shape is the diamond of arena-BFS distance <= zone radius
-    (approximation of the shipped zone-string shapes, which stay
-    undecoded). Multi-mark: the new mark takes the cell's first
-    free placement slot (first slot with kind 0, so a hole left by
-    a consumed mark is reused rather than overwriting a live mark;
-    full cells drop the spawn) instead of overwriting -- traps,
-    glyphs and bombs coexist per cell.
-    A trap (kind 1) freshly spawned over a living enemy-of-owner
-    occupant fires on that occupant immediately (that slot only);
-    glyphs and bombs never fire at spawn. Bomb activate: a kind-3
-    cast whose center cell carries a bomb owned by the caster
-    detonates that bomb's whole chain (client :87580-600; the
-    mechanics kind-3 lump 1009/1190/1191 is indistinguishable in
-    the tables, so env reads center-occupancy as the activate
-    signal and places otherwise) paying the cast target, combo
-    unfiltered. Dissipate: effect 2018 (kind 6) clears stored
-    glyph slots, 2019 (kind 7) trap slots, whose owner sits on
-    the TARGET's team (the `target's glyphs/traps` reading)."""
+    shape code 0/absent-table keeps the legacy diamond of arena-BFS
+    distance <= zone radius bit for bit, codes 1..7 rasterize
+    geometrically via `_zone_shape_mask` (client EFFECT_SHAPES).
+    Multi-mark: the new mark takes the cell's first free placement
+    slot (first slot with kind 0, so a hole left by a consumed mark
+    is reused rather than overwriting a live mark; full cells drop
+    the spawn) instead of overwriting -- traps, glyphs and bombs
+    coexist per cell. A trap (kind 1) freshly spawned over a living
+    enemy-of-owner occupant fires on that occupant immediately
+    (that slot only); glyphs and bombs never fire at spawn. Bomb
+    activate: a kind-3 cast whose center cell carries a bomb owned
+    by the caster detonates that bomb's whole chain (client
+    :87580-600; the mechanics kind-3 lump 1009/1190/1191 is
+    indistinguishable in the tables, so env reads center-occupancy
+    as the activate signal and places otherwise) paying the cast
+    target, combo unfiltered. Dissipate: effect 2018 (kind 6)
+    clears stored glyph slots, 2019 (kind 7) trap slots, whose
+    owner sits on the TARGET's team (the `target's glyphs/traps`
+    reading)."""
     kind_f = f["zone_kind"]
     center = cell[rows, tgt]
     if dest_row is not None:
@@ -2324,8 +2503,14 @@ def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
                        jnp.broadcast_to(center[:, None], _shape),
                        jnp.broadcast_to(cand, _shape))
     radius = jnp.maximum(f["zone_radius"], 0.0)
-    in_shape = (spawn_on[:, None] & (dists <= radius[:, None])
-                & (dists < 999))
+    legacy = (spawn_on[:, None] & (dists <= radius[:, None])
+              & (dists < 999))
+    shape_rows = f["zone_shape"].astype(jnp.int32)
+    shaped = (spawn_on[:, None]
+              & _zone_shape_mask(grid, center, cell[rows, i], radius,
+                                 shape_rows)
+              & (center[:, None] >= 0))
+    in_shape = jnp.where((shape_rows != 0)[:, None], shaped, legacy)
     # Placement slots: the new mark takes the cell's first free
     # slot (kind == 0), so a consumption hole is reused instead of
     # overwriting the live mark at the occupancy count. The count
@@ -2562,6 +2747,17 @@ def initial_state(spec: Dict[str, jax.Array],
         state["shield"] = jnp.zeros((batch, cfg.n_actors))
         if "spell_buff_duration" in tables or "spell_duration" in tables:
             state["shield_rounds"] = jnp.zeros((batch, cfg.n_actors))
+    if "spell_invis_duration" in tables or (
+            "spell_state_add" in tables
+            and bool(jnp.any(tables["spell_state_add"] == 150.0))):
+        # Presence-gated like shield (see INVIS_TABLES): the rounds pool
+        # plus the recorded client level (1 INVISIBLE; 2 DETECTED is
+        # never emitted in v1). The `spell_state_add == 150` scan keeps
+        # the state_add arm route (effect 150 on the bookkeeping slot)
+        # allocatable without creating state on packs carrying no 150
+        # row anywhere -- those play bit for bit as before.
+        state["invis_rounds"] = jnp.zeros((batch, cfg.n_actors))
+        state["invis_level"] = jnp.zeros((batch, cfg.n_actors))
     if "level" in spec:
         # Actor level + push stats (w49-fidelity1): presence-gated like
         # the rule columns. Dataset packs carry spec `level` [B, N]
@@ -2590,6 +2786,16 @@ def initial_state(spec: Dict[str, jax.Array],
         state["erosion_total"] = jnp.zeros((batch, cfg.n_actors))
         state["erosion_bonus"] = jnp.zeros((batch, cfg.n_actors))
         state["erosion_rounds"] = jnp.zeros((batch, cfg.n_actors))
+    if any(key in tables for key in PARRY_TABLES):
+        # Parry pools (see PARRY_TABLES): presence-gated like the buff
+        # pools, so a corpus without the columns has no pool arrays
+        # and plays bit-for-bit as before; a resumed hand-built state
+        # carrying the keys re-arms the gate in `step`.
+        state["parry_ap"] = jnp.zeros((batch, cfg.n_actors))
+        state["parry_mp"] = jnp.zeros((batch, cfg.n_actors))
+        state["parry_rounds"] = jnp.zeros((batch, cfg.n_actors))
+        state["parry_duration"] = jnp.zeros((batch, cfg.n_actors))
+        state["parry_trigger_mask"] = jnp.zeros((batch, cfg.n_actors))
     if getattr(cfg, "contrat", True) and "spell_ids" in tables:
         # Contrat state (see the CONTRAT_* block): presence-gated on the
         # spell-id carriage a 8731 cast is recognised through, so a
@@ -2858,6 +3064,10 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("eroded_pct", "spell_eroded_pct", 0.0),
             ("eroded_elem", "spell_eroded_elem", 0.0),
             ("splash_pct", "spell_splash_pct", 0.0),
+            ("parry_ap", "spell_parry_ap", 0.0),
+            ("parry_mp", "spell_parry_mp", 0.0),
+            ("parry_duration", "spell_parry_duration", 0.0),
+            ("parry_trigger_mask", "spell_parry_trigger_mask", 0.0),
             ("max_cast_turn", "spell_max_cast_turn", 0.0),
             ("max_cast_target", "spell_max_cast_target", 0.0),
             ("max_cast_fight", "spell_max_cast_fight", 0.0),
@@ -2903,6 +3113,7 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("throw", "spell_throw", 0.0),
             ("zone_kind", "spell_zone_kind", 0.0),
             ("zone_radius", "spell_zone_radius", 0.0),
+            ("zone_shape", "spell_zone_shape", 0.0),
             ("zone_damage", "spell_zone_damage", 0.0),
             ("zone_spell", "spell_zone_spell", 0.0),
             ("zone_endturn", "spell_zone_endturn", 0.0),
@@ -2927,6 +3138,11 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
     # `duration`); a carried 0 there falls back the same way at the arm site.
     out["buff_duration"] = (tables["spell_buff_duration"][b, i, idx]
                             if "spell_buff_duration" in tables else None)
+    # Same None-when-absent contract: the arm sites must tell a carried
+    # 0 (spell carries no invisibility) from a pack with no invisibility
+    # column at all (fall back to the effect-150 state_add route).
+    out["invis_duration"] = (tables["spell_invis_duration"][b, i, idx]
+                             if "spell_invis_duration" in tables else None)
     if ("spell_self_damage_elem" in tables
             and tables["spell_self_damage_elem"].ndim == 3):
         # Legacy live_adapter emission: a scalar dominant-element index per
@@ -2971,6 +3187,73 @@ def _pool_tick(rounds, pool, boundary):
     if pool.ndim == 3:
         expired = expired[:, :, None]
     return new_rounds, jnp.where(expired, 0.0, pool)
+
+
+def _parry_on_hit(ap, mp, ap_mod, mp_mod, mod_rounds,
+                  parry_ap, parry_mp, parry_rounds, parry_duration,
+                  parry_mask,
+                  rows, i, tgt, landed, damage, element):
+    """Triggered parry (see PARRY_TABLES): a readiness hit on the
+    holder pool punishes the attacker `i` through the ap_mod/mp_mod
+    pools. `landed`/`damage`/`element` are this cast repetition's
+    hostile instant-cast facts (post-resist scalar damage, dominant
+    spell element); `tgt` is the holder slot. Fires at most once per
+    repetition: the mask bit is read on the dominant element only,
+    so a multi-element vector spell still fires once. Returns the
+    five mutated arrays (pools untouched -- firing does not spend
+    the holder's parry; it expires on the holder's own boundary).
+    The attacker duration is the pool's ARMED duration
+    (`parry_duration`, the arming row's own), not its remaining
+    rounds: a self-armed pool has already spent one round at the
+    granting turn's boundary, and a remaining-rounds mod would
+    expire at the attacker's own acted boundary before its refill
+    ever read it."""
+    ap_tgt = parry_ap[rows, tgt]
+    mp_tgt = parry_mp[rows, tgt]
+    rounds_tgt = parry_rounds[rows, tgt]
+    dur_tgt = parry_duration[rows, tgt]
+    elem = jnp.clip(element.astype(jnp.int32), 0, 4)
+    bit = jnp.mod(jnp.floor(parry_mask[rows, tgt]
+                            / jnp.power(2.0, elem.astype(jnp.float32))), 2.0)
+    active = (rounds_tgt != 0.0) & ((ap_tgt != 0.0) | (mp_tgt != 0.0))
+    fires = (landed & (damage > 0.0) & active & (bit > 0.5)
+             & (tgt != i))
+    ap_mod = at(ap_mod)[rows, i].add(jnp.where(fires, ap_tgt, 0.0))
+    mp_mod = at(mp_mod)[rows, i].add(jnp.where(fires, mp_tgt, 0.0))
+    # Immediate current application, the ap_delta arm's fidelity1
+    # semantics: current ap/mp move by the same delta once, clamped
+    # >= 0; the refill still reads ap_max+ap_mod, so no double count.
+    ap = at(ap)[rows, i].set(jnp.maximum(
+        ap[rows, i] + jnp.where(fires, ap_tgt, 0.0), 0.0))
+    mp = at(mp)[rows, i].set(jnp.maximum(
+        mp[rows, i] + jnp.where(fires, mp_tgt, 0.0), 0.0))
+    # Shared mod timer refreshed to the pool's armed duration (a
+    # permanent pool arms a permanent attacker mod).
+    mod_rounds = at(mod_rounds)[rows, i].set(
+        _pool_rounds_after(mod_rounds[rows, i], fires, dur_tgt))
+    return ap, mp, ap_mod, mp_mod, mod_rounds
+
+
+def _parry_arm(parry_ap, parry_mp, parry_rounds, parry_duration,
+               parry_mask,
+               rows, tgt, legal, f_ap, f_mp, f_dur, f_mask):
+    """Arm/refresh the target's parry pool from one legal cast (see
+    PARRY_TABLES): signed deltas ADD (the buff-pool rule), rounds
+    refresh by max with -1 permanent sticky, and the readiness mask
+    is overwritten by the arming row's mask (one slot, the state
+    precedent -- the newest parry source defines readiness). Runs
+    after the cast's own hit, so a damage+parry cast never fires on
+    the pool it just armed. Returns the five mutated arrays."""
+    armed = legal & ((f_ap != 0.0) | (f_mp != 0.0))
+    parry_ap = at(parry_ap)[rows, tgt].add(jnp.where(armed, f_ap, 0.0))
+    parry_mp = at(parry_mp)[rows, tgt].add(jnp.where(armed, f_mp, 0.0))
+    parry_rounds = at(parry_rounds)[rows, tgt].set(
+        _pool_rounds_after(parry_rounds[rows, tgt], armed, f_dur))
+    parry_duration = at(parry_duration)[rows, tgt].set(
+        jnp.where(armed, f_dur, parry_duration[rows, tgt]))
+    parry_mask = at(parry_mask)[rows, tgt].set(
+        jnp.where(armed, f_mask, parry_mask[rows, tgt]))
+    return parry_ap, parry_mp, parry_rounds, parry_duration, parry_mask
 
 
 def _contrat_mult(contrat_source, contrat_rounds, team, rows, tgt, i):
@@ -3851,6 +4134,15 @@ def step(state: Dict[str, jax.Array],
     has_shield = "spell_shield" in tables
     if has_shield:
         shield = state.get("shield", jnp.zeros((batch, cfg.n_actors)))
+    has_invis = ("spell_invis_duration" in tables) or ("invis_rounds" in state)
+    if has_invis:
+        # Presence-gated like shield; a resumed state without the keys
+        # default-fills zeros and gains them on the way out.
+        invis_rounds = state.get("invis_rounds", jnp.zeros((batch, cfg.n_actors)))
+        invis_level = state.get("invis_level", jnp.zeros((batch, cfg.n_actors)))
+    else:
+        invis_rounds = None
+        invis_level = None
     # Shield expiry timer (fidelity1): active only with a duration
     # source carried; a resumed state without the key default-fills
     # permanent (-1) so a legacy pool in flight never expires early.
@@ -3884,6 +4176,19 @@ def step(state: Dict[str, jax.Array],
             "erosion_bonus", jnp.zeros((batch, cfg.n_actors)))
         erosion_rounds = state.get(
             "erosion_rounds", jnp.zeros((batch, cfg.n_actors)))
+    has_parry = (any(key in tables for key in PARRY_TABLES)
+                 or any(key in state for key in PARRY_STATE_KEYS))
+    if has_parry:
+        # Parry pools (see PARRY_TABLES): default-filled on a resumed
+        # pre-parry state, emitted on the way out below.
+        parry_ap = state.get("parry_ap", jnp.zeros((batch, cfg.n_actors)))
+        parry_mp = state.get("parry_mp", jnp.zeros((batch, cfg.n_actors)))
+        parry_rounds = state.get(
+            "parry_rounds", jnp.zeros((batch, cfg.n_actors)))
+        parry_duration = state.get(
+            "parry_duration", jnp.zeros((batch, cfg.n_actors)))
+        parry_mask = state.get(
+            "parry_trigger_mask", jnp.zeros((batch, cfg.n_actors)))
     has_contrat = bool(getattr(cfg, "contrat", True)) and (
         "spell_ids" in tables
         or any(key in state for key in CONTRAT_STATE_KEYS))
@@ -4150,7 +4455,7 @@ def step(state: Dict[str, jax.Array],
                 _walk_act, real, use_ref, f, cfg, carried_by=carried_by,
                 dest_cell=_dest_abs_i, tackle_block=tackle_block,
                 tackle_evade=tackle_evade, ap_now=ap[:, i],
-                invis_rounds=tackle_invis)
+                invis_rounds=invis_rounds)
             cell = jnp.where(grid["row_valid"][:, None], new_cell, cell)
             if has_tackle:
                 # Tackle AP shortfall of the walk just taken, deducted
@@ -4249,7 +4554,8 @@ def step(state: Dict[str, jax.Array],
             tgt_cell = cell[rows, tgt]
             g_ok = _grid_legality(grid, grid["arena"], cell[:, i], tgt_cell,
                                   f["rmin"], f["rmax"], f, cell=cell,
-                                  alive=alive, caster_idx=i, target_idx=tgt)
+                                  alive=alive, caster_idx=i, target_idx=tgt,
+                                  invis_to=_invis_to(invis_rounds, team, i))
             g_applies = (grid["row_valid"] & (cell[:, i] >= 0)
                          & (tgt_cell >= 0))
             range_ok = jnp.where(g_applies, g_ok, range_ok)
@@ -4362,6 +4668,14 @@ def step(state: Dict[str, jax.Array],
                 # AP spent) rather than AP-spend-then-fizzle; AP-spend unknown.
                 immune_match = (immunity_rounds[rows, tgt] > 0.0) & (immunity_spell_id[rows, tgt] == cast_spell_id) & (cast_spell_id >= 0.0)
                 legal = legal & ~immune_match
+            if has_invis:
+                # Invisibility: an enemy-targeted cast on a target
+                # invisible to this caster fizzles (mask/step parity
+                # with `action_masks`); ally casts are untouched, so an
+                # invisible teammate stays buffable/healable.
+                _inv_tgt = ((invis_rounds[rows, tgt] != 0.0)
+                            & (team[rows, tgt] != team[rows, i]))
+                legal = legal & ~(~f["ally"] & _inv_tgt)
             legal = legal & ~cast_blocked
             cast_blocked = cast_blocked | (real & ~legal)
             landed = legal & ~f["ally"]
@@ -4492,6 +4806,16 @@ def step(state: Dict[str, jax.Array],
                     hp = at(hp)[:, i].set(jnp.minimum(
                         hp[:, i],
                         jnp.maximum(max_hp[rows, i] - eroded[rows, i], 0.0)))
+            if has_parry:
+                # Triggered parry (see PARRY_TABLES): evaluated on the
+                # pre-arm pool, so this cast's own parry arm below
+                # cannot fire on itself. Once per cast repetition.
+                (ap, mp, ap_mod, mp_mod,
+                 mod_rounds) = _parry_on_hit(
+                    ap, mp, ap_mod, mp_mod, mod_rounds,
+                    parry_ap, parry_mp, parry_rounds, parry_duration,
+                    parry_mask,
+                    rows, i, tgt, landed, damage, f["element"])
             if has_dot:
                 # A pure start-of-turn damage effect (poison) arms a timer on the
                 # target instead of hitting now. A second cast refreshes it rather
@@ -4672,6 +4996,45 @@ def step(state: Dict[str, jax.Array],
                 eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
                                    _epay - _epool_abs)
                 hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
+            if has_parry:
+                # Parry pool arm on the cast target (see PARRY_TABLES),
+                # after this cast's own hit -- the erosion ordering.
+                _pdur = (f["parry_duration"]
+                         if "spell_parry_duration" in tables
+                         else f["duration"])
+                _pdur = jnp.where(_pdur == 0.0, f["duration"], _pdur)
+                (parry_ap, parry_mp, parry_rounds, parry_duration,
+                 parry_mask) = _parry_arm(
+                    parry_ap, parry_mp, parry_rounds, parry_duration,
+                    parry_mask,
+                    rows, tgt, legal, f["parry_ap"], f["parry_mp"],
+                    _pdur, f["parry_trigger_mask"])
+            if has_invis:
+                # Effect 150 arms on the cast TARGET (invisspec §1.5:
+                # shipped invisibility spells are overwhelmingly
+                # self/ally casts, so `tgt` is the intended carrier; a
+                # hostile-imposed 150 makes its victim invisible to
+                # everyone, the caster included). Two routes feed the
+                # one pool: a carried `spell_invis_duration` column
+                # verbatim (-1 permanent, 0 = no arm), else a 150 on
+                # the state_add bookkeeping slot -- routed here instead
+                # of the slot, which stays write-only -- with
+                # `spell_state_duration`, falling back to
+                # `spell_duration` when that reads 0. v1 decisions:
+                # casting never reveals (U-I1/U-I7) and the recorded
+                # level is always 1 INVISIBLE (U-I2: DETECTED is never
+                # emitted; gates read rounds != 0 either way).
+                if f["invis_duration"] is not None:
+                    _idur = f["invis_duration"]
+                    _iarm = legal & (_idur != 0.0)
+                else:
+                    _idur = jnp.where(f["state_duration"] != 0.0,
+                                       f["state_duration"], f["duration"])
+                    _iarm = legal & (f["state_add"] == 150.0) & (_idur != 0.0)
+                invis_rounds = at(invis_rounds)[rows, tgt].set(
+                    _pool_rounds_after(invis_rounds[rows, tgt], _iarm, _idur))
+                invis_level = at(invis_level)[rows, tgt].set(
+                    jnp.where(_iarm, 1.0, invis_level[rows, tgt]))
             if has_pools:
                 # Buff/range pools arm beside shield on the shield recipient
                 # (ally -> target, hostile -> caster): ADD + max-rounds, -1
@@ -4939,7 +5302,8 @@ def step(state: Dict[str, jax.Array],
                     (cell, collided, _coll_force, _ch_slots, _ch_filled,
                      _ch_forces) = _grid_slide(grid, cell, i, tgt, f["push"],
                                                landed, alive, chain=has_level,
-                                               zones=zones if has_zone else None)
+                                               zones=zones if has_zone else None,
+                                               team=team, invis_rounds=invis_rounds)
                     _slid = (grid["row_valid"] & landed
                              & (cell[rows, tgt] != _old_tgt_cell))
                     prev_cell = at(prev_cell)[rows, tgt].set(
@@ -5054,7 +5418,8 @@ def step(state: Dict[str, jax.Array],
                 (cell, prev_cell, turn_start_cell,
                  carried_by, _pos_moved) = _grid_teleport_apply(
                     grid, cell, prev_cell, turn_start_cell, carried_by, i,
-                    tgt, f, legal, alive, _dest_row)
+                    tgt, f, legal, alive, _dest_row, team=team,
+                    invis_rounds=invis_rounds)
                 dist = jnp.where(
                     _pos_moved[:, None, None],
                     _grid_recompute_dist(grid, cell, dist, cfg), dist)
@@ -5442,6 +5807,19 @@ def step(state: Dict[str, jax.Array],
         # for the fight -- the eroded ceiling survives death/revive.
         erosion_bonus = jnp.where(alive, erosion_bonus, 0.0)
         erosion_rounds = jnp.where(alive, erosion_rounds, 0.0)
+    if has_parry:
+        # Death clears the parry pool beside the 776 bonus (a revive
+        # must not resurrect the readiness).
+        parry_ap = jnp.where(alive, parry_ap, 0.0)
+        parry_mp = jnp.where(alive, parry_mp, 0.0)
+        parry_rounds = jnp.where(alive, parry_rounds, 0.0)
+        parry_duration = jnp.where(alive, parry_duration, 0.0)
+        parry_mask = jnp.where(alive, parry_mask, 0.0)
+    if has_invis:
+        # Death clears invisibility beside the pools (revive does not
+        # restore it -- invisspec §1.5.6).
+        invis_rounds = jnp.where(alive, invis_rounds, 0.0)
+        invis_level = jnp.where(alive, invis_level, 0.0)
     if grid is not None:
         # Positional death-clear beside shield: a dead slot keeps no
         # history, and a carried actor whose carrier died is dropped.
@@ -5525,6 +5903,21 @@ def step(state: Dict[str, jax.Array],
         # like the buff pools above: one of the holder's turns spent.
         erosion_rounds, erosion_bonus = _pool_tick(
             erosion_rounds, erosion_bonus, acted)
+    if has_parry:
+        # Parry pool tick on the holder's acted boundary (see
+        # PARRY_TABLES): one timer spent, both deltas + mask clear
+        # together when it reaches 0.
+        _pr_nr, parry_ap = _pool_tick(parry_rounds, parry_ap, acted)
+        _, parry_mp = _pool_tick(parry_rounds, parry_mp, acted)
+        parry_rounds = _pr_nr
+        parry_mask = jnp.where(parry_rounds == 0.0, 0.0, parry_mask)
+    if has_invis:
+        # Invisibility ticks on its holder's acted boundary exactly
+        # like the 776 bonus above (U-I6: the client buff tick is
+        # source-anchored; holder-acted is the shipped-pool anchor).
+        # The recorded level is the pool `_pool_tick` zeroes at expiry;
+        # a -1 permanent grant never decrements and never expires.
+        invis_rounds, invis_level = _pool_tick(invis_rounds, invis_level, acted)
     if has_contrat:
         # Contrat rounds + recast HP cut tick on the holder's acted
         # boundary beside the erosion bonus; death clears inside.
@@ -5593,6 +5986,15 @@ def step(state: Dict[str, jax.Array],
         out["erosion_total"] = eroded
         out["erosion_bonus"] = erosion_bonus
         out["erosion_rounds"] = erosion_rounds
+    if has_parry:
+        out["parry_ap"] = parry_ap
+        out["parry_mp"] = parry_mp
+        out["parry_rounds"] = parry_rounds
+        out["parry_duration"] = parry_duration
+        out["parry_trigger_mask"] = parry_mask
+    if has_invis:
+        out["invis_rounds"] = invis_rounds
+        out["invis_level"] = invis_level
     if has_contrat:
         out["contrat_source"] = contrat_source
         out["contrat_rounds"] = contrat_rounds
@@ -5749,6 +6151,15 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     has_shield = "spell_shield" in tables
     if has_shield:
         shield = state.get("shield", jnp.zeros((batch, n)))
+    has_invis = ("spell_invis_duration" in tables) or ("invis_rounds" in state)
+    if has_invis:
+        # Seq twin of the team entry block: default-fill zeros on a
+        # resumed pool-less state, no keys at all when gated off.
+        invis_rounds = state.get("invis_rounds", jnp.zeros((batch, n)))
+        invis_level = state.get("invis_level", jnp.zeros((batch, n)))
+    else:
+        invis_rounds = None
+        invis_level = None
     # Shield expiry timer, seq twin of the team entry block: a resumed
     # state without the key default-fills permanent (-1).
     has_shield_expiry = has_shield and (
@@ -5774,6 +6185,15 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         eroded = state.get("erosion_total", jnp.zeros((batch, n)))
         erosion_bonus = state.get("erosion_bonus", jnp.zeros((batch, n)))
         erosion_rounds = state.get("erosion_rounds", jnp.zeros((batch, n)))
+    has_parry = (any(key in tables for key in PARRY_TABLES)
+                 or any(key in state for key in PARRY_STATE_KEYS))
+    if has_parry:
+        # Parry pools, seq twin of the team entry block.
+        parry_ap = state.get("parry_ap", jnp.zeros((batch, n)))
+        parry_mp = state.get("parry_mp", jnp.zeros((batch, n)))
+        parry_rounds = state.get("parry_rounds", jnp.zeros((batch, n)))
+        parry_duration = state.get("parry_duration", jnp.zeros((batch, n)))
+        parry_mask = state.get("parry_trigger_mask", jnp.zeros((batch, n)))
     has_contrat = bool(getattr(cfg, "contrat", True)) and (
         "spell_ids" in tables
         or any(key in state for key in CONTRAT_STATE_KEYS))
@@ -5932,7 +6352,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 use_ref, f, cfg, carried_by=carried_by,
                 dest_cell=_dest_abs_i, tackle_block=tackle_block,
                 tackle_evade=tackle_evade, ap_now=ap[:, i],
-                invis_rounds=tackle_invis)
+                invis_rounds=invis_rounds)
             cell = jnp.where(grid["row_valid"][:, None], new_cell, cell)
             if has_tackle:
                 # Tackle AP shortfall of the walk just taken, seq twin of
@@ -6021,7 +6441,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             tgt_cell = cell[rows, tgt]
             g_ok = _grid_legality(grid, grid["arena"], cell[:, i], tgt_cell,
                                   f["rmin"], f["rmax"], f, cell=cell,
-                                  alive=alive, caster_idx=i, target_idx=tgt)
+                                  alive=alive, caster_idx=i, target_idx=tgt,
+                                  invis_to=_invis_to(invis_rounds, team, i))
             g_applies = (grid["row_valid"] & (cell[:, i] >= 0)
                          & (tgt_cell >= 0))
             range_ok = jnp.where(g_applies, g_ok, range_ok)
@@ -6114,6 +6535,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             # 1044 immunity gate, mirroring the team body.
             immune_match = (immunity_rounds[rows, tgt] > 0.0) & (immunity_spell_id[rows, tgt] == cast_spell_id) & (cast_spell_id >= 0.0)
             legal = legal & ~immune_match
+        if has_invis:
+            # Invisibility gate, mirroring the team body: enemy-targeted
+            # casts on a target invisible to this caster fizzle.
+            _inv_tgt = ((invis_rounds[rows, tgt] != 0.0)
+                        & (team[rows, tgt] != team[rows, i]))
+            legal = legal & ~(~f["ally"] & _inv_tgt)
         landed = legal & ~f["ally"]
         if has_splash:
             # Seq twin of the team splash capture: pre-branch fighter
@@ -6199,6 +6626,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 hp = at(hp)[:, i].set(jnp.minimum(
                     hp[:, i],
                     jnp.maximum(max_hp[rows, i] - eroded[rows, i], 0.0)))
+        if has_parry:
+            # Triggered parry, seq twin (see the team site).
+            (ap, mp, ap_mod, mp_mod,
+             mod_rounds) = _parry_on_hit(
+                ap, mp, ap_mod, mp_mod, mod_rounds,
+                parry_ap, parry_mp, parry_rounds, parry_duration,
+                parry_mask,
+                rows, i, tgt, landed, damage, f["element"])
         if has_dot:
             armed = landed & (f["triggered_start_of_turn"] > 0.0) & (f["duration"] > 0.0)
             dot_rounds = at(dot_rounds)[rows, tgt].set(
@@ -6329,6 +6764,34 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
                                _epay - _epool_abs)
             hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
+        if has_parry:
+            # Parry pool arm, seq twin of the team site.
+            _pdur = (f["parry_duration"]
+                     if "spell_parry_duration" in tables
+                     else f["duration"])
+            _pdur = jnp.where(_pdur == 0.0, f["duration"], _pdur)
+            (parry_ap, parry_mp, parry_rounds, parry_duration,
+             parry_mask) = _parry_arm(
+                parry_ap, parry_mp, parry_rounds, parry_duration,
+                parry_mask,
+                rows, tgt, legal, f["parry_ap"], f["parry_mp"],
+                _pdur, f["parry_trigger_mask"])
+        if has_invis:
+            # Seq twin of the team 150 arm: column route verbatim
+            # (-1 permanent), else the state_add == 150 route with
+            # spell_state_duration falling back to spell_duration;
+            # legal-keyed on the cast target, level recorded as 1.
+            if f["invis_duration"] is not None:
+                _idur = f["invis_duration"]
+                _iarm = legal & (_idur != 0.0)
+            else:
+                _idur = jnp.where(f["state_duration"] != 0.0,
+                                   f["state_duration"], f["duration"])
+                _iarm = legal & (f["state_add"] == 150.0) & (_idur != 0.0)
+            invis_rounds = at(invis_rounds)[rows, tgt].set(
+                _pool_rounds_after(invis_rounds[rows, tgt], _iarm, _idur))
+            invis_level = at(invis_level)[rows, tgt].set(
+                jnp.where(_iarm, 1.0, invis_level[rows, tgt]))
         if has_pools:
             # Buff/range pools arm beside shield on the shield recipient
             # (ally -> target, hostile -> caster): ADD + max-rounds, -1
@@ -6583,7 +7046,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 (cell, collided, _coll_force, _ch_slots, _ch_filled,
                  _ch_forces) = _grid_slide(grid, cell, i, tgt, f["push"],
                                            landed, alive, chain=has_level,
-                                           zones=zones if has_zone else None)
+                                           zones=zones if has_zone else None,
+                                           team=team, invis_rounds=invis_rounds)
                 _slid = (grid["row_valid"] & landed
                          & (cell[rows, tgt] != _old_tgt_cell))
                 prev_cell = at(prev_cell)[rows, tgt].set(
@@ -6683,7 +7147,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             (cell, prev_cell, turn_start_cell,
              carried_by, _pos_moved) = _grid_teleport_apply(
                 grid, cell, prev_cell, turn_start_cell, carried_by, i,
-                tgt, f, legal, alive, _dest_row)
+                tgt, f, legal, alive, _dest_row, team=team,
+                invis_rounds=invis_rounds)
             dist = jnp.where(
                 _pos_moved[:, None, None],
                 _grid_recompute_dist(grid, cell, dist, cfg), dist)
@@ -7044,6 +7509,19 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # for the fight -- the eroded ceiling survives death/revive.
         erosion_bonus = jnp.where(alive, erosion_bonus, 0.0)
         erosion_rounds = jnp.where(alive, erosion_rounds, 0.0)
+    if has_parry:
+        # Death clears the parry pool beside the 776 bonus (a revive
+        # must not resurrect the readiness).
+        parry_ap = jnp.where(alive, parry_ap, 0.0)
+        parry_mp = jnp.where(alive, parry_mp, 0.0)
+        parry_rounds = jnp.where(alive, parry_rounds, 0.0)
+        parry_duration = jnp.where(alive, parry_duration, 0.0)
+        parry_mask = jnp.where(alive, parry_mask, 0.0)
+    if has_invis:
+        # Death clears invisibility beside the pools (revive does not
+        # restore it -- invisspec §1.5.6).
+        invis_rounds = jnp.where(alive, invis_rounds, 0.0)
+        invis_level = jnp.where(alive, invis_level, 0.0)
     if grid is not None:
         # Positional death-clear beside shield: a dead slot keeps no
         # history, and a carried actor whose carrier died is dropped.
@@ -7108,6 +7586,16 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # holder turn, spent at the flip that closes it (`_pb`).
         erosion_rounds, erosion_bonus = _pool_tick(
             erosion_rounds, erosion_bonus, _pb)
+    if has_parry:
+        # Parry pool tick at the flip closing the holder's turn,
+        # seq twin of the team acted tick.
+        _pr_nr, parry_ap = _pool_tick(parry_rounds, parry_ap, _pb)
+        _, parry_mp = _pool_tick(parry_rounds, parry_mp, _pb)
+        parry_rounds = _pr_nr
+        parry_mask = jnp.where(parry_rounds == 0.0, 0.0, parry_mask)
+    if has_invis:
+        # Seq twin of the team acted-boundary invisibility tick.
+        invis_rounds, invis_level = _pool_tick(invis_rounds, invis_level, _pb)
     if has_contrat:
         # Contrat pools tick at the flip closing the holder's turn
         # (`_pb`), seq twin of the team acted-boundary call.
@@ -7195,6 +7683,15 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["erosion_total"] = eroded
         out["erosion_bonus"] = erosion_bonus
         out["erosion_rounds"] = erosion_rounds
+    if has_parry:
+        out["parry_ap"] = parry_ap
+        out["parry_mp"] = parry_mp
+        out["parry_rounds"] = parry_rounds
+        out["parry_duration"] = parry_duration
+        out["parry_trigger_mask"] = parry_mask
+    if has_invis:
+        out["invis_rounds"] = invis_rounds
+        out["invis_level"] = invis_level
     if has_contrat:
         out["contrat_source"] = contrat_source
         out["contrat_rounds"] = contrat_rounds
@@ -7591,6 +8088,16 @@ def action_masks(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         range_gate = jnp.where(ally[..., None] & dist_legacy[:, None, None],
                                jnp.ones_like(in_range), in_range)
         valid_target = alive[:, None, :] & target_ok & range_gate
+        if "invis_rounds" in state:
+            # Invisibility (effect 150): a target invisible TO the
+            # caster (other team, rounds != 0 -- the client
+            # isInvisibleInFight predicate) is not offered on
+            # enemy-targeted rows; invisible teammates stay offered on
+            # ally rows, exactly as the client's same-team renders and
+            # targets them normally.
+            _inv_to = ((state["invis_rounds"][:, None, :] != 0.0)
+                       & (team[:, None, :] != team[:, :, None]))
+            valid_target = valid_target & ~(_inv_to & ~ally[..., None])
         can_cast = act & (state["ap"] >= ap_cost) & jnp.any(valid_target, axis=-1)
         if has_limits:
             # The same limits `step` re-checks per cast: a spell at its

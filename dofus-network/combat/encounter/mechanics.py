@@ -120,6 +120,19 @@ NAMED_KIND = {
     # row-building carries no caster stats to pick it with.
     1092: "other", 1093: "other", 1094: "other", 1095: "other",
     1096: "other",
+    # AP/MP parry (160 "+# AP Parry" char27, 161 "+# MP Parry" char28 -- the
+    # dodgePA/dodgePM boosts; 162 "-# AP Parry", 163 "-# MP Parry" -- the
+    # deboosts, client `ACTION_CHARACTER_DEBOOST_ACTION_POINTS_LOST_DODGE`
+    # :48945 / script.js:49410 `dodgePALostProbability`): neither removes
+    # AP/MP itself, so the generic `_AP`/`_MP` wording rule below must
+    # never type them `ap_loss`/`mp_loss` (2965's 162:10 priced into
+    # `spell_ap_delta=-10` and armed in env as a timed drain -- the fake
+    # AP-lock traced in mobmechanics REPORT.md sA). Settled `other` like
+    # the shield/erosion ids above (KINDS width is a checkpoint contract);
+    # the signed amounts + duration + damage-readiness trigger mask ride
+    # the explicit PARRY sets below into the env's physics-only
+    # `spell_parry_*` tables.
+    160: "other", 161: "other", 162: "other", 163: "other",
     # AP/MP steals: shipped templates are the unsigned "Steals #1{~1~2 to }#2
     # AP/MP" with bonusType 0, so the generic sign rule in `classify_effect`
     # (bonus 0 -> sign +1) typed 84/440 `ap_gain` and 77/441 `mp_gain` and
@@ -273,6 +286,105 @@ ERODED_EFFECTS = frozenset(ERODED_ELEMENT)
 # into the env's physics-only `spell_splash_pct` table, paid beside
 # the steal heal-back (env SPLASH_TABLES).
 SPLASH_EFFECTS = frozenset({2850, 2851})
+# AP/MP parry ids (160/161 boosts, 162/163 deboosts; characteristics
+# 27/28, `forceMinMax` in `class_Effects`): kind label `other` (see
+# NAMED_KIND); the signed amount, the row's own duration, and the
+# damage-readiness element mask ride `parry_columns_for_effects` below
+# into the env's physics-only `spell_parry_ap` / `spell_parry_mp` /
+# `spell_parry_duration` / `spell_parry_trigger_mask` tables, which arm
+# a per-actor parry pool on the cast target. Pricing is
+# `_shield_base_roll`'s forceMinMax reading in either key convention
+# (census over the shipped raw levels: 162 is fixed side-0 on all 62
+# rows, 163 on all but one side-20 row, 160/161 ranged on a minority),
+# so no NdS reading ever applies. Rows carry their readiness in the
+# effect row's own `triggers` field (client EffectInstanceDice): most
+# parry rows ship `I` (instant -- the dodge modifier lands at cast and
+# no damage-readiness follows) and price mask 0, spell 1064's 162/163
+# rows ship bare `D` (any damage received), and spell 2965's 162 row
+# ships `DN|DE|DF|DA` (damage of neutral/earth/fire/air -- every element
+# but Water; the mobmechanics REPORT.md sA wiki trace). The env arms
+# the pool on every parry cast and fires it only on a matching
+# readiness hit (see env.PARRY_TABLES).
+PARRY_AP_UP_EFFECTS = frozenset({160})
+PARRY_MP_UP_EFFECTS = frozenset({161})
+PARRY_AP_DOWN_EFFECTS = frozenset({162})
+PARRY_MP_DOWN_EFFECTS = frozenset({163})
+PARRY_EFFECTS = (PARRY_AP_UP_EFFECTS | PARRY_MP_UP_EFFECTS
+                 | PARRY_AP_DOWN_EFFECTS | PARRY_MP_DOWN_EFFECTS)
+# Element letter -> bit, env element order (neutral, earth, fire, water,
+# air): the `D<x>` readiness tokens of the shipped trigger alphabet.
+PARRY_TRIGGER_ELEMENTS = {"N": 0, "E": 1, "F": 2, "W": 3, "A": 4}
+PARRY_TRIGGER_ALL = 31.0
+
+
+def parry_trigger_mask(triggers: Any) -> float:
+    """Element-readiness bitmask of one effect row's `triggers` field.
+
+    Bit `e` (env element order) is set when damage of element `e`
+    counts as a readiness hit for the row: a bare `D` token sets all
+    five bits; two-character `DN`/`DE`/`DF`/`DW`/`DA` tokens set their
+    own bit (unioned over `|`-separated tokens, so 2965's
+    `DN|DE|DF|DA` prices 23 = every element but Water). Any other
+    `D`-prefixed token is still a damage readiness (ranged/melee/
+    trap qualifiers the env cannot split -- no shipped parry row
+    carries one, the census above), except tokens carrying the
+    turn-timing markers `TB`/`TE`, which are turn-boundary timings,
+    not on-hit readiness, and price 0. `I` (instant), `m`, empty and
+    absent price 0: the row lands at cast with no readiness.
+    """
+    mask = 0
+    for token in str(triggers or "").split("|"):
+        token = token.strip()
+        if token == "D":
+            return PARRY_TRIGGER_ALL
+        if len(token) == 2 and token.startswith("D") \
+                and token[1] in PARRY_TRIGGER_ELEMENTS:
+            mask |= 1 << PARRY_TRIGGER_ELEMENTS[token[1]]
+        elif token.startswith("D") and "TB" not in token and "TE" not in token:
+            return PARRY_TRIGGER_ALL
+    return float(mask)
+
+
+def parry_columns_for_effects(effects) -> Dict[str, float]:
+    """Signed AP/MP parry deltas + duration + readiness mask (160-163).
+
+    Returns `{"parry_ap", "parry_mp", "parry_duration",
+    "parry_trigger_mask"}` -- the row keys the adapters stage into the
+    env's `spell_parry_*` tables. `parry_ap` sums 160 (+) and 162 (-)
+    rows, `parry_mp` sums 161 (+) and 163 (-), each at the
+    `_shield_base_roll` forceMinMax EV (sentinel rows 0). The duration
+    is the last priced row's own `duration` verbatim (-1 permanent
+    included, the erosion precedent); the mask unions the priced
+    rows' `parry_trigger_mask` readiness bits (instant rows add 0).
+    Crit lines are not blended: like heal/shield, the normal line's
+    amount is the row's -- a crit 2965 (162:12) prices 10, exactly as
+    the ap_delta path it replaces priced the normal line.
+    """
+    out = {"parry_ap": 0.0, "parry_mp": 0.0, "parry_duration": 0.0,
+           "parry_trigger_mask": 0.0}
+    for effect in effects or []:
+        if not isinstance(effect, dict):
+            continue
+        eid = _int_field(effect, "effectId", "effect_id", default=-1)
+        if eid in PARRY_AP_UP_EFFECTS:
+            key, sign = "parry_ap", 1.0
+        elif eid in PARRY_AP_DOWN_EFFECTS:
+            key, sign = "parry_ap", -1.0
+        elif eid in PARRY_MP_UP_EFFECTS:
+            key, sign = "parry_mp", 1.0
+        elif eid in PARRY_MP_DOWN_EFFECTS:
+            key, sign = "parry_mp", -1.0
+        else:
+            continue
+        amount = _shield_base_roll(effect)
+        if amount <= 0:
+            continue
+        out[key] += sign * amount
+        out["parry_duration"] = float(int(effect.get("duration") or 0))
+        out["parry_trigger_mask"] = float(
+            int(out["parry_trigger_mask"])
+            | int(parry_trigger_mask(effect.get("triggers"))))
+    return out
 
 # Effect 1200 "(best element)" is deliberately in neither set above: its element
 # depends on the caster's own stats, and row-building carries none (see
@@ -857,7 +969,9 @@ def splash_columns_for_effects(effects) -> Dict[str, float]:
 # AP/MP, 116/135 range, 186 power, 215-219 resist% -- debuff direction, and
 # the columns are positive-grant signals), steals (84/440 AP, 77/441 MP --
 # `ap_loss`/`mp_loss` in NAMED_KIND, debuff direction on the recipient),
-# parries (160-163 char27/28), spell-cost/reduction scopes (285/2985,
+# parries (160-163 char27/28 -- priced by `parry_columns_for_effects`
+# into the env's `spell_parry_*` tables instead, never as buff grants),
+# spell-cost/reduction scopes (285/2985,
 # 410/412 char82/83), flat resist points (240-244 char54-58 bonus+1: the
 # column is %resist, flat points are a different unit), PvP resist
 # (250-254, 260-264), power scopes (226 traps char69, 1054 spells char98,
@@ -1218,6 +1332,36 @@ def zone_radius_of(effect: Dict[str, Any]) -> float:
     return 1.0 if zone[0].isalpha() and zone[0].isupper() else 0.0
 
 
+# Zone shape codes (`zone_shape`, emitted as `spell_zone_shape`): the
+# zone-string FIRST LETTER decoded per the client's EFFECT_SHAPES table
+# (client/beautified/script.js `getSpellEffectZone`, module 496 shape
+# fns `n/o/a/s/u/f`): `C`/`O` circle (Manhattan disc, fn `n`/`p->n`),
+# `X` orth cross (fn `o`), `+` diagonal cross (fn `a`), `G` square
+# (fn `s`, Chebyshev-filled), `P` point (no shape entry -> centre
+# fallback), `L`/`/` forward line in the caster->centre direction
+# (fn `u`), `T`/`-` both-ways line along (dir_y, -dir_x) (fn `f`).
+# 0 = legacy diamond: empty zone, `;NNN` specific-cell, and every
+# letter with no env raster this wave (`Q * # V U W R D Z B I l` --
+# shipped mostly on test/rare spells; the env's pre-existing BFS
+# diamond then applies exactly as before). Min-size ring tokens
+# (`C3,0,0` second token) stay uncarried, as `zone_radius_of` already
+# carries only the first size token; `C`/`O` rasterize as full discs.
+ZONE_SHAPE_BY_LETTER = {
+    "C": 1.0, "O": 1.0, "X": 2.0, "+": 3.0, "G": 4.0, "P": 5.0,
+    "L": 6.0, "/": 6.0, "T": 7.0, "-": 7.0,
+}
+
+
+def zone_shape_of(effect: Dict[str, Any]) -> float:
+    """Zone shape code of one effect row (see `ZONE_SHAPE_BY_LETTER`):
+    the zone string's first letter, 0.0 for empty/`;NNN`/undecoded
+    letters (the env legacy-diamond reading)."""
+    zone = _zone_string(effect).strip()
+    if not zone:
+        return 0.0
+    return ZONE_SHAPE_BY_LETTER.get(zone[0], 0.0)
+
+
 def _teleport_ref_of(effect: Dict[str, Any], eid: int) -> float:
     """Teleport payload verbatim: the `;NNN` cell for 2949 (its
     specific cell rides the zone string), else `diceNum`/`dice_num`
@@ -1271,6 +1415,7 @@ def telezone_columns_for_effects(effects,
     out: Dict[str, float] = {
         "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
         "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
+        "zone_shape": 0.0,
         "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
         "aura": 0.0, "zone_endturn": 0.0, "zone_duration": 0.0,
         "zone_elem": 0.0}
@@ -1291,6 +1436,7 @@ def telezone_columns_for_effects(effects,
         elif eid in ZONE_KIND_BY_EFFECT:
             out["zone_kind"] = ZONE_KIND_BY_EFFECT[eid]
             out["zone_radius"] = zone_radius_of(effect)
+            out["zone_shape"] = zone_shape_of(effect)
             # Winning-row timing columns: 402 alone is the ENDTURN
             # family (401/1091 price 0.0), and duration is this row's
             # own `duration` verbatim -- -1 permanent survives, unlike
@@ -1492,6 +1638,10 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
         # the parent (the range/buff attribution residual).
         **eroded_columns_for_effects(expanded),
         **splash_columns_for_effects(expanded),
+        # Parry deltas off the expanded normal list (160-163; see
+        # `parry_columns_for_effects`): signed AP/MP parry, the row's
+        # own duration, and the damage-readiness element mask.
+        **parry_columns_for_effects(expanded),
         # Heuristic buff columns (see `buff_columns_for_effects`): positive
         # grants only, priced off the expanded normal list like the kinds
         # above; `buff_shield` reuses the shield_points pricing on that list.
@@ -1697,6 +1847,12 @@ def encode_official(spell: Dict[str, Any]) -> Dict[str, Any]:
            # Erosion bonus off the prose lines above (776; 0 where no
            # line says "N% Erosion").
            "erosion_pct": erosion_pct, "erosion_duration": erosion_duration,
+            # Parry prose ("-10 AP Parry") prices nothing here: the
+            # encyclopedia sentences carry no `triggers` readiness field,
+            # so an official-prose parry would price mask 0 (instant)
+            # anyway -- honest zeros, never a guessed readiness.
+            "parry_ap": 0.0, "parry_mp": 0.0, "parry_duration": 0.0,
+            "parry_trigger_mask": 0.0,
            # No buff amounts price from prose: explicit 0 (= the env's
            # spell_duration fallback at the arm site), never a guess.
            "buff_duration": 0.0,
@@ -1867,12 +2023,15 @@ def mechanic_columns(level: Dict[str, Any],
            "range_steal": 0.0, "range_lock": 0.0, "range_lock_spell": 0.0,
            "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
            "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
+           "zone_shape": 0.0,
            "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
            "aura": 0.0, "zone_endturn": 0.0, "zone_duration": 0.0,
            "zone_elem": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
            "cast_in_diagonal": 0.0,
            "erosion_pct": 0.0, "erosion_duration": 0.0,
-           "eroded_pct": 0.0, "eroded_elem": 0.0, "splash_pct": 0.0}
+           "eroded_pct": 0.0, "eroded_elem": 0.0, "splash_pct": 0.0,
+            "parry_ap": 0.0, "parry_mp": 0.0, "parry_duration": 0.0,
+            "parry_trigger_mask": 0.0}
     expanded = _expanded_effects(level, level_resolver)
     # Range-modifier family (see `range_columns_for_effects`): caster delta
     # gated on this level's explicit rangeCanBeBoosted, per-spell delta /
@@ -1910,6 +2069,9 @@ def mechanic_columns(level: Dict[str, Any],
     # the same expanded list, lumped the same way.
     out.update(eroded_columns_for_effects(expanded))
     out.update(splash_columns_for_effects(expanded))
+    # Parry deltas (160-163) off the same expanded list; exec-carried
+    # rows lump onto the parent (the same attribution residual).
+    out.update(parry_columns_for_effects(expanded))
     for effect in expanded:
         eid = int(effect.get("effectId") or -1)
         kind = vocab.kind.get(eid) or classify_effect(
@@ -2025,6 +2187,13 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
     _splash_fb = (splash_columns_for_effects(rec.get("effects") or [])
                   if rec.get("effects") is not None
                   and rec.get("splash_pct") is None else None)
+    # Parry fallback, same shape: an explicit record key wins
+    # (`encode_level` always carries them); a level-shaped record
+    # carrying raw `effects` but no keys prices 160-163 off the rows;
+    # anything else reads honest 0 (mask 0 = instant, never triggered).
+    _parry_fb = (parry_columns_for_effects(rec.get("effects") or [])
+                 if rec.get("effects") is not None
+                 and rec.get("parry_ap") is None else None)
     # Buff-duration fallback, same shape: an explicit record key wins
     # (`encode_level` always carries one, 0.0 included); a level-shaped
     # record carrying raw `effects` but no key prices the last priced
@@ -2067,6 +2236,20 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         "splash_pct": float(rec.get("splash_pct")
                             if rec.get("splash_pct") is not None
                             else (_splash_fb or {}).get("splash_pct", 0.0) or 0.0),
+        # Parry deltas off the record (160-163): explicit keys win,
+        # else the effects fallback above, else honest 0.
+        "parry_ap": float(rec.get("parry_ap")
+                          if rec.get("parry_ap") is not None
+                          else (_parry_fb or {}).get("parry_ap", 0.0) or 0.0),
+        "parry_mp": float(rec.get("parry_mp")
+                          if rec.get("parry_mp") is not None
+                          else (_parry_fb or {}).get("parry_mp", 0.0) or 0.0),
+        "parry_duration": float(rec.get("parry_duration")
+                                if rec.get("parry_duration") is not None
+                                else (_parry_fb or {}).get("parry_duration", 0.0) or 0.0),
+        "parry_trigger_mask": float(rec.get("parry_trigger_mask")
+                                     if rec.get("parry_trigger_mask") is not None
+                                     else (_parry_fb or {}).get("parry_trigger_mask", 0.0) or 0.0),
         # The encyclopedia path carries prose, not effect ids: no duration-cut,
         # dispel-by-spell or roll-clamp row can be priced from it, so the
         # official corpus simply has no such casts (presence-gated env).
@@ -2093,6 +2276,7 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         "throw": float(rec.get("throw") or 0.0),
         "zone_kind": float(rec.get("zone_kind") or 0.0),
         "zone_radius": float(rec.get("zone_radius") or 0.0),
+        "zone_shape": float(rec.get("zone_shape") or 0.0),
         "zone_damage": float(rec.get("zone_damage") or 0.0),
         "zone_spell": float(rec.get("zone_spell") or 0.0),
         "bomb_count": float(rec.get("bomb_count") or 0.0),

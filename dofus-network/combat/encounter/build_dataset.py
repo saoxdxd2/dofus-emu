@@ -139,7 +139,8 @@ WAVE2_PHYSICS_KEYS = ("buff_ap", "buff_mp", "buff_power", "buff_range",
                       "range_lock",
                       "range_lock_spell", "range_can_boost",
                       "teleport_kind", "teleport_ref", "swap", "carry",
-                      "throw", "zone_kind", "zone_radius", "zone_damage",
+                      "throw", "zone_kind", "zone_radius", "zone_shape",
+                      "zone_damage",
                       "zone_spell", "zone_endturn", "zone_duration",
                       "zone_elem", "test_los", "cast_in_line",
                       "cast_in_diagonal")
@@ -899,6 +900,16 @@ def _fill_ally(b: int, a: int, level: int,
         tables["spell_eroded_pct"][b, a, s] = float(row.get("eroded_pct", 0.0))
         tables["spell_eroded_elem"][b, a, s] = float(row.get("eroded_elem", 0.0))
         tables["spell_splash_pct"][b, a, s] = float(row.get("splash_pct", 0.0))
+        # AP/MP parry deltas off the row when typed (official prose
+        # rows price none -- `columns_from_record` reads 0 there);
+        # written like erosion so a future player parry row lands
+        # instead of silently dropping. 0.0 arms nothing.
+        tables["spell_parry_ap"][b, a, s] = float(row.get("parry_ap", 0.0))
+        tables["spell_parry_mp"][b, a, s] = float(row.get("parry_mp", 0.0))
+        tables["spell_parry_duration"][b, a, s] = float(
+            row.get("parry_duration", 0.0))
+        tables["spell_parry_trigger_mask"][b, a, s] = float(
+            row.get("parry_trigger_mask", 0.0))
         # Summon columns (w49-summonretain, regime packs only -- legacy
         # regime=None packs read the registered zeros bit for bit, like
         # the enemy Touch loop's writes below): priced here, not in
@@ -1151,6 +1162,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                   "spell_state_remove", "spell_state_duration", "spell_shield",
                   "spell_erosion_pct", "spell_erosion_duration",
                   "spell_eroded_pct", "spell_eroded_elem", "spell_splash_pct",
+                  "spell_parry_ap", "spell_parry_mp", "spell_parry_duration",
+                  "spell_parry_trigger_mask",
                   "spell_max_cast_turn", "spell_max_cast_target",
                   "spell_max_cast_fight", "spell_initial_cooldown",
                   "spell_global_cooldown", "spell_min_cast_interval")
@@ -1185,6 +1198,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 "spell_state_remove", "spell_state_duration", "spell_shield",
                 "spell_erosion_pct", "spell_erosion_duration",
                 "spell_eroded_pct", "spell_eroded_elem", "spell_splash_pct",
+                "spell_parry_ap", "spell_parry_mp", "spell_parry_duration",
+                "spell_parry_trigger_mask",
                 "spell_max_cast_turn", "spell_max_cast_target",
                 "spell_max_cast_fight", "spell_initial_cooldown",
                 "spell_global_cooldown", "spell_min_cast_interval"):
@@ -1425,6 +1440,18 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                     row.get("eroded_elem", 0.0))
                 tables["spell_splash_pct"][b, slot, s] = float(
                     row.get("splash_pct", 0.0))
+                # AP/MP parry deltas priced by touch.kit
+                # (`mechanic_columns` off the raw level; invented
+                # enemy lines carry none -> 0.0, arms nothing). The
+                # readiness mask rides the row's own `triggers` field.
+                tables["spell_parry_ap"][b, slot, s] = float(
+                    row.get("parry_ap", 0.0))
+                tables["spell_parry_mp"][b, slot, s] = float(
+                    row.get("parry_mp", 0.0))
+                tables["spell_parry_duration"][b, slot, s] = float(
+                    row.get("parry_duration", 0.0))
+                tables["spell_parry_trigger_mask"][b, slot, s] = float(
+                    row.get("parry_trigger_mask", 0.0))
                 for key in ("damage_elem", "triggered_start_of_turn_elem",
                             "triggered_end_of_turn_elem", "buff_resist"):
                     vec = row.get(key)
