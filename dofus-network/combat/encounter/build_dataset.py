@@ -306,20 +306,158 @@ def _official_level_limits(spell_id: Any, level_data: Dict[str, Any],
 # as literals because BD must not import live_adapter); 180/405 are the
 # retention-only double/replace ids (see live_adapter
 # `_SUMMON_RETENTION_IDS`): they join as a `creates_double` flag and price
-# no body. The plain-damage figure per graph level (elementary damage ids
-# only, min/max midpoint) feeds `_bd_summon_line`'s species-kit maximum,
-# the BD mirror of `live_adapter._summon_line`'s damage leg.
+# no body. Per graph level this indexes the damage legs
+# `live_adapter._summon_line` prices through `expected_damage` -- the
+# strongest tier per element (normal and crit tiers separately) plus the
+# level's crit probability -- feeding `_bd_summon_line`'s species-kit
+# maximum, the BD mirror of the live damage leg. BD must not import
+# live_adapter, so the live helpers are replicated verbatim below
+# (`_price_effects`' damage branch, `_blended_by_elem`'s average,
+# `_crit_probability`, `_crit_ctx_from_grade`); the parity test in
+# test_stats_defaults42.py guards the replication against drift.
 _GRAPH_SUMMON_INDEX: Optional[Tuple[Dict[int, list], Dict[int, dict]]] = None
 _GRAPH_SUMMON_IDS = (181, 1011, 1008)
 _GRAPH_DOUBLE_IDS = (180, 405)
-_GRAPH_DAMAGE_IDS = frozenset(ELEMENT_DAMAGE) | frozenset(STEAL_ELEMENTS)
+# live_adapter.EFFECT_ELEMENT mirrored: mechanics' ELEMENT_DAMAGE /
+# STEAL_ELEMENTS carry the same id set (damage 96-100, steals 82/91-95)
+# under the same element names, and ELEMENTS is the env element order,
+# so the derived map is that literal (monster_mech's override of
+# EFFECT_ELEMENT re-asserts the 91-100 values and carries no 82).
+_GRAPH_EFFECT_ELEMENT: Dict[int, int] = {
+    eid: ELEMENTS.index(name)
+    for eid, name in {**ELEMENT_DAMAGE, **STEAL_ELEMENTS}.items()
+}
+# live_adapter._CRIT_HIT_KEYS / _CRIT_DMG_KEYS, mirrored as literals.
+_GRAPH_CRIT_HIT_KEYS = ("critical_hit", "criticalHit",
+                        "critical_hit_bonus", "crit_bonus")
+_GRAPH_CRIT_DMG_KEYS = ("damage_critical", "critical_damage",
+                        "damage_critical_bonus", "crit_damage")
+
+
+def _graph_by_elem(effects) -> Dict[int, float]:
+    """Strongest-per-element average damage of one effect tier.
+
+    The damage branch of `live_adapter._price_effects` verbatim (no heal
+    branch: summon damage prices damage only): `dice_num`/`dice_side`
+    are the roll MIN/MAX, sentinel rows (`lo >= 10000` or
+    `hi >= 100000`) are skipped, duplicate rows are tiers and only the
+    strongest average per element survives (dict insertion order is the
+    first-seen element order, exactly as live's).
+    """
+    by_elem: Dict[int, float] = {}
+    for eff in effects or []:
+        if not isinstance(eff, dict):
+            continue
+        lo = eff.get("dice_num") or 0
+        hi = eff.get("dice_side") or lo
+        if lo >= 10000 or hi >= 100000:
+            continue  # sentinel/mechanic rows, as live
+        eid = eff.get("effect_id")
+        if eid in _GRAPH_EFFECT_ELEMENT and (lo or hi):
+            elem = _GRAPH_EFFECT_ELEMENT[eid]
+            avg = (lo + hi) / 2.0
+            prev = by_elem.get(elem)
+            if prev is None or avg > prev:
+                by_elem[elem] = avg
+    return by_elem
+
+
+def _graph_critical_effects(level_row: Dict[str, Any]) -> list:
+    """The level's crit effect list under either graph key spelling
+    (`live_adapter._critical_effects`, verbatim)."""
+    for key in ("critical_effects", "criticalEffect"):
+        effs = level_row.get(key)
+        if effs:
+            return effs
+    return level_row.get("critical_effects") or []
+
+
+def _graph_crit_probability_raw(level_row: Dict[str, Any]) -> float:
+    """The level's shipped crit probability `cp`, before any caster bonus
+    (`live_adapter._crit_probability`'s extraction, verbatim)."""
+    cp = None
+    for key in ("crit_probability", "criticalHitProbability",
+                "critical_hit_probability"):
+        if level_row.get(key) is not None:
+            cp = level_row.get(key)
+            break
+    try:
+        return float(cp or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _bd_ctx_stat(ctx: Any, keys) -> float:
+    """First numeric stat in `ctx` (or its nested stat dicts) under `keys`,
+    else 0 (`live_adapter._ctx_stat`, verbatim)."""
+    if not isinstance(ctx, dict):
+        return 0.0
+    for source in (ctx, ctx.get("stats") or {}, ctx.get("my_stats") or {},
+                   ctx.get("characteristics") or {},
+                   ctx.get("characteristic") or {}):
+        if not isinstance(source, dict):
+            continue
+        for key in keys:
+            val = source.get(key)
+            if val is not None:
+                try:
+                    return float(val)
+                except (TypeError, ValueError):
+                    continue
+    return 0.0
+
+
+def _bd_grade_crit_ctx(grade: Any) -> Tuple[float, float]:
+    """`(critical_hit_bonus, damage_critical_bonus)` readable from the
+    summoned species' grade -- `live_adapter._crit_ctx_from_grade` with no
+    actor (the `_summon_line` call shape): grades ship neither field, so
+    both read 0.0 on the shipped graph, priced through the same seam
+    either way."""
+    return (_bd_ctx_stat(grade, _GRAPH_CRIT_HIT_KEYS),
+            _bd_ctx_stat(grade, _GRAPH_CRIT_DMG_KEYS))
+
+
+def _bd_level_damage(normal_by: Dict[int, float], crit_by: Dict[int, float],
+                     cp: float, crit_hit_bonus: float,
+                     crit_damage_bonus: float) -> float:
+    """Dominant-element crit-blended EV of one graph level: the damage
+    scalar of `live_adapter.expected_damage` with no level resolver (the
+    `_summon_line` call shape -- plain rows only, no execute expansion).
+
+    Blend verbatim: `p = 0 if cp == 0 else clamp(cp + crit_hit_bonus,
+    1, 100) / 100` (`_crit_probability`); when `p > 0` and a crit tier
+    priced, each element blends `(1-p)*normal + p*(crit + bonus)` -- the
+    bonus lands only on elements carrying a crit tier, an element present
+    on one side blends against 0 on the other (`_blended_by_elem`'s
+    average). The dominant element is then the blended maximum, first
+    maximal in blended map order (live's `max` pick).
+    """
+    p = (0.0 if cp == 0 else
+         min(100.0, max(1.0, cp + crit_hit_bonus)) / 100.0)
+    by_elem = normal_by
+    if p > 0 and crit_by:
+        blended: Dict[int, float] = {}
+        elems = list(normal_by) + [e for e in crit_by if e not in normal_by]
+        for elem in elems:
+            n = normal_by.get(elem)
+            c = crit_by.get(elem)
+            blended[elem] = (
+                (1.0 - p) * (n if n is not None else 0.0)
+                + p * ((c + crit_damage_bonus) if c is not None else 0.0))
+        by_elem = blended
+    if by_elem:
+        elem = max(by_elem, key=lambda e: by_elem[e])
+        return float(by_elem[elem])
+    return 0.0
 
 
 def _graph_summon_index():
     """`(by_spell, monsters)` from the game graph, loaded once.
 
     `by_spell`: {spell_id: [(min_player_level, [species ids],
-    creates_double, plain_damage), ...]} in shipped level order;
+    creates_double, normal_by_elem, crit_by_elem, crit_probability),
+    ...]} in shipped level order, the last three from `_graph_by_elem` /
+    `_graph_crit_probability_raw` (the `_bd_level_damage` legs);
     `monsters`: {monster_id: {"grades": [...], "spell_ids": [...]}}.
     A missing graph file degrades to empty indexes (no row joins a
     summon), exactly the pre-join behaviour.
@@ -337,7 +475,6 @@ def _graph_summon_index():
                 for lv in sp.get("levels") or []:
                     species: List[int] = []
                     creates_double = False
-                    plain_damage = 0.0
                     for eff in lv.get("effects") or []:
                         if not isinstance(eff, dict):
                             continue
@@ -349,14 +486,12 @@ def _graph_summon_index():
                                     or eff.get("diceNum") or 0))
                         elif eid in _GRAPH_DOUBLE_IDS:
                             creates_double = True
-                        if eid in _GRAPH_DAMAGE_IDS:
-                            lo = float(eff.get("dice_num")
-                                       or eff.get("diceNum") or 0)
-                            hi = float(eff.get("dice_side")
-                                       or eff.get("diceSide") or 0)
-                            plain_damage += (lo + (hi or lo)) / 2.0
                     entries.append((int(lv.get("min_player_level") or 0),
-                                    species, creates_double, plain_damage))
+                                    species, creates_double,
+                                    _graph_by_elem(lv.get("effects") or []),
+                                    _graph_by_elem(
+                                        _graph_critical_effects(lv)),
+                                    _graph_crit_probability_raw(lv)))
                 if entries:
                     by_spell[int(sp["spell_id"])] = entries
         monsters: Dict[int, dict] = {}
@@ -401,9 +536,13 @@ def _bd_summon_line(ids: List[int], level: int):
     the joined species resolving in the graph monsters; hp/damage are the
     FIRST resolved species homogenised -- nearest grade to `level` by
     absolute level distance (first-minimum tie-break, `min` semantics),
-    that grade's `life_points`, and the strongest plain damage line of
-    that species' kit at that grade's level (graph plain-damage entries,
-    depth 1: a kit summon row contributes only its plain damage).
+    that grade's `life_points`, and the strongest damage line of that
+    species' kit at that grade's level, priced exactly as live prices it
+    (`_bd_level_damage`: strongest tier per element, sentinel rows
+    skipped, dominant element only, crit tier blended at the level's
+    crit probability with the grade's crit bonuses; depth 1 plain rows
+    only, no execute expansion -- a kit summon row contributes only its
+    own plain damage, never its summons).
     """
     by_spell, monsters = _graph_summon_index()
     real = [int(i) for i in (ids or []) if int(i) > 0 and int(i) in monsters]
@@ -416,6 +555,9 @@ def _bd_summon_line(ids: List[int], level: int):
     nearest = min(grades,
                   key=lambda g: abs(int(g.get("level") or 0) - int(level)))
     ref_level = int(nearest.get("level") or level)
+    # Summoned species are monsters: crit ctx from the grade (live's
+    # `_crit_ctx_from_grade(nearest)` in `_summon_line`).
+    crit_hit_bonus, crit_damage_bonus = _bd_grade_crit_ctx(nearest)
     damage = 0.0
     for sid in mon.get("spell_ids") or []:
         try:
@@ -427,7 +569,8 @@ def _bd_summon_line(ids: List[int], level: int):
         eligible = [e for e in entries if e[0] <= ref_level]
         pick = (max(eligible, key=lambda e: e[0]) if eligible
                 else entries[0])
-        damage = max(damage, float(pick[3]))
+        damage = max(damage, _bd_level_damage(
+            pick[3], pick[4], pick[5], crit_hit_bonus, crit_damage_bonus))
     return len(real), float(nearest.get("life_points") or 0.0), float(damage)
 
 

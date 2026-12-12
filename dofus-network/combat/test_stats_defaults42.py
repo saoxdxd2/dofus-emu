@@ -49,7 +49,12 @@ GENERATOR = DN / "tools" / "generate_encounters.py"
 # A/B verified by stash this wave -- base main and this diff hash
 # bit-identical (93a11332...), i.e. the summon-retention diff leaves the
 # legacy (regime=None) build byte-identical while the pin was stale.
-LEGACY_SHA256 = "93a113328f543f929778ebe136eff98e96d982bdabd0b346c8c6e288402e2c6a"
+# w49-gereg re-baseline (integration w49sumfix1, main@d9a95dc): gereg
+# registered the additive spell_buff_duration key (WAVE2_PHYSICS_KEYS
+# buff_duration) in build_dataset.build; main alone hashes 3192cb69...
+# and the summonfix diff leaves that legacy build byte-identical
+# (combined staging hashes the same 3192cb69...), i.e. the pin was stale.
+LEGACY_SHA256 = "3192cb698cb0f075b689ba598d842b162aeb6e49eb96401027d1e6c86af05ad7"
 
 EXPECTED_REGIME = {
     "ap_max": 12.0,
@@ -413,3 +418,99 @@ class BdSummonRetentionTests(unittest.TestCase):
         self.assertGreater(
             int((data["spell_summon_bodies"][:, 0, :] > 0).sum()), 0)
         self.assertGreater(stats.get("player_slots_with_a_summon", 0), 0)
+
+
+class BdSummonParityTests(unittest.TestCase):
+    """w49-summonfix1: the BD summon damage leg is an exact mirror of live.
+
+    `_bd_summon_line` replicates `live_adapter._summon_line` ->
+    `expected_damage` without importing it (BD must not import
+    live_adapter): strongest tier per element, sentinel rows skipped,
+    dominant element only, crit tier blended element-wise at the spell
+    level's crit probability with the summoned grade's crit bonuses.
+    Both paths are priced over the shipped graph here and asserted
+    exactly equal (bodies, HP, damage) -- expected values are read from
+    the live path, never hardcoded. Named witnesses: Foggernaut spell
+    3212's species 3287 (live damage 22.3) and species 40 (4.875).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from combat.encounter import live_adapter
+        cls.live_adapter = live_adapter
+        cls.levels, cls.monsters, _names, _names_to_ids = (
+            live_adapter.load_graph())
+        # Graph levels grouped by spell in shipped order, for the scoped
+        # census below.
+        cls.levels_by_spell = {}
+        for lv in cls.levels.values():
+            cls.levels_by_spell.setdefault(
+                int(lv["spell_id"]), []).append(lv)
+
+    def _live_line(self, ids, summoner_level, *, scoped=False):
+        row = {"effects": [{"effect_id": 181, "dice_num": int(i),
+                             "dice_side": 0, "value": 0} for i in ids]}
+        levels = self.levels
+        if scoped:
+            # `_pick_level` filters the levels dict by spell_id only, so
+            # restricting it to the summoned species' kit spells keeps
+            # the same candidates in the same per-spell order and the
+            # live line is identical -- at census scale, where the
+            # unscoped scan prices every kit spell against all 21,656
+            # shipped levels. The named cases below run unscoped.
+            scoped_levels = {}
+            for mid in ids:
+                mon = self.monsters.get(int(mid)) or {}
+                for sid in mon.get("spell_ids") or []:
+                    try:
+                        spell_id = int(sid)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    for lv in self.levels_by_spell.get(spell_id) or []:
+                        scoped_levels[lv["level_id"]] = lv
+            levels = scoped_levels
+        return self.live_adapter._summon_line(
+            row, summoner_level, self.monsters, levels)
+
+    def test_named_species_bd_matches_live(self):
+        # Foggernaut 3212's BD graph join is species 3287; species 40 is
+        # the second catalogue witness (no shipped summon spell joins it,
+        # so it is priced through the synthetic live row above).
+        fog_ids, creates_double = build_dataset._graph_summon_at(3212, 60)
+        self.assertEqual([3287], fog_ids)
+        self.assertFalse(creates_double)
+        for ids in (fog_ids, [40]):
+            with self.subTest(ids=ids):
+                self.assertEqual(
+                    build_dataset._bd_summon_line(list(ids), 60),
+                    self._live_line(list(ids), 60))
+        # The authentic Foggernaut 3212 graph level through live directly
+        # (not the synthetic row): same line BD prices for its species.
+        fog_level = self.live_adapter._pick_level(self.levels, 3212, 60)
+        self.assertIsNotNone(fog_level)
+        self.assertEqual(
+            build_dataset._bd_summon_line(fog_ids, 60),
+            self.live_adapter._summon_line(
+                fog_level, 60, self.monsters, self.levels))
+
+    def test_every_species_bd_matches_live(self):
+        _by_spell, bd_monsters = build_dataset._graph_summon_index()
+        species_ids = sorted(set(self.monsters) | set(bd_monsters))
+        self.assertGreater(len(species_ids), 0)
+        mismatch_count = 0
+        examples = []
+        for summoner_level in (20, 60):
+            for sid in species_ids:
+                bd_line = build_dataset._bd_summon_line([sid],
+                                                         summoner_level)
+                live_line = self._live_line([sid], summoner_level,
+                                             scoped=True)
+                if bd_line != live_line:
+                    mismatch_count += 1
+                    if len(examples) < 10:
+                        examples.append(
+                            (summoner_level, sid, bd_line, live_line))
+        self.assertEqual(
+            0, mismatch_count,
+            f"BD/live summon line mismatches over {len(species_ids)} "
+            f"species x2 levels; first examples: {examples!r}")
