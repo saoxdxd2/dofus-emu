@@ -1786,8 +1786,10 @@ def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
     shape is the diamond of arena-BFS distance <= zone radius
     (approximation of the shipped zone-string shapes, which stay
     undecoded). Multi-mark: the new mark takes the cell's first
-    free placement slot (FIFO; full cells drop the spawn) instead
-    of overwriting -- traps, glyphs and bombs coexist per cell.
+    free placement slot (first slot with kind 0, so a hole left by
+    a consumed mark is reused rather than overwriting a live mark;
+    full cells drop the spawn) instead of overwriting -- traps,
+    glyphs and bombs coexist per cell.
     A trap (kind 1) freshly spawned over a living enemy-of-owner
     occupant fires on that occupant immediately (that slot only);
     glyphs and bombs never fire at spawn. Bomb activate: a kind-3
@@ -1835,11 +1837,17 @@ def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
     radius = jnp.maximum(f["zone_radius"], 0.0)
     in_shape = (spawn_on[:, None] & (dists <= radius[:, None])
                 & (dists < 999))
-    # Placement slots: pre-spawn occupancy count per cell is the
-    # new mark's FIFO slot; cells already at the cap drop it.
+    # Placement slots: the new mark takes the cell's first free
+    # slot (kind == 0), so a consumption hole is reused instead of
+    # overwriting the live mark at the occupancy count. The count
+    # is only the cap check: a full cell gets the sentinel slot
+    # _ZONE_TOTAL_SLOTS, which matches no placement loop below and
+    # makes the spawn-cover only_slot fire nothing there.
     _kind_now = _zone_stacked(zones)[0]
     occ_count = jnp.sum(_kind_now != 0, axis=2).astype(jnp.int32)
-    spawn_slot = occ_count.copy()
+    first_free = jnp.argmax((_kind_now == 0).astype(jnp.int32), axis=2)
+    spawn_slot = jnp.where(occ_count >= _ZONE_TOTAL_SLOTS,
+                           _ZONE_TOTAL_SLOTS, first_free)
     _new_vals = (
         kind_f.astype(jnp.int32)[:, None],
         jnp.full((_batch, 1), i, dtype=jnp.int32),
@@ -1850,7 +1858,7 @@ def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
         _zone_rounds_store(kind_f, f["zone_duration"])[:, None],
         jnp.zeros((_batch, 1), dtype=jnp.int32))
     for s in range(_ZONE_TOTAL_SLOTS):
-        _m = in_shape & (occ_count == s)
+        _m = in_shape & (spawn_slot == s)
         _vals = _zone_slot(zones, s)
         zones = _zone_put_slot(
             zones, s,
