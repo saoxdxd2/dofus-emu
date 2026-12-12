@@ -11,7 +11,10 @@ rate while active on the victim. `Config.erosion=False` is the legacy
 fight, bit for bit, with no erosion state at all.
 
 Pinned decisions (each named in the test that witnesses it):
-  * pool/shield-absorbed damage erodes nothing (only HP-bound loss);
+  * pool-absorbed damage erodes nothing (pool mass never reaches the
+    fighter); shield-absorbed damage DOES erode -- booking is the
+    client's post-resist pre-shield nominal (w49-fidelity1; the old
+    post-shield HP-bound pin flipped deliberately);
   * a killing blow erodes by its full nominal presented loss;
   * death clears the 776 bonus but never `erosion_total`;
   * the cast that arms 776 erodes its own hit at the pre-arm rate.
@@ -187,17 +190,22 @@ class Bonus776Tests(unittest.TestCase):
 
 
 class AbsorbTests(unittest.TestCase):
-    def test_shield_absorbed_portion_erodes_nothing(self):
+    def test_shield_absorbed_portion_erodes_in_full(self):
+        # w49-fidelity1 booking change: erosion books the post-resist
+        # PRE-shield nominal (client script.js:87163), so the shield-
+        # absorbed share erodes too (pre-change pin booked only the
+        # 60 HP-bound loss -> 6.0).
         extra = {"spell_shield": [[[0.0, 0.0], [0.0, 0.0]]]}
         spec, tables = board(extra=extra)
         state = initial_state(spec, tables, CFG)
         state = {**state,
                  "shield": XP.asarray([[0.0, 40.0]], dtype="float32")}
         state = step(state, acts(0, 1), tables, CFG)
-        # 100 hit, 40 shielded: 60 reaches HP, 6 erodes.
+        # 100 hit, 40 shielded: 60 reaches HP, but 10% of the full
+        # pre-shield 100 erodes.
         self.assertEqual(row(state, "hp"), [1000.0, 940.0])
         self.assertEqual(row(state, "shield"), [0.0, 0.0])
-        self.assertEqual(row(state, "erosion_total"), [0.0, 6.0])
+        self.assertEqual(row(state, "erosion_total"), [0.0, 10.0])
 
     def test_pool_absorbed_portion_erodes_nothing(self):
         extra = {
@@ -240,6 +248,24 @@ class DotTests(unittest.TestCase):
                 state = step(state, acts(0, 1), tables, cfg)
                 self.assertEqual(row(state, "hp"), [1000.0, 990.0])
                 self.assertEqual(row(state, "erosion_total"), [0.0, 1.0])
+
+    def test_start_of_turn_tick_erodes_pre_shield_nominal(self):
+        # Fidelity1 booking point at the TB site: a 100 tick against a
+        # 40 shield books erosion on the full pre-shield 100 (HP loss
+        # is only 60 after absorption).
+        extra = {
+            "spell_triggered_start_of_turn": [[[100.0, 0.0], [100.0, 0.0]]],
+            "spell_duration": [[[2.0, 0.0], [2.0, 0.0]]],
+            "spell_shield": [[[0.0, 0.0], [0.0, 0.0]]],
+        }
+        spec, tables = board(dmg=0.0, extra=extra)
+        state = initial_state(spec, tables, CFG)
+        state = {**state,
+                 "shield": XP.asarray([[0.0, 40.0]], dtype="float32")}
+        state = step(state, acts(0, 1), tables, CFG)
+        self.assertEqual(row(state, "hp"), [1000.0, 940.0])
+        self.assertEqual(row(state, "shield"), [0.0, 0.0])
+        self.assertEqual(row(state, "erosion_total"), [0.0, 10.0])
 
 
 class TwinParityTests(unittest.TestCase):

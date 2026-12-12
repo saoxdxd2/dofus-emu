@@ -2321,7 +2321,11 @@ class ShieldAbsorbTests(unittest.TestCase):
         self.assertIn("shield", state)
         state = step(state, act(spell=1, target=1), tables, CFG)   # enemy shields
         self.assertEqual((100.0, 25.0), _hp_shield(state, 1))
-        for want_shield, want_hp in ((15.0, 100.0), (5.0, 100.0), (0.0, 95.0)):
+        # Fidelity1 (E): each hit erodes on its PRE-shield nominal, so
+        # even fully-shielded hits book 1.0 erosion -- the ceiling
+        # drops 100 -> 99 -> 98 -> 97 and HP clips to it at the
+        # boundary (pre-change pins read hp 100/100/95 here).
+        for want_shield, want_hp in ((15.0, 99.0), (5.0, 98.0), (0.0, 93.0)):
             state = step(state, act(spell=0, target=1), tables, CFG)           # player hits
             self.assertEqual((want_hp, want_shield), _hp_shield(state, 1),
                              "shield must deplete before HP moves")
@@ -2397,7 +2401,9 @@ class ShieldTickAbsorbTests(unittest.TestCase):
         state = step(state, act(spell=0, target=0), tables, CFG)  # enemy arms TE on player
         self.assertEqual((100.0, 0.0), _hp_shield(state, 0))     # no tick at the caster's close
         state = step(state, act(spell=1, target=0), tables, CFG)  # player shields; TE tick at own close
-        self.assertEqual((100.0, 5.0), _hp_shield(state, 0))
+        # Fidelity1 (E): the tick erodes on its pre-shield 10 (1.0), so
+        # the ceiling drops to 99 and HP clips there (was 100.0).
+        self.assertEqual((99.0, 5.0), _hp_shield(state, 0))
 
 
 class ShieldSequentialTests(unittest.TestCase):
@@ -2435,7 +2441,9 @@ class ShieldSequentialTests(unittest.TestCase):
                 hit_done = True
                 break
         self.assertTrue(shield_done and hit_done)
-        self.assertEqual((100.0, 15.0), _hp_shield(state, 1),
+        # Fidelity1 (E): pre-shield erosion (1.0) drops the ceiling to
+        # 99 and HP clips there (was 100.0).
+        self.assertEqual((99.0, 15.0), _hp_shield(state, 1),
                          "sequential hit must absorb into shield before HP")
 ME_CFG = Config(allies=1, enemies=1, spells=1, max_rounds=8, max_dist=12,
                 casts_per_turn=4)
