@@ -231,13 +231,16 @@ class TouchData:
                                  -any(r.get(k) for k in ("kill", "push", "ap_delta",
                                                          "mp_delta", "summon_ids"))
                                  or -(r.get("shield_points", 0.0) > 0)
-                                 or -(r.get("erosion_pct", 0.0) > 0)))
+                                 or -(r.get("erosion_pct", 0.0) > 0)
+                                 or -(r.get("eroded_pct", 0.0) > 0)
+                                 or -(r.get("splash_pct", 0.0) > 0)))
         empty = {"ap": 6.0, "rmin": 0.0, "rmax": 0.0, "damage": 0.0,
                  "damage_elem": [0.0] * 5,
                  "heal": 0.0, "element": 0, "ally": False,
                  "kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0,
                  "duration": 0.0, "shield_points": 0.0,
                  "erosion_pct": 0.0, "erosion_duration": 0.0,
+                 "eroded_pct": 0.0, "eroded_elem": 0.0, "splash_pct": 0.0,
                  "parry_ap": 0.0, "parry_mp": 0.0, "parry_duration": 0.0,
                  "parry_trigger_mask": 0.0, "summon_ids": [],
                  "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
@@ -489,7 +492,11 @@ class TouchData:
                         # A priced 776 row retains the slot the same
                         # way (pure erosion rows carry no damage/heal
                         # line; timed rows skip the instant loop).
+                        # Eroded-HP (1092-1096) and shield-splash
+                        # (2850/2851) rows retain the same way.
                         or columns.get("erosion_pct", 0.0) > 0
+                        or columns.get("eroded_pct", 0.0) > 0
+                        or columns.get("splash_pct", 0.0) > 0
                         # A priced parry row (160-163) retains the same
                         # way: spell 2965 is pure 162 with a duration,
                         # so without this clause it would vanish from

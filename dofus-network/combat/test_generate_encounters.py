@@ -33,7 +33,8 @@ from combat.encounter.build_dataset import build as build_dataset_build  # noqa:
 # (live_adapter.FightAdapter.build): the five MECH_TABLES, the TB/TE ticks,
 # the state ids and the summon lines.
 OPTIONAL_MECH_COLUMNS = (
-    "spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
+    "spell_kill", "spell_kill_creatures", "spell_kill_enemy",
+    "spell_kill_summoner", "spell_push", "spell_ap_delta", "spell_mp_delta",
     "spell_duration", "spell_triggered_start_of_turn",
     "spell_triggered_end_of_turn", "spell_state_add", "spell_state_remove",
     "spell_state_duration", "spell_summon_bodies", "spell_summon_hp",
@@ -99,7 +100,8 @@ RANGE_COLUMNS = ("spell_range_delta", "spell_range_spell_delta",
 # columns but not the buff/HoT ones).
 GENERATED_MECH_COLUMNS = OPTIONAL_MECH_COLUMNS + CAST_LIMIT_COLUMNS \
     + PHYSICS_COLUMNS + BUFF_COLUMNS + HOT_COLUMNS + GRID_ALIGN_COLUMNS \
-    + TELEZONE_COLUMNS + RANGE_COLUMNS
+    + TELEZONE_COLUMNS + RANGE_COLUMNS \
+    + ("spell_eroded_pct", "spell_eroded_elem", "spell_splash_pct")
 
 # Columns whose pack shape carries a trailing element axis. Membership in
 # ELEM_COLUMNS is NOT this set: it also holds the scalar summon-damage and
@@ -208,6 +210,9 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
                 if col == "spell_buff_active":
                     want = (pack["hp"].shape[0], cfg.n_actors, cfg.spells,
                             cfg.n_actors)
+                elif col == "spell_kill_creatures":
+                    # w49-killgate F-id vector ([B, N, S, 8], 0-padded)
+                    want = (pack["hp"].shape[0], cfg.n_actors, cfg.spells, 8)
                 elif col in VECTOR_COLUMNS:
                     want = (pack["hp"].shape[0], cfg.n_actors, cfg.spells, 5)
                 else:
@@ -442,6 +447,8 @@ class BossShufflePackTests(unittest.TestCase):
             self.assertIn(col, pack, col)
             if col == "spell_buff_active":
                 want = (b, cfg.n_actors, cfg.spells, cfg.n_actors)
+            elif col == "spell_kill_creatures":
+                want = (b, cfg.n_actors, cfg.spells, 8)
             elif col in VECTOR_COLUMNS:
                 want = (b, cfg.n_actors, cfg.spells, 5)
             else:
@@ -533,12 +540,21 @@ class KitPinTests(unittest.TestCase):
     def test_boss_pack_kill_spell_survives_in_player_kit(self):
         pack = self.enu_boss
         ids = self._player_ids(pack)
-        # Enutrof's only kill spell (6821, also a summon carrier).
-        self.assertTrue(bool((ids == 6821).any(axis=1).all()),
-                        f"kill spell 6821 crowded out: {ids.tolist()}")
+        # INVERTED (w49-killgate Design Z): Enutrof's only 141 spell,
+        # 6821 Living Chest (`a,F4181` + sibling summon 1011), no longer
+        # pins AS A KILL. It still pins via the summon category when it
+        # is the book's best-ranked summon carrier at the picked level;
+        # at the boss-pack level another summon spell outranks it and
+        # 6821 (zero damage rank) is crowded out -- the guaranteed
+        # kill slot was the artifact. Wherever it appears it must price
+        # spell_kill=0 with zeroed gate columns, and no player slot in
+        # the pack may price an enemy kill (no A-mask 141 in the book).
         for b, s in np.argwhere(ids == 6821):
-            self.assertEqual(1.0, float(pack["spell_kill"][b, 0, s]),
-                             "6821 slot must carry spell_kill=1")
+            self.assertEqual(0.0, float(pack["spell_kill"][b, 0, s]),
+                             "6821 slot must carry spell_kill=0 (a,F4181)")
+            self.assertEqual(0.0, float(pack["spell_kill_enemy"][b, 0, s]))
+        self.assertTrue(bool((pack["spell_kill"][:, 0, :] == 0.0).all()),
+                        "enu player kit must price no boss kill")
 
     def test_mixed_heal_and_summon_retained(self):
         # Ecaflip's only heal is 7467 (heal+damage): it counts as
@@ -558,7 +574,14 @@ class KitPinTests(unittest.TestCase):
         self.assertTrue(bool((ids == 4951).any(axis=1).all()),
                         f"pure heal 4951 crowded out: {ids.tolist()}")
         self.assertTrue(bool((pack["spell_heal"][:, 0, :].max(axis=1) > 0).all()))
-        self.assertTrue(bool((pack["spell_kill"][:, 0, :].max(axis=1) == 1.0).all()))
+        # INVERTED (w49-killgate Design Z): every eniripsa 141 is the
+        # summon-replace type (`a,P,F4230` 5471 &c -- no enemy-permitting
+        # mask in the book, killsus section 3), so the player kill
+        # column is all-zero; 5471 still survives in the kit via its
+        # summon carrier.
+        self.assertTrue(bool((ids == 5471).any(axis=1).all()),
+                        f"summon-kill 5471 crowded out: {ids.tolist()}")
+        self.assertTrue(bool((pack["spell_kill"][:, 0, :].max(axis=1) == 0.0).all()))
 
     def test_weapon_and_power_buff_retained_iop_default(self):
         # w49-iopfix, Iop at the GE default player level 20 (fixture:
@@ -973,6 +996,11 @@ class BuildDatasetColumnRegistrationTests(unittest.TestCase):
                 self.assertNotIn(col, data, col)
                 continue
             self.assertIn(col, data, col)
+            if col == "spell_kill_creatures":
+                # w49-killgate F-id vector [8, N, S, 8]
+                self.assertEqual((8, cfg.n_actors, cfg.spells, 8),
+                                 data[col].shape, col)
+                continue
             self.assertEqual((8, cfg.n_actors, cfg.spells), data[col].shape, col)
         # `dist` is emitted pairwise [B, N, N], symmetric with a zero diagonal.
         dist = data["dist"]

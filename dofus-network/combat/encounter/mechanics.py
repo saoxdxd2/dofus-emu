@@ -83,12 +83,15 @@ NAMED_KIND = {
     # `"damage" in body` rule and price as outgoing damage in `encode_level`
     # (1163's shipped 95/63 roll reads 3,040 EV). Wrong direction: honest
     # `other` (unmodelled) beats wrong-direction damage until a DR kind is
-    # sanctioned. 2850 "Shield Splash (#1% of damage inflicted)" is a
+    # sanctioned. 2850/2851 "Shield Splash (#1% of damage inflicted)" is a
     # damage-outcome-scaled shield, not an instant amount, so it is `other`
-    # here and priced nowhere. 164 ("Reduces damage by #1%", percent form
+    # here; the percent rides `splash_columns_for_effects` below into the
+    # env's physics-only `spell_splash_pct` table (env.SPLASH_TABLES).
+    # 164 ("Reduces damage by #1%", percent form
     # of the same sentence) joins the set on the same semantics
     # (battle_solver.PROTECTION_EFFECT_KINDS groups it the same way).
     105: "other", 164: "other", 265: "other", 1163: "other", 2850: "other",
+    2851: "other",
     # Shield grants (1040 flat, 1039 % of HP, 2849 % of level): no KINDS
     # entry fits without lying (`stat_up` would apply a % modifier, `heal`
     # would land on HP), so the kind label is `other` and the amount rides
@@ -105,6 +108,18 @@ NAMED_KIND = {
     # `EROSION_EFFECTS` set below and arms the env's physics-only
     # `spell_erosion_*` tables (env.EROSION_TABLES).
     776: "other",
+    # Eroded-HP damage (1092-1096 "#1% of the target's eroded HP inflicted
+    # as <element> damage", category 2): the templates carry the word
+    # "damage", so the generic fallthrough typed them `damage` and the
+    # dice read as a flat hit -- a % of a runtime erosion pool is not a
+    # flat amount. Settled `other` here like the shield ids; the percent
+    # + element ride `eroded_columns_for_effects` below into the env's
+    # physics-only `spell_eroded_*` tables (env.ERODED_TABLES). 1204
+    # (best-element twin) stays unsettled and unpriced: its element is
+    # the caster-stat channel owned by the best-element wave, and
+    # row-building carries no caster stats to pick it with.
+    1092: "other", 1093: "other", 1094: "other", 1095: "other",
+    1096: "other",
     # AP/MP parry (160 "+# AP Parry" char27, 161 "+# MP Parry" char28 -- the
     # dodgePA/dodgePM boosts; 162 "-# AP Parry", 163 "-# MP Parry" -- the
     # deboosts, client `ACTION_CHARACTER_DEBOOST_ACTION_POINTS_LOST_DODGE`
@@ -244,6 +259,33 @@ SHIELD_EFFECTS = SHIELD_FLAT_EFFECTS | SHIELD_PCT_HP_EFFECTS | SHIELD_PCT_LEVEL_
 EROSION_EFFECT = 776
 EROSION_EFFECTS = frozenset({EROSION_EFFECT})
 
+# Eroded-HP damage (w49-indirect): 1092-1096
+# ACTION_CHARACTER_LIFE_POINTS_LOST_BASED_ON_TARGET_MISSING_MAX_LIFE_*
+# (client script.js:49287-91 enum, :66863 TARGET_EROSION_DAMAGE set,
+# :87163 damage calc): a cast pays `pct`% of the target's eroded HP
+# (base max minus effective max -- the env's `erosion_total`) as that
+# row's element damage, through resistance and with no caster-power
+# scaling in the client formula (`n(K, erosionPercent, resist, share)`
+# at :87163 takes the resist percent, not the power stat). Element
+# index is env order (neutral 0, earth 1, fire 2, water 3, air 4);
+# 1094 (Iop Sword of Fate 8293) is Fire. Kind label `other` (see
+# NAMED_KIND); amount + element ride `eroded_columns_for_effects`
+# below into the env's physics-only `spell_eroded_pct` /
+# `spell_eroded_elem` tables. 1204 (best element) is excluded: no
+# caster-stat channel at row-build (see the 1200 note below).
+ERODED_ELEMENT = {1092: 0, 1093: 4, 1094: 2, 1095: 3, 1096: 1}
+ERODED_EFFECTS = frozenset(ERODED_ELEMENT)
+
+# Shield Splash (2850/2851 "#1% of damage inflicted", forceMinMax,
+# boost): on a landed hit the caster gains shield points equal to
+# that percent of the damage the cast inflicts (client enum
+# ACTION_FIGHT_SPLASH_SHIELD = 2851, script.js:49356; the preview
+# handler for the pair rides the damage calc's buff switch, and no
+# shipped row carries both splash ids). Kind label `other` (see
+# NAMED_KIND); the percent rides `splash_columns_for_effects` below
+# into the env's physics-only `spell_splash_pct` table, paid beside
+# the steal heal-back (env SPLASH_TABLES).
+SPLASH_EFFECTS = frozenset({2850, 2851})
 # AP/MP parry ids (160/161 boosts, 162/163 deboosts; characteristics
 # 27/28, `forceMinMax` in `class_Effects`): kind label `other` (see
 # NAMED_KIND); the signed amount, the row's own duration, and the
@@ -504,14 +546,15 @@ EXECUTE_EXPANDABLE_EFFECTS = frozenset(
     eid for eid in EXECUTE_SPELL_FRAMES if eid not in EXECUTE_DEFERRED_EFFECTS)
 EXECUTE_SPELL_EFFECTS = frozenset(EXECUTE_SPELL_FRAMES)
 
-# Provenance stamp on execute-rider KILL rows: expansion appends shallow
-# copies of executed levels' 141 rows carrying `EXEC_RIDER_TAG`, so the
-# pricers can tell a parent row from an inlined rider after flattening
-# (row-builds expand once and downstream pricers usually read the flat
-# list with no resolver left to re-derive provenance from -- see
-# `effect_prices_kill`). Only 141 rows are stamped/copied: every other
-# rider row passes through verbatim (identity and equality preserved),
-# and the kill predicate is the sole consumer of the stamp.
+# Provenance stamp on execute-rider KILL rows (w49-killpricefix, ported and
+# extended by w49-killgate): expansion appends shallow copies of executed
+# levels' 141 rows carrying `EXEC_RIDER_TAG`, so the pricers can tell a
+# parent row from an inlined rider after flattening (row-builds expand
+# once and downstream pricers usually read the flat list with no resolver
+# left to re-derive provenance from -- see `effect_prices_kill`). Only 141
+# rows are stamped/copied: every other rider row passes through verbatim
+# (identity and equality preserved), and the kill predicates are the sole
+# consumers of the stamp.
 EXEC_RIDER_TAG = "_exec_rider"
 KILL_EFFECT_ID = 141
 
@@ -861,6 +904,65 @@ def erosion_columns_for_effects(effects) -> Dict[str, float]:
             continue
         out["erosion_pct"] += amount
         out["erosion_duration"] = float(int(effect.get("duration") or 0))
+    return out
+
+
+def eroded_columns_for_effects(effects) -> Dict[str, float]:
+    """Eroded-HP damage percent + element one cast carries (1092-1096).
+
+    Returns `{"eroded_pct", "eroded_elem"}` in percent points / env
+    element index -- the row keys the adapters stage into the env's
+    `spell_eroded_pct` / `spell_eroded_elem` tables. Pricing mirrors
+    `erosion_columns_for_effects`: `_shield_base_roll`'s forceMinMax
+    reading in either key convention (every shipped row is a fixed
+    side-0 percent: 8293's 1094 ships 22/0). Multiple priced rows sum
+    their percents (the shield/buff multiple-row rule); the element
+    is the largest-percent row's (no shipped level mixes elements).
+    Sentinel/zero rows price nothing. Crit lines are not blended:
+    like heal/shield, the normal line's amount is the row's.
+    """
+    out = {"eroded_pct": 0.0, "eroded_elem": 0.0}
+    _best = -1.0
+    for effect in effects or []:
+        eid = effect.get("effectId")
+        if eid is None:
+            eid = effect.get("effect_id")
+        eid = int(eid or -1)
+        if eid not in ERODED_ELEMENT:
+            continue
+        amount = _shield_base_roll(effect)
+        if amount <= 0:
+            continue
+        out["eroded_pct"] += amount
+        if amount >= _best:
+            _best = amount
+            out["eroded_elem"] = float(ERODED_ELEMENT[eid])
+    return out
+
+
+def splash_columns_for_effects(effects) -> Dict[str, float]:
+    """Shield-splash percent one cast carries (2850/2851).
+
+    Returns `{"splash_pct"}` in percent points -- the row key the
+    adapters stage into the env's `spell_splash_pct` table. Pricing
+    mirrors `erosion_columns_for_effects` (forceMinMax EV via
+    `_shield_base_roll`, either key convention; shipped rows are
+    fixed side-0 percents: Rogue Strategy 8577 ships 50, Bellaphone
+    Nogdra 13769 ships 200, Chillgust/Lagoon ship 40). Multiple
+    priced rows sum their percents; sentinel/zero rows price
+    nothing. Crit lines are not blended (the normal line's row).
+    """
+    out = {"splash_pct": 0.0}
+    for effect in effects or []:
+        eid = effect.get("effectId")
+        if eid is None:
+            eid = effect.get("effect_id")
+        if int(eid or -1) not in SPLASH_EFFECTS:
+            continue
+        amount = _shield_base_roll(effect)
+        if amount <= 0:
+            continue
+        out["splash_pct"] += amount
     return out
 
 
@@ -1474,43 +1576,146 @@ def mask_code(target_mask: Any) -> int:
     return zlib.crc32(str(target_mask or "").encode()) % MASK_CODES if target_mask else -1
 
 
-def effect_prices_kill(effect: Dict[str, Any], classified_kill: bool) -> bool:
+# --- Kill-mask decode (w49-killgate) ---------------------------------------
+# Effect 141 ("kill the target") is gated in the client by `target_mask`
+# (`verifySpellEffectMask`, script.js:66354-66478): a category token must
+# admit the target (opposing monster `AM`, opposing summon `AIJ`, opposing
+# player `AHL`, allies `a...`, self `caC` -- :66382 regex filter, no match
+# -> false at :66388), then every detailed token must hold: `F<n>` creature
+# id (`:66435-36`, multiple F tokens OR together into `I.F`), `P` summoner
+# relation (`:66448-49`), `v<n>`/`V<n>` HP% (`:66451-55`). The mask used to
+# reach pricing only as the opaque `mask_code` hash above, so every 141
+# priced an unconditional enemy kill (killsus REPORT.md sections 1/4). The
+# helpers below decode exactly the tokens the env kill gate and the kit
+# pins need; `v`/`V` HP% tokens are deliberately not decoded here (5
+# shipped kill rows carry them, none in a player book -- REPORT.md
+# section 3 -- and the env has no HP%-kill pricing channel today).
+KILL_CREATURE_SLOTS = 8       # env `spell_kill_creatures` trailing width (max shipped F count is 6)
+_KILL_ENEMY_TOKENS = frozenset({"A", "M"})   # opposing-actor category tokens: A (any foe), M (enemy monster)
+
+
+def kill_mask_tokens(target_mask: Any) -> Tuple[str, ...]:
+    """Comma-split mask tokens with the client's `#` (all-states) marker and
+    per-token `*` (caster-side) prefix stripped (script.js:66374, :66409)."""
+    return tuple(tok.strip().lstrip("*")
+                 for tok in str(target_mask or "").replace("#", "").split(",")
+                 if tok.strip())
+
+
+def _mask_token_alpha(token: str) -> str:
+    alpha = ""
+    for ch in token:
+        if ch.isalpha():
+            alpha += ch
+        else:
+            break
+    return alpha
+
+
+def kill_mask_creature_ids(target_mask: Any) -> Tuple[int, ...]:
+    """`F<n>` creature ids in mask order (script.js `F` case: OR over tokens)."""
+    out = []
+    for tok in kill_mask_tokens(target_mask):
+        if _mask_token_alpha(tok) == "F":
+            digits = tok[1:]
+            if digits.isdigit():
+                out.append(int(digits))
+    return tuple(out)
+
+
+def kill_mask_permits_enemy(target_mask: Any) -> bool:
+    """True when a category token admits an opposing actor: `A` (any foe) or
+    `M` (enemy monster, script.js:66382 "AM" verbatim). Lowercase `a`/`m`
+    are the ally-side twins and never permit. A token like `AM` does not
+    count -- the client regex `^[AM][0-9]*$` rejects it as a category too."""
+    return any(_mask_token_alpha(tok) in _KILL_ENEMY_TOKENS
+               for tok in kill_mask_tokens(target_mask))
+
+
+def kill_mask_has_summoner(target_mask: Any) -> bool:
+    """True when a `P` token requires the summoner relation (script.js:66448:
+    target is self, own summon, or summon-of-summon of the caster)."""
+    return any(_mask_token_alpha(tok) == "P"
+               for tok in kill_mask_tokens(target_mask))
+
+
+def effect_prices_kill(effect: Dict[str, Any], classified_kill: bool,
+                       mask: Any = None, *, require_enemy: bool = False) -> bool:
     """Whether one effect row already classified as a kill (effect 141, by
     id or by vocabulary kind) prices the env's `kill`/`spell_kill` column.
     The single mask/delay-aware predicate shared by both pricers
     (`mechanic_columns`, `live_adapter.mechanic_columns_jsonl`), the
     player-kit kill pin and the enemy-kit condition retention:
 
-    * Direct rows (141 on the priced level itself, untagged) price exactly
-      as before, whatever their mask/delay: the shipped direct-141 pins
-      ride this leg (Enutrof 6821's direct `a,F4181` row, spell 186's
-      direct `a,P,F282` row).
-    * Rider rows (792/1160-inlined, stamped `EXEC_RIDER_TAG` by expansion)
-      price ONLY when they can kill the target at cast: `delay == 0` AND
-      a target mask that permits enemy targeting. The mask decode is the
-      traced one the settled rows carry (the `live_adapter` ally-flip
-      notes over the shipped census): token `A` is the victim/enemy side
-      -- damage 96-100 and steals 91-95/320 wear it, 776's victim-`A`
-      rows are hostile -- while `a`/`C` are caster-side (117 wears `a`,
-      281/294/282 wear `C`, buff/heal rows wear `a`/`C`). So `a,A`
-      permits (Glutination 1164's direct-cast kill stays kill), bare
-      `a`/`C` and state-filter-only masks (`a,F115,...`, spell 426 via
-      rider 3932) do not. Delay > 0 rider rows fire turns later on their
-      own trigger, not at cast: Sram Double's executed 7629 row (141,
-      mask `a`, delay 3 -- the double's own death/explosion frame,
-      mobmechanics REPORT.md §B) must not price a cast-time kill on the
-      parent target (spells 391/462 carried exactly that fake pin).
+    * Pricing AND pin/retention eligibility (`require_enemy=True`, the
+      mode every caller now uses -- w49-killgate addendum, Design Z per
+      the killsus fix direction): the mask must permit an ENEMY actor
+      (`kill_mask_permits_enemy` -- `A`/`M` category token; `v`/`V` HP%
+      riders on such a token, e.g. `A,V99`, still count, documented
+      residual). Summon-replace kills (`a`/`P`/`F`-own, e.g. foggernaut
+      3212 `a,F3287`) price `spell_kill=0`: in the env their only legal
+      target is the caster's own summon pool, never an opposing actor
+      (the client category gate rejects opposing targets before `F`/`P`
+      are even evaluated), so a retained 1.0 would only feed the policy
+      observation and the heuristic credit a kill that can never fire.
+      Rider rows (792/1160-inlined, stamped `EXEC_RIDER_TAG` by
+      expansion) additionally need `delay == 0` -- Sram Double's executed
+      7629 row (141, mask `a`, delay 3, the double's own death frame)
+      must not price a cast-time kill on the parent target
+      (w49-killpricefix). An empty/unknown mask keeps the legacy direct
+      permit (synthetic rows ship mask-less; riders still need an
+      explicit enemy token under the rule above). The env kill gate
+      (`env._kill_fires`) remains as the per-target defence for priced
+      rows whose mask restricts further (`A,F<id>`, any `P` token).
+    * `require_enemy=False` keeps the pre-gate direct-row permit for
+      callers that only ask "is this classified a kill at all".
 
-    Either key convention reads (`target_mask` jsonl / `targetMask` raw;
-    `delay` in both)."""
+    `mask` is the fallback mask when the row itself carries none (either
+    key convention reads: `target_mask` jsonl / `targetMask` raw; callers
+    pass the spell/level row's `masks` field -- traced: jsonl levels carry
+    the mask per effect, so the fallback only fires on synthetic rows)."""
     if not classified_kill or not isinstance(effect, dict):
         return False
-    if not effect.get(EXEC_RIDER_TAG):
-        return True
-    if _int_field(effect, "delay"):
-        return False
-    mask = effect.get("target_mask") or effect.get("targetMask") or ""
-    return "A" in {tok.strip() for tok in str(mask).split(",")}
+    raw = (effect.get("target_mask") or effect.get("targetMask")
+           or mask or "")
+    if effect.get(EXEC_RIDER_TAG):
+        if _int_field(effect, "delay"):
+            return False
+        return kill_mask_permits_enemy(raw)
+    if require_enemy and str(raw).strip():
+        return kill_mask_permits_enemy(raw)
+    return True
+
+
+def kill_mask_columns(effects: Any, is_priced_kill: Any) -> Dict[str, Any]:
+    """Env kill-gate columns off the PRICED kill rows of one level:
+    `kill_creatures` (the `F<n>` union in first-seen order, capped at
+    `KILL_CREATURE_SLOTS` -- shipped max is 6), `kill_enemy` (any priced
+    row's mask permits an enemy actor) and `kill_summoner` (any priced
+    row carries `P`). `is_priced_kill(effect)` is the caller's classifier
+    ANDed with `effect_prices_kill`, so a delayed/self-frame rider 141
+    contributes nothing (its unpriced kill must not gate the direct row).
+    A priced row with an empty mask sets `kill_enemy` (unknown mask =
+    legacy permit, the pricer precedent above)."""
+    creatures: List[int] = []
+    enemy = 0.0
+    summoner = 0.0
+    for e in effects or []:
+        if not isinstance(e, dict) or not is_priced_kill(e):
+            continue
+        raw = e.get("target_mask") or e.get("targetMask") or ""
+        if not str(raw).strip():
+            enemy = 1.0
+            continue
+        for cid in kill_mask_creature_ids(raw):
+            if cid not in creatures and len(creatures) < KILL_CREATURE_SLOTS:
+                creatures.append(cid)
+        if kill_mask_permits_enemy(raw):
+            enemy = 1.0
+        if kill_mask_has_summoner(raw):
+            summoner = 1.0
+    return {"kill_creatures": creatures, "kill_enemy": enemy,
+            "kill_summoner": summoner}
 
 
 def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
@@ -1589,6 +1794,12 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
         # `erosion_columns_for_effects`): percent points + the row's
         # own duration, carried for `columns_from_record` to emit.
         **erosion_columns_for_effects(expanded),
+        # Eroded-HP damage (1092-1096) + shield splash (2850/2851) off
+        # the same expanded list (see `eroded_columns_for_effects` /
+        # `splash_columns_for_effects`); exec-carried rows lump onto
+        # the parent (the range/buff attribution residual).
+        **eroded_columns_for_effects(expanded),
+        **splash_columns_for_effects(expanded),
         # Parry deltas off the expanded normal list (160-163; see
         # `parry_columns_for_effects`): signed AP/MP parry, the row's
         # own duration, and the damage-readiness element mask.
@@ -1963,7 +2174,9 @@ def mechanic_columns(level: Dict[str, Any],
     mechanic-max duration above and zero ticks.
     """
     vocab = vocab or MechanicVocabulary({})
-    out = {"kill": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
+    out = {"kill": 0.0, "kill_creatures": [], "kill_enemy": 0.0,
+           "kill_summoner": 0.0, "push": 0.0, "ap_delta": 0.0, "mp_delta": 0.0,
+           "duration": 0.0,
            "shield_points": shield_points_for_effects(
                level.get("effects") or [], caster_level, caster_max_hp),
            "duration_cut": 0.0, "dispel_spell": 0.0, "dispel_all": 0.0,
@@ -1980,8 +2193,9 @@ def mechanic_columns(level: Dict[str, Any],
            "zone_elem": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
            "cast_in_diagonal": 0.0,
            "erosion_pct": 0.0, "erosion_duration": 0.0,
-            "parry_ap": 0.0, "parry_mp": 0.0, "parry_duration": 0.0,
-            "parry_trigger_mask": 0.0}
+           "eroded_pct": 0.0, "eroded_elem": 0.0, "splash_pct": 0.0,
+           "parry_ap": 0.0, "parry_mp": 0.0, "parry_duration": 0.0,
+           "parry_trigger_mask": 0.0}
     expanded = _expanded_effects(level, level_resolver)
     # Range-modifier family (see `range_columns_for_effects`): caster delta
     # gated on this level's explicit rangeCanBeBoosted, per-spell delta /
@@ -2015,6 +2229,10 @@ def mechanic_columns(level: Dict[str, Any],
     # Erosion bonus (776) off the same expanded list; exec-carried
     # rows lump onto the parent (the range/buff attribution residual).
     out.update(erosion_columns_for_effects(expanded))
+    # Eroded-HP damage (1092-1096) + shield splash (2850/2851) off
+    # the same expanded list, lumped the same way.
+    out.update(eroded_columns_for_effects(expanded))
+    out.update(splash_columns_for_effects(expanded))
     # Parry deltas (160-163) off the same expanded list; exec-carried
     # rows lump onto the parent (the same attribution residual).
     out.update(parry_columns_for_effects(expanded))
@@ -2068,8 +2286,12 @@ def mechanic_columns(level: Dict[str, Any],
             out["cooldown_set"] = float(effect.get("value") or 0)
         if kind == "kill":
             # Mask/delay-aware kill pricing (see `effect_prices_kill`):
-            # a self-frame/delayed execute rider (Double 7629) prices 0.
-            if effect_prices_kill(effect, True):
+            # enemy-permitting masks only -- summon-replace rows
+            # (`a,F3287` &c) and self-frame/delayed execute riders
+            # (Double 7629) price 0; the env gate still decides
+            # per-target on the priced rows (`A,F<id>` &c).
+            if effect_prices_kill(effect, True, mask=level.get("masks"),
+                                  require_enemy=True):
                 out["kill"] = 1.0
         elif kind == "push":
             out["push"] += amount
@@ -2083,6 +2305,19 @@ def mechanic_columns(level: Dict[str, Any],
             out["mp_delta"] -= amount
         elif kind == "mp_gain":
             out["mp_delta"] += amount
+    # Env kill-gate columns off the priced kill rows (see
+    # `kill_mask_columns`): the `F<n>` creatures / enemy / summoner mask
+    # decode the env gate reads per cast. Priced = classified kill AND
+    # `effect_prices_kill`, so an unpriced rider contributes nothing.
+    def _is_priced_kill(e: Dict[str, Any]) -> bool:
+        eid = int(e.get("effectId") or -1)
+        kind_e = vocab.kind.get(eid) or classify_effect(
+            {"id": eid, "descriptionId": "", "category": 0, "bonusType": 0,
+             "characteristic": 0})
+        return kind_e == "kill" and effect_prices_kill(
+            e, True, require_enemy=True)
+
+    out.update(kill_mask_columns(expanded, _is_priced_kill))
     split, tick_state = _triggered_state_and_partition(level, level_resolver)
     out.update(tick_state)
     tick = (split[1] or split[2]) if split else None
@@ -2126,6 +2361,16 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
     _erosion_fb = (erosion_columns_for_effects(rec.get("effects") or [])
                    if rec.get("effects") is not None
                    and rec.get("erosion_pct") is None else None)
+    # Eroded-HP / shield-splash fallbacks, same shape as the erosion
+    # fallback above: explicit record keys win, a level-shaped record
+    # carrying raw `effects` but no keys prices off the rows, anything
+    # else reads honest 0 (official prose prices none of these).
+    _eroded_fb = (eroded_columns_for_effects(rec.get("effects") or [])
+                  if rec.get("effects") is not None
+                  and rec.get("eroded_pct") is None else None)
+    _splash_fb = (splash_columns_for_effects(rec.get("effects") or [])
+                  if rec.get("effects") is not None
+                  and rec.get("splash_pct") is None else None)
     # Parry fallback, same shape: an explicit record key wins
     # (`encode_level` always carries them); a level-shaped record
     # carrying raw `effects` but no keys prices 160-163 off the rows;
@@ -2147,8 +2392,34 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         tick = (split[1] or split[2]) if split else None
         if tick_duration is None and tick:
             tick_duration = float(tick[2])
+    # Kill-gate fallback, same shape: explicit record keys win
+    # (`encode_level` carries them once its own pricers run); a
+    # level-shaped record carrying raw `effects` but no keys prices the
+    # gate columns off its priced 141 rows; anything else -- official
+    # prose, whose sentence carries no mask -- prices the legacy permit
+    # (`kill_enemy` = the kill itself: mask unknown, env gate passes
+    # exactly as the pre-gate fight did).
+    _kill_gate_fb = (kill_mask_columns(
+        rec.get("effects") or [],
+        lambda e: _int_field(e, "effectId", "effect_id", default=-1)
+        == KILL_EFFECT_ID and effect_prices_kill(e, True, require_enemy=True))
+        if rec.get("effects") is not None
+        and rec.get("kill_enemy") is None else None)
+    _kill_legacy_enemy = (1.0 if (k[KIND_INDEX["kill"]]
+                                  if KIND_INDEX["kill"] < len(k) else 0)
+                          else 0.0)
     out = {
         "kill": 1.0 if (k[KIND_INDEX["kill"]] if KIND_INDEX["kill"] < len(k) else 0) else 0.0,
+        "kill_creatures": (list(rec["kill_creatures"])
+                           if rec.get("kill_creatures") is not None
+                           else (_kill_gate_fb or {}).get("kill_creatures", [])),
+        "kill_enemy": float(rec["kill_enemy"]
+                            if rec.get("kill_enemy") is not None
+                            else (_kill_gate_fb or {}).get("kill_enemy",
+                                                          _kill_legacy_enemy)),
+        "kill_summoner": float(rec["kill_summoner"]
+                               if rec.get("kill_summoner") is not None
+                               else (_kill_gate_fb or {}).get("kill_summoner", 0.0)),
         "push": count("push") - count("pull"),
         "ap_delta": count("ap_gain") - count("ap_loss"),
         "mp_delta": count("mp_gain") - count("mp_loss"),
@@ -2164,6 +2435,17 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         "erosion_duration": float(rec.get("erosion_duration")
                                   if rec.get("erosion_duration") is not None
                                   else (_erosion_fb or {}).get("erosion_duration", 0.0) or 0.0),
+        # Eroded-HP damage (1092-1096) + shield splash (2850/2851) off
+        # the record, explicit keys winning like erosion above.
+        "eroded_pct": float(rec.get("eroded_pct")
+                            if rec.get("eroded_pct") is not None
+                            else (_eroded_fb or {}).get("eroded_pct", 0.0) or 0.0),
+        "eroded_elem": float(rec.get("eroded_elem")
+                             if rec.get("eroded_elem") is not None
+                             else (_eroded_fb or {}).get("eroded_elem", 0.0) or 0.0),
+        "splash_pct": float(rec.get("splash_pct")
+                            if rec.get("splash_pct") is not None
+                            else (_splash_fb or {}).get("splash_pct", 0.0) or 0.0),
         # Parry deltas off the record (160-163): explicit keys win,
         # else the effects fallback above, else honest 0.
         "parry_ap": float(rec.get("parry_ap")

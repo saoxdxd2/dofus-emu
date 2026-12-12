@@ -1179,12 +1179,17 @@ class KillPricingPredicateTests(unittest.TestCase):
         return self._columns(parent, [self._kill_row(mask, delay)])
 
     def test_direct_rows_price_regardless_of_mask_and_delay(self):
-        # Direct leg is the pre-existing price, unchanged: a 141 on the
-        # priced level itself (Glutination `a,A`/0 shape and a delayed
-        # direct shape alike) prices kill 1.
+        # INVERTED by the w49-killgate superset: `mechanic_columns`
+        # calls the predicate with require_enemy=True, so a direct 141
+        # prices 1 only with an enemy-permitting mask (Glutination
+        # `a,A`/0 shape); a delayed direct row on a self-side mask
+        # (`a`, delay 3) prices 0. The helper's legacy direct permit
+        # survives only at require_enemy=False (pinned in
+        # test_unexpanded_exec_and_unclassified_rows_price_zero's
+        # direct `A` check and test_killgate's predicate pins).
         self.assertEqual(1.0, self._columns(
             [self._kill_row("a,A", 0)])["kill"])
-        self.assertEqual(1.0, self._columns(
+        self.assertEqual(0.0, self._columns(
             [self._kill_row("a", 3)])["kill"])
 
     def test_double_shaped_rider_prices_zero(self):
