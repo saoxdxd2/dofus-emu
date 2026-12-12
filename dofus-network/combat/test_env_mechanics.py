@@ -2321,7 +2321,11 @@ class ShieldAbsorbTests(unittest.TestCase):
         self.assertIn("shield", state)
         state = step(state, act(spell=1, target=1), tables, CFG)   # enemy shields
         self.assertEqual((100.0, 25.0), _hp_shield(state, 1))
-        for want_shield, want_hp in ((15.0, 100.0), (5.0, 100.0), (0.0, 95.0)):
+        # Fidelity1 (E): each hit erodes on its PRE-shield nominal, so
+        # even fully-shielded hits book 1.0 erosion -- the ceiling
+        # drops 100 -> 99 -> 98 -> 97 and HP clips to it at the
+        # boundary (pre-change pins read hp 100/100/95 here).
+        for want_shield, want_hp in ((15.0, 99.0), (5.0, 98.0), (0.0, 93.0)):
             state = step(state, act(spell=0, target=1), tables, CFG)           # player hits
             self.assertEqual((want_hp, want_shield), _hp_shield(state, 1),
                              "shield must deplete before HP moves")
@@ -2397,7 +2401,9 @@ class ShieldTickAbsorbTests(unittest.TestCase):
         state = step(state, act(spell=0, target=0), tables, CFG)  # enemy arms TE on player
         self.assertEqual((100.0, 0.0), _hp_shield(state, 0))     # no tick at the caster's close
         state = step(state, act(spell=1, target=0), tables, CFG)  # player shields; TE tick at own close
-        self.assertEqual((100.0, 5.0), _hp_shield(state, 0))
+        # Fidelity1 (E): the tick erodes on its pre-shield 10 (1.0), so
+        # the ceiling drops to 99 and HP clips there (was 100.0).
+        self.assertEqual((99.0, 5.0), _hp_shield(state, 0))
 
 
 class ShieldSequentialTests(unittest.TestCase):
@@ -2435,7 +2441,9 @@ class ShieldSequentialTests(unittest.TestCase):
                 hit_done = True
                 break
         self.assertTrue(shield_done and hit_done)
-        self.assertEqual((100.0, 15.0), _hp_shield(state, 1),
+        # Fidelity1 (E): pre-shield erosion (1.0) drops the ceiling to
+        # 99 and HP clips there (was 100.0).
+        self.assertEqual((99.0, 15.0), _hp_shield(state, 1),
                          "sequential hit must absorb into shield before HP")
 ME_CFG = Config(allies=1, enemies=1, spells=1, max_rounds=8, max_dist=12,
                 casts_per_turn=4)
@@ -5911,9 +5919,11 @@ class ZoneEnvTests(unittest.TestCase):
                                  elem=2)
         state = step(state, self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
         self.assertEqual(land, self._cell(state, 1),
-                         "unwalkable (3,0) stops the slide on (2,0)")
-        # Trap first: floor(30 * 0.5) = 15; collision: flat 50 neutral.
-        self.assertAlmostEqual(200.0 - 15.0 - 50.0, self._hp(state, 1))
+                         "slide stops ON the trap cell (2,0)")
+        # Trapchain pin (was 200-15-50): the in-slide mark stop
+        # consumes the push force, so no collision damage.
+        # Trap only: floor(30 * 0.5) = 15.
+        self.assertAlmostEqual(200.0 - 15.0, self._hp(state, 1))
         self.assertEqual(0, self._zone_at(state, "zone_kind_cell", land))
 
     def _seed_carried(self, state, rider, carrier):
@@ -5977,18 +5987,22 @@ class ZoneEnvTests(unittest.TestCase):
                                "the trap fires on the rider")
         self.assertEqual(0, self._zone_at(state, "zone_kind_cell", land))
 
-    def test_swap_landing_on_trap_fires(self):
+    def test_swap_landing_on_trap_does_not_fire(self):
+        # Trapchain amendment pin (was ..._fires): swap-onto a
+        # trap cell does NOT trigger it (ExchangePositions). The
+        # swap still happens; the trap stays armed.
         arena, aid, base, cells, spec, tables, cfg = self._pair(999906)
         self._set(tables, "spell_swap", 0, 0, 1.0)
         state = initial_state(spec, tables, cfg)
         # Trap owned by slot0 sitting on slot0's cell: the swap puts
-        # the enemy there, and the positional landing fires it.
+        # the enemy there, but swap landings never trigger marks.
         state = self._seed_zone(state, cells[0], kind=1, owner=0, dmg=33.0)
         state = step(state, self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
         self.assertEqual(cells[1], self._cell(state, 0))
         self.assertEqual(cells[0], self._cell(state, 1))
-        self.assertAlmostEqual(200.0 - 33.0, self._hp(state, 1))
-        self.assertEqual(0, self._zone_at(state, "zone_kind_cell", cells[0]))
+        self.assertAlmostEqual(200.0, self._hp(state, 1))
+        self.assertEqual(1, self._zone_at(state, "zone_kind_cell", cells[0]),
+                         "trap survives the swap armed")
 
     # -- glyph ticks -----------------------------------------------------------
 
