@@ -271,6 +271,47 @@ SHIELD_TABLES = ("spell_shield",)
 # The bonus state itself (`erosion_bonus`/`erosion_rounds`) exists on
 # every erosion board so a hand-built state can carry a bonus directly.
 EROSION_TABLES = ("spell_erosion_pct", "spell_erosion_duration")
+# AP/MP parry pools (effects 160-163; mechanics.PARRY_EFFECTS): a cast
+# carrying `spell_parry_ap`/`spell_parry_mp` (signed dodgePA/dodgePM
+# deltas, char27/28) arms a per-target pool -- `parry_ap`/`parry_mp`
+# summed deltas, `parry_rounds` holder turns (-1 permanent;
+# `spell_parry_duration`, falling back to `spell_duration`), and
+# `parry_trigger_mask`, the element bitmask (env order) priced from
+# the row's own client `triggers` readiness field (mechanics.
+# parry_trigger_mask: bare `D` = all elements, `DN|DE|DF|DA` on
+# spell 2965 = every element but Water, `I` instant = mask 0).
+# Physics-only like SHIELD_TABLES: NOT in MECH_TABLES, `observe`
+# never emits them and the width is unchanged. Presence-gated: no
+# parry table (and no parry state carried in), no pool arrays, and
+# the fight plays bit-for-bit as before -- a legacy pack whose 2965
+# row still prices `spell_ap_delta=-10` keeps that (mispriced) drain.
+#
+# TRIGGER SEMANTICS (the reactive half, instant-cast sites only):
+# when a parry holder is hit by a landed hostile instant cast whose
+# post-resist scalar damage is positive and whose dominant element
+# bit is set in the holder's mask, the ATTACKER takes the pool's
+# signed AP/MP deltas through the existing ap_mod/mp_mod machinery
+# (additive pool, immediate current-AP clamp, shared mod_rounds
+# refreshed to the pool's armed (original row) duration -- see
+# `_parry_on_hit`). Shipped triggered rows are all debuffs
+# (162/163), so the signed rule punishes; a hypothetical triggered
+# boost row would grant instead -- one rule, no sign special-case.
+# Fires once per cast repetition (the env's one scalar hit per cast;
+# a multi-element spell still fires once, on its dominant element),
+# evaluated BEFORE this cast's own parry arm (the erosion arm-after-
+# own-hit precedent, so a damage+parry cast cannot self-trigger).
+# Trap/glyph/zone payloads, TB/TE ticks, summon-pool strikes,
+# collision damage and boss-rule reflect do NOT fire it: the client
+# readiness field is a spell-damage trigger, and shipped triggered
+# parry rows are instant-cast rows (2965, 1064). The pool ticks and
+# expires on the holder's acted boundary like the buff pools; death
+# clears it. Instant (`I`) rows arm a mask-0 pool that never fires --
+# the env carries no dodgePA/PM roll for AP/MP loss (1079/1080 price
+# guaranteed here too), so their dodge modifier is documented inert.
+PARRY_TABLES = ("spell_parry_ap", "spell_parry_mp", "spell_parry_duration",
+                "spell_parry_trigger_mask")
+PARRY_STATE_KEYS = ("parry_ap", "parry_mp", "parry_rounds",
+                    "parry_duration", "parry_trigger_mask")
 # Invisibility (effect 150, w49-invisimpl per invisspec REPORT.md §1.5):
 # a dedicated rounds pool beside the erosion scalar pool, NOT the
 # effect-950 `state_id` slot (single/id-overwriting, holder-ticked) and
@@ -2716,6 +2757,16 @@ def initial_state(spec: Dict[str, jax.Array],
         state["erosion_total"] = jnp.zeros((batch, cfg.n_actors))
         state["erosion_bonus"] = jnp.zeros((batch, cfg.n_actors))
         state["erosion_rounds"] = jnp.zeros((batch, cfg.n_actors))
+    if any(key in tables for key in PARRY_TABLES):
+        # Parry pools (see PARRY_TABLES): presence-gated like the buff
+        # pools, so a corpus without the columns has no pool arrays
+        # and plays bit-for-bit as before; a resumed hand-built state
+        # carrying the keys re-arms the gate in `step`.
+        state["parry_ap"] = jnp.zeros((batch, cfg.n_actors))
+        state["parry_mp"] = jnp.zeros((batch, cfg.n_actors))
+        state["parry_rounds"] = jnp.zeros((batch, cfg.n_actors))
+        state["parry_duration"] = jnp.zeros((batch, cfg.n_actors))
+        state["parry_trigger_mask"] = jnp.zeros((batch, cfg.n_actors))
     if getattr(cfg, "contrat", True) and "spell_ids" in tables:
         # Contrat state (see the CONTRAT_* block): presence-gated on the
         # spell-id carriage a 8731 cast is recognised through, so a
@@ -2981,6 +3032,10 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("shield", "spell_shield", 0.0),
             ("erosion_pct", "spell_erosion_pct", 0.0),
             ("erosion_duration", "spell_erosion_duration", 0.0),
+            ("parry_ap", "spell_parry_ap", 0.0),
+            ("parry_mp", "spell_parry_mp", 0.0),
+            ("parry_duration", "spell_parry_duration", 0.0),
+            ("parry_trigger_mask", "spell_parry_trigger_mask", 0.0),
             ("max_cast_turn", "spell_max_cast_turn", 0.0),
             ("max_cast_target", "spell_max_cast_target", 0.0),
             ("max_cast_fight", "spell_max_cast_fight", 0.0),
@@ -3100,6 +3155,73 @@ def _pool_tick(rounds, pool, boundary):
     if pool.ndim == 3:
         expired = expired[:, :, None]
     return new_rounds, jnp.where(expired, 0.0, pool)
+
+
+def _parry_on_hit(ap, mp, ap_mod, mp_mod, mod_rounds,
+                  parry_ap, parry_mp, parry_rounds, parry_duration,
+                  parry_mask,
+                  rows, i, tgt, landed, damage, element):
+    """Triggered parry (see PARRY_TABLES): a readiness hit on the
+    holder pool punishes the attacker `i` through the ap_mod/mp_mod
+    pools. `landed`/`damage`/`element` are this cast repetition's
+    hostile instant-cast facts (post-resist scalar damage, dominant
+    spell element); `tgt` is the holder slot. Fires at most once per
+    repetition: the mask bit is read on the dominant element only,
+    so a multi-element vector spell still fires once. Returns the
+    five mutated arrays (pools untouched -- firing does not spend
+    the holder's parry; it expires on the holder's own boundary).
+    The attacker duration is the pool's ARMED duration
+    (`parry_duration`, the arming row's own), not its remaining
+    rounds: a self-armed pool has already spent one round at the
+    granting turn's boundary, and a remaining-rounds mod would
+    expire at the attacker's own acted boundary before its refill
+    ever read it."""
+    ap_tgt = parry_ap[rows, tgt]
+    mp_tgt = parry_mp[rows, tgt]
+    rounds_tgt = parry_rounds[rows, tgt]
+    dur_tgt = parry_duration[rows, tgt]
+    elem = jnp.clip(element.astype(jnp.int32), 0, 4)
+    bit = jnp.mod(jnp.floor(parry_mask[rows, tgt]
+                            / jnp.power(2.0, elem.astype(jnp.float32))), 2.0)
+    active = (rounds_tgt != 0.0) & ((ap_tgt != 0.0) | (mp_tgt != 0.0))
+    fires = (landed & (damage > 0.0) & active & (bit > 0.5)
+             & (tgt != i))
+    ap_mod = at(ap_mod)[rows, i].add(jnp.where(fires, ap_tgt, 0.0))
+    mp_mod = at(mp_mod)[rows, i].add(jnp.where(fires, mp_tgt, 0.0))
+    # Immediate current application, the ap_delta arm's fidelity1
+    # semantics: current ap/mp move by the same delta once, clamped
+    # >= 0; the refill still reads ap_max+ap_mod, so no double count.
+    ap = at(ap)[rows, i].set(jnp.maximum(
+        ap[rows, i] + jnp.where(fires, ap_tgt, 0.0), 0.0))
+    mp = at(mp)[rows, i].set(jnp.maximum(
+        mp[rows, i] + jnp.where(fires, mp_tgt, 0.0), 0.0))
+    # Shared mod timer refreshed to the pool's armed duration (a
+    # permanent pool arms a permanent attacker mod).
+    mod_rounds = at(mod_rounds)[rows, i].set(
+        _pool_rounds_after(mod_rounds[rows, i], fires, dur_tgt))
+    return ap, mp, ap_mod, mp_mod, mod_rounds
+
+
+def _parry_arm(parry_ap, parry_mp, parry_rounds, parry_duration,
+               parry_mask,
+               rows, tgt, legal, f_ap, f_mp, f_dur, f_mask):
+    """Arm/refresh the target's parry pool from one legal cast (see
+    PARRY_TABLES): signed deltas ADD (the buff-pool rule), rounds
+    refresh by max with -1 permanent sticky, and the readiness mask
+    is overwritten by the arming row's mask (one slot, the state
+    precedent -- the newest parry source defines readiness). Runs
+    after the cast's own hit, so a damage+parry cast never fires on
+    the pool it just armed. Returns the five mutated arrays."""
+    armed = legal & ((f_ap != 0.0) | (f_mp != 0.0))
+    parry_ap = at(parry_ap)[rows, tgt].add(jnp.where(armed, f_ap, 0.0))
+    parry_mp = at(parry_mp)[rows, tgt].add(jnp.where(armed, f_mp, 0.0))
+    parry_rounds = at(parry_rounds)[rows, tgt].set(
+        _pool_rounds_after(parry_rounds[rows, tgt], armed, f_dur))
+    parry_duration = at(parry_duration)[rows, tgt].set(
+        jnp.where(armed, f_dur, parry_duration[rows, tgt]))
+    parry_mask = at(parry_mask)[rows, tgt].set(
+        jnp.where(armed, f_mask, parry_mask[rows, tgt]))
+    return parry_ap, parry_mp, parry_rounds, parry_duration, parry_mask
 
 
 def _contrat_mult(contrat_source, contrat_rounds, team, rows, tgt, i):
@@ -4027,6 +4149,19 @@ def step(state: Dict[str, jax.Array],
             "erosion_bonus", jnp.zeros((batch, cfg.n_actors)))
         erosion_rounds = state.get(
             "erosion_rounds", jnp.zeros((batch, cfg.n_actors)))
+    has_parry = (any(key in tables for key in PARRY_TABLES)
+                 or any(key in state for key in PARRY_STATE_KEYS))
+    if has_parry:
+        # Parry pools (see PARRY_TABLES): default-filled on a resumed
+        # pre-parry state, emitted on the way out below.
+        parry_ap = state.get("parry_ap", jnp.zeros((batch, cfg.n_actors)))
+        parry_mp = state.get("parry_mp", jnp.zeros((batch, cfg.n_actors)))
+        parry_rounds = state.get(
+            "parry_rounds", jnp.zeros((batch, cfg.n_actors)))
+        parry_duration = state.get(
+            "parry_duration", jnp.zeros((batch, cfg.n_actors)))
+        parry_mask = state.get(
+            "parry_trigger_mask", jnp.zeros((batch, cfg.n_actors)))
     has_contrat = bool(getattr(cfg, "contrat", True)) and (
         "spell_ids" in tables
         or any(key in state for key in CONTRAT_STATE_KEYS))
@@ -4621,6 +4756,16 @@ def step(state: Dict[str, jax.Array],
                     hp = at(hp)[:, i].set(jnp.minimum(
                         hp[:, i],
                         jnp.maximum(max_hp[rows, i] - eroded[rows, i], 0.0)))
+            if has_parry:
+                # Triggered parry (see PARRY_TABLES): evaluated on the
+                # pre-arm pool, so this cast's own parry arm below
+                # cannot fire on itself. Once per cast repetition.
+                (ap, mp, ap_mod, mp_mod,
+                 mod_rounds) = _parry_on_hit(
+                    ap, mp, ap_mod, mp_mod, mod_rounds,
+                    parry_ap, parry_mp, parry_rounds, parry_duration,
+                    parry_mask,
+                    rows, i, tgt, landed, damage, f["element"])
             if has_dot:
                 # A pure start-of-turn damage effect (poison) arms a timer on the
                 # target instead of hitting now. A second cast refreshes it rather
@@ -4762,6 +4907,19 @@ def step(state: Dict[str, jax.Array],
                     jnp.where(_earm, f["erosion_pct"], 0.0))
                 erosion_rounds = at(erosion_rounds)[rows, tgt].set(
                     _pool_rounds_after(erosion_rounds[rows, tgt], _earm, _edur))
+            if has_parry:
+                # Parry pool arm on the cast target (see PARRY_TABLES),
+                # after this cast's own hit -- the erosion ordering.
+                _pdur = (f["parry_duration"]
+                         if "spell_parry_duration" in tables
+                         else f["duration"])
+                _pdur = jnp.where(_pdur == 0.0, f["duration"], _pdur)
+                (parry_ap, parry_mp, parry_rounds, parry_duration,
+                 parry_mask) = _parry_arm(
+                    parry_ap, parry_mp, parry_rounds, parry_duration,
+                    parry_mask,
+                    rows, tgt, legal, f["parry_ap"], f["parry_mp"],
+                    _pdur, f["parry_trigger_mask"])
             if has_invis:
                 # Effect 150 arms on the cast TARGET (invisspec §1.5:
                 # shipped invisibility spells are overwhelmingly
@@ -5560,6 +5718,14 @@ def step(state: Dict[str, jax.Array],
         # for the fight -- the eroded ceiling survives death/revive.
         erosion_bonus = jnp.where(alive, erosion_bonus, 0.0)
         erosion_rounds = jnp.where(alive, erosion_rounds, 0.0)
+    if has_parry:
+        # Death clears the parry pool beside the 776 bonus (a revive
+        # must not resurrect the readiness).
+        parry_ap = jnp.where(alive, parry_ap, 0.0)
+        parry_mp = jnp.where(alive, parry_mp, 0.0)
+        parry_rounds = jnp.where(alive, parry_rounds, 0.0)
+        parry_duration = jnp.where(alive, parry_duration, 0.0)
+        parry_mask = jnp.where(alive, parry_mask, 0.0)
     if has_invis:
         # Death clears invisibility beside the pools (revive does not
         # restore it -- invisspec §1.5.6).
@@ -5648,6 +5814,14 @@ def step(state: Dict[str, jax.Array],
         # like the buff pools above: one of the holder's turns spent.
         erosion_rounds, erosion_bonus = _pool_tick(
             erosion_rounds, erosion_bonus, acted)
+    if has_parry:
+        # Parry pool tick on the holder's acted boundary (see
+        # PARRY_TABLES): one timer spent, both deltas + mask clear
+        # together when it reaches 0.
+        _pr_nr, parry_ap = _pool_tick(parry_rounds, parry_ap, acted)
+        _, parry_mp = _pool_tick(parry_rounds, parry_mp, acted)
+        parry_rounds = _pr_nr
+        parry_mask = jnp.where(parry_rounds == 0.0, 0.0, parry_mask)
     if has_invis:
         # Invisibility ticks on its holder's acted boundary exactly
         # like the 776 bonus above (U-I6: the client buff tick is
@@ -5723,6 +5897,12 @@ def step(state: Dict[str, jax.Array],
         out["erosion_total"] = eroded
         out["erosion_bonus"] = erosion_bonus
         out["erosion_rounds"] = erosion_rounds
+    if has_parry:
+        out["parry_ap"] = parry_ap
+        out["parry_mp"] = parry_mp
+        out["parry_rounds"] = parry_rounds
+        out["parry_duration"] = parry_duration
+        out["parry_trigger_mask"] = parry_mask
     if has_invis:
         out["invis_rounds"] = invis_rounds
         out["invis_level"] = invis_level
@@ -5912,6 +6092,15 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         eroded = state.get("erosion_total", jnp.zeros((batch, n)))
         erosion_bonus = state.get("erosion_bonus", jnp.zeros((batch, n)))
         erosion_rounds = state.get("erosion_rounds", jnp.zeros((batch, n)))
+    has_parry = (any(key in tables for key in PARRY_TABLES)
+                 or any(key in state for key in PARRY_STATE_KEYS))
+    if has_parry:
+        # Parry pools, seq twin of the team entry block.
+        parry_ap = state.get("parry_ap", jnp.zeros((batch, n)))
+        parry_mp = state.get("parry_mp", jnp.zeros((batch, n)))
+        parry_rounds = state.get("parry_rounds", jnp.zeros((batch, n)))
+        parry_duration = state.get("parry_duration", jnp.zeros((batch, n)))
+        parry_mask = state.get("parry_trigger_mask", jnp.zeros((batch, n)))
     has_contrat = bool(getattr(cfg, "contrat", True)) and (
         "spell_ids" in tables
         or any(key in state for key in CONTRAT_STATE_KEYS))
@@ -6329,6 +6518,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 hp = at(hp)[:, i].set(jnp.minimum(
                     hp[:, i],
                     jnp.maximum(max_hp[rows, i] - eroded[rows, i], 0.0)))
+        if has_parry:
+            # Triggered parry, seq twin (see the team site).
+            (ap, mp, ap_mod, mp_mod,
+             mod_rounds) = _parry_on_hit(
+                ap, mp, ap_mod, mp_mod, mod_rounds,
+                parry_ap, parry_mp, parry_rounds, parry_duration,
+                parry_mask,
+                rows, i, tgt, landed, damage, f["element"])
         if has_dot:
             armed = landed & (f["triggered_start_of_turn"] > 0.0) & (f["duration"] > 0.0)
             dot_rounds = at(dot_rounds)[rows, tgt].set(
@@ -6426,6 +6623,18 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.where(_earm, f["erosion_pct"], 0.0))
             erosion_rounds = at(erosion_rounds)[rows, tgt].set(
                 _pool_rounds_after(erosion_rounds[rows, tgt], _earm, _edur))
+        if has_parry:
+            # Parry pool arm, seq twin of the team site.
+            _pdur = (f["parry_duration"]
+                     if "spell_parry_duration" in tables
+                     else f["duration"])
+            _pdur = jnp.where(_pdur == 0.0, f["duration"], _pdur)
+            (parry_ap, parry_mp, parry_rounds, parry_duration,
+             parry_mask) = _parry_arm(
+                parry_ap, parry_mp, parry_rounds, parry_duration,
+                parry_mask,
+                rows, tgt, legal, f["parry_ap"], f["parry_mp"],
+                _pdur, f["parry_trigger_mask"])
         if has_invis:
             # Seq twin of the team 150 arm: column route verbatim
             # (-1 permanent), else the state_add == 150 route with
@@ -7159,6 +7368,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # for the fight -- the eroded ceiling survives death/revive.
         erosion_bonus = jnp.where(alive, erosion_bonus, 0.0)
         erosion_rounds = jnp.where(alive, erosion_rounds, 0.0)
+    if has_parry:
+        # Death clears the parry pool beside the 776 bonus (a revive
+        # must not resurrect the readiness).
+        parry_ap = jnp.where(alive, parry_ap, 0.0)
+        parry_mp = jnp.where(alive, parry_mp, 0.0)
+        parry_rounds = jnp.where(alive, parry_rounds, 0.0)
+        parry_duration = jnp.where(alive, parry_duration, 0.0)
+        parry_mask = jnp.where(alive, parry_mask, 0.0)
     if has_invis:
         # Death clears invisibility beside the pools (revive does not
         # restore it -- invisspec §1.5.6).
@@ -7228,6 +7445,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # holder turn, spent at the flip that closes it (`_pb`).
         erosion_rounds, erosion_bonus = _pool_tick(
             erosion_rounds, erosion_bonus, _pb)
+    if has_parry:
+        # Parry pool tick at the flip closing the holder's turn,
+        # seq twin of the team acted tick.
+        _pr_nr, parry_ap = _pool_tick(parry_rounds, parry_ap, _pb)
+        _, parry_mp = _pool_tick(parry_rounds, parry_mp, _pb)
+        parry_rounds = _pr_nr
+        parry_mask = jnp.where(parry_rounds == 0.0, 0.0, parry_mask)
     if has_invis:
         # Seq twin of the team acted-boundary invisibility tick.
         invis_rounds, invis_level = _pool_tick(invis_rounds, invis_level, _pb)
@@ -7318,6 +7542,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["erosion_total"] = eroded
         out["erosion_bonus"] = erosion_bonus
         out["erosion_rounds"] = erosion_rounds
+    if has_parry:
+        out["parry_ap"] = parry_ap
+        out["parry_mp"] = parry_mp
+        out["parry_rounds"] = parry_rounds
+        out["parry_duration"] = parry_duration
+        out["parry_trigger_mask"] = parry_mask
     if has_invis:
         out["invis_rounds"] = invis_rounds
         out["invis_level"] = invis_level
