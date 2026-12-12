@@ -108,6 +108,17 @@ HOT_COLUMNS = (
     "spell_triggered_start_of_turn_heal", "spell_triggered_end_of_turn_heal",
 )
 
+# Invisibility armed rounds (live_adapter emits spell_invis_duration
+# only under mech_tables=True, priced by
+# mechanics.invis_columns_for_effects: last priced effect-150 row's
+# duration verbatim, -1 permanent). Physics-only (env.INVIS_TABLES);
+# registered only under --mech-tables like every other optional
+# column, so legacy packs keep their exact key set and the env's
+# state_add==150 fallback route.
+INVIS_COLUMNS = (
+    "spell_invis_duration",
+)
+
 # w49 grid-alignment carriage (live_adapter emits spell_test_los /
 # spell_cast_in_line / spell_cast_in_diagonal only under
 # mech_tables=True, priced off the level row by `_apply_grid_align`)
@@ -676,7 +687,8 @@ def main() -> int:
         # (live_adapter.FightAdapter.build): the five MECH_TABLES observe()
         # widens on, the TB/TE tick columns, the state-id columns, the
         # summon columns, the physics-only shield column, the
-        # physics-only erosion columns (effect 776), the w35/w36
+        # physics-only erosion columns (effect 776), the physics-only
+        # invisibility column (effect 150, INVIS_COLUMNS), the w35/w36
         # PHYSICS_COLUMNS, the BUFF_COLUMNS and the HOT_COLUMNS, the
         # GRID_ALIGN_COLUMNS, and the TELEZONE_COLUMNS + RANGE_COLUMNS
         # (teleport/swap/carry/throw/zone + range-modifier amounts).
@@ -699,8 +711,8 @@ def main() -> int:
                     "spell_max_cast_target", "spell_max_cast_fight",
                     "spell_initial_cooldown", "spell_global_cooldown",
                     "spell_min_cast_interval") + PHYSICS_COLUMNS \
-                + BUFF_COLUMNS + HOT_COLUMNS + GRID_ALIGN_COLUMNS \
-                + TELEZONE_COLUMNS + RANGE_COLUMNS:
+                + BUFF_COLUMNS + HOT_COLUMNS + INVIS_COLUMNS \
+                + GRID_ALIGN_COLUMNS + TELEZONE_COLUMNS + RANGE_COLUMNS:
             rows[_mk] = []
     _preset_regime = regime_for_stats_preset(args.stats_preset)
     if _preset_regime is not None:

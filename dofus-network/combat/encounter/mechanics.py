@@ -231,6 +231,24 @@ SHIELD_EFFECTS = SHIELD_FLAT_EFFECTS | SHIELD_PCT_HP_EFFECTS | SHIELD_PCT_LEVEL_
 EROSION_EFFECT = 776
 EROSION_EFFECTS = frozenset({EROSION_EFFECT})
 
+# Invisibility id (150 "Makes the character invisible", characteristic 24,
+# `class_Effects`: `useDice` False -- the row carries NO amount, every
+# shipped row is dice 0/0 with `value` 0 (six aura rows carry `value` 1),
+# so presence of the row is the pricing, never a roll). Census over
+# `class_SpellLevels` and `data/game_graph/spells.jsonl` (identical):
+# 144 normal-effect rows on 137 levels / 58 spells (Sram Invisibility
+# 6145 among them), durations {1: 63, 2: 50, 3: 20, -1: 11} -- the five
+# permanent spells are 3151, 6637, 8080, 8090, 9351. Duration rides
+# `invis_columns_for_effects` below into the env's physics-only
+# `spell_invis_duration` table (env.INVIS_TABLES, w49-invisimpl contract:
+# verbatim armed rounds, -1 permanent, 0 = no invisibility on the slot).
+# The kind label stays the characteristic fallthrough (`stat_up`, rolled
+# amount 0 on every shipped row) -- no NAMED_KIND settlement, so the
+# kinds/features channel is bit-identical; the explicit id set below is
+# what every pricer checks.
+INVIS_EFFECT = 150
+INVIS_EFFECTS = frozenset({INVIS_EFFECT})
+
 # Effect 1200 "(best element)" is deliberately in neither set above: its element
 # depends on the caster's own stats, and row-building carries none (see
 # `live_adapter` for the shipped-handler evidence). It stays excluded rather
@@ -729,6 +747,48 @@ def erosion_columns_for_effects(effects) -> Dict[str, float]:
             continue
         out["erosion_pct"] += amount
         out["erosion_duration"] = float(int(effect.get("duration") or 0))
+    return out
+
+
+def invis_columns_for_effects(effects) -> Dict[str, float]:
+    """Invisibility armed rounds one cast applies (effect 150).
+
+    Returns `{"invis_duration"}` in target turns -- the row key the
+    adapters stage into the env's `spell_invis_duration` table (env
+    arms its invisibility pool from that column verbatim: -1 permanent,
+    0 = the slot applies no invisibility). Pricing is presence, not a
+    roll (see the `INVIS_EFFECT` census note): effect 150 is
+    `useDice` False with dice 0/0 on every shipped row, so the buff
+    family's amount gate cannot apply -- a `_shield_base_roll` amount
+    would read 0.0 on the whole census. What carries over from
+    `buff_columns_for_effects` is the armed-rounds rule: the last
+    *priced* 150 row's own `duration` wins verbatim (-1 permanent
+    included, mirroring `buff_duration` / `erosion_duration`), and
+    sentinel rows (dice lo >= 10000 or hi >= 100000, the
+    `_shield_base_roll` thresholds) price nothing and do not win. A
+    level pricing no 150 row keeps 0.0. Multiple shipped rows exist
+    (6145 carries two identical 150s; 5298 level 24565 carries
+    duration-1 then duration-2 rows) -- one scalar slot, last row
+    wins, like every other single-slot duration here. Crit lines are
+    not blended: like buff/erosion/heal, the normal line's row is the
+    spell slot's.
+    """
+    out = {"invis_duration": 0.0}
+    for effect in effects or []:
+        eid = effect.get("effectId")
+        if eid is None:
+            eid = effect.get("effect_id")
+        if int(eid or -1) != INVIS_EFFECT:
+            continue
+        lo = effect.get("dice_num")
+        if lo is None:
+            lo = effect.get("diceNum") or 0
+        hi = effect.get("dice_side")
+        if hi is None:
+            hi = effect.get("diceSide") or 0
+        if float(lo or 0) >= 10000 or float(hi or 0) >= 100000:
+            continue
+        out["invis_duration"] = float(int(effect.get("duration") or 0))
     return out
 
 
@@ -1384,6 +1444,9 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
         # `erosion_columns_for_effects`): percent points + the row's
         # own duration, carried for `columns_from_record` to emit.
         **erosion_columns_for_effects(expanded),
+        # Invisibility armed rounds off the expanded normal list (150;
+        # see `invis_columns_for_effects`): last priced row verbatim.
+        **invis_columns_for_effects(expanded),
         # Heuristic buff columns (see `buff_columns_for_effects`): positive
         # grants only, priced off the expanded normal list like the kinds
         # above; `buff_shield` reuses the shield_points pricing on that list.
@@ -1592,6 +1655,10 @@ def encode_official(spell: Dict[str, Any]) -> Dict[str, Any]:
            # No buff amounts price from prose: explicit 0 (= the env's
            # spell_duration fallback at the arm site), never a guess.
            "buff_duration": 0.0,
+           # Invisibility likewise prices nothing from prose (the
+           # buff_duration rule): explicit 0.0 = the slot applies no
+           # invisibility in the env's column route.
+           "invis_duration": 0.0,
            "element": dominant,
            "per_element": per_element, "kinds": kinds, "kind_total": sum(kinds),
            "amounts": amounts,
@@ -1763,7 +1830,8 @@ def mechanic_columns(level: Dict[str, Any],
            "aura": 0.0, "zone_endturn": 0.0, "zone_duration": 0.0,
            "zone_elem": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
            "cast_in_diagonal": 0.0,
-           "erosion_pct": 0.0, "erosion_duration": 0.0}
+           "erosion_pct": 0.0, "erosion_duration": 0.0,
+           "invis_duration": 0.0}
     expanded = _expanded_effects(level, level_resolver)
     # Range-modifier family (see `range_columns_for_effects`): caster delta
     # gated on this level's explicit rangeCanBeBoosted, per-spell delta /
@@ -1797,6 +1865,9 @@ def mechanic_columns(level: Dict[str, Any],
     # Erosion bonus (776) off the same expanded list; exec-carried
     # rows lump onto the parent (the range/buff attribution residual).
     out.update(erosion_columns_for_effects(expanded))
+    # Invisibility armed rounds (150) off the same expanded list; the
+    # exec-lump residual above applies identically.
+    out.update(invis_columns_for_effects(expanded))
     for effect in expanded:
         eid = int(effect.get("effectId") or -1)
         kind = vocab.kind.get(eid) or classify_effect(
@@ -1911,6 +1982,13 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
     _buff_dur_fb = (buff_columns_for_effects(rec.get("effects") or [])
                     if rec.get("effects") is not None
                     and rec.get("buff_duration") is None else None)
+    # Invisibility fallback, same shape: an explicit record key wins
+    # (`encode_level` carries one, `encode_official` carries 0.0); a
+    # level-shaped record carrying `effects` but no key prices the last
+    # priced 150 row's duration off those rows; anything else honest 0.
+    _invis_fb = (invis_columns_for_effects(rec.get("effects") or [])
+                 if rec.get("effects") is not None
+                 and rec.get("invis_duration") is None else None)
     if rec.get("effects") is not None:
         split, computed = _triggered_state_and_partition(rec)
         tick = (split[1] or split[2]) if split else None
@@ -1994,6 +2072,13 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
                                if rec.get("buff_duration") is not None
                                else (_buff_dur_fb or {}).get("buff_duration", 0.0) or 0.0),
         "buff_shield": float(rec.get("buff_shield") or 0.0),
+        # Invisibility armed rounds off the record (last priced 150 row,
+        # -1 permanent verbatim: `-1.0 or 0.0` keeps -1.0), else the
+        # effects fallback above, else honest 0. Explicit 0.0 on a prose
+        # record stays 0.0 (`is not None` wins over the fallback).
+        "invis_duration": float(rec.get("invis_duration")
+                                if rec.get("invis_duration") is not None
+                                else (_invis_fb or {}).get("invis_duration", 0.0) or 0.0),
     }
     for key in TRIGGERED_STATE_KEYS:
         value = rec.get(key)

@@ -42,6 +42,7 @@ from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
                                         buff_columns_for_effects,
                                         erosion_columns_for_effects,
                                         grid_align_columns_for_level,
+                                        invis_columns_for_effects,
                                         range_can_boost_of,
                                         range_columns_for_effects,
                                         resolve_executed_effects,
@@ -1549,7 +1550,8 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "aura": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
            "cast_in_diagonal": 0.0,
            "buff_duration": 0.0,
-           "erosion_pct": 0.0, "erosion_duration": 0.0}
+           "erosion_pct": 0.0, "erosion_duration": 0.0,
+           "invis_duration": 0.0}
     expanded = _expand_effects(level_row, level_row.get("effects") or [],
                                level_resolver)
     # Range-modifier family (see `mechanics.range_columns_for_effects`):
@@ -1583,6 +1585,9 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
     # `mechanics.erosion_columns_for_effects`); exec-carried rows lump
     # onto the parent (the range/buff attribution residual).
     out.update(erosion_columns_for_effects(expanded))
+    # Invisibility armed rounds (150) off the same expanded list (see
+    # `mechanics.invis_columns_for_effects`); exec-lump residual alike.
+    out.update(invis_columns_for_effects(expanded))
     # Cast-geometry carriage (grid-align): the graph level's own
     # need_los/cast_in_line/cast_in_diagonal fields, never effect-priced
     # (see `mechanics.grid_align_columns_for_level`).
@@ -1745,6 +1750,25 @@ def _apply_erosion_columns(row: dict, mech: dict) -> dict:
     """
     row["erosion_pct"] = float(mech.get("erosion_pct", 0.0) or 0.0)
     row["erosion_duration"] = float(mech.get("erosion_duration", 0.0) or 0.0)
+    return row
+
+
+def _apply_invis_columns(row: dict, mech: dict) -> dict:
+    """Copy the effect-150 invisibility armed rounds onto a build row.
+
+    Callers gate this on `mech_tables=True` only, exactly like the
+    erosion keys: off, rows carry no `invis_duration` key, the staged
+    `spell_invis_duration` table is absent, and the env keeps its
+    legacy state_add==150 fallback route bit for bit. NO ally flip,
+    for the `_apply_erosion_columns` reason: the env arms on the
+    cast's chosen target and shipped 150 masks run both ways --
+    caster-side self rows (`6145` mask `a`) and hostile rows (`8080`
+    mask `A`, duration -1) -- so a pure invisibility row keeps the
+    ally flag `spell_row_from_level` priced. (`6145` still becomes
+    castable on allies via its priced +MP buff in
+    `_apply_buff_columns`, which runs beside this.)
+    """
+    row["invis_duration"] = float(mech.get("invis_duration", 0.0) or 0.0)
     return row
 
 
@@ -2003,6 +2027,7 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_shield", "shield_points"),
     ("spell_erosion_pct", "erosion_pct"),
     ("spell_erosion_duration", "erosion_duration"),
+    ("spell_invis_duration", "invis_duration"),
     ("spell_buff_ap", "buff_ap"),
     ("spell_buff_mp", "buff_mp"),
     ("spell_buff_power", "buff_power"),
@@ -2852,6 +2877,7 @@ class FightAdapter:
                 _apply_state_columns(row, mech)
                 _apply_shield_columns(row, mech)
                 _apply_erosion_columns(row, mech)
+                _apply_invis_columns(row, mech)
                 _apply_buff_columns(row, mech)
                 _apply_range_columns(row, lv, mech)
                 _apply_telezone_columns(row, mech)
@@ -3047,6 +3073,7 @@ class FightAdapter:
                             _apply_state_columns(row, mech)
                             _apply_shield_columns(row, mech)
                             _apply_erosion_columns(row, mech)
+                            _apply_invis_columns(row, mech)
                             _apply_buff_columns(row, mech)
                             _apply_range_columns(row, lv, mech)
                             _apply_telezone_columns(row, mech)
@@ -3177,6 +3204,14 @@ class FightAdapter:
                 "erosion_pct", lambda r: r.get("erosion_pct", 0.0))
             tables["spell_erosion_duration"] = table(
                 "erosion_duration", lambda r: r.get("erosion_duration", 0.0))
+            # Invisibility armed rounds (effect 150; physics-only like
+            # erosion: env arms its pool from this column verbatim, -1
+            # permanent, `observe` never emits it -- `env.INVIS_TABLES`,
+            # not MECH_TABLES). Zero on every non-150 row; absent
+            # entirely with mech_tables=False, so legacy packs keep the
+            # exact key set and the env's state_add==150 fallback route.
+            tables["spell_invis_duration"] = table(
+                "invis_duration", lambda r: r.get("invis_duration", 0.0))
             # Heuristic buff columns (`heuristic._buff_info` reads them via
             # `tables.get`: any positive column signs the row an ally buff
             # and prices it per kind). Presence-gated on this same flag, so
