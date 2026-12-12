@@ -25,7 +25,8 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 import numpy as np
 
 from combat.encounter.mechanics import (  # noqa: E402
-    ELEMENT_DAMAGE, STEAL_ELEMENTS, columns_from_record, encode_official)
+    ELEMENT_DAMAGE, KILL_CREATURE_SLOTS, STEAL_ELEMENTS, columns_from_record,
+    encode_official)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SPELLS_PATH = REPO_ROOT / "data" / "cache" / "official_class_spells.json"
@@ -899,6 +900,18 @@ def _fill_ally(b: int, a: int, level: int,
         tables["spell_eroded_pct"][b, a, s] = float(row.get("eroded_pct", 0.0))
         tables["spell_eroded_elem"][b, a, s] = float(row.get("eroded_elem", 0.0))
         tables["spell_splash_pct"][b, a, s] = float(row.get("splash_pct", 0.0))
+        # w49-killgate kill-mask gate columns off the row
+        # (`columns_from_record`: decoded mask, or the legacy permit
+        # `kill_enemy = kill` on official prose with no mask to decode);
+        # written like erosion so a typed row lands instead of silently
+        # dropping -- the env gate never opens on their absence.
+        for _ci, _cid in enumerate(
+                (row.get("kill_creatures") or [])[:KILL_CREATURE_SLOTS]):
+            tables["spell_kill_creatures"][b, a, s, _ci] = float(_cid)
+        tables["spell_kill_enemy"][b, a, s] = float(row.get(
+            "kill_enemy", 1.0 if row.get("kill") else 0.0))
+        tables["spell_kill_summoner"][b, a, s] = float(
+            row.get("kill_summoner", 0.0))
         # Summon columns (w49-summonretain, regime packs only -- legacy
         # regime=None packs read the registered zeros bit for bit, like
         # the enemy Touch loop's writes below): priced here, not in
@@ -1144,7 +1157,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
     n = allies + enemies
     table_keys = ("spell_ap", "spell_rmin", "spell_rmax", "spell_damage",
                   "spell_heal", "spell_element", "spell_ally",
-                  "spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
+                  "spell_kill", "spell_kill_enemy", "spell_kill_summoner",
+                  "spell_push", "spell_ap_delta", "spell_mp_delta",
                   "spell_duration", "spell_summon_bodies", "spell_summon_hp",
                   "spell_summon_damage", "spell_triggered_start_of_turn",
                   "spell_triggered_end_of_turn", "spell_state_add",
@@ -1178,7 +1192,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
     # `spell_shield` is registered the same way and written from each row's
     # `shield_points` key: `touch.kit` prices it (flat/%HP/%level at grade
     # ctx), official-class rows carry 0.0 from `columns_from_record`.
-    for key in ("spell_kill", "spell_push", "spell_ap_delta", "spell_mp_delta",
+    for key in ("spell_kill", "spell_kill_enemy", "spell_kill_summoner",
+                "spell_push", "spell_ap_delta", "spell_mp_delta",
                 "spell_duration", "spell_summon_bodies", "spell_summon_hp",
                 "spell_summon_damage", "spell_triggered_start_of_turn",
                 "spell_triggered_end_of_turn", "spell_state_add",
@@ -1214,6 +1229,11 @@ def build(samples: int, seed: int, max_enemies: int = 4,
         (samples, n, slots, n), dtype=np.float32)
     tables["spell_self_damage_elem"] = np.zeros(
         (samples, n, slots, 5), dtype=np.float32)
+    # w49-killgate kill-gate F-id vector ([B, N, S, 8], 0-padded),
+    # registered like the scalars above; both write loops below fill it
+    # from each row's `kill_creatures` (env.KILL_GATE_TABLES consumer).
+    tables["spell_kill_creatures"] = np.zeros(
+        (samples, n, slots, KILL_CREATURE_SLOTS), dtype=np.float32)
 
     spec = {
         "hp": np.zeros((samples, n), dtype=np.float32),
@@ -1425,6 +1445,17 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                     row.get("eroded_elem", 0.0))
                 tables["spell_splash_pct"][b, slot, s] = float(
                     row.get("splash_pct", 0.0))
+                # w49-killgate kill-mask gate columns off the Touch row
+                # (`mechanic_columns` decode spread by `slot()`); invented
+                # enemy lines type none and read the legacy permit off
+                # their own `kill` (0 there), like the player loop.
+                for _ci, _cid in enumerate(
+                        (row.get("kill_creatures") or [])[:KILL_CREATURE_SLOTS]):
+                    tables["spell_kill_creatures"][b, slot, s, _ci] = float(_cid)
+                tables["spell_kill_enemy"][b, slot, s] = float(row.get(
+                    "kill_enemy", 1.0 if row.get("kill") else 0.0))
+                tables["spell_kill_summoner"][b, slot, s] = float(
+                    row.get("kill_summoner", 0.0))
                 for key in ("damage_elem", "triggered_start_of_turn_elem",
                             "triggered_end_of_turn_elem", "buff_resist"):
                     vec = row.get(key)

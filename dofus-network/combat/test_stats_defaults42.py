@@ -62,7 +62,19 @@ GENERATOR = DN / "tools" / "generate_encounters.py"
 # 3192cb69... bit-for-bit (the previous pin), and all three keys are
 # all-zero float32 [8,5,4] in the legacy build, i.e. the diff leaves
 # every pre-existing array byte-identical while the pin was stale.
-LEGACY_SHA256 = "034c68115065b3a713d3e6085f2c472c3d960fa6a9484b3a5f714899d63b9616"
+# w49-killgate re-baseline (stacked w49-indirect): registered the additive
+# spell_kill_creatures/spell_kill_enemy/spell_kill_summoner keys in
+# build_dataset.build (effect-141 target-mask gate columns, written from
+# each row's kill_creatures/kill_enemy/kill_summoner in both loops).
+# A/B verified this wave: dropping the three new keys from the legacy
+# build hashes 034c6811... bit-for-bit (the previous pin), and all three
+# keys are all-zero in the legacy build (creatures [8,5,4,8] f32, scalars
+# [8,5,4] f32; the legacy fixture carries no priced enemy kill row), i.e.
+# the diff leaves every pre-existing array byte-identical while the pin
+# was stale. (Touch-priced enemy kits DO change under the same wave --
+# mechanic_columns now prices summon-replace 141s at kill=0 -- but the
+# legacy regime=None/no-touch build prices none of them.)
+LEGACY_SHA256 = "d253d6df24a69faef59e0e166443e826a34dec114794fe11a45e399a34090825"
 
 EXPECTED_REGIME = {
     "ap_max": 12.0,

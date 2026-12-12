@@ -46,7 +46,8 @@ from combat.encounter.mechanics import (KINDS, MechanicVocabulary,
 from combat.encounter.env import Config
 from combat.encounter.live_adapter import triggered_start_of_turn, _self_damage_pricing
 
-KILL_SPELL = 186      # kill id 141
+KILL_SPELL = 186      # kill id 141, mask `a,P,F282` (own-summon type:
+                      # prices kill=0 since w49-killgate Design Z)
 PUSH_SPELL = 63       # push id 5
 PULL_SPELL = 288
 AP_LOSS_SPELL = 203   # ap_loss id 101
@@ -92,7 +93,10 @@ class MechanicColumnsJsonlTests(unittest.TestCase):
         return mechanic_columns_jsonl(lv)
 
     def test_kill_spell_sets_kill(self):
-        self.assertEqual(1.0, self.cols(KILL_SPELL)["kill"])
+        # INVERTED (w49-killgate): spell 186's 141 mask is `a,P,F282` --
+        # a summon-replace kill of the caster's own creature, never an
+        # opposing actor, so it prices 0 (Design Z).
+        self.assertEqual(0.0, self.cols(KILL_SPELL)["kill"])
 
     def test_push_spell_positive_amount(self):
         self.assertEqual(2.0, self.cols(PUSH_SPELL)["push"])
@@ -131,7 +135,8 @@ class MechanicColumnsJsonlTests(unittest.TestCase):
         got = mechanic_columns_jsonl({"effects": [
             {"effect_id": 999999, "dice_num": 5, "dice_side": 5, "value": 5}]},
             self.adapter_levels_vocab())
-        self.assertEqual({"kill": 0.0, "push": 0.0, "ap_delta": 0.0,
+        self.assertEqual({"kill": 0.0, "kill_creatures": [], "kill_enemy": 0.0,
+             "kill_summoner": 0.0, "push": 0.0, "ap_delta": 0.0,
                           "mp_delta": 0.0, "duration": 0.0, "state_add_id": 0.0,
                           "state_add_duration": 0.0, "state_remove_id": 0.0,
                           "shield_points": 0.0,
@@ -191,7 +196,9 @@ class FightAdapterMechEmissionTests(unittest.TestCase):
         self.assertEqual(-2.0, float(tables["spell_push"][0, 0, 0]))
 
     def test_kill_spell_186_emits_player_kill(self):
-        self.assertEqual(1.0, self.mech_values(KILL_SPELL, "spell_kill", "kill"))
+        # INVERTED (w49-killgate, see test_kill_spell_sets_kill): the
+        # `a,P,F282` summon-type kill prices spell_kill=0.
+        self.assertEqual(0.0, self.mech_values(KILL_SPELL, "spell_kill", "kill"))
 
     def test_ap_spell_203_emits_player_ap_delta(self):
         self.assertLess(self.mech_values(AP_LOSS_SPELL, "spell_ap_delta", "ap_delta"), 0.0)
@@ -351,6 +358,9 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
             mech = mechanic_columns_jsonl(lv, vocab)
             row.update({"kill": mech["kill"], "push": mech["push"],
                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                        "kill_creatures": mech["kill_creatures"],
+                        "kill_enemy": mech["kill_enemy"],
+                        "kill_summoner": mech["kill_summoner"],
                         "duration": mech["duration"]})
             picked.append((row, _spell_conditions(lv, vocab)))
         picked.sort(key=lambda rc: (-rc[0]["damage"], -rc[0]["heal"], -rc[1]))
@@ -582,6 +592,9 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
             mech = mechanic_columns_jsonl(lv, vocab)
             row.update({"kill": mech["kill"], "push": mech["push"],
                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                        "kill_creatures": mech["kill_creatures"],
+                        "kill_enemy": mech["kill_enemy"],
+                        "kill_summoner": mech["kill_summoner"],
                         "duration": mech["duration"]})
             picked.append((row, _spell_conditions(lv, vocab)))
         picked.sort(key=lambda rc: (-rc[0]["damage"], -rc[0]["heal"], -rc[1]))
@@ -817,6 +830,9 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         mech = mechanic_columns_jsonl(lv, vocab)
         row.update({"kill": mech["kill"], "push": mech["push"],
                     "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                    "kill_creatures": mech["kill_creatures"],
+                    "kill_enemy": mech["kill_enemy"],
+                    "kill_summoner": mech["kill_summoner"],
                     "duration": mech["duration"]})
         _apply_state_columns(row, mech)
         tb = self._old_pure_tick(lv, "TB")
@@ -864,6 +880,9 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         mech = mechanic_columns_jsonl(lv, vocab)
         row.update({"kill": mech["kill"], "push": mech["push"],
                     "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                    "kill_creatures": mech["kill_creatures"],
+                    "kill_enemy": mech["kill_enemy"],
+                    "kill_summoner": mech["kill_summoner"],
                     "duration": mech["duration"]})
         _apply_state_columns(row, mech)
         return _apply_triggered_split(row, lv)
@@ -880,6 +899,9 @@ class MixedTriggeredSplitTests(unittest.TestCase):
             mech = mechanic_columns_jsonl(lv, vocab)
             row.update({"kill": mech["kill"], "push": mech["push"],
                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                        "kill_creatures": mech["kill_creatures"],
+                        "kill_enemy": mech["kill_enemy"],
+                        "kill_summoner": mech["kill_summoner"],
                         "duration": mech["duration"]})
             picked.append((row, _spell_conditions(lv, vocab)))
         picked.sort(key=lambda rc: (-rc[0]["damage"], -rc[0]["heal"], -rc[1]))
@@ -928,7 +950,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         self.assertEqual(
             {"spell_id": 66, "ap": 3.0, "rmin": 1.0, "rmax": 4.0,
              "damage": 0.0, "dmg_min": 0.0, "dmg_max": 0.0, "heal": 0.0,
-             "element": 4, "ally": False, "kill": 0.0, "push": 0.0,
+             "element": 4, "ally": False, "kill": 0.0, "kill_creatures": [], "kill_enemy": 0.0,
+             "kill_summoner": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 2.0,
              "triggered_start_of_turn": 0.85 * 3.5 + 0.15 * 5.5, "triggered_end_of_turn": 0.0,  # cp15 tick
              "damage_elem": (0.0,) * 5,
@@ -973,7 +996,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         self.assertEqual(
             {"spell_id": 282, "ap": 6.0, "rmin": 1.0, "rmax": 7.0,
              "damage": 0.0, "dmg_min": 0.0, "dmg_max": 0.0, "heal": 0.0,
-             "element": 0, "ally": False, "kill": 0.0, "push": 0.0,
+             "element": 0, "ally": False, "kill": 0.0, "kill_creatures": [], "kill_enemy": 0.0,
+             "kill_summoner": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 3.0,
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.95 * 3.0 + 0.05 * 6.0,  # cp5 tick
              "damage_elem": (0.0,) * 5,
@@ -1019,7 +1043,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
             {"spell_id": 202, "ap": 4.0, "rmin": 1.0, "rmax": 1.0,
              "damage": 0.95 * 20.5 + 0.05 * 27.5, "dmg_min": 0.95 * 18.0 + 0.05 * 25.0,
              "dmg_max": 0.95 * 23.0 + 0.05 * 30.0, "heal": 0.0,  # cp5-blended
-             "element": 0, "ally": False, "kill": 0.0, "push": 0.0,
+             "element": 0, "ally": False, "kill": 0.0, "kill_creatures": [], "kill_enemy": 0.0,
+             "kill_summoner": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 0.0,
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.0,
              "damage_elem": (0.95 * 20.5 + 0.05 * 27.5, 0.0, 0.0, 0.0, 0.0),
@@ -1066,7 +1091,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
             {"spell_id": 469, "ap": 4.0, "rmin": 1.0, "rmax": 10.0,
              "damage": 0.85 * 18.0 + 0.15 * 28.0, "dmg_min": 0.85 * 11.0 + 0.15 * 26.0,
              "dmg_max": 0.85 * 25.0 + 0.15 * 30.0, "heal": 0.0,  # cp15-blended
-             "element": 2, "ally": False, "kill": 0.0, "push": 0.0,
+             "element": 2, "ally": False, "kill": 0.0, "kill_creatures": [], "kill_enemy": 0.0,
+             "kill_summoner": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 1.0,
              "triggered_start_of_turn": 10.0, "triggered_end_of_turn": 0.0,
              "damage_elem": (0.0, 0.0, 0.85 * 18.0 + 0.15 * 28.0, 0.0, 0.0),
@@ -1112,7 +1138,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
             {"spell_id": 1014, "ap": 5.0, "rmin": 1.0, "rmax": 1.0,
              "damage": 0.95 * 30.5 + 0.05 * 60.5, "dmg_min": 0.95 * 26.0 + 0.05 * 51.0,
              "dmg_max": 0.95 * 35.0 + 0.05 * 70.0, "heal": 0.0,  # cp5-blended
-             "element": 1, "ally": False, "kill": 0.0, "push": 0.0,
+             "element": 1, "ally": False, "kill": 0.0, "kill_creatures": [], "kill_enemy": 0.0,
+             "kill_summoner": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 2.0,
              "triggered_start_of_turn": 0.0, "triggered_end_of_turn": 0.95 * 23.0 + 0.05 * 45.5,  # cp5 tick
              "damage_elem": (0.0, 0.95 * 30.5 + 0.05 * 60.5, 0.0, 0.0, 0.0),
@@ -1585,6 +1612,9 @@ class StateCarriageTests(unittest.TestCase):
         mech = mechanic_columns_jsonl(lv, self.vocab)
         want.update({"kill": mech["kill"], "push": mech["push"],
                      "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                     "kill_creatures": mech["kill_creatures"],
+                     "kill_enemy": mech["kill_enemy"],
+                     "kill_summoner": mech["kill_summoner"],
                      "duration": mech["duration"]})
         self.assertEqual(want, off_row)
 
@@ -1864,6 +1894,9 @@ class PositionalConditionRetentionTests(unittest.TestCase):
             mech = mechanic_columns_jsonl(lv, self.vocab)
             row.update({"kill": mech["kill"], "push": mech["push"],
                         "ap_delta": mech["ap_delta"], "mp_delta": mech["mp_delta"],
+                        "kill_creatures": mech["kill_creatures"],
+                        "kill_enemy": mech["kill_enemy"],
+                        "kill_summoner": mech["kill_summoner"],
                         "duration": mech["duration"]})
             picked.append((row, self._old_conditions(lv)))
         picked.sort(key=lambda rc: (-rc[0]["damage"], -rc[0]["heal"], -rc[1]))
@@ -2725,7 +2758,7 @@ class ExecuteSpellTests(unittest.TestCase):
 
     def test_summon_bearing_execs_1160_and_792(self):
         # 1160 witness: spell 426 level 2128 -- 1160 -> 3932 r1 summons
-        # species 3613 and kills (141); 1160 -> 4501 r1 grants AP (111).
+        # species 3613 and carries a 141; 1160 -> 4501 r1 grants AP (111).
         # Parent-only: no kill, no summon, no ap_delta.
         lv426 = self.adapter.levels[2128]
         self.assertEqual(426, lv426["spell_id"])
@@ -2733,7 +2766,11 @@ class ExecuteSpellTests(unittest.TestCase):
         self.assertEqual((0.0, 0.0), (parent_mech["kill"], parent_mech["ap_delta"]))
         row = self.adapter._rows_for_spell_ids([426], 1)[0]
         self.assertEqual(2128, level_for(self.adapter, 426, 1)["level_id"])
-        self.assertEqual((1.0, 1.0), (row["kill"], row["ap_delta"]))
+        # INVERTED kill leg (w49-killpricefix predicate, ported by
+        # w49-killgate): the rider 141 (3932, mask `a,F115,F114,...`)
+        # is own-summon-typed with no enemy permit, so expanded-row
+        # pricing is kill=0; the AP leg (4501 rider) still prices 1.
+        self.assertEqual((0.0, 1.0), (row["kill"], row["ap_delta"]))
         self.assertEqual(self._expected_summon(2128, 1),
                          (row["summon_bodies"], row["summon_hp"],
                           row["summon_damage"]))
