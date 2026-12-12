@@ -34,12 +34,15 @@ sys.path.insert(0, str(ROOT))
 from combat.encounter import env as enc_env  # noqa: E402
 from combat.encounter.env import Config  # noqa: E402
 from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
+                                        ERODED_EFFECTS,
                                         EROSION_EFFECTS,
                                         EXECUTE_SPELL_EFFECTS,
                                         RANGE_EFFECT_IDS,
                                         SHIELD_EFFECTS,
+                                        SPLASH_EFFECTS,
                                         TELEZONE_EFFECT_IDS,
                                         buff_columns_for_effects,
+                                        eroded_columns_for_effects,
                                         erosion_columns_for_effects,
                                         grid_align_columns_for_level,
                                         range_can_boost_of,
@@ -47,6 +50,7 @@ from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
                                         resolve_executed_effects,
                                         resolve_executed_effects_framed,
                                         shield_points_for_effects,
+                                        splash_columns_for_effects,
                                         telezone_columns_for_effects)  # noqa: E402
 
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
@@ -1451,7 +1455,8 @@ _SUMMON_RETENTION_IDS = _SUMMON_IDS | {180, 405}
 # retains by effect id alone, labelled unpriced in the feature vocab.
 _CONDITION_IDS = (_KILL_IDS | _PUSH_IDS | _PULL_IDS | _SUMMON_IDS
                   | _TIMER_DISPEL_CLAMP_IDS | set(SHIELD_EFFECTS)
-                  | set(EROSION_EFFECTS)
+                  | set(EROSION_EFFECTS) | set(ERODED_EFFECTS)
+                  | set(SPLASH_EFFECTS)
                   | set(BUFF_EFFECT_IDS) | set(RANGE_EFFECT_IDS)
                   | set(TELEZONE_EFFECT_IDS))
 # State identity by effect id, not by kind: 950's `value` is the state id it
@@ -1586,7 +1591,8 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "aura": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
            "cast_in_diagonal": 0.0,
            "buff_duration": 0.0,
-           "erosion_pct": 0.0, "erosion_duration": 0.0}
+           "erosion_pct": 0.0, "erosion_duration": 0.0,
+           "eroded_pct": 0.0, "eroded_elem": 0.0, "splash_pct": 0.0}
     expanded = _expand_effects(level_row, level_row.get("effects") or [],
                                level_resolver)
     # Range-modifier family (see `mechanics.range_columns_for_effects`):
@@ -1620,6 +1626,12 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
     # `mechanics.erosion_columns_for_effects`); exec-carried rows lump
     # onto the parent (the range/buff attribution residual).
     out.update(erosion_columns_for_effects(expanded))
+    # Eroded-HP damage (1092-1096) + shield splash (2850/2851) off the
+    # same expanded list, lumped the same way (see
+    # `mechanics.eroded_columns_for_effects` /
+    # `mechanics.splash_columns_for_effects`).
+    out.update(eroded_columns_for_effects(expanded))
+    out.update(splash_columns_for_effects(expanded))
     # Cast-geometry carriage (grid-align): the graph level's own
     # need_los/cast_in_line/cast_in_diagonal fields, never effect-priced
     # (see `mechanics.grid_align_columns_for_level`).
@@ -1782,6 +1794,32 @@ def _apply_erosion_columns(row: dict, mech: dict) -> dict:
     """
     row["erosion_pct"] = float(mech.get("erosion_pct", 0.0) or 0.0)
     row["erosion_duration"] = float(mech.get("erosion_duration", 0.0) or 0.0)
+    return row
+
+
+def _apply_eroded_columns(row: dict, mech: dict) -> dict:
+    """Copy the eroded-HP damage (1092-1096) onto a build row, in place.
+
+    Callers gate this on `mech_tables=True` only, exactly like the
+    erosion keys: off, rows carry no eroded keys and stay bit-identical.
+    No ally flip (the `_apply_erosion_columns` reading): the env pays
+    the percent on a landed hostile cast against the target's eroded
+    pool, and shipped 1094 masks are victim-side ('a,A').
+    """
+    row["eroded_pct"] = float(mech.get("eroded_pct", 0.0) or 0.0)
+    row["eroded_elem"] = float(mech.get("eroded_elem", 0.0) or 0.0)
+    return row
+
+
+def _apply_splash_columns(row: dict, mech: dict) -> dict:
+    """Copy the shield-splash percent (2850/2851) onto a build row.
+
+    Callers gate this on `mech_tables=True` only, exactly like the
+    erosion keys. No ally flip: the percent is paid to the caster
+    from the damage this cast inflicts, whatever the row's target
+    side (shipped splash rows ride damaging casts).
+    """
+    row["splash_pct"] = float(mech.get("splash_pct", 0.0) or 0.0)
     return row
 
 
@@ -2040,6 +2078,9 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_shield", "shield_points"),
     ("spell_erosion_pct", "erosion_pct"),
     ("spell_erosion_duration", "erosion_duration"),
+    ("spell_eroded_pct", "eroded_pct"),
+    ("spell_eroded_elem", "eroded_elem"),
+    ("spell_splash_pct", "splash_pct"),
     ("spell_buff_ap", "buff_ap"),
     ("spell_buff_mp", "buff_mp"),
     ("spell_buff_power", "buff_power"),
@@ -2889,6 +2930,8 @@ class FightAdapter:
                 _apply_state_columns(row, mech)
                 _apply_shield_columns(row, mech)
                 _apply_erosion_columns(row, mech)
+                _apply_eroded_columns(row, mech)
+                _apply_splash_columns(row, mech)
                 _apply_buff_columns(row, mech)
                 _apply_range_columns(row, lv, mech)
                 _apply_telezone_columns(row, mech)
@@ -3090,6 +3133,8 @@ class FightAdapter:
                             _apply_state_columns(row, mech)
                             _apply_shield_columns(row, mech)
                             _apply_erosion_columns(row, mech)
+                            _apply_eroded_columns(row, mech)
+                            _apply_splash_columns(row, mech)
                             _apply_buff_columns(row, mech)
                             _apply_range_columns(row, lv, mech)
                             _apply_telezone_columns(row, mech)
@@ -3220,6 +3265,18 @@ class FightAdapter:
                 "erosion_pct", lambda r: r.get("erosion_pct", 0.0))
             tables["spell_erosion_duration"] = table(
                 "erosion_duration", lambda r: r.get("erosion_duration", 0.0))
+            # Eroded-HP damage (1092-1096) + shield splash (2850/2851;
+            # physics-only like erosion: env pays them at the cast
+            # site, `observe` never emits them -- `env.ERODED_TABLES` /
+            # `env.SPLASH_TABLES`, not MECH_TABLES). Zero on every
+            # non-carrier row; absent entirely with mech_tables=False,
+            # so legacy packs keep the exact key set and pay neither.
+            tables["spell_eroded_pct"] = table(
+                "eroded_pct", lambda r: r.get("eroded_pct", 0.0))
+            tables["spell_eroded_elem"] = table(
+                "eroded_elem", lambda r: r.get("eroded_elem", 0.0))
+            tables["spell_splash_pct"] = table(
+                "splash_pct", lambda r: r.get("splash_pct", 0.0))
             # Heuristic buff columns (`heuristic._buff_info` reads them via
             # `tables.get`: any positive column signs the row an ally buff
             # and prices it per kind). Presence-gated on this same flag, so
