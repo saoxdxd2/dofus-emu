@@ -457,7 +457,11 @@ class PositionalRetentionRawTableTests(unittest.TestCase):
         (943, "Sphincter Cell", 1016, "teleport", 5546, [4]),
         (1072, "Tynril Consterné", 1060, "swap", 5766, [8]),
     )
-    REAL_ROWS = {2408: 2, 3179: 2, 943: 3, 1072: 2}   # non-padding rows in kit(., 4)
+    # 3179: 3 since the parry settlement (w49-parryfix): spell 2965
+    # (162 parry) now retains its slot via the parry columns instead
+    # of dropping unpriced -- it previously priced ap_delta 0 on the
+    # vocab-less path and vanished from the kit.
+    REAL_ROWS = {2408: 2, 3179: 3, 943: 3, 1072: 2}   # non-padding rows in kit(., 4)
 
     @classmethod
     def setUpClass(cls):
