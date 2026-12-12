@@ -159,8 +159,11 @@ class MechanicColumnsJsonlTests(unittest.TestCase):
                           "cast_in_diagonal": 0.0,
                           "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0, "buff_duration": 0.0,
                           "buff_range": 0.0, "buff_resist": [0.0] * 5,
-                          "buff_shield": 0.0,
-                          "buff_duration": 0.0}, got)
+                          "buff_shield": 0.0, "buff_duration": 0.0,
+                          "mult_dealt": [0.0] * 5,
+                          "mult_received": [0.0] * 5,
+                          "mult_dealt_duration": 0.0,
+                          "mult_received_duration": 0.0}, got)
 
 
 class FightAdapterMechEmissionTests(unittest.TestCase):
@@ -914,6 +917,9 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         # all zero on these witnesses, and range_can_boost 0.0 because
         # every picked level (326/1406/1006/2343/5536) ships
         # rangeCanBeBoosted False in class_SpellLevels.
+        # w49-multipliers adds mult_* keys (_apply_mult_columns) and the
+        # gereg buff_duration key: all zero on these witnesses (no 28xx
+        # or buff row in levels 326/1406/1006/2343/5536).
         # w49-s2a adds the grid-align keys (_apply_grid_align): the
         # picked levels' own need_los/cast_in_line values (326: line
         # only; 1406/2343: los only; 1006/5536: neither; diagonal
@@ -950,8 +956,9 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "triggered_end_of_turn_heal": 0.0,
               "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0, "buff_duration": 0.0,
               "buff_range": 0.0, "buff_resist": [0.0] * 5,
-              "buff_shield": 0.0,
-              "buff_duration": 0.0,
+              "buff_shield": 0.0, "buff_duration": 0.0,
+              "mult_dealt": [0.0] * 5, "mult_received": [0.0] * 5,
+              "mult_dealt_duration": 0.0, "mult_received_duration": 0.0,
               "duration_cut": 0.0, "dispel_spell": 0.0,
               "dispel_all": 0.0, "roll_clamp": 0.0,
               "roll_clamp_duration": 0.0,
@@ -997,8 +1004,9 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "triggered_end_of_turn_heal": 0.0,
               "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0, "buff_duration": 0.0,
               "buff_range": 0.0, "buff_resist": [0.0] * 5,
-              "buff_shield": 0.0,
-              "buff_duration": 0.0,
+              "buff_shield": 0.0, "buff_duration": 0.0,
+              "mult_dealt": [0.0] * 5, "mult_received": [0.0] * 5,
+              "mult_dealt_duration": 0.0, "mult_received_duration": 0.0,
               "duration_cut": 0.0, "dispel_spell": 0.0,
               "dispel_all": 0.0, "roll_clamp": 0.0,
               "roll_clamp_duration": 0.0,
@@ -1045,8 +1053,9 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "triggered_end_of_turn_heal": 0.0,
               "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0, "buff_duration": 0.0,
               "buff_range": 0.0, "buff_resist": [0.0] * 5,
-              "buff_shield": 0.0,
-              "buff_duration": 0.0,
+              "buff_shield": 0.0, "buff_duration": 0.0,
+              "mult_dealt": [0.0] * 5, "mult_received": [0.0] * 5,
+              "mult_dealt_duration": 0.0, "mult_received_duration": 0.0,
               "duration_cut": 0.0, "dispel_spell": 0.0,
               "dispel_all": 0.0, "roll_clamp": 0.0,
               "roll_clamp_duration": 0.0,
@@ -1094,8 +1103,9 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "triggered_end_of_turn_heal": 0.0,
               "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0, "buff_duration": 0.0,
               "buff_range": 0.0, "buff_resist": [0.0] * 5,
-              "buff_shield": 0.0,
-              "buff_duration": 0.0,
+              "buff_shield": 0.0, "buff_duration": 0.0,
+              "mult_dealt": [0.0] * 5, "mult_received": [0.0] * 5,
+              "mult_dealt_duration": 0.0, "mult_received_duration": 0.0,
               "duration_cut": 0.0, "dispel_spell": 0.0,
               "dispel_all": 0.0, "roll_clamp": 0.0,
               "roll_clamp_duration": 0.0,
@@ -1142,8 +1152,9 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "triggered_end_of_turn_heal": 0.0,
               "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0, "buff_duration": 0.0,
               "buff_range": 0.0, "buff_resist": [0.0] * 5,
-              "buff_shield": 0.0,
-              "buff_duration": 0.0,
+              "buff_shield": 0.0, "buff_duration": 0.0,
+              "mult_dealt": [0.0] * 5, "mult_received": [0.0] * 5,
+              "mult_dealt_duration": 0.0, "mult_received_duration": 0.0,
               "duration_cut": 0.0, "dispel_spell": 0.0,
               "dispel_all": 0.0, "roll_clamp": 0.0,
               "roll_clamp_duration": 0.0,
@@ -1992,7 +2003,10 @@ class PositionalConditionRetentionTests(unittest.TestCase):
                  "damage_elem", "triggered_start_of_turn_elem",
                  "triggered_end_of_turn_elem",
                  "max_cast_turn", "max_cast_target", "max_cast_fight",
-                 "initial_cooldown", "global_cooldown", "min_cast_interval"}
+                 "initial_cooldown", "global_cooldown", "min_cast_interval",
+                 "buff_duration",
+                 "mult_dealt", "mult_received", "mult_dealt_duration",
+                 "mult_received_duration"}
         for on_row, off_row in zip(on_rows, off_rows):
             self.assertEqual(off_row,
                              {k: v for k, v in on_row.items() if k not in extra})
@@ -2231,7 +2245,10 @@ class SummonEmissionTests(unittest.TestCase):
                          "triggered_end_of_turn_elem",
                          "max_cast_turn", "max_cast_target", "max_cast_fight",
                          "initial_cooldown", "global_cooldown",
-                         "min_cast_interval"}
+                         "min_cast_interval",
+                         "buff_duration",
+                         "mult_dealt", "mult_received",
+                         "mult_dealt_duration", "mult_received_duration"}
                 for on_row, off_row in zip(on_rows, off_rows):
                     stripped = {k: v for k, v in on_row.items()
                                 if k not in extra}

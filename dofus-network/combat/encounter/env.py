@@ -544,6 +544,44 @@ BUFF_POOL_STATE_KEYS = ("resist_mod", "power_mod", "range_mod",
                         "range_spell_mod", "range_spell_ref", "range_lock_ref",
                         "range_lock_val", "resist_rounds", "power_rounds",
                         "range_rounds", "range_spell_rounds")
+# Damage dealt/received percent multipliers (effect ids 2800-2815,
+# 3031/3033/3035/3037, generic 1171/1172; mechanics.MULT_*_SIGNS prices the
+# signed stat deltas). Client (`beautified/script.js`): stat map :49410
+# routes each id to dealt/receivedDamageMultiplier{Melee,Distance,Weapon,
+# Spells,Indirect}; accumulation :87072 sums E (caster dealt stats) and S
+# (target received stats) as (dist<=1 ? Melee : Distance) + (isWeapon ?
+# Weapon : Spells) [+ Indirect]; application :86726 multiplies the
+# power-scaled damage by (1+E/100) BEFORE resistance and :87160 multiplies
+# the post-resist Q by ((100-S)/100) with S flipped at :87093 (S = 100-S,
+# so a received-stat delta of -5 pays x1.05 -- the Contrat case above).
+# Env state: one [B,N,5] pool per side in MULT_CHANNELS order (melee,
+# distance, weapon, spells, indirect) storing accumulated STAT DELTAS in
+# percent points, ADD-stacking like the buff pools (Exaltation re-casts
+# pile +10 permanent per cast), one rounds timer per side ticking on the
+# holder's acted boundary via `_pool_tick` -- duration -1 (every shipped
+# Exaltation) is permanent and never decrements. Selection at the instant
+# cast: melee-vs-distance by the pairwise dist<=1 test, plus the Spells
+# channel (env casts are spells -- there is no weapon flag on spell rows,
+# the CONTRAT_* residual, so the Weapon channel is carried in the pools
+# but never selected here, and Indirect awaits tick/zone application).
+# Duration per side comes from `spell_mult_{dealt,received}_duration` when
+# carried (last priced row wins, mechanics side), else the row's
+# `spell_duration` floored at 1 by `_pool_rounds_after`.
+# One ownership carve-out: spell 8731 Contract carries its own shipped
+# 2814 row, but that instance is owned by the CONTRAT_* state above (the
+# x1.05 is armed from the spell id, permanent). The cast arm below
+# suppresses the generic RECEIVED arm on a 8731 cast so the two never
+# double-pay; every other 2814 carrier (8763 sub-spell rows never cast
+# directly, Telefrag, ...) arms the generic pool normally.
+# Physics-only like SHIELD/EROSION tables: NOT in MECH_TABLES, observe
+# never emits them, widths unchanged. Presence-gated: no `spell_mult_*`
+# table (and no pool state carried in), no pool arrays, no factor, and
+# the fight plays bit-for-bit as before.
+MULT_TABLES = ("spell_mult_dealt", "spell_mult_received",
+               "spell_mult_dealt_duration", "spell_mult_received_duration")
+MULT_STATE_KEYS = ("dealt_mult", "received_mult", "dealt_mult_rounds",
+                   "received_mult_rounds")
+_MULT_MELEE, _MULT_DISTANCE, _MULT_SPELLS = 0, 1, 3
 HOT_TABLES = ("spell_triggered_start_of_turn_heal",
               "spell_triggered_end_of_turn_heal")
 IMMUNITY_TABLES = ("spell_immunity_spell", "spell_immunity_duration")
@@ -2830,6 +2868,14 @@ def initial_state(spec: Dict[str, jax.Array],
         state["power_source"] = jnp.zeros((batch, cfg.n_actors))
         state["range_source"] = jnp.zeros((batch, cfg.n_actors))
         state["range_spell_source"] = jnp.zeros((batch, cfg.n_actors))
+    if any(key in tables for key in MULT_TABLES):
+        # Multiplier pools beside the buff pools (see MULT_TABLES): signed
+        # stat deltas per channel [B, N, 5] per side, one rounds timer per
+        # side. Presence-gated exactly like the buff pools.
+        state["dealt_mult"] = jnp.zeros((batch, cfg.n_actors, 5))
+        state["received_mult"] = jnp.zeros((batch, cfg.n_actors, 5))
+        state["dealt_mult_rounds"] = jnp.zeros((batch, cfg.n_actors))
+        state["received_mult_rounds"] = jnp.zeros((batch, cfg.n_actors))
     if any(key in tables for key in LIMIT_TABLES):
         # Presence-gated like the dot/state timers: a corpus without the
         # columns has no counter arrays and plays bit-for-bit as before.
@@ -3132,6 +3178,8 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("triggered_start_of_turn_elem", "spell_triggered_start_of_turn_elem"),
             ("triggered_end_of_turn_elem", "spell_triggered_end_of_turn_elem"),
             ("self_damage_elem", "spell_self_damage_elem"),
+            ("mult_dealt", "spell_mult_dealt"),
+            ("mult_received", "spell_mult_received"),
             ("buff_resist", "spell_buff_resist")):
         out[out_key] = tables[table_key][b, i, idx] if table_key in tables else None
     # Buff duration is None when the table is absent (arm sites fall back to
@@ -3143,6 +3191,14 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
     # column at all (fall back to the effect-150 state_add route).
     out["invis_duration"] = (tables["spell_invis_duration"][b, i, idx]
                              if "spell_invis_duration" in tables else None)
+    # Multiplier durations likewise None when absent (arm sites fall back
+    # to `duration`, then to the buff-duration fallback chain).
+    out["mult_dealt_duration"] = (
+        tables["spell_mult_dealt_duration"][b, i, idx]
+        if "spell_mult_dealt_duration" in tables else None)
+    out["mult_received_duration"] = (
+        tables["spell_mult_received_duration"][b, i, idx]
+        if "spell_mult_received_duration" in tables else None)
     if ("spell_self_damage_elem" in tables
             and tables["spell_self_damage_elem"].ndim == 3):
         # Legacy live_adapter emission: a scalar dominant-element index per
@@ -3271,6 +3327,25 @@ def _contrat_mult(contrat_source, contrat_rounds, team, rows, tgt, i):
     # 1.05 itself floors 100 -> 104.99999 -> 104, the integer-scaled
     # form is exact.
     return jnp.where(gated, 100.0 + CONTRAT_SPELL_RESIST_PCT, 100.0)
+
+
+def _mult_factors(dealt_mult, received_mult, dist, rows, i, tgt):
+    """(dealt_pct, received_pct) percent-point factors [B] for actor `i`
+    casting on `tgt` (see MULT_TABLES): E = caster dealt[Melee|Distance]
+    + dealt[Spells], S = target received[Melee|Distance] + received[Spells]
+    (client :87072, melee iff pairwise dist<=1); dealt pays
+    max(100+E, 0) pre-resist (:86726, floored at zero like the client's
+    unsigned-number clamp), received pays max(100-S, 0) post-resist
+    (:87160 with the :87093 flip). Percent-points form (not a 1.05 float)
+    keeps integer percents exact under the sites' floors, the
+    `_contrat_mult` precedent. `i` is a python slot int; `tgt`/`rows` are
+    [B] index arrays."""
+    chan = jnp.where(dist[rows, i, tgt] <= 1.0, _MULT_MELEE, _MULT_DISTANCE)
+    e_dealt = (dealt_mult[rows, i, chan] + dealt_mult[rows, i, _MULT_SPELLS])
+    e_recv = (received_mult[rows, tgt, chan]
+              + received_mult[rows, tgt, _MULT_SPELLS])
+    return (jnp.maximum(100.0 + e_dealt, 0.0),
+            jnp.maximum(100.0 - e_recv, 0.0))
 
 
 def _contrat_on_death(hp, ap_mod, mod_rounds, contrat_source,
@@ -3648,17 +3723,22 @@ def _power_for_elems(power: jax.Array, i: int) -> jax.Array:
 
 
 def _elem_priced(dmg_vec: jax.Array, power_vec: jax.Array,
-                 res_vec: jax.Array) -> jax.Array:
+                 res_vec: jax.Array, mult_pct=None) -> jax.Array:
     """Per-element priced damage [B, 5]: power then resistance then floor,
-    element by element -- the scalar expression's association, per element."""
-    return jnp.floor(dmg_vec * (100.0 + power_vec) / 100.0
-                     * (100.0 - res_vec) / 100.0)
+    element by element -- the scalar expression's association, per element.
+    `mult_pct` [B] (percent points, 100 = identity) is the dealt-multiplier
+    factor (client :86726, pre-resist): when None the expression is the
+    pre-multiplier one verbatim, so legacy boards stay bit-identical."""
+    priced = dmg_vec * (100.0 + power_vec) / 100.0
+    if mult_pct is not None:
+        priced = priced * mult_pct[:, None] / 100.0
+    return jnp.floor(priced * (100.0 - res_vec) / 100.0)
 
 
 def _elem_total(dmg_vec: jax.Array, power_vec: jax.Array,
-                res_vec: jax.Array) -> jax.Array:
+                res_vec: jax.Array, mult_pct=None) -> jax.Array:
     """Summed per-element damage [B] (floor per element, then sum)."""
-    return jnp.sum(_elem_priced(dmg_vec, power_vec, res_vec), axis=1)
+    return jnp.sum(_elem_priced(dmg_vec, power_vec, res_vec, mult_pct), axis=1)
 
 
 def _vec_or_scalar(vec_total: jax.Array, scalar_total: jax.Array,
@@ -3675,7 +3755,8 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
                strip_rounds, boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
                pool_bodies, pool_cap, caster, tgt, f, legal, has_summons,
                shield=None, eroded=None, erosion_bonus=None,
-               contrat_mult=None):
+               contrat_mult=None, dealt_mult_pct=None,
+               received_mult_pct=None):
     """One landed cast's boss-rule physics, applied at the point of the event.
 
     Only called when the state carries `rule_kind`; the no-rule path keeps the
@@ -3725,6 +3806,9 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         res_vec = _gather_target(res, tgt) - strip_row
         res_vec = jnp.where(vulnerable[:, None], 0.0, res_vec)
         raw_vec = f["damage_elem"] * (100.0 + _power_row_elems(power_i)) / 100.0
+        if dealt_mult_pct is not None:
+            # Dealt multiplier pre-resist/pre-flat (client :86726).
+            raw_vec = raw_vec * dealt_mult_pct[:, None] / 100.0
         total_raw = jnp.sum(raw_vec, axis=1)
         share = raw_vec / jnp.where(total_raw > 0.0, total_raw, 1.0)[:, None]
         raw_vec = jnp.where(
@@ -3733,6 +3817,8 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         damage = jnp.sum(jnp.floor(raw_vec * (100.0 - res_vec) / 100.0), axis=1)
     else:
         raw = f["damage"] * (100.0 + dmg_power) / 100.0
+        if dealt_mult_pct is not None:
+            raw = raw * dealt_mult_pct / 100.0
         raw = jnp.where(kind_t == _R_FLAT, jnp.maximum(raw - p1t, 0.0), raw)
         damage = jnp.floor(raw * (100.0 - resist) / 100.0)
 
@@ -3741,6 +3827,10 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
     ratio_c = hp[rows, caster] / jnp.maximum(max_hp[rows, caster], 1.0)
     phase = (kind_c == _R_PHASE) & (ratio_c < rule_p1[:, caster])
     damage = jnp.where(phase, damage * rule_p2[:, caster], damage)
+    if received_mult_pct is not None:
+        # Received multiplier post-resist (client :87160), floored once
+        # like the scalar path's generic factor below.
+        damage = jnp.floor(damage * received_mult_pct / 100.0)
     if contrat_mult is not None:
         # Contrat x1.05 post-resist on the priced rule damage (floored
         # once at the hit below, like the scalar path).
@@ -4227,6 +4317,19 @@ def step(state: Dict[str, jax.Array],
         range_source = state.get("range_source", jnp.zeros((batch, cfg.n_actors)))
         range_spell_source = state.get(
             "range_spell_source", jnp.zeros((batch, cfg.n_actors)))
+    has_mult = (any(key in tables for key in MULT_TABLES)
+                or any(key in state for key in MULT_STATE_KEYS))
+    if has_mult:
+        # Multiplier pools (see MULT_TABLES): default-filled on a resumed
+        # pre-multiplier state, emitted on the way out below.
+        dealt_mult = state.get(
+            "dealt_mult", jnp.zeros((batch, cfg.n_actors, 5)))
+        received_mult = state.get(
+            "received_mult", jnp.zeros((batch, cfg.n_actors, 5)))
+        dealt_mult_rounds = state.get(
+            "dealt_mult_rounds", jnp.zeros((batch, cfg.n_actors)))
+        received_mult_rounds = state.get(
+            "received_mult_rounds", jnp.zeros((batch, cfg.n_actors)))
     # Step-entry fold (SPEC s1.4): effective power/resist are snapshotted once
     # per step from the pools as they stand at entry; pools armed during this
     # step bite from the next. No pools -> the raw arrays, bit-identical.
@@ -4584,8 +4687,20 @@ def step(state: Dict[str, jax.Array],
             target_max = clamp_max_rounds[rows, tgt] > 0.0
             base_dmg = jnp.where(caster_min, dmin, base_dmg)
             base_dmg = jnp.where(target_max, dmax, base_dmg)
-        scalar_damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
-                                  * (100.0 - resist) / 100.0)
+        if has_mult:
+            # Dealt/received multiplier factors snapped at step entry like
+            # the power pools (SPEC s1.4): pools armed during this step
+            # bite from the next cast on. Dealt pays pre-resist (:86726),
+            # received post-resist (:87160) -- see MULT_TABLES.
+            _epct, _spct = _mult_factors(dealt_mult, received_mult, dist,
+                                         rows, i, tgt)
+            scalar_damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
+                                      * _epct / 100.0
+                                      * (100.0 - resist) / 100.0)
+        else:
+            _epct = _spct = None
+            scalar_damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
+                                      * (100.0 - resist) / 100.0)
         if f["damage_elem"] is not None:
             # Per-element pricing (see DAMAGE_ELEM_TABLES): each nonzero
             # element floors against its own resistance and power slot,
@@ -4594,10 +4709,12 @@ def step(state: Dict[str, jax.Array],
             # zero raw vector pays `scalar_damage` instead (per-row fallback).
             damage = _vec_or_scalar(
                 _elem_total(f["damage_elem"], _power_for_elems(power_eff, i),
-                            _gather_target(res_eff, tgt)),
+                            _gather_target(res_eff, tgt), _epct),
                 scalar_damage, f["damage_elem"])
         else:
             damage = scalar_damage
+        if _spct is not None:
+            damage = jnp.floor(damage * _spct / 100.0)
         if _cmult is not None:
             # Contrat x1.05, post-resist (effect 2814; see CONTRAT_*):
             # floored once after the per-element floors, the client's
@@ -4697,7 +4814,9 @@ def step(state: Dict[str, jax.Array],
                                  shield if has_shield else None,
                                  eroded=eroded if has_erosion else None,
                                  erosion_bonus=(erosion_bonus if has_erosion
-                                                else None), contrat_mult=_cmult)
+                                                else None), contrat_mult=_cmult,
+                                 dealt_mult_pct=_epct,
+                                 received_mult_pct=_spct)
                 hp = out["hp"]
                 if has_erosion:
                     eroded = out["eroded"]
@@ -5103,7 +5222,53 @@ def step(state: Dict[str, jax.Array],
                     jnp.where(_larm, f["range_lock_spell"], range_lock_ref[rows, i]))
                 range_lock_val = at(range_lock_val)[rows, i].set(
                     jnp.where(_larm, f["range_lock"], range_lock_val[rows, i]))
-
+            if has_mult:
+                # Multiplier pools arm beside the buff pools, after this
+                # cast's own hit (the damage above read the entry
+                # snapshot): dealt grants land like the buff pools --
+                # positive on the shield recipient (ally -> target,
+                # hostile -> caster), negative on the cast target (the
+                # range-delta sign split: a Bribery-style dealt cut is a
+                # victim-side debuff); received grants arm the cast
+                # target like 776 (victim-side stat). Durations ride
+                # `spell_mult_*_duration`, falling back to the row's
+                # `spell_duration` (0 included, the buff-duration chain).
+                # The RECEIVED arm is suppressed on a 8731 cast: that
+                # spell's shipped 2814 row is the CONTRAT_*-owned instance
+                # (see MULT_TABLES) and must not double-pay x1.05.
+                _mrecip = jnp.where(f["ally"], tgt, jnp.full_like(tgt, i))
+                _mdur_d = (f["mult_dealt_duration"]
+                           if f["mult_dealt_duration"] is not None
+                           else f["duration"])
+                _mdur_d = jnp.where(_mdur_d == 0.0, f["duration"], _mdur_d)
+                _mdur_r = (f["mult_received_duration"]
+                           if f["mult_received_duration"] is not None
+                           else f["duration"])
+                _mdur_r = jnp.where(_mdur_r == 0.0, f["duration"], _mdur_r)
+                if f["mult_dealt"] is not None:
+                    _dpos = legal & jnp.any(f["mult_dealt"] > 0.0, axis=1)
+                    dealt_mult = at(dealt_mult)[rows, _mrecip].add(
+                        jnp.where(_dpos[:, None],
+                                  jnp.maximum(f["mult_dealt"], 0.0), 0.0))
+                    dealt_mult_rounds = at(dealt_mult_rounds)[rows, _mrecip].set(
+                        _pool_rounds_after(dealt_mult_rounds[rows, _mrecip],
+                                           _dpos, _mdur_d))
+                    _dneg = legal & jnp.any(f["mult_dealt"] < 0.0, axis=1)
+                    dealt_mult = at(dealt_mult)[rows, tgt].add(
+                        jnp.where(_dneg[:, None],
+                                  jnp.minimum(f["mult_dealt"], 0.0), 0.0))
+                    dealt_mult_rounds = at(dealt_mult_rounds)[rows, tgt].set(
+                        _pool_rounds_after(dealt_mult_rounds[rows, tgt],
+                                           _dneg, _mdur_d))
+                if f["mult_received"] is not None:
+                    _rarm_m = (legal
+                               & jnp.any(f["mult_received"] != 0.0, axis=1)
+                               & (cast_spell_id != CONTRAT_SPELL_ID))
+                    received_mult = at(received_mult)[rows, tgt].add(
+                        jnp.where(_rarm_m[:, None], f["mult_received"], 0.0))
+                    received_mult_rounds = at(received_mult_rounds)[rows, tgt].set(
+                        _pool_rounds_after(received_mult_rounds[rows, tgt],
+                                           _rarm_m, _mdur_r))
 
             if has_timer_family:
                 # HoT (108/143 TB, 81 TE): arm timer on target, tick at holder
@@ -5847,6 +6012,13 @@ def step(state: Dict[str, jax.Array],
         power_source = jnp.where(_dead, 0.0, power_source)
         range_source = jnp.where(_dead, 0.0, range_source)
         range_spell_source = jnp.where(_dead, 0.0, range_spell_source)
+    if has_mult:
+        # Death clears the multiplier pools beside the buff pools.
+        _dead_m = ~alive
+        dealt_mult = jnp.where(_dead_m[:, :, None], 0.0, dealt_mult)
+        received_mult = jnp.where(_dead_m[:, :, None], 0.0, received_mult)
+        dealt_mult_rounds = jnp.where(_dead_m, 0.0, dealt_mult_rounds)
+        received_mult_rounds = jnp.where(_dead_m, 0.0, received_mult_rounds)
 
     team_alive = jnp.stack([
         jnp.any(alive & (team == t), axis=1) for t in range(2)
@@ -5918,6 +6090,13 @@ def step(state: Dict[str, jax.Array],
         # The recorded level is the pool `_pool_tick` zeroes at expiry;
         # a -1 permanent grant never decrements and never expires.
         invis_rounds, invis_level = _pool_tick(invis_rounds, invis_level, acted)
+    if has_mult:
+        # Multiplier pools tick on the holder's acted boundary beside
+        # the buff pools; -1 permanent never decrements (_pool_tick).
+        dealt_mult_rounds, dealt_mult = _pool_tick(
+            dealt_mult_rounds, dealt_mult, acted)
+        received_mult_rounds, received_mult = _pool_tick(
+            received_mult_rounds, received_mult, acted)
     if has_contrat:
         # Contrat rounds + recast HP cut tick on the holder's acted
         # boundary beside the erosion bonus; death clears inside.
@@ -6017,6 +6196,11 @@ def step(state: Dict[str, jax.Array],
         out["power_source"] = power_source
         out["range_source"] = range_source
         out["range_spell_source"] = range_spell_source
+    if has_mult:
+        out["dealt_mult"] = dealt_mult
+        out["received_mult"] = received_mult
+        out["dealt_mult_rounds"] = dealt_mult_rounds
+        out["received_mult_rounds"] = received_mult_rounds
     if has_limits:
         out["cast_turn_counts"] = cast_turn_counts
         out["cast_target_counts"] = cast_target_counts
@@ -6231,6 +6415,18 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         range_source = state.get("range_source", jnp.zeros((batch, n)))
         range_spell_source = state.get(
             "range_spell_source", jnp.zeros((batch, n)))
+    has_mult = (any(key in tables for key in MULT_TABLES)
+                or any(key in state for key in MULT_STATE_KEYS))
+    if has_mult:
+        # Multiplier pools, seq twin of the team entry block.
+        dealt_mult = state.get(
+            "dealt_mult", jnp.zeros((batch, n, 5)))
+        received_mult = state.get(
+            "received_mult", jnp.zeros((batch, n, 5)))
+        dealt_mult_rounds = state.get(
+            "dealt_mult_rounds", jnp.zeros((batch, n)))
+        received_mult_rounds = state.get(
+            "received_mult_rounds", jnp.zeros((batch, n)))
     # Step-entry fold (SPEC s1.4): effective power/resist are snapshotted once
     # per step from the pools as they stand at entry; pools armed during this
     # step bite from the next. No pools -> the raw arrays, bit-identical.
@@ -6466,8 +6662,16 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             target_max = clamp_max_rounds[rows, tgt] > 0.0
             base_dmg = jnp.where(caster_min, dmin, base_dmg)
             base_dmg = jnp.where(target_max, dmax, base_dmg)
-        scalar_damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
-                                  * (100.0 - resist) / 100.0)
+        if has_mult:
+            _epct, _spct = _mult_factors(dealt_mult, received_mult, dist,
+                                         rows, i, tgt)
+            scalar_damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
+                                      * _epct / 100.0
+                                      * (100.0 - resist) / 100.0)
+        else:
+            _epct = _spct = None
+            scalar_damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
+                                      * (100.0 - resist) / 100.0)
         if getattr(cfg, "stochastic_damage", False) and key is not None \
                 and "spell_dmg_min" in tables and jax is not None:
             _idx = jnp.minimum(s, tables["spell_dmg_min"].shape[2] - 1)
@@ -6477,8 +6681,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             _roll = jnp.minimum(
                 jnp.floor(_dmin + jax.random.uniform(k_dmg, (batch,)) * (_dmax - _dmin + 1.0)),
                 _dmax)
-            damage = jnp.floor(_roll * (100.0 + spell_power) / 100.0
-                               * (100.0 - resist) / 100.0)
+            if has_mult:
+                damage = jnp.floor(_roll * (100.0 + spell_power) / 100.0
+                                   * _epct / 100.0
+                                   * (100.0 - resist) / 100.0)
+            else:
+                damage = jnp.floor(_roll * (100.0 + spell_power) / 100.0
+                                   * (100.0 - resist) / 100.0)
         elif f["damage_elem"] is not None:
             # Same per-element pricing as the legacy body, including the
             # zero-vector scalar fallback. The stochastic branch above
@@ -6487,10 +6696,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             # unchanged from the dominant-only bounds.
             damage = _vec_or_scalar(
                 _elem_total(f["damage_elem"], _power_for_elems(power_eff, i),
-                            _gather_target(res_eff, tgt)),
+                            _gather_target(res_eff, tgt), _epct),
                 scalar_damage, f["damage_elem"])
         else:
             damage = scalar_damage
+        if _spct is not None:
+            damage = jnp.floor(damage * _spct / 100.0)
         if _cmult is not None:
             # Contrat x1.05, post-resist (effect 2814; see CONTRAT_*):
             # floored once after the per-element floors, the client's
@@ -6556,7 +6767,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                              shield if has_shield else None,
                              eroded=eroded if has_erosion else None,
                              erosion_bonus=(erosion_bonus if has_erosion
-                                            else None), contrat_mult=_cmult)
+                                            else None), contrat_mult=_cmult,
+                             dealt_mult_pct=_epct,
+                             received_mult_pct=_spct)
             hp = out["hp"]; rule_window = out["rule_window"]
             if has_erosion:
                 eroded = out["eroded"]
@@ -6860,6 +7073,44 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.where(_larm, f["range_lock_spell"], range_lock_ref[rows, i]))
             range_lock_val = at(range_lock_val)[rows, i].set(
                 jnp.where(_larm, f["range_lock"], range_lock_val[rows, i]))
+        if has_mult:
+            # Multiplier pools arm beside the buff pools, seq twin of the
+            # team arm: dealt positive on the shield recipient, dealt
+            # negative on the target, received on the target; the received
+            # arm is suppressed on a 8731 cast (CONTRAT_*-owned 2814).
+            _mrecip = jnp.where(f["ally"], tgt, jnp.full_like(tgt, i))
+            _mdur_d = (f["mult_dealt_duration"]
+                       if f["mult_dealt_duration"] is not None
+                       else f["duration"])
+            _mdur_d = jnp.where(_mdur_d == 0.0, f["duration"], _mdur_d)
+            _mdur_r = (f["mult_received_duration"]
+                       if f["mult_received_duration"] is not None
+                       else f["duration"])
+            _mdur_r = jnp.where(_mdur_r == 0.0, f["duration"], _mdur_r)
+            if f["mult_dealt"] is not None:
+                _dpos = legal & jnp.any(f["mult_dealt"] > 0.0, axis=1)
+                dealt_mult = at(dealt_mult)[rows, _mrecip].add(
+                    jnp.where(_dpos[:, None],
+                              jnp.maximum(f["mult_dealt"], 0.0), 0.0))
+                dealt_mult_rounds = at(dealt_mult_rounds)[rows, _mrecip].set(
+                    _pool_rounds_after(dealt_mult_rounds[rows, _mrecip],
+                                       _dpos, _mdur_d))
+                _dneg = legal & jnp.any(f["mult_dealt"] < 0.0, axis=1)
+                dealt_mult = at(dealt_mult)[rows, tgt].add(
+                    jnp.where(_dneg[:, None],
+                              jnp.minimum(f["mult_dealt"], 0.0), 0.0))
+                dealt_mult_rounds = at(dealt_mult_rounds)[rows, tgt].set(
+                    _pool_rounds_after(dealt_mult_rounds[rows, tgt],
+                                       _dneg, _mdur_d))
+            if f["mult_received"] is not None:
+                _rarm_m = (legal
+                           & jnp.any(f["mult_received"] != 0.0, axis=1)
+                           & (cast_spell_id != CONTRAT_SPELL_ID))
+                received_mult = at(received_mult)[rows, tgt].add(
+                    jnp.where(_rarm_m[:, None], f["mult_received"], 0.0))
+                received_mult_rounds = at(received_mult_rounds)[rows, tgt].set(
+                    _pool_rounds_after(received_mult_rounds[rows, tgt],
+                                       _rarm_m, _mdur_r))
 
         if has_timer_family:
             # Timer-family cast physics mirroring the team body exactly:
@@ -7549,6 +7800,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         power_source = jnp.where(_dead, 0.0, power_source)
         range_source = jnp.where(_dead, 0.0, range_source)
         range_spell_source = jnp.where(_dead, 0.0, range_spell_source)
+    if has_mult:
+        # Death clears the multiplier pools beside the buff pools.
+        _dead_m = ~alive
+        dealt_mult = jnp.where(_dead_m[:, :, None], 0.0, dealt_mult)
+        received_mult = jnp.where(_dead_m[:, :, None], 0.0, received_mult)
+        dealt_mult_rounds = jnp.where(_dead_m, 0.0, dealt_mult_rounds)
+        received_mult_rounds = jnp.where(_dead_m, 0.0, received_mult_rounds)
     acted = (team == acting[:, None])
     _pb = flip[:, None] & acted
     # ap/mp expiry is post-decrement at this flip, exactly like the team
@@ -7596,6 +7854,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_invis:
         # Seq twin of the team acted-boundary invisibility tick.
         invis_rounds, invis_level = _pool_tick(invis_rounds, invis_level, _pb)
+    if has_mult:
+        # Multiplier pools tick at the flip closing the holder's turn
+        # (`_pb`), seq twin of the team acted-boundary call.
+        dealt_mult_rounds, dealt_mult = _pool_tick(
+            dealt_mult_rounds, dealt_mult, _pb)
+        received_mult_rounds, received_mult = _pool_tick(
+            received_mult_rounds, received_mult, _pb)
     if has_contrat:
         # Contrat pools tick at the flip closing the holder's turn
         # (`_pb`), seq twin of the team acted-boundary call.
@@ -7714,6 +7979,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["power_source"] = power_source
         out["range_source"] = range_source
         out["range_spell_source"] = range_spell_source
+    if has_mult:
+        out["dealt_mult"] = dealt_mult
+        out["received_mult"] = received_mult
+        out["dealt_mult_rounds"] = dealt_mult_rounds
+        out["received_mult_rounds"] = received_mult_rounds
     if has_limits:
         out["cast_turn_counts"] = cast_turn_counts
         out["cast_target_counts"] = cast_target_counts

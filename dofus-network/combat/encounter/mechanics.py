@@ -133,6 +133,26 @@ NAMED_KIND = {
     # the explicit PARRY sets below into the env's physics-only
     # `spell_parry_*` tables.
     160: "other", 161: "other", 162: "other", 163: "other",
+    # Damage dealt/received percent multipliers (2800-2815, 3031/3033/3035/
+    # 3037) plus the generic final-damage pair 1171/1172: the client's stat
+    # map (beautified/script.js:49410) routes each id to a
+    # dealt/receivedDamageMultiplier{Melee,Distance,Weapon,Spells,Indirect}
+    # characteristic, accumulated at :87072 and applied at :86726 (dealt,
+    # pre-resist) / :87160 (received, post-resist) -- see
+    # `multiplier_columns_for_effects` below. The generic wording fallthrough
+    # typed the dealt ids `damage` ("...damage inflicted") and priced the
+    # percent roll as outgoing damage in `encode_level` -- wrong direction
+    # entirely (census w49-effectfamilies row 2: 17 Exaltations on 2812).
+    # Settled `other` here like the shield/erosion ids; amounts ride the
+    # explicit MULT_* sets below. 1159 (received-HEAL multiplier) and 114
+    # (MULTIPLY_DAMAGES) stay out: heal-side / monster-test families, not
+    # this damage-multiplier wave.
+    2800: "other", 2801: "other", 2802: "other", 2803: "other",
+    2804: "other", 2805: "other", 2806: "other", 2807: "other",
+    2808: "other", 2809: "other", 2810: "other", 2811: "other",
+    2812: "other", 2813: "other", 2814: "other", 2815: "other",
+    3031: "other", 3033: "other", 3035: "other", 3037: "other",
+    1171: "other", 1172: "other",
     # AP/MP steals: shipped templates are the unsigned "Steals #1{~1~2 to }#2
     # AP/MP" with bonusType 0, so the generic sign rule in `classify_effect`
     # (bonus 0 -> sign +1) typed 84/440 `ap_gain` and 77/441 `mp_gain` and
@@ -946,6 +966,94 @@ def splash_columns_for_effects(effects) -> Dict[str, float]:
     return out
 
 
+# Damage-multiplier family (2800-2815, 3031-3037, generic 1171/1172).
+# Client stat map (beautified/script.js:49410) sends each id to one of five
+# characteristics per side; `_computeDamage` accumulates E/S percent points
+# at :87072 -- (dist<=1 ? Melee : Distance) + (isWeapon ? Weapon : Spells)
+# [+ Indirect when indirect] -- applies dealt at :86726
+# (`s = trunc(...) * (1 + E/100)`, pre-resist, inside `d()`) and received at
+# :87160 (`Q *= (100 - S)/100` after `S = 100 - S` at :87093, post-resist).
+# Amounts below are signed STAT DELTAS in percent points, exactly what the
+# client's buff application adds to the characteristic:
+#   dealt    BOOST_* +amt, DEBOOST_* -amt (2800/2804/2808/2812/3031,
+#            2801/2805/2809/2813/3033);
+#   received BOOST_* -amt, DEBOOST_* +amt (2802/2806/2810/2814/3035,
+#            2803/2807/2811/2815) -- "boost received" RAISES damage taken
+#            because S is subtracted from 100 (2814's shipped sentence is
+#            "-5% Spell Resistance", the exact instance the env's
+#            Contrat x1.05 models; see env.CONTRAT_*).
+# 1171/1172 are the generic final-damage pair (client applies them
+# post-hoc on NORMAL damages at :86983-87); env casts are all spells, so
+# they fold into the Spells channel here.
+# Deviation (named, not silent): the literal :49410 sign flags invert the
+# Distance dealt pair (2804->!1, 2805->!0) and the Indirect received pair
+# (3035->!0, 3037->!1) against their shipped `class_Effects` sentences
+# ("+#% ranged damage inflicted" / "+% indirect damage suffered"). The
+# semantic signs above follow the sentences + the 2814 precedent.
+# unverified: server-side sign for 2804/3035 — decode a recorded Roulette
+# (7449) cast's damage deltas vs the pre-cast board to confirm.
+MULT_CHANNELS = ("melee", "distance", "weapon", "spells", "indirect")
+MULT_DEALT_SIGNS = {
+    2800: (0, 1.0), 2801: (0, -1.0), 2804: (1, 1.0), 2805: (1, -1.0),
+    2808: (2, 1.0), 2809: (2, -1.0), 2812: (3, 1.0), 2813: (3, -1.0),
+    3031: (4, 1.0), 3033: (4, -1.0), 1171: (3, 1.0), 1172: (3, -1.0),
+}
+MULT_RECEIVED_SIGNS = {
+    2802: (0, -1.0), 2803: (0, 1.0), 2806: (1, -1.0), 2807: (1, 1.0),
+    2810: (2, -1.0), 2811: (2, 1.0), 2814: (3, -1.0), 2815: (3, 1.0),
+    3035: (4, -1.0), 3037: (4, 1.0),
+}
+MULTIPLIER_EFFECTS = frozenset(MULT_DEALT_SIGNS) | frozenset(MULT_RECEIVED_SIGNS)
+
+
+def multiplier_columns_for_effects(effects) -> Dict[str, Any]:
+    """Dealt/received multiplier percent points one cast arms, per channel.
+
+    Returns `{"mult_dealt", "mult_received"}` 5-vectors in MULT_CHANNELS
+    order (melee, distance, weapon, spells, indirect) of signed stat deltas
+    (see the MULT_* note above) plus `mult_dealt_duration` /
+    `mult_received_duration`: the last *priced* row of each side's own
+    `duration` verbatim (-1 permanent included, mirroring
+    `erosion_columns_for_effects` / `buff_duration`). Pricing is
+    `_shield_base_roll`'s forceMinMax EV (every shipped 28xx row is a fixed
+    amount with side 0 -- the amount percent -- so the EV is the fixed
+    `diceNum`/`value`); sentinel/zero rows price nothing and do not win the
+    duration slot. Multiple rows of a channel sum (the shield/buff
+    multiple-row rule): Exaltation's three delay-staggered 2812 rows
+    (3/3/4, delays 0/1/2, duration -1) price one +10 permanent grant --
+    the delay stagger is NOT modelled (residual, shared with every buff
+    column), and masked-split rows (Psychopath Mask's allied/self 2800s)
+    likewise sum into the one row amount. Crit lines are not blended:
+    like heal/shield/erosion, the normal line's amount is the row's.
+    Stage into the env's physics-only `spell_mult_*` tables
+    (env.MULT_TABLES); row keys here keep the `mult_` prefix of the
+    `buff_`/`erosion_` row conventions.
+    """
+    out: Dict[str, Any] = {
+        "mult_dealt": [0.0] * 5, "mult_received": [0.0] * 5,
+        "mult_dealt_duration": 0.0, "mult_received_duration": 0.0,
+    }
+    for effect in effects or []:
+        eid = effect.get("effectId")
+        if eid is None:
+            eid = effect.get("effect_id")
+        eid = int(eid or -1)
+        signed = MULT_DEALT_SIGNS.get(eid)
+        side = "mult_dealt" if signed is not None else None
+        if signed is None:
+            signed = MULT_RECEIVED_SIGNS.get(eid)
+            side = "mult_received" if signed is not None else None
+        if signed is None:
+            continue
+        amount = _shield_base_roll(effect)
+        if amount <= 0:
+            continue
+        channel, sign = signed
+        out[side][channel] += sign * amount
+        out[side + "_duration"] = float(int(effect.get("duration") or 0))
+    return out
+
+
 # Buff-grant families priced into `heuristic._buff_info`'s optional columns
 # (`spell_buff_ap`/`spell_buff_mp`/`spell_buff_power`/`spell_buff_range`/
 # `spell_buff_resist`/`spell_buff_shield`, heuristic.py:30-80: any positive
@@ -1642,6 +1750,11 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
         # `parry_columns_for_effects`): signed AP/MP parry, the row's
         # own duration, and the damage-readiness element mask.
         **parry_columns_for_effects(expanded),
+        # Damage multipliers off the expanded normal list (2800s/1171-72;
+        # see `multiplier_columns_for_effects`): signed dealt/received stat
+        # deltas per channel + each side's armed rounds, kind `other` so no
+        # damage roll is priced for them above.
+        **multiplier_columns_for_effects(expanded),
         # Heuristic buff columns (see `buff_columns_for_effects`): positive
         # grants only, priced off the expanded normal list like the kinds
         # above; `buff_shield` reuses the shield_points pricing on that list.
@@ -2031,7 +2144,9 @@ def mechanic_columns(level: Dict[str, Any],
            "erosion_pct": 0.0, "erosion_duration": 0.0,
            "eroded_pct": 0.0, "eroded_elem": 0.0, "splash_pct": 0.0,
             "parry_ap": 0.0, "parry_mp": 0.0, "parry_duration": 0.0,
-            "parry_trigger_mask": 0.0}
+            "parry_trigger_mask": 0.0,
+           "mult_dealt": [0.0] * 5, "mult_received": [0.0] * 5,
+           "mult_dealt_duration": 0.0, "mult_received_duration": 0.0}
     expanded = _expanded_effects(level, level_resolver)
     # Range-modifier family (see `range_columns_for_effects`): caster delta
     # gated on this level's explicit rangeCanBeBoosted, per-spell delta /
@@ -2072,6 +2187,10 @@ def mechanic_columns(level: Dict[str, Any],
     # Parry deltas (160-163) off the same expanded list; exec-carried
     # rows lump onto the parent (the same attribution residual).
     out.update(parry_columns_for_effects(expanded))
+    # Damage multipliers (2800s/1171-72) off the same expanded list; same
+    # exec-lump residual. Kinds are settled `other` in NAMED_KIND, so the
+    # kind loop below prices no damage for them.
+    out.update(multiplier_columns_for_effects(expanded))
     for effect in expanded:
         eid = int(effect.get("effectId") or -1)
         kind = vocab.kind.get(eid) or classify_effect(
@@ -2194,6 +2313,13 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
     _parry_fb = (parry_columns_for_effects(rec.get("effects") or [])
                  if rec.get("effects") is not None
                  and rec.get("parry_ap") is None else None)
+    # Multiplier fallback, same shape: an explicit record key wins
+    # (`encode_level` / `mechanic_columns` always carry theirs); a
+    # level-shaped record carrying raw `effects` but no keys prices the
+    # 28xx rows off them; anything else (official prose) reads honest 0.
+    _mult_fb = (multiplier_columns_for_effects(rec.get("effects") or [])
+                if rec.get("effects") is not None
+                and rec.get("mult_dealt") is None else None)
     # Buff-duration fallback, same shape: an explicit record key wins
     # (`encode_level` always carries one, 0.0 included); a level-shaped
     # record carrying raw `effects` but no key prices the last priced
@@ -2250,6 +2376,23 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         "parry_trigger_mask": float(rec.get("parry_trigger_mask")
                                      if rec.get("parry_trigger_mask") is not None
                                      else (_parry_fb or {}).get("parry_trigger_mask", 0.0) or 0.0),
+        # Damage multipliers off the record: explicit keys win, else the
+        # effects fallback above, else honest zeros (official prose).
+        # Durations keep -1.0 verbatim (`-1.0 or 0.0` keeps -1.0).
+        "mult_dealt": [float(x) for x in (
+            rec.get("mult_dealt")
+            if rec.get("mult_dealt") is not None
+            else (_mult_fb or {}).get("mult_dealt") or [0.0] * 5)],
+        "mult_received": [float(x) for x in (
+            rec.get("mult_received")
+            if rec.get("mult_received") is not None
+            else (_mult_fb or {}).get("mult_received") or [0.0] * 5)],
+        "mult_dealt_duration": float(rec.get("mult_dealt_duration")
+                                     if rec.get("mult_dealt_duration") is not None
+                                     else (_mult_fb or {}).get("mult_dealt_duration", 0.0) or 0.0),
+        "mult_received_duration": float(rec.get("mult_received_duration")
+                                        if rec.get("mult_received_duration") is not None
+                                        else (_mult_fb or {}).get("mult_received_duration", 0.0) or 0.0),
         # The encyclopedia path carries prose, not effect ids: no duration-cut,
         # dispel-by-spell or roll-clamp row can be priced from it, so the
         # official corpus simply has no such casts (presence-gated env).

@@ -45,6 +45,7 @@ from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
                                         buff_columns_for_effects,
                                         eroded_columns_for_effects,
                                         erosion_columns_for_effects,
+                                        multiplier_columns_for_effects,
                                         grid_align_columns_for_level,
                                         parry_columns_for_effects,
                                         range_can_boost_of,
@@ -1597,7 +1598,9 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "erosion_pct": 0.0, "erosion_duration": 0.0,
            "eroded_pct": 0.0, "eroded_elem": 0.0, "splash_pct": 0.0,
            "parry_ap": 0.0, "parry_mp": 0.0, "parry_duration": 0.0,
-           "parry_trigger_mask": 0.0}
+           "parry_trigger_mask": 0.0,
+           "mult_dealt": [0.0] * 5, "mult_received": [0.0] * 5,
+           "mult_dealt_duration": 0.0, "mult_received_duration": 0.0}
     expanded = _expand_effects(level_row, level_row.get("effects") or [],
                                level_resolver)
     # Range-modifier family (see `mechanics.range_columns_for_effects`):
@@ -1642,6 +1645,9 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
     # each row's backfilled `triggers` field, exec-carried rows lump
     # onto the parent (the same attribution residual).
     out.update(parry_columns_for_effects(expanded))
+    # Damage multipliers (2800s/1171-72) off the same expanded list (see
+    # `mechanics.multiplier_columns_for_effects`); same lump residual.
+    out.update(multiplier_columns_for_effects(expanded))
     # Cast-geometry carriage (grid-align): the graph level's own
     # need_los/cast_in_line/cast_in_diagonal fields, never effect-priced
     # (see `mechanics.grid_align_columns_for_level`).
@@ -1848,6 +1854,34 @@ def _apply_parry_columns(row: dict, mech: dict) -> dict:
     row["parry_duration"] = float(mech.get("parry_duration", 0.0) or 0.0)
     row["parry_trigger_mask"] = float(
         mech.get("parry_trigger_mask", 0.0) or 0.0)
+    return row
+
+
+def _apply_mult_columns(row: dict, mech: dict) -> dict:
+    """Copy the damage-multiplier amounts onto a build row, in place.
+
+    Callers gate this on `mech_tables=True` only, exactly like the buff
+    keys: off, rows carry no mult keys and stay bit-identical. Amounts
+    ride `mech` (priced by `mechanics.multiplier_columns_for_effects` in
+    `mechanic_columns_jsonl`): signed dealt/received stat deltas per
+    channel (melee/distance/weapon/spells/indirect) plus each side's
+    armed rounds (-1 permanent verbatim). No ally flip for received-only
+    or negative-dealt rows (victim-side debuffs keep their hostile flag;
+    the env arms dealt negatives on the target): a pure row carrying a
+    POSITIVE dealt grant becomes an ally row, mirroring
+    `_apply_buff_columns`, so a self-buff like Exaltation is castable on
+    self/allies. Staged as the physics-only `spell_mult_*` tables
+    (`env.MULT_TABLES`, never observed).
+    """
+    row["mult_dealt"] = [float(x) for x in (mech.get("mult_dealt") or [0.0] * 5)]
+    row["mult_received"] = [float(x) for x in
+                            (mech.get("mult_received") or [0.0] * 5)]
+    row["mult_dealt_duration"] = float(mech.get("mult_dealt_duration", 0.0) or 0.0)
+    row["mult_received_duration"] = float(
+        mech.get("mult_received_duration", 0.0) or 0.0)
+    if any(v > 0 for v in row["mult_dealt"]) \
+            and row.get("damage", 0.0) == 0 and row.get("heal", 0.0) == 0:
+        row["ally"] = True
     return row
 
 
@@ -2114,6 +2148,8 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_parry_mp", "parry_mp"),
     ("spell_parry_duration", "parry_duration"),
     ("spell_parry_trigger_mask", "parry_trigger_mask"),
+    ("spell_mult_dealt_duration", "mult_dealt_duration"),
+    ("spell_mult_received_duration", "mult_received_duration"),
     ("spell_buff_ap", "buff_ap"),
     ("spell_buff_mp", "buff_mp"),
     ("spell_buff_power", "buff_power"),
@@ -2173,6 +2209,8 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
 
 #: Per-element `[B, N, S, 5]` twin of `MECH_TABLE_ROW_KEYS`, same contract.
 MECH_ELEM_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
+    ("spell_mult_dealt", "mult_dealt"),
+    ("spell_mult_received", "mult_received"),
     ("spell_buff_resist", "buff_resist"),
     ("spell_damage_elem", "damage_elem"),
     ("spell_triggered_start_of_turn_elem", "triggered_start_of_turn_elem"),
@@ -2967,6 +3005,7 @@ class FightAdapter:
                 _apply_eroded_columns(row, mech)
                 _apply_splash_columns(row, mech)
                 _apply_parry_columns(row, mech)
+                _apply_mult_columns(row, mech)
                 _apply_buff_columns(row, mech)
                 _apply_range_columns(row, lv, mech)
                 _apply_telezone_columns(row, mech)
@@ -3171,6 +3210,7 @@ class FightAdapter:
                             _apply_eroded_columns(row, mech)
                             _apply_splash_columns(row, mech)
                             _apply_parry_columns(row, mech)
+                            _apply_mult_columns(row, mech)
                             _apply_buff_columns(row, mech)
                             _apply_range_columns(row, lv, mech)
                             _apply_telezone_columns(row, mech)
@@ -3329,6 +3369,20 @@ class FightAdapter:
             tables["spell_parry_trigger_mask"] = table(
                 "parry_trigger_mask",
                 lambda r: r.get("parry_trigger_mask", 0.0))
+            # Damage multipliers (2800s; physics-only like erosion:
+            # `env.MULT_TABLES`, never observed). Signed stat deltas per
+            # channel [B,N,S,5] per side plus each side's armed rounds
+            # (-1 permanent verbatim). Zero rows price nothing; absent
+            # entirely with mech_tables=False, so legacy packs keep the
+            # exact key set and no multiplier state is created.
+            tables["spell_mult_dealt"] = table_elem("mult_dealt")
+            tables["spell_mult_received"] = table_elem("mult_received")
+            tables["spell_mult_dealt_duration"] = table(
+                "mult_dealt_duration",
+                lambda r: r.get("mult_dealt_duration", 0.0))
+            tables["spell_mult_received_duration"] = table(
+                "mult_received_duration",
+                lambda r: r.get("mult_received_duration", 0.0))
             # Heuristic buff columns (`heuristic._buff_info` reads them via
             # `tables.get`: any positive column signs the row an ally buff
             # and prices it per kind). Presence-gated on this same flag, so
