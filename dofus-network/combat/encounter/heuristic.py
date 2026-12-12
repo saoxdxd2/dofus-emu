@@ -752,7 +752,34 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
     if kill is not None:
         removable = ((team[:, :, None] != team[:, None, :])
                      & state["alive"][:, None, :])            # [B,N,T]
-        real_value = real_value + (1.0e6 * kill.astype(real_value.dtype)[:, :, :, None]
+        kill_credit = kill.astype(real_value.dtype)[:, :, :, None]
+        # w49-killgate: when the corpus carries the mask-gate columns
+        # (env.KILL_GATE_TABLES), credit only kills the env gate would
+        # actually fire -- enemy category permit, no `P` relation token,
+        # and the target's species inside the spell's `F` list when it
+        # has one (species-less state reads 0, so F-kills credit
+        # nobody, exactly as env._kill_fires). Legacy corpora without
+        # the columns keep the unconditional credit above, bit for bit.
+        if all(k in tables for k in ("spell_kill_creatures",
+                                     "spell_kill_enemy",
+                                     "spell_kill_summoner")):
+            _enemy_ok = ((jnp.asarray(tables["spell_kill_enemy"]) > 0)
+                         & ~(jnp.asarray(tables["spell_kill_summoner"]) > 0)
+                         )                                    # [B,N,S]
+            _creatures = jnp.asarray(tables["spell_kill_creatures"])
+            _species = state.get("monster_id")
+            if _species is None:
+                _species = jnp.zeros_like(team)
+            _f_ok = jnp.any(
+                (_creatures[:, :, :, None, :] > 0)
+                & (_creatures[:, :, :, None, :]
+                   == _species[:, None, None, :, None].astype(
+                       _creatures.dtype)), axis=-1)           # [B,N,S,T]
+            _has_f = jnp.any(_creatures > 0, axis=-1)[:, :, :, None]
+            _gate_ok = _enemy_ok[:, :, :, None] & jnp.where(
+                _has_f, _f_ok, jnp.ones_like(_f_ok))
+            kill_credit = kill_credit * _gate_ok.astype(kill_credit.dtype)
+        real_value = real_value + (1.0e6 * kill_credit
                                    * removable[:, :, None, :])
     if zone_credit is not None:
         # Glyph/trap placement credit (see `_zone_credit` for the
