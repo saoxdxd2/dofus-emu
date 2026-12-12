@@ -86,6 +86,7 @@ GRID_ALIGN_COLUMNS = ("spell_test_los", "spell_cast_in_line",
 TELEZONE_COLUMNS = ("spell_teleport_kind", "spell_teleport_ref",
                     "spell_swap", "spell_carry", "spell_throw",
                     "spell_zone_kind", "spell_zone_radius",
+                    "spell_zone_shape",
                     "spell_zone_damage", "spell_zone_spell",
                     "spell_zone_endturn", "spell_zone_duration",
                     "spell_zone_elem")
