@@ -54,7 +54,15 @@ GENERATOR = DN / "tools" / "generate_encounters.py"
 # buff_duration) in build_dataset.build; main alone hashes 3192cb69...
 # and the summonfix diff leaves that legacy build byte-identical
 # (combined staging hashes the same 3192cb69...), i.e. the pin was stale.
-LEGACY_SHA256 = "3192cb698cb0f075b689ba598d842b162aeb6e49eb96401027d1e6c86af05ad7"
+# w49-indirect re-baseline (main@d5f1ac2): registered the additive
+# spell_eroded_pct/spell_eroded_elem/spell_splash_pct keys in
+# build_dataset.build (1092-1096 eroded-HP damage + 2850/2851 shield
+# splash, written like the erosion keys). A/B verified this wave:
+# dropping the three new keys from the legacy build hashes
+# 3192cb69... bit-for-bit (the previous pin), and all three keys are
+# all-zero float32 [8,5,4] in the legacy build, i.e. the diff leaves
+# every pre-existing array byte-identical while the pin was stale.
+LEGACY_SHA256 = "034c68115065b3a713d3e6085f2c472c3d960fa6a9484b3a5f714899d63b9616"
 
 EXPECTED_REGIME = {
     "ap_max": 12.0,

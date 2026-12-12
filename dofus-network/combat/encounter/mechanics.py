@@ -83,12 +83,15 @@ NAMED_KIND = {
     # `"damage" in body` rule and price as outgoing damage in `encode_level`
     # (1163's shipped 95/63 roll reads 3,040 EV). Wrong direction: honest
     # `other` (unmodelled) beats wrong-direction damage until a DR kind is
-    # sanctioned. 2850 "Shield Splash (#1% of damage inflicted)" is a
+    # sanctioned. 2850/2851 "Shield Splash (#1% of damage inflicted)" is a
     # damage-outcome-scaled shield, not an instant amount, so it is `other`
-    # here and priced nowhere. 164 ("Reduces damage by #1%", percent form
+    # here; the percent rides `splash_columns_for_effects` below into the
+    # env's physics-only `spell_splash_pct` table (env.SPLASH_TABLES).
+    # 164 ("Reduces damage by #1%", percent form
     # of the same sentence) joins the set on the same semantics
     # (battle_solver.PROTECTION_EFFECT_KINDS groups it the same way).
     105: "other", 164: "other", 265: "other", 1163: "other", 2850: "other",
+    2851: "other",
     # Shield grants (1040 flat, 1039 % of HP, 2849 % of level): no KINDS
     # entry fits without lying (`stat_up` would apply a % modifier, `heal`
     # would land on HP), so the kind label is `other` and the amount rides
@@ -105,6 +108,18 @@ NAMED_KIND = {
     # `EROSION_EFFECTS` set below and arms the env's physics-only
     # `spell_erosion_*` tables (env.EROSION_TABLES).
     776: "other",
+    # Eroded-HP damage (1092-1096 "#1% of the target's eroded HP inflicted
+    # as <element> damage", category 2): the templates carry the word
+    # "damage", so the generic fallthrough typed them `damage` and the
+    # dice read as a flat hit -- a % of a runtime erosion pool is not a
+    # flat amount. Settled `other` here like the shield ids; the percent
+    # + element ride `eroded_columns_for_effects` below into the env's
+    # physics-only `spell_eroded_*` tables (env.ERODED_TABLES). 1204
+    # (best-element twin) stays unsettled and unpriced: its element is
+    # the caster-stat channel owned by the best-element wave, and
+    # row-building carries no caster stats to pick it with.
+    1092: "other", 1093: "other", 1094: "other", 1095: "other",
+    1096: "other",
     # AP/MP parry (160 "+# AP Parry" char27, 161 "+# MP Parry" char28 -- the
     # dodgePA/dodgePM boosts; 162 "-# AP Parry", 163 "-# MP Parry" -- the
     # deboosts, client `ACTION_CHARACTER_DEBOOST_ACTION_POINTS_LOST_DODGE`
@@ -244,6 +259,33 @@ SHIELD_EFFECTS = SHIELD_FLAT_EFFECTS | SHIELD_PCT_HP_EFFECTS | SHIELD_PCT_LEVEL_
 EROSION_EFFECT = 776
 EROSION_EFFECTS = frozenset({EROSION_EFFECT})
 
+# Eroded-HP damage (w49-indirect): 1092-1096
+# ACTION_CHARACTER_LIFE_POINTS_LOST_BASED_ON_TARGET_MISSING_MAX_LIFE_*
+# (client script.js:49287-91 enum, :66863 TARGET_EROSION_DAMAGE set,
+# :87163 damage calc): a cast pays `pct`% of the target's eroded HP
+# (base max minus effective max -- the env's `erosion_total`) as that
+# row's element damage, through resistance and with no caster-power
+# scaling in the client formula (`n(K, erosionPercent, resist, share)`
+# at :87163 takes the resist percent, not the power stat). Element
+# index is env order (neutral 0, earth 1, fire 2, water 3, air 4);
+# 1094 (Iop Sword of Fate 8293) is Fire. Kind label `other` (see
+# NAMED_KIND); amount + element ride `eroded_columns_for_effects`
+# below into the env's physics-only `spell_eroded_pct` /
+# `spell_eroded_elem` tables. 1204 (best element) is excluded: no
+# caster-stat channel at row-build (see the 1200 note below).
+ERODED_ELEMENT = {1092: 0, 1093: 4, 1094: 2, 1095: 3, 1096: 1}
+ERODED_EFFECTS = frozenset(ERODED_ELEMENT)
+
+# Shield Splash (2850/2851 "#1% of damage inflicted", forceMinMax,
+# boost): on a landed hit the caster gains shield points equal to
+# that percent of the damage the cast inflicts (client enum
+# ACTION_FIGHT_SPLASH_SHIELD = 2851, script.js:49356; the preview
+# handler for the pair rides the damage calc's buff switch, and no
+# shipped row carries both splash ids). Kind label `other` (see
+# NAMED_KIND); the percent rides `splash_columns_for_effects` below
+# into the env's physics-only `spell_splash_pct` table, paid beside
+# the steal heal-back (env SPLASH_TABLES).
+SPLASH_EFFECTS = frozenset({2850, 2851})
 # AP/MP parry ids (160/161 boosts, 162/163 deboosts; characteristics
 # 27/28, `forceMinMax` in `class_Effects`): kind label `other` (see
 # NAMED_KIND); the signed amount, the row's own duration, and the
@@ -842,6 +884,65 @@ def erosion_columns_for_effects(effects) -> Dict[str, float]:
             continue
         out["erosion_pct"] += amount
         out["erosion_duration"] = float(int(effect.get("duration") or 0))
+    return out
+
+
+def eroded_columns_for_effects(effects) -> Dict[str, float]:
+    """Eroded-HP damage percent + element one cast carries (1092-1096).
+
+    Returns `{"eroded_pct", "eroded_elem"}` in percent points / env
+    element index -- the row keys the adapters stage into the env's
+    `spell_eroded_pct` / `spell_eroded_elem` tables. Pricing mirrors
+    `erosion_columns_for_effects`: `_shield_base_roll`'s forceMinMax
+    reading in either key convention (every shipped row is a fixed
+    side-0 percent: 8293's 1094 ships 22/0). Multiple priced rows sum
+    their percents (the shield/buff multiple-row rule); the element
+    is the largest-percent row's (no shipped level mixes elements).
+    Sentinel/zero rows price nothing. Crit lines are not blended:
+    like heal/shield, the normal line's amount is the row's.
+    """
+    out = {"eroded_pct": 0.0, "eroded_elem": 0.0}
+    _best = -1.0
+    for effect in effects or []:
+        eid = effect.get("effectId")
+        if eid is None:
+            eid = effect.get("effect_id")
+        eid = int(eid or -1)
+        if eid not in ERODED_ELEMENT:
+            continue
+        amount = _shield_base_roll(effect)
+        if amount <= 0:
+            continue
+        out["eroded_pct"] += amount
+        if amount >= _best:
+            _best = amount
+            out["eroded_elem"] = float(ERODED_ELEMENT[eid])
+    return out
+
+
+def splash_columns_for_effects(effects) -> Dict[str, float]:
+    """Shield-splash percent one cast carries (2850/2851).
+
+    Returns `{"splash_pct"}` in percent points -- the row key the
+    adapters stage into the env's `spell_splash_pct` table. Pricing
+    mirrors `erosion_columns_for_effects` (forceMinMax EV via
+    `_shield_base_roll`, either key convention; shipped rows are
+    fixed side-0 percents: Rogue Strategy 8577 ships 50, Bellaphone
+    Nogdra 13769 ships 200, Chillgust/Lagoon ship 40). Multiple
+    priced rows sum their percents; sentinel/zero rows price
+    nothing. Crit lines are not blended (the normal line's row).
+    """
+    out = {"splash_pct": 0.0}
+    for effect in effects or []:
+        eid = effect.get("effectId")
+        if eid is None:
+            eid = effect.get("effect_id")
+        if int(eid or -1) not in SPLASH_EFFECTS:
+            continue
+        amount = _shield_base_roll(effect)
+        if amount <= 0:
+            continue
+        out["splash_pct"] += amount
     return out
 
 
@@ -1531,6 +1632,12 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
         # `erosion_columns_for_effects`): percent points + the row's
         # own duration, carried for `columns_from_record` to emit.
         **erosion_columns_for_effects(expanded),
+        # Eroded-HP damage (1092-1096) + shield splash (2850/2851) off
+        # the same expanded list (see `eroded_columns_for_effects` /
+        # `splash_columns_for_effects`); exec-carried rows lump onto
+        # the parent (the range/buff attribution residual).
+        **eroded_columns_for_effects(expanded),
+        **splash_columns_for_effects(expanded),
         # Parry deltas off the expanded normal list (160-163; see
         # `parry_columns_for_effects`): signed AP/MP parry, the row's
         # own duration, and the damage-readiness element mask.
@@ -1922,6 +2029,7 @@ def mechanic_columns(level: Dict[str, Any],
            "zone_elem": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
            "cast_in_diagonal": 0.0,
            "erosion_pct": 0.0, "erosion_duration": 0.0,
+           "eroded_pct": 0.0, "eroded_elem": 0.0, "splash_pct": 0.0,
             "parry_ap": 0.0, "parry_mp": 0.0, "parry_duration": 0.0,
             "parry_trigger_mask": 0.0}
     expanded = _expanded_effects(level, level_resolver)
@@ -1957,6 +2065,10 @@ def mechanic_columns(level: Dict[str, Any],
     # Erosion bonus (776) off the same expanded list; exec-carried
     # rows lump onto the parent (the range/buff attribution residual).
     out.update(erosion_columns_for_effects(expanded))
+    # Eroded-HP damage (1092-1096) + shield splash (2850/2851) off
+    # the same expanded list, lumped the same way.
+    out.update(eroded_columns_for_effects(expanded))
+    out.update(splash_columns_for_effects(expanded))
     # Parry deltas (160-163) off the same expanded list; exec-carried
     # rows lump onto the parent (the same attribution residual).
     out.update(parry_columns_for_effects(expanded))
@@ -2065,6 +2177,16 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
     _erosion_fb = (erosion_columns_for_effects(rec.get("effects") or [])
                    if rec.get("effects") is not None
                    and rec.get("erosion_pct") is None else None)
+    # Eroded-HP / shield-splash fallbacks, same shape as the erosion
+    # fallback above: explicit record keys win, a level-shaped record
+    # carrying raw `effects` but no keys prices off the rows, anything
+    # else reads honest 0 (official prose prices none of these).
+    _eroded_fb = (eroded_columns_for_effects(rec.get("effects") or [])
+                  if rec.get("effects") is not None
+                  and rec.get("eroded_pct") is None else None)
+    _splash_fb = (splash_columns_for_effects(rec.get("effects") or [])
+                  if rec.get("effects") is not None
+                  and rec.get("splash_pct") is None else None)
     # Parry fallback, same shape: an explicit record key wins
     # (`encode_level` always carries them); a level-shaped record
     # carrying raw `effects` but no keys prices 160-163 off the rows;
@@ -2103,6 +2225,17 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         "erosion_duration": float(rec.get("erosion_duration")
                                   if rec.get("erosion_duration") is not None
                                   else (_erosion_fb or {}).get("erosion_duration", 0.0) or 0.0),
+        # Eroded-HP damage (1092-1096) + shield splash (2850/2851) off
+        # the record, explicit keys winning like erosion above.
+        "eroded_pct": float(rec.get("eroded_pct")
+                            if rec.get("eroded_pct") is not None
+                            else (_eroded_fb or {}).get("eroded_pct", 0.0) or 0.0),
+        "eroded_elem": float(rec.get("eroded_elem")
+                             if rec.get("eroded_elem") is not None
+                             else (_eroded_fb or {}).get("eroded_elem", 0.0) or 0.0),
+        "splash_pct": float(rec.get("splash_pct")
+                            if rec.get("splash_pct") is not None
+                            else (_splash_fb or {}).get("splash_pct", 0.0) or 0.0),
         # Parry deltas off the record (160-163): explicit keys win,
         # else the effects fallback above, else honest 0.
         "parry_ap": float(rec.get("parry_ap")

@@ -693,6 +693,8 @@ def main() -> int:
                     "spell_summon_bodies", "spell_summon_hp",
                     "spell_summon_damage", "spell_shield",
                     "spell_erosion_pct", "spell_erosion_duration",
+                    "spell_eroded_pct", "spell_eroded_elem",
+                    "spell_splash_pct",
                     "spell_damage_elem",
                     "spell_triggered_start_of_turn_elem",
                     "spell_triggered_end_of_turn_elem",
