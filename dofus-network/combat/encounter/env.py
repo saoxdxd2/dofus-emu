@@ -3016,8 +3016,8 @@ def _aura_cast_apply(grid, cell, hp, shield, aura, tables, team,
                 & ((kind == float(_AK_PUSHOUT))
                    | (kind == float(_AK_PULLIN)))
                 & (jnp.abs(signed) > 0.0))
-    cell2, _coll = _grid_slide(grid, cell, i, tgt, signed, do_slide,
-                               hp > 0.0)
+    cell2, _coll, _cforce, _cslots, _cfill, _cforces = _grid_slide(
+        grid, cell, i, tgt, signed, do_slide, hp > 0.0)
     cell2 = _grid_sync_carried(cell2, carried_by)
     cell = jnp.where(row_valid[:, None], cell2, cell)
     # A displaced victim (or its rider) may land inside another aura:
