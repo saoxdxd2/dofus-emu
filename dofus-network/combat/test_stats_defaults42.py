@@ -84,7 +84,17 @@ GENERATOR = DN / "tools" / "generate_encounters.py"
 # (current main actual), and dropping also spell_zone_shape hashes
 # 3192cb69... (the previous pin) -- every pre-existing array stays
 # byte-identical, all added keys are all-zero in the legacy build.
-LEGACY_SHA256 = "0ec92a4f4050b2823086c17ba9886ea4dd883c50ed8eb363bd6fc31ab658fa6a"
+# w49-killgate integration final re-baseline (main moved on again
+# during the flock queue: parryfix + w49indirect + w49confix landed,
+# main@06c79af): parry registered additive all-zero spell_parry_ap/
+# mp/duration/trigger_mask keys, so current main alone hashes
+# c83f6cdc... (its 034c6811 pin is stale there). A/B on the final
+# merged tree: dropping spell_kill_* hashes c83f6cdc... (current main
+# actual, bit-for-bit), dropping also spell_eroded_*/spell_splash_pct
+# hashes 41543974..., and dropping also spell_parry_*/spell_zone_shape
+# hashes 3192cb69... (the pre-parry/zoneshape pin) -- every
+# pre-existing array byte-identical, all added keys all-zero legacy.
+LEGACY_SHA256 = "e01bb0ac9189d4dce85e7a685d6d555e2ddb864fed5c0d09cf2bd514ecc0091b"
 
 EXPECTED_REGIME = {
     "ap_max": 12.0,
