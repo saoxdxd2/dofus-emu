@@ -653,7 +653,10 @@ def resolve_executed_effects_framed(
     Returns `(expanded, inverted, skipped)`: `expanded` is the parent
     effects verbatim (execute rows included -- every downstream pricer
     already ignores exec ids) with each executed level's effects APPENDED
-    in encounter order, depth-first, EXCEPT rows whose victim is the
+    in encounter order, depth-first (appended 141 rows are copies stamped
+    `EXEC_RIDER_TAG` so kill pricing can tell rider from parent -- see
+    `effect_prices_kill`; all other rows pass through verbatim), EXCEPT
+    rows whose victim is the
     parent caster: a 1017 subtree (exec target = parent caster) goes to
     `inverted` instead, so no normal pricer can double-count it into
     parent-target damage. Frames compose along the walk by victim
