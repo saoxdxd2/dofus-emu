@@ -198,9 +198,24 @@ class ZoneAmplificationTests(unittest.TestCase):
         spell_c = np.zeros((1, _ZONE_CELLS), dtype=np.int32)
         endturn_c = np.zeros((1, _ZONE_CELLS), dtype=np.int32)
         rounds_c = np.full((1, _ZONE_CELLS), -1, dtype=np.int32)
+        combo_c = np.zeros((1, _ZONE_CELLS), dtype=np.int32)
+        # Trapchain zone tuple (16 arrays): slot0 8 fields above
+        # (kind/owner/dmg/elem/spell/endturn/rounds/combo) + stack
+        # slots 1-3, each field [1, cells, 3], empty (kind 0).
+        _s = (1, _ZONE_CELLS, 3)
+        kind_s = np.zeros(_s, dtype=np.int32)
+        owner_s = np.full(_s, -1, dtype=np.int32)
+        dmg_s = np.zeros(_s, dtype=np.float32)
+        elem_s = np.zeros(_s, dtype=np.int32)
+        spell_s = np.zeros(_s, dtype=np.int32)
+        endturn_s = np.zeros(_s, dtype=np.int32)
+        rounds_s = np.zeros(_s, dtype=np.int32)
+        combo_s = np.zeros(_s, dtype=np.int32)
         return tuple(XP.asarray(a) for a in
                      (kind_c, owner_c, dmg_c, elem_c, spell_c,
-                      endturn_c, rounds_c))
+                      endturn_c, rounds_c, combo_c,
+                      kind_s, owner_s, dmg_s, elem_s, spell_s,
+                      endturn_s, rounds_s, combo_s))
 
     def _zone_arrays(self):
         hp = XP.asarray([[1000.0] * 4], dtype="float32")
