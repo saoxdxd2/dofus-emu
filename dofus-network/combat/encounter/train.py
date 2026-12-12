@@ -2643,7 +2643,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "inert on pairwise corpora)")
     p.add_argument("--stochastic-damage", action="store_true",
                    help="sample dice damage in step (needs spell_dmg_min/max tables)")
-    p.add_argument("--max-rounds", type=int, default=24)
+    p.add_argument("--max-rounds", type=int, default=60,
+                      help="fight round cap (env Config default mirrors this; "
+                           "beyond 60 rounds a fight is hanging/stalling -- "
+                           "erosion + damage must conclude by then)")
     p.add_argument("--spells", type=int, default=4,
                    help="real spell slots per actor, matching the corpus --slots; "
                         "the head is spells+1 because the last choice is pass")
