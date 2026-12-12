@@ -64,8 +64,14 @@ _GRID_MAX_STEPS = 16        # MP unroll cap for grid descent ONLY (mp_max <= 12 
 _GRID_MAX_PUSH = 24         # slide unroll cap for grid push/pull
 # Flat slide-collision damage: user-declared default 50 (neutral element,
 # resist/shielded like a normal hit, no caster-power scaling -- the wall does
-# the hitting). Wiring a shipped stat column in place of this constant is a
-# follow-up; until then every grid collision stop pays exactly this base.
+# the hitting). LEGACY FALLBACK ONLY (w49-fidelity1): boards whose spec
+# carries no actor `level` keep this base bit for bit. Boards carrying
+# `level` pay the client formula in `_collision_pay` (script.js:86688:
+# trunc(max(0, (caster.level/2 + pushBonus - pushReduction + 32) * force
+# / 2^(2+chainIndex))), no element resist, shield bypassed -- the shield
+# split of PUSH damage is server-side unverified (REPORT.md s3), so the
+# formula damage books to HP in full like the client's pre-shield preview
+# amount, and erodes by that full amount.
 _GRID_COLLISION_DAMAGE = 50.0
 _POINTS_XP = jnp.asarray(_grid_arenas.POINTS)                    # [560, 2]
 _POINT_LOOKUP_XP = jnp.asarray(_grid_arenas.POINT_LOOKUP)        # [W, H]
@@ -238,8 +244,17 @@ STATE_TABLES = ("spell_state_add", "spell_state_remove", "spell_state_duration")
 # the fight plays bit-for-bit as before. The client's shieldPoints stat
 # ADDS on grant (script.js:61382 `o[stat] = max(o + e, 0)`, server-set
 # absolute thereafter at :62065) and absorbs damage before HP until
-# depleted; buff-duration expiry subtraction is not modelled (one scalar
-# pool per actor cannot track per-buff remainders -- see the cast sites).
+# depleted. Expiry (w49-fidelity1): when a duration source is carried
+# (`spell_buff_duration`, else `spell_duration`), grants arm one
+# `shield_rounds` timer beside the pool (buff-pool semantics: max-rounds
+# refresh, -1 permanent) ticked at the holder's acted boundary like the
+# buff pools; expiry zeroes the remaining pool (the client subtracts the
+# expired grant's amount, script.js:61439-40 -- one scalar pool cannot
+# track per-grant remainders, so a timed expiry also spends shield from
+# other grants, the documented single-slot limitation). A grant whose
+# resolved duration records 0 (unrecorded) pins the timer permanent, and
+# boards with no duration source get no `shield_rounds` state at all:
+# both keep the pre-expiry never-expire behaviour bit for bit.
 SHIELD_TABLES = ("spell_shield",)
 # Effect 776 (ACTION_CHARACTER_BOOST_PERMANENT_DAMAGE_PERCENT): a spell
 # carrying `spell_erosion_pct` (percent points, e.g. 15.0) arms that bonus
@@ -1152,11 +1167,27 @@ def _grid_move(ctx, cell, dist, i, tgt, alive, team, direction, budget,
     return moved, dist, ap_loss
 
 
+def _collision_pay(caster_level, push_bonus, push_reduction, force, chain_index):
+    """Client slide-collision damage for one victim (script.js:86688,
+    truncated at :86980): `trunc(max(0, (level/2 + pushBonus -
+    pushReduction + 32) * force / 2^(2+chain_index)))`. `force` is the
+    blocked residual push distance (weighted untravelled budget, see
+    `_grid_slide`); `chain_index` is 0 for the primary victim, 1, 2, ...
+    per secondary entity in encounter order. No element resistance and
+    no shield absorption: PUSH damage rides no element in the preview,
+    and the server shield split is unverified (REPORT.md s3), so the
+    full formula amount books to HP (and erodes by that amount)."""
+    base = caster_level / 2.0 + push_bonus - push_reduction + 32.0
+    denom = jnp.power(2.0, 2.0 + chain_index)
+    return jnp.trunc(jnp.maximum(base * force / denom, 0.0))
+
+
 def _apply_grid_collision(hp, shield, res, rows, tgt, collided):
-    """Flat slide-collision damage to the pushed/slid actor, once per slide:
-    _GRID_COLLISION_DAMAGE neutral through the victim's neutral resistance
-    (floor, then the shield pool, exactly like a normal hit -- see the
-    constant's declaration for its source). `shield` is None on boards
+    """Flat LEGACY slide-collision damage (boards with no actor `level`
+    state): _GRID_COLLISION_DAMAGE neutral through the victim's neutral
+    resistance (floor, then the shield pool, exactly like a normal hit --
+    see the constant's declaration for its source). Level-carrying
+    boards pay `_collision_pay` instead. `shield` is None on boards
     without the shield table. Returns (hp, shield)."""
     neutral_resist = _element_resist(
         res, tgt, jnp.zeros((hp.shape[0],), dtype=jnp.int32))
@@ -1173,15 +1204,37 @@ def _apply_grid_collision(hp, shield, res, rows, tgt, collided):
     return hp, shield
 
 
-def _grid_slide(ctx, cell, i, tgt, push, landed, alive):
+def _grid_slide(ctx, cell, i, tgt, push, landed, alive, chain=False):
     """Push/pull on the arena: slide the victim cell-by-cell along the sign
     of the caster->victim point line (reversed for pull), stopping at the
     first off-lattice, unwalkable, occupied-by-living, or caster cell.
-    Returns (new cell, collided): `collided` is True exactly when the slide
-    was stopped early by such a cell before its step budget ran out (a wall,
-    a living actor, or the caster) -- the collision stop that pays
-    _apply_grid_collision. A slide that spends its whole push distance
-    does not collide, and neither does a non-landed cast."""
+    Returns (new cell, collided, force, chain_slots, chain_filled,
+    chain_forces): `collided` is True exactly when the slide was stopped
+    early by such a cell before its step budget ran out (a wall, a living
+    actor, or the caster) -- the legacy collision stop.
+    `force` [B] is the blocked residual push distance for the client
+    collision formula: the step budget minus the weighted distance
+    actually travelled (weight 2 per diagonal step, 1 orthogonal --
+    script.js:88513 `w`), floored at 0, so a slide that spends its whole
+    budget pays no formula damage. `chain_*` describe secondary victims
+    in first-displacement encounter order ([B, N] slots / filled mask /
+    per-victim residual forces; primary is chain_index 0, secondaries
+    1, 2, ... -- script.js:88523,88542).
+
+    `chain=True` (boards carrying actor `level` state) additionally
+    train-pushes movable actors (script.js:88508,88532-42): when the
+    next cell is occupied, the contiguous train ahead of the victim is
+    shifted one cell if the cell beyond the train is free, recording
+    each newly displaced actor as a chain victim. Documented v1
+    limits: every living actor is movable (no isMovableEntity flag is
+    carried); a chain victim's residual is its own untravelled budget
+    (the client decrements every pushed entity by the primary's free
+    displacement instead, :88554-56); chain landings stamp no prev_cell
+    and fire no trap checks (callers fire traps for the primary victim
+    and sync riders only); marks in the path do not stop the slide.
+    `chain=False` is the pre-fidelity slide bit for bit (the collision
+    damage caller falls back to the flat legacy base on those boards).
+    """
     rows = jnp.arange(cell.shape[0])
     arena = ctx["arena"]
     caster_cell = cell[:, i]
@@ -1195,30 +1248,130 @@ def _grid_slide(ctx, cell, i, tgt, push, landed, alive):
     dirx = jnp.sign(vx - cx) * jnp.where(push < 0.0, -1, 1)
     diry = jnp.sign(vy - cy) * jnp.where(push < 0.0, -1, 1)
     steps = jnp.clip(jnp.floor(jnp.abs(push)), 0, _GRID_MAX_PUSH).astype(jnp.int32)
-    cur = victim_cell
-    curx, cury = vx, vy
-    collided = jnp.zeros((cell.shape[0],), dtype=bool)
     look_flat = _POINT_LOOKUP_XP.reshape(-1)
-    for step_no in range(_GRID_MAX_PUSH):
-        nx, ny = curx + dirx, cury + diry
-        ix, iy = nx - _POINT_MIN_XY[0], ny - _POINT_MIN_XY[1]
+    batch, n = cell.shape
+    empty_chain = (jnp.zeros((batch, n), dtype=jnp.int32),
+                   jnp.zeros((batch, n), dtype=bool),
+                   jnp.zeros((batch, n), dtype=jnp.float32))
+    if not chain:
+        cur = victim_cell
+        curx, cury = vx, vy
+        collided = jnp.zeros((cell.shape[0],), dtype=bool)
+        for step_no in range(_GRID_MAX_PUSH):
+            nx, ny = curx + dirx, cury + diry
+            ix, iy = nx - _POINT_MIN_XY[0], ny - _POINT_MIN_XY[1]
+            inb = ((ix >= 0) & (ix < _grid_arenas.POINT_W)
+                   & (iy >= 0) & (iy < _grid_arenas.POINT_H))
+            nxt = jnp.take(look_flat, jnp.clip(ix * _grid_arenas.POINT_H
+                                                + iy, 0, look_flat.shape[0] - 1))
+            p = ctx["wstack"].shape[0]
+            walk = jnp.take(ctx["wstack"].reshape(-1),
+                            jnp.clip(arena, 0, p - 1) * 560 + jnp.clip(nxt, 0, 559))
+            occ = jnp.any(alive & (jnp.arange(cell.shape[1])[None, :] != tgt[:, None])
+                          & (cell == nxt[:, None]), axis=1)
+            valid = (applies & (step_no < steps) & inb & (nxt >= 0) & walk
+                     & (nxt != caster_cell) & ~occ)
+            collided = collided | (applies & (step_no < steps) & ~valid)
+            cur = jnp.where(valid, nxt, cur)
+            curx = jnp.where(valid, nx, curx)
+            cury = jnp.where(valid, ny, cury)
+        new_cell = at(cell)[rows, tgt].set(jnp.where(applies, cur, victim_cell))
+        force = jnp.zeros((batch,), dtype=jnp.float32)
+        return new_cell, collided, force, *empty_chain
+
+    idxs = jnp.arange(n)
+    p = ctx["wstack"].shape[0]
+
+    def _cell_at(px, py):
+        ix, iy = px - _POINT_MIN_XY[0], py - _POINT_MIN_XY[1]
         inb = ((ix >= 0) & (ix < _grid_arenas.POINT_W)
                & (iy >= 0) & (iy < _grid_arenas.POINT_H))
-        nxt = jnp.take(look_flat, jnp.clip(ix * _grid_arenas.POINT_H
-                                           + iy, 0, look_flat.shape[0] - 1))
-        p = ctx["wstack"].shape[0]
+        cc = jnp.take(look_flat, jnp.clip(ix * _grid_arenas.POINT_H + iy,
+                                          0, look_flat.shape[0] - 1))
         walk = jnp.take(ctx["wstack"].reshape(-1),
-                        jnp.clip(arena, 0, p - 1) * 560 + jnp.clip(nxt, 0, 559))
-        occ = jnp.any(alive & (jnp.arange(cell.shape[1])[None, :] != tgt[:, None])
-                      & (cell == nxt[:, None]), axis=1)
-        valid = (applies & (step_no < steps) & inb & (nxt >= 0) & walk
-                 & (nxt != caster_cell) & ~occ)
-        collided = collided | (applies & (step_no < steps) & ~valid)
-        cur = jnp.where(valid, nxt, cur)
-        curx = jnp.where(valid, nx, curx)
-        cury = jnp.where(valid, ny, cury)
-    return (at(cell)[rows, tgt].set(jnp.where(applies, cur, victim_cell)),
-            collided)
+                        jnp.clip(arena, 0, p - 1) * 560 + jnp.clip(cc, 0, 559))
+        return cc, inb, walk
+
+    def _occupant(work, at_cell):
+        mask = (alive & (work == at_cell[:, None])
+                & (idxs[None, :] != tgt[:, None]) & (idxs[None, :] != i))
+        return (jnp.argmax(mask.astype(jnp.int32), axis=1).astype(jnp.int32),
+                jnp.any(mask, axis=1))
+
+    w_step = jnp.where((dirx != 0) & (diry != 0), 2.0, 1.0)
+    work = cell
+    curx, cury = vx, vy
+    collided = jnp.zeros((batch,), dtype=bool)
+    travelled = jnp.zeros((batch,), dtype=jnp.float32)
+    victim_travel = jnp.zeros((batch, n), dtype=jnp.float32)
+    ch_slots = jnp.zeros((batch, n), dtype=jnp.int32)
+    ch_filled = jnp.zeros((batch, n), dtype=bool)
+    ch_seen = jnp.zeros((batch, n), dtype=bool)
+    ch_count = jnp.zeros((batch,), dtype=jnp.int32)
+    for step_no in range(_GRID_MAX_PUSH):
+        attain = applies & (step_no < steps)
+        nx, ny = curx + dirx, cury + diry
+        nxt, _inb_n, _walk_n = _cell_at(nx, ny)
+        # Contiguous train ahead of the victim from the next point on:
+        # slots/cells per depth, the depth count, and the first free
+        # point beyond the train (the shift destination front run).
+        train_slots = jnp.zeros((batch, n), dtype=jnp.int32)
+        train_cells = jnp.full((batch, n), -1, dtype=jnp.int32)
+        depth = jnp.zeros((batch,), dtype=jnp.int32)
+        ray_active = jnp.ones((batch,), dtype=bool)
+        rayx, rayy = nx, ny
+        frontx, fronty = nx, ny
+        for d in range(n):
+            ray_cell, _inb_r, _walk_r = _cell_at(rayx, rayy)
+            slot_d, occ_d = _occupant(work, ray_cell)
+            filled_d = ray_active & occ_d
+            train_slots = at(train_slots)[:, d].set(
+                jnp.where(filled_d, slot_d, train_slots[:, d]))
+            train_cells = at(train_cells)[:, d].set(
+                jnp.where(filled_d, ray_cell, train_cells[:, d]))
+            depth = depth + filled_d.astype(jnp.int32)
+            frontx = jnp.where(filled_d, rayx + dirx, frontx)
+            fronty = jnp.where(filled_d, rayy + diry, fronty)
+            rayx = jnp.where(filled_d, rayx + dirx, rayx)
+            rayy = jnp.where(filled_d, rayy + diry, rayy)
+            ray_active = filled_d
+        front_cell, front_inb, front_walk = _cell_at(frontx, fronty)
+        front_valid = (front_inb & (front_cell >= 0) & front_walk
+                       & (front_cell != caster_cell))
+        can = attain & front_valid
+        collided = collided | (attain & ~front_valid)
+        # Record newly displaced train members nearest-first (encounter
+        # order = chain_index order), then shift the train front-first.
+        for d in range(n):
+            m_d = can & (d < depth)
+            slot_d = train_slots[:, d]
+            is_new = m_d & ~ch_seen[rows, slot_d]
+            ch_slots = at(ch_slots)[rows, ch_count].set(jnp.where(
+                is_new, slot_d, ch_slots[rows, ch_count]))
+            ch_filled = at(ch_filled)[rows, ch_count].set(jnp.where(
+                is_new, True, ch_filled[rows, ch_count]))
+            ch_seen = at(ch_seen)[rows, slot_d].set(jnp.where(
+                m_d, True, ch_seen[rows, slot_d]))
+            ch_count = ch_count + is_new.astype(jnp.int32)
+        for d in reversed(range(n)):
+            m_d = can & (d < depth)
+            slot_d = train_slots[:, d]
+            nxt_d = train_cells[:, d + 1] if d + 1 < n else train_cells[:, d]
+            dest_d = jnp.where(d == depth - 1, front_cell, nxt_d)
+            work = at(work)[rows, slot_d].set(jnp.where(
+                m_d, dest_d, work[rows, slot_d]))
+            victim_travel = at(victim_travel)[rows, slot_d].add(jnp.where(
+                m_d, w_step, 0.0))
+        work = at(work)[rows, tgt].set(jnp.where(can, nxt, work[rows, tgt]))
+        curx = jnp.where(can, nx, curx)
+        cury = jnp.where(can, ny, cury)
+        travelled = travelled + jnp.where(can, w_step, 0.0)
+    steps_f = steps.astype(jnp.float32)
+    force = jnp.where(applies, jnp.maximum(steps_f - travelled, 0.0), 0.0)
+    slot_travel = jnp.take_along_axis(victim_travel, ch_slots, axis=1)
+    ch_forces = jnp.where(ch_filled,
+                          jnp.maximum(steps_f[:, None] - slot_travel, 0.0), 0.0)
+    return work, collided, force, ch_slots, ch_filled, ch_forces
 
 
 def _grid_walkable_dest(ctx, dest):
@@ -1836,8 +1989,30 @@ def initial_state(spec: Dict[str, jax.Array],
         state["state_rounds"] = jnp.zeros((batch, cfg.n_actors))
     if "spell_shield" in tables:
         # Presence-gated like the timers above: one shield pool per actor,
-        # absorbing damage before HP until depleted (no expiry).
+        # absorbing damage before HP until depleted. The expiry timer
+        # (see SHIELD_TABLES) exists only when a duration source is
+        # carried; without one the pool never expires, bit for bit.
         state["shield"] = jnp.zeros((batch, cfg.n_actors))
+        if "spell_buff_duration" in tables or "spell_duration" in tables:
+            state["shield_rounds"] = jnp.zeros((batch, cfg.n_actors))
+    if "level" in spec:
+        # Actor level + push stats (w49-fidelity1): presence-gated like
+        # the rule columns. Dataset packs carry spec `level` [B, N]
+        # (build_dataset); boards without it get no keys and keep the
+        # legacy flat collision + stop-at-actor slide bit for bit.
+        # `push_damage_bonus`/`push_damage_reduction` (client effects
+        # 414-417) have no shipped pack column yet: a spec carrying
+        # `push_bonus`/`push_reduction` rows feeds them, absent rows
+        # read 0 (the client base with no such buffs).
+        state["level"] = jnp.asarray(spec["level"], dtype=jnp.float32)
+        state["push_bonus"] = (jnp.asarray(spec["push_bonus"], dtype=jnp.float32)
+                               if "push_bonus" in spec
+                               else jnp.zeros((batch, cfg.n_actors),
+                                              dtype=jnp.float32))
+        state["push_reduction"] = (
+            jnp.asarray(spec["push_reduction"], dtype=jnp.float32)
+            if "push_reduction" in spec
+            else jnp.zeros((batch, cfg.n_actors), dtype=jnp.float32))
     if getattr(cfg, "erosion", True):
         # Per-fighter permanent erosion for this fight (see EROSION_TABLES):
         # `erosion_total` only ever grows, the effective ceiling is derived
@@ -2376,8 +2551,9 @@ def erosion_rate(bonus):
     Client `J = (10 + erosionPercentBonus)/100` (beautified/script.js
     :87161, scout REPORT.md §1.1): base 10% from the first hit, `bonus`
     in percent points from effect 776 while active on the victim,
-    clamped to [0, 50]% total (the 50% cap is web/forum evidence; the
-    client preview itself does not clamp)."""
+    clamped to [0, 50]% total. The 50% cap is a server-cap assumption
+    retained on web/forum evidence; the client preview itself does
+    not clamp (REPORT.md s3)."""
     return jnp.clip((10.0 + bonus) / 100.0, 0.0, 0.50)
 
 
@@ -2392,8 +2568,12 @@ def _eff_max(max_hp, eroded):
 def _erode_at(eroded, bonus, rows, tgt, loss):
     """Add one hit's erosion at slot `tgt` (`[B]` indices or one int).
 
-    `loss` is the nominal HP-bound damage of the hit: post-resist,
-    after summon-pool and shield absorb (see the call sites), but not
+    `loss` is the nominal damage of the hit at the client's booking
+    point (script.js:87163): post-resist (post-resist Q), after
+    summon-pool absorb (pool mass never reaches the fighter, so it
+    erodes nothing -- the env abstraction of summons-as-actors), but
+    BEFORE shield absorption (w49-fidelity1: the shield-absorbed part
+    erodes too; the client preview Q never sees the shield). Not
     capped at the victim's remaining HP -- a killing blow erodes by
     its full presented loss, exactly as the nominal `dealt` the rest
     of the cast arithmetic already carries."""
@@ -2403,7 +2583,10 @@ def _erode_at(eroded, bonus, rows, tgt, loss):
 
 def _erode_vec(eroded, bonus, loss):
     """Vector twin of `_erode_at`: per-actor bonus and loss `[B, N]`
-    (boundary ticks, pool strikes, glyphs, measured zone deltas)."""
+    (boundary ticks, pool strikes, glyphs, measured zone deltas).
+    Same booking point: nominal post-resist, pre-shield damage --
+    zone-segment callers pass HP loss PLUS shield spent in the
+    segment to reconstruct it (w49-fidelity1)."""
     return eroded + erosion_rate(bonus) * jnp.maximum(loss, 0.0)
 
 
@@ -2743,6 +2926,7 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
     else:
         hp = at(hp)[rows, tgt].add(mend - hit)
         dealt = hit
+    dealt_pre_shield = dealt
     if shield is not None:
         # The target's own shield pool absorbs what the swarm let through,
         # before HP: restore the absorbed share and deplete the pool.
@@ -2754,11 +2938,15 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         shield = at(shield)[rows, tgt].set(s_stand - s_abs)
         dealt = dealt - s_abs
     if eroded is not None:
-        # Per-hit erosion: the target on its post-absorb `dealt`, the
-        # bodyguard reroute on the guard it was rerouted to. The mend
-        # half of this cast (ally heal / heal-on-hit) is then capped at
-        # the lowered ceiling, exactly like the non-rule cast site.
-        eroded = _erode_at(eroded, erosion_bonus, rows, tgt, dealt)
+        # Per-hit erosion at the client booking point (w49-fidelity1):
+        # the target on its post-pool, PRE-shield `dealt_pre_shield`
+        # (script.js:87163 books post-resist Q before any shield split),
+        # the bodyguard reroute on the guard it was rerouted to (the
+        # reroute bypasses the guard's shield in this code, so `redir`
+        # is already its pre-shield nominal). The mend half of this
+        # cast (ally heal / heal-on-hit) is then capped at the lowered
+        # ceiling, exactly like the non-rule cast site.
+        eroded = _erode_at(eroded, erosion_bonus, rows, tgt, dealt_pre_shield)
         eroded = _erode_at(eroded, erosion_bonus, rows, guard_idx, redir)
         hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
     hp = at(hp)[rows, guard_idx].add(-redir)
@@ -2767,6 +2955,8 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
     active = ((kind_t == _R_REFLECT) & (rf < p1t)
               & ((p3t == 0.0) | (jnp.mod(rf, 2.0) == jnp.mod(p3t, 2.0))))
     _refl = jnp.where(active, dealt * p2t, 0.0)
+    # Reflect bypasses the caster's shield in this code (direct HP
+    # subtraction), so `_refl` is already its pre-shield nominal.
     hp = at(hp)[rows, caster].add(-_refl)
     if eroded is not None:
         eroded = _erode_at(eroded, erosion_bonus, rows, caster, _refl)
@@ -2816,6 +3006,8 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
                  & near_tgt)
     punish_frac = jnp.max(jnp.where(punishers, rule_p1, 0.0), axis=1)
     _punish = jnp.where(heal_landed, punish_frac * max_hp[rows, tgt], 0.0)
+    # Punish likewise bypasses shield here: `_punish` is its own
+    # pre-shield nominal for the erosion booking below.
     hp = at(hp)[rows, tgt].add(-_punish)
     if eroded is not None:
         eroded = _erode_at(eroded, erosion_bonus, rows, tgt, _punish)
@@ -2890,7 +3082,8 @@ def _rule_end_of_turn(hp, alive, team, dist, legacy, ap_spent, round_b, ending,
     boss_dmg_taken = boss_dmg_taken + jnp.where(takes_aura, aura_dmg, 0.0)
     if eroded is not None:
         # Aura damage is damage dealt to the fighter: it erodes like a
-        # hit. (The ap_spend/melee instant kills above write hp to 0
+        # hit, at its pre-shield nominal (the aura subtraction above
+        # bypasses shield, fidelity1 booking point). (The ap_spend/melee instant kills above write hp to 0
         # with no damage amount and erode nothing -- the victim is
         # dead either way, and its erosion_total survives for revive.)
         eroded = _erode_vec(eroded, erosion_bonus,
@@ -3075,6 +3268,24 @@ def step(state: Dict[str, jax.Array],
     has_shield = "spell_shield" in tables
     if has_shield:
         shield = state.get("shield", jnp.zeros((batch, cfg.n_actors)))
+    # Shield expiry timer (fidelity1): active only with a duration
+    # source carried; a resumed state without the key default-fills
+    # permanent (-1) so a legacy pool in flight never expires early.
+    has_shield_expiry = has_shield and (
+        "shield_rounds" in state or "spell_buff_duration" in tables
+        or "spell_duration" in tables)
+    if has_shield_expiry:
+        shield_rounds = state.get(
+            "shield_rounds", jnp.full((batch, cfg.n_actors), -1.0))
+    # Client collision formula inputs (fidelity1): presence-gated on
+    # the `level` state initial_state carried from the spec.
+    has_level = "level" in state
+    if has_level:
+        level_arr = state["level"]
+        push_bonus_arr = state.get(
+            "push_bonus", jnp.zeros((batch, cfg.n_actors)))
+        push_reduction_arr = state.get(
+            "push_reduction", jnp.zeros((batch, cfg.n_actors)))
     has_erosion = bool(getattr(cfg, "erosion", True))
     has_erosion_tables = "spell_erosion_pct" in tables
     if has_erosion:
@@ -3397,7 +3608,8 @@ def step(state: Dict[str, jax.Array],
                 # `_grid_move` -- solver parity, client-preview
                 # divergence U2). A hold / no-cell-change walk and
                 # standing on a trap at turn start never fire.
-                _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+                _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+                _sh_pre_e = shield if has_shield else None
                 if has_contrat:
                     _ct_pre_hp = hp[rows, i]
                     _ct_owner = zones[1][rows, jnp.clip(
@@ -3407,7 +3619,10 @@ def step(state: Dict[str, jax.Array],
                     cell[:, i], _walked, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
                         contrat_rounds=contrat_rounds if has_contrat else None)
                 if has_erosion:
-                    eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+                    _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+                    if has_shield:
+                        _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+                    eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                 if has_shield:
                     shield = _zone_shield
                 if has_contrat:
@@ -3429,13 +3644,17 @@ def step(state: Dict[str, jax.Array],
                                & grid["row_valid"][:, None]
                                & (carried_by >= 0)
                                & (jnp.arange(cell.shape[1])[None, :] != i))
-                _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+                _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+                _sh_pre_e = shield if has_shield else None
                 hp, _zone_shield, zones = _zone_trap_landings(
                     hp, shield if has_shield else None, zones, cell,
                     _rider_land, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
                         contrat_rounds=contrat_rounds if has_contrat else None)
                 if has_erosion:
-                    eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+                    _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+                    if has_shield:
+                        _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+                    eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                 if has_shield:
                     shield = _zone_shield
                 alive = hp > 0.0
@@ -3639,18 +3858,17 @@ def step(state: Dict[str, jax.Array],
                     hp = at(hp)[rows, tgt].add(s_abs)
                     shield = at(shield)[rows, tgt].set(s_stand - s_abs)
                 if has_erosion:
-                    # Per-hit erosion on the HP-bound loss only: what the
-                    # swarm or the shield absorbed never reached HP and
-                    # erodes nothing (pinned decision; the shield-absorbs-
-                    # erosion question is scout REPORT.md §1.3 unverified,
-                    # and `permanentDamages` rides the post-shield-loss
-                    # variation step in the client). Pool damage likewise
-                    # does not erode the fighter behind the swarm, and the
-                    # pool's own ceiling stays the owner's BASE max (known
-                    # deviation: pools are not eroded). The mend
-                    # half is capped at the lowered ceiling.
+                    # Per-hit erosion at the client booking point
+                    # (w49-fidelity1; script.js:87163): post-resist,
+                    # post-pool, PRE-shield nominal `hit - pool_absorb`.
+                    # What the swarm absorbed erodes nothing (pool mass
+                    # never reaches the fighter here); the shield-
+                    # absorbed share erodes in full. The pool's own
+                    # ceiling stays the owner's BASE max (known
+                    # deviation: pools are not eroded). The mend half
+                    # is capped at the lowered ceiling.
                     eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
-                                       hit - pool_absorb - shield_abs)
+                                       hit - pool_absorb)
                     hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
             if has_timer_family:
                 # Steal heal-back, paid exactly ONCE per landed hostile cast,
@@ -3674,8 +3892,9 @@ def step(state: Dict[str, jax.Array],
                 hp = at(hp)[:, i].add(self_mend - self_hit)
                 if has_erosion:
                     # The inverted hit is damage dealt to the caster:
-                    # it erodes by its HP-bound amount, then the net
-                    # (mend - hit) is capped at the lowered ceiling.
+                    # it bypasses shield above, so `self_hit` is its
+                    # pre-shield nominal; the net (mend - hit) is then
+                    # capped at the lowered ceiling.
                     eroded = _erode_at(eroded, erosion_bonus, rows, i, self_hit)
                     hp = at(hp)[:, i].set(jnp.minimum(
                         hp[:, i],
@@ -3791,6 +4010,20 @@ def step(state: Dict[str, jax.Array],
                 gained = legal & (f["shield"] > 0.0)
                 shield = at(shield)[rows, recip].add(
                     jnp.where(gained, f["shield"], 0.0))
+                if has_shield_expiry:
+                    # Expiry timer beside the pool (fidelity1): buff-pool
+                    # duration resolution (`spell_buff_duration`, else
+                    # `spell_duration`). A resolved 0 records no duration
+                    # for this row: the grant pins the timer permanent
+                    # (-1), keeping pre-expiry behaviour for such rows.
+                    _sdur = (f["buff_duration"] if f["buff_duration"] is not None
+                             else f["duration"])
+                    _sdur = jnp.where(_sdur == 0.0, f["duration"], _sdur)
+                    shield_rounds = at(shield_rounds)[rows, recip].set(
+                        jnp.where(gained & (_sdur == 0.0), -1.0,
+                                  _pool_rounds_after(shield_rounds[rows, recip],
+                                                     gained & (_sdur != 0.0),
+                                                     _sdur)))
             if has_erosion and has_erosion_tables:
                 # Effect 776 arms on the cast TARGET (the fighter whose
                 # incoming-erosion rate rises; shipped rows are victim-
@@ -4071,7 +4304,9 @@ def step(state: Dict[str, jax.Array],
                 # window and the walk that reaches it one coupled problem instead of two.
                 if grid is not None:
                     _old_tgt_cell = cell[rows, tgt]
-                    cell, collided = _grid_slide(grid, cell, i, tgt, f["push"], landed, alive)
+                    (cell, collided, _coll_force, _ch_slots, _ch_filled,
+                     _ch_forces) = _grid_slide(grid, cell, i, tgt, f["push"],
+                                               landed, alive, chain=has_level)
                     _slid = (grid["row_valid"] & landed
                              & (cell[rows, tgt] != _old_tgt_cell))
                     prev_cell = at(prev_cell)[rows, tgt].set(
@@ -4084,14 +4319,18 @@ def step(state: Dict[str, jax.Array],
                         # damage (pinned order; the victim's final
                         # cell only, intermediate slide cells pass
                         # through untrapped in v1).
-                        _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+                        _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+                        _sh_pre_e = shield if has_shield else None
                         hp, _zone_shield, zones = _zone_trap_fire(
                             hp, shield if has_shield else None, zones,
                             tgt, cell[rows, tgt], _slid, team,
                             power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
                         contrat_rounds=contrat_rounds if has_contrat else None)
                         if has_erosion:
-                            eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+                            _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+                            if has_shield:
+                                _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+                            eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                         if has_shield:
                             shield = _zone_shield
                         # G9: carried riders of the victim (or other
@@ -4102,20 +4341,46 @@ def step(state: Dict[str, jax.Array],
                                        & (carried_by >= 0)
                                        & (jnp.arange(cell.shape[1])[None, :]
                                           != tgt[:, None]))
-                        _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+                        _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+                        _sh_pre_e = shield if has_shield else None
                         hp, _zone_shield, zones = _zone_trap_landings(
                             hp, shield if has_shield else None, zones, cell,
                             _rider_land, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
                         contrat_rounds=contrat_rounds if has_contrat else None)
                         if has_erosion:
-                            eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+                            _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+                            if has_shield:
+                                _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+                            eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                         if has_shield:
                             shield = _zone_shield
-                    _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
-                    hp, _coll_shield = _apply_grid_collision(
-                        hp, shield if has_shield else None, res_eff, rows, tgt, collided)
+                    _hp_pre_e = hp  # collision erosion: HP loss + shield spent (pre-shield nominal)
+                    _sh_pre_e = shield if has_shield else None
+                    if has_level:
+                        # Client formula (fidelity1): bypasses resist and
+                        # shield; chain victims pay halved per index.
+                        _lvl_c = level_arr[:, i]
+                        _bon_c = push_bonus_arr[:, i]
+                        hp = at(hp)[rows, tgt].add(-_collision_pay(
+                            _lvl_c, _bon_c, push_reduction_arr[rows, tgt],
+                            _coll_force, 0))
+                        for _ck in range(_ch_slots.shape[1]):
+                            _cslot = _ch_slots[:, _ck]
+                            _cpay = _collision_pay(
+                                _lvl_c, _bon_c,
+                                push_reduction_arr[rows, _cslot],
+                                _ch_forces[:, _ck], _ck + 1)
+                            hp = at(hp)[rows, _cslot].add(-jnp.where(
+                                _ch_filled[:, _ck], _cpay, 0.0))
+                        _coll_shield = shield if has_shield else None
+                    else:
+                        hp, _coll_shield = _apply_grid_collision(
+                            hp, shield if has_shield else None, res_eff, rows, tgt, collided)
                     if has_erosion:
-                        eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+                        _nom_c = jnp.maximum(_hp_pre_e - hp, 0.0)
+                        if has_shield:
+                            _nom_c = _nom_c + jnp.maximum(_sh_pre_e - _coll_shield, 0.0)
+                        eroded = _erode_vec(eroded, erosion_bonus, _nom_c)
                     if has_shield:
                         shield = _coll_shield
                 else:
@@ -4156,20 +4421,25 @@ def step(state: Dict[str, jax.Array],
                     # landings too (every actor whose cell the
                     # positional block actually changed).
                     _landed_pos = (cell != _cell_pre_pos) & grid["row_valid"][:, None]
-                    _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+                    _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+                    _sh_pre_e = shield if has_shield else None
                     hp, _zone_shield, zones = _zone_trap_landings(
                         hp, shield if has_shield else None, zones, cell,
                         _landed_pos, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
                         contrat_rounds=contrat_rounds if has_contrat else None)
                     if has_erosion:
-                        eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+                        _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+                        if has_shield:
+                            _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+                        eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                     if has_shield:
                         shield = _zone_shield
             if has_zone and grid is not None:
                 # Zone spawn / dissipate on a landed cast (after the
                 # positional blocks, so the center reads the target's
                 # post-push/teleport cell).
-                _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+                _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+                _sh_pre_e = shield if has_shield else None
                 hp, _zone_shield, zones = _zone_cast_apply(
                     grid, zones, cell, hp,
                     shield if has_shield else None, team, power_eff,
@@ -4177,7 +4447,10 @@ def step(state: Dict[str, jax.Array],
                 contrat_source=contrat_source if has_contrat else None,
                 contrat_rounds=contrat_rounds if has_contrat else None)
                 if has_erosion:
-                    eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+                    _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+                    if has_shield:
+                        _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+                    eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                 if has_shield:
                     shield = _zone_shield
             if ("spell_ap_delta" in tables or "spell_mp_delta" in tables
@@ -4202,10 +4475,26 @@ def step(state: Dict[str, jax.Array],
                 _mp_pos = legal & f["ally"] & (_mp_gain > 0.0)
                 _ap_arm = (landed & (f["ap_delta"] != 0.0)) | _ap_pos
                 _mp_arm = (landed & (f["mp_delta"] != 0.0)) | _mp_pos
+                _ap_now = jnp.where(_ap_pos, _ap_gain, f["ap_delta"])
+                _mp_now = jnp.where(_mp_pos, _mp_gain, f["mp_delta"])
                 ap_mod = at(ap_mod)[rows, tgt].add(jnp.where(
-                    _ap_arm, jnp.where(_ap_pos, _ap_gain, f["ap_delta"]), 0.0))
+                    _ap_arm, _ap_now, 0.0))
                 mp_mod = at(mp_mod)[rows, tgt].add(jnp.where(
-                    _mp_arm, jnp.where(_mp_pos, _mp_gain, f["mp_delta"]), 0.0))
+                    _mp_arm, _mp_now, 0.0))
+                # Immediate current application (fidelity1; client
+                # script.js:61395-99 moves current AND max on a timed
+                # AP/MP buff): current ap/mp += the same delta once, at
+                # cast, clamped >= 0. `ap_mod`/`mp_mod` still track the
+                # max delta for the turn-start refill, so there is no
+                # double count (the refill overwrites current). An ally
+                # gain is therefore spendable by a not-yet-acted
+                # teammate this same team turn; a drain on the inactive
+                # team clamps against its zeroed current and still
+                # bites through the refill mod.
+                ap = at(ap)[rows, tgt].set(jnp.maximum(
+                    ap[rows, tgt] + jnp.where(_ap_arm, _ap_now, 0.0), 0.0))
+                mp = at(mp)[rows, tgt].set(jnp.maximum(
+                    mp[rows, tgt] + jnp.where(_mp_arm, _mp_now, 0.0), 0.0))
                 _mdur = (f["buff_duration"] if f["buff_duration"] is not None
                          else f["duration"])
                 _mdur = jnp.where(_mdur == 0.0, f["duration"], _mdur)
@@ -4279,7 +4568,9 @@ def step(state: Dict[str, jax.Array],
         if has_erosion:
             # Swarm damage reaching fighters erodes them; the intercepted
             # share hit the pool, whose ceiling stays the owner's base max
-            # (known deviation, see the cast-site comment).
+            # (known deviation, see the cast-site comment). The strike
+            # bypasses shield in this code, so `dealt` is already its
+            # pre-shield nominal (fidelity1 booking point).
             eroded = _erode_vec(eroded, erosion_bonus,
                                 jnp.where(foes, dealt[:, None], 0.0))
         _before = jnp.cumsum(_guard_standing, axis=1) - _guard_standing
@@ -4338,13 +4629,14 @@ def step(state: Dict[str, jax.Array],
         eot_amt = (jnp.where(_vec_amt > 0.0, _vec_amt, dot_eot_damage)
                     if has_dot_eot_elem else dot_eot_damage)
         eot_amt = jnp.where(tick_eot_now, eot_amt, 0.0)
+        _eot_nom = eot_amt  # pre-shield nominal (fidelity1 booking point)
         if has_shield:
             s_abs = jnp.minimum(shield, eot_amt)
             eot_amt = eot_amt - s_abs
             shield = shield - s_abs
         hp = hp - eot_amt
         if has_erosion:
-            eroded = _erode_vec(eroded, erosion_bonus, eot_amt)
+            eroded = _erode_vec(eroded, erosion_bonus, _eot_nom)
         dot_eot_rounds = jnp.where(tick_eot_now, dot_eot_rounds - 1.0, dot_eot_rounds)
         dot_eot_damage = jnp.where(dot_eot_rounds > 0.0, dot_eot_damage, 0.0)
         if has_dot_eot_elem:
@@ -4364,13 +4656,17 @@ def step(state: Dict[str, jax.Array],
         # anchoring stays the documented U1 alternative -- the
         # in-cell endturn flag makes it a one-mask swap.
         _ending_zone = (team == acting[:, None]) & alive & still_running[:, None]
-        _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+        _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+        _sh_pre_e = shield if has_shield else None
         hp, _zone_shield, zones = _zone_glyph_tick(
             hp, shield if has_shield else None, zones, cell, _ending_zone,
             1, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
                         contrat_rounds=contrat_rounds if has_contrat else None)
         if has_erosion:
-            eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+            _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+            if has_shield:
+                _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+            eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
         if has_shield:
             shield = _zone_shield
 
@@ -4391,13 +4687,14 @@ def step(state: Dict[str, jax.Array],
         tick_amt = (jnp.where(_vec_amt > 0.0, _vec_amt, dot_damage)
                     if has_dot_elem else dot_damage)
         tick_amt = jnp.where(tick_now, tick_amt, 0.0)
+        _tick_nom = tick_amt  # pre-shield nominal (fidelity1 booking point)
         if has_shield:
             s_abs = jnp.minimum(shield, tick_amt)
             tick_amt = tick_amt - s_abs
             shield = shield - s_abs
         hp = hp - tick_amt
         if has_erosion:
-            eroded = _erode_vec(eroded, erosion_bonus, tick_amt)
+            eroded = _erode_vec(eroded, erosion_bonus, _tick_nom)
         dot_rounds = jnp.where(tick_now, dot_rounds - 1.0, dot_rounds)
         dot_damage = jnp.where(dot_rounds > 0.0, dot_damage, 0.0)
         if has_dot_elem:
@@ -4413,13 +4710,17 @@ def step(state: Dict[str, jax.Array],
         # the glyph tick (deaths prune later ticks).
         _incoming_zone = ((team == (1 - acting)[:, None]) & (hp > 0.0)
                           & still_running[:, None])
-        _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+        _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+        _sh_pre_e = shield if has_shield else None
         hp, _zone_shield, zones = _zone_glyph_tick(
             hp, shield if has_shield else None, zones, cell,
             _incoming_zone, 0, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
                         contrat_rounds=contrat_rounds if has_contrat else None)
         if has_erosion:
-            eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+            _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+            if has_shield:
+                _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+            eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
         if has_shield:
             shield = _zone_shield
     if has_timer_family:
@@ -4463,6 +4764,10 @@ def step(state: Dict[str, jax.Array],
     alive = hp > 0.0
     if has_shield:
         shield = jnp.where(alive, shield, 0.0)
+    if has_shield_expiry:
+        # Death clears the expiry timer beside the pool (revive rules
+        # must not resurrect shield timing, fidelity1).
+        shield_rounds = jnp.where(alive, shield_rounds, 0.0)
     if has_summons:
         # Summons die with the summoner (w49-summonowner): the dead owner's
         # whole pool -- hp, damage, bodies -- is zeroed beside shield. This
@@ -4553,6 +4858,11 @@ def step(state: Dict[str, jax.Array],
         range_source = jnp.where(range_rounds == 0.0, 0.0, range_source)
         range_spell_source = jnp.where(
             range_spell_rounds == 0.0, 0.0, range_spell_source)
+    if has_shield_expiry:
+        # Shield expiry on the same acted boundary (fidelity1): the
+        # tick zeroes the remaining pool when the timer spends out
+        # (-1 permanent never moves, like every pool family).
+        shield_rounds, shield = _pool_tick(shield_rounds, shield, acted)
     if has_erosion:
         # The 776 bonus ticks on its holder's acted boundary exactly
         # like the buff pools above: one of the holder's turns spent.
@@ -4620,6 +4930,8 @@ def step(state: Dict[str, jax.Array],
         out["state_rounds"] = state_rounds
     if has_shield:
         out["shield"] = shield
+    if has_shield_expiry:
+        out["shield_rounds"] = shield_rounds
     if has_erosion:
         out["erosion_total"] = eroded
         out["erosion_bonus"] = erosion_bonus
@@ -4782,6 +5094,19 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     has_shield = "spell_shield" in tables
     if has_shield:
         shield = state.get("shield", jnp.zeros((batch, n)))
+    # Shield expiry timer, seq twin of the team entry block: a resumed
+    # state without the key default-fills permanent (-1).
+    has_shield_expiry = has_shield and (
+        "shield_rounds" in state or "spell_buff_duration" in tables
+        or "spell_duration" in tables)
+    if has_shield_expiry:
+        shield_rounds = state.get("shield_rounds", jnp.full((batch, n), -1.0))
+    # Client collision formula inputs, seq twin (presence-gated level).
+    has_level = "level" in state
+    if has_level:
+        level_arr = state["level"]
+        push_bonus_arr = state.get("push_bonus", jnp.zeros((batch, n)))
+        push_reduction_arr = state.get("push_reduction", jnp.zeros((batch, n)))
     has_erosion = bool(getattr(cfg, "erosion", True))
     has_erosion_tables = "spell_erosion_pct" in tables
     if has_erosion:
@@ -4988,7 +5313,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             if has_zone:
                 # Trap on walk landing only (seq twin of the team
                 # hook): final cell, cell-changed walks only.
-                _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+                _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+                _sh_pre_e = shield if has_shield else None
                 if has_contrat:
                     _ct_pre_hp = hp[rows, i]
                     _ct_owner = zones[1][rows, jnp.clip(
@@ -4998,7 +5324,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     cell[:, i], _walked, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
                         contrat_rounds=contrat_rounds if has_contrat else None)
                 if has_erosion:
-                    eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+                    _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+                    if has_shield:
+                        _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+                    eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                 if has_shield:
                     shield = _zone_shield
                 if has_contrat:
@@ -5018,13 +5347,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                                & grid["row_valid"][:, None]
                                & (carried_by >= 0)
                                & (jnp.arange(cell.shape[1])[None, :] != i))
-                _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+                _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+                _sh_pre_e = shield if has_shield else None
                 hp, _zone_shield, zones = _zone_trap_landings(
                     hp, shield if has_shield else None, zones, cell,
                     _rider_land, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
                         contrat_rounds=contrat_rounds if has_contrat else None)
                 if has_erosion:
-                    eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+                    _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+                    if has_shield:
+                        _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+                    eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                 if has_shield:
                     shield = _zone_shield
                 alive = hp > 0.0
@@ -5187,10 +5520,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 hp = at(hp)[rows, tgt].add(s_abs)
                 shield = at(shield)[rows, tgt].set(s_stand - s_abs)
             if has_erosion:
-                # Seq twin of the team cast-site erosion: HP-bound loss
-                # only (post pool/shield absorb), mend capped at eff.
+                # Seq twin of the team cast-site erosion: client booking
+                # point (post-pool, pre-shield), mend capped at eff.
                 eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
-                                   hit - pool_absorb - shield_abs)
+                                   hit - pool_absorb)
                 hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
         if has_timer_family:
             # Steal heal-back, paid exactly ONCE per landed hostile cast,
@@ -5287,6 +5620,16 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             gained = legal & (f["shield"] > 0.0)
             shield = at(shield)[rows, recip].add(
                 jnp.where(gained, f["shield"], 0.0))
+            if has_shield_expiry:
+                # Seq twin of the team shield-timer arm (see there).
+                _sdur = (f["buff_duration"] if f["buff_duration"] is not None
+                         else f["duration"])
+                _sdur = jnp.where(_sdur == 0.0, f["duration"], _sdur)
+                shield_rounds = at(shield_rounds)[rows, recip].set(
+                    jnp.where(gained & (_sdur == 0.0), -1.0,
+                              _pool_rounds_after(shield_rounds[rows, recip],
+                                                 gained & (_sdur != 0.0),
+                                                 _sdur)))
         if has_erosion and has_erosion_tables:
             # Seq twin of the team 776 arm: percent points ADD on the
             # target, max-rounds refresh, after this cast's own hit.
@@ -5549,7 +5892,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         if "spell_push" in tables:
             if grid is not None:
                 _old_tgt_cell = cell[rows, tgt]
-                cell, collided = _grid_slide(grid, cell, i, tgt, f["push"], landed, alive)
+                (cell, collided, _coll_force, _ch_slots, _ch_filled,
+                 _ch_forces) = _grid_slide(grid, cell, i, tgt, f["push"],
+                                           landed, alive, chain=has_level)
                 _slid = (grid["row_valid"] & landed
                          & (cell[rows, tgt] != _old_tgt_cell))
                 prev_cell = at(prev_cell)[rows, tgt].set(
@@ -5559,13 +5904,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 dist = _grid_recompute_dist(grid, cell, dist, cfg)
                 if has_zone:
                     # Trap on slide landing BEFORE collision (seq twin).
-                    _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+                    _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+                    _sh_pre_e = shield if has_shield else None
                     hp, _zone_shield, zones = _zone_trap_fire(
                         hp, shield if has_shield else None, zones, tgt,
                         cell[rows, tgt], _slid, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
                         contrat_rounds=contrat_rounds if has_contrat else None)
                     if has_erosion:
-                        eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+                        _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+                        if has_shield:
+                            _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+                        eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                     if has_shield:
                         shield = _zone_shield
                     # G9 seq twin: sync-delta rider landings, before collision.
@@ -5574,20 +5923,44 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                                    & (carried_by >= 0)
                                    & (jnp.arange(cell.shape[1])[None, :]
                                       != tgt[:, None]))
-                    _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+                    _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+                    _sh_pre_e = shield if has_shield else None
                     hp, _zone_shield, zones = _zone_trap_landings(
                         hp, shield if has_shield else None, zones, cell,
                         _rider_land, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
                         contrat_rounds=contrat_rounds if has_contrat else None)
                     if has_erosion:
-                        eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+                        _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+                        if has_shield:
+                            _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+                        eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                     if has_shield:
                         shield = _zone_shield
-                _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
-                hp, _coll_shield = _apply_grid_collision(
-                    hp, shield if has_shield else None, res_eff, rows, tgt, collided)
+                _hp_pre_e = hp  # collision erosion: HP loss + shield spent (pre-shield nominal)
+                _sh_pre_e = shield if has_shield else None
+                if has_level:
+                    # Client formula, seq twin of the team body.
+                    _lvl_c = level_arr[:, i]
+                    _bon_c = push_bonus_arr[:, i]
+                    hp = at(hp)[rows, tgt].add(-_collision_pay(
+                        _lvl_c, _bon_c, push_reduction_arr[rows, tgt],
+                        _coll_force, 0))
+                    for _ck in range(_ch_slots.shape[1]):
+                        _cslot = _ch_slots[:, _ck]
+                        _cpay = _collision_pay(
+                            _lvl_c, _bon_c, push_reduction_arr[rows, _cslot],
+                            _ch_forces[:, _ck], _ck + 1)
+                        hp = at(hp)[rows, _cslot].add(-jnp.where(
+                            _ch_filled[:, _ck], _cpay, 0.0))
+                    _coll_shield = shield if has_shield else None
+                else:
+                    hp, _coll_shield = _apply_grid_collision(
+                        hp, shield if has_shield else None, res_eff, rows, tgt, collided)
                 if has_erosion:
-                    eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+                    _nom_c = jnp.maximum(_hp_pre_e - hp, 0.0)
+                    if has_shield:
+                        _nom_c = _nom_c + jnp.maximum(_sh_pre_e - _coll_shield, 0.0)
+                    eroded = _erode_vec(eroded, erosion_bonus, _nom_c)
                 if has_shield:
                     shield = _coll_shield
             else:
@@ -5622,17 +5995,22 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _grid_recompute_dist(grid, cell, dist, cfg), dist)
             if has_zone:
                 _landed_pos = (cell != _cell_pre_pos) & grid["row_valid"][:, None]
-                _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+                _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+                _sh_pre_e = shield if has_shield else None
                 hp, _zone_shield, zones = _zone_trap_landings(
                     hp, shield if has_shield else None, zones, cell,
                     _landed_pos, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
                         contrat_rounds=contrat_rounds if has_contrat else None)
                 if has_erosion:
-                    eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+                    _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+                    if has_shield:
+                        _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+                    eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                 if has_shield:
                     shield = _zone_shield
         if has_zone and grid is not None:
-            _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+            _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+            _sh_pre_e = shield if has_shield else None
             hp, _zone_shield, zones = _zone_cast_apply(
                 grid, zones, cell, hp, shield if has_shield else None,
                 team, power_eff, res_eff, rows, i, tgt, f, landed,
@@ -5640,7 +6018,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 contrat_source=contrat_source if has_contrat else None,
                 contrat_rounds=contrat_rounds if has_contrat else None)
             if has_erosion:
-                eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+                _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+                if has_shield:
+                    _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+                eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
             if has_shield:
                 shield = _zone_shield
         if ("spell_ap_delta" in tables or "spell_mp_delta" in tables
@@ -5656,10 +6037,19 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             _mp_pos = legal & f["ally"] & (_mp_gain > 0.0)
             _ap_arm = (landed & (f["ap_delta"] != 0.0)) | _ap_pos
             _mp_arm = (landed & (f["mp_delta"] != 0.0)) | _mp_pos
+            _ap_now = jnp.where(_ap_pos, _ap_gain, f["ap_delta"])
+            _mp_now = jnp.where(_mp_pos, _mp_gain, f["mp_delta"])
             ap_mod = at(ap_mod)[rows, tgt].add(jnp.where(
-                _ap_arm, jnp.where(_ap_pos, _ap_gain, f["ap_delta"]), 0.0))
+                _ap_arm, _ap_now, 0.0))
             mp_mod = at(mp_mod)[rows, tgt].add(jnp.where(
-                _mp_arm, jnp.where(_mp_pos, _mp_gain, f["mp_delta"]), 0.0))
+                _mp_arm, _mp_now, 0.0))
+            # Immediate current application, seq twin of the team body
+            # (client moves current+max at cast; refill still reads
+            # ap_max+ap_mod, so no double count).
+            ap = at(ap)[rows, tgt].set(jnp.maximum(
+                ap[rows, tgt] + jnp.where(_ap_arm, _ap_now, 0.0), 0.0))
+            mp = at(mp)[rows, tgt].set(jnp.maximum(
+                mp[rows, tgt] + jnp.where(_mp_arm, _mp_now, 0.0), 0.0))
             _mdur = (f["buff_duration"] if f["buff_duration"] is not None
                      else f["duration"])
             _mdur = jnp.where(_mdur == 0.0, f["duration"], _mdur)
@@ -5742,7 +6132,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         if has_erosion:
             # Swarm damage reaching fighters erodes them; the intercepted
             # share hit the pool, whose ceiling stays the owner's base max
-            # (known deviation, see the cast-site comment).
+            # (known deviation, see the cast-site comment). The strike
+            # bypasses shield in this code, so `dealt` is already its
+            # pre-shield nominal (fidelity1 booking point).
             eroded = _erode_vec(eroded, erosion_bonus,
                                 jnp.where(foes, dealt[:, None], 0.0))
         _before = jnp.cumsum(_guard_standing, axis=1) - _guard_standing
@@ -5801,13 +6193,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         eot_amt = (jnp.where(_vec_amt > 0.0, _vec_amt, dot_eot_damage)
                    if has_dot_eot_elem else dot_eot_damage)
         eot_amt = jnp.where(tick_eot_now, eot_amt, 0.0)
+        _eot_nom = eot_amt  # pre-shield nominal (fidelity1 booking point)
         if has_shield:
             s_abs = jnp.minimum(shield, eot_amt)
             eot_amt = eot_amt - s_abs
             shield = shield - s_abs
         hp = hp - eot_amt
         if has_erosion:
-            eroded = _erode_vec(eroded, erosion_bonus, eot_amt)
+            eroded = _erode_vec(eroded, erosion_bonus, _eot_nom)
         dot_eot_rounds = jnp.where(tick_eot_now, dot_eot_rounds - 1.0, dot_eot_rounds)
         dot_eot_damage = jnp.where(dot_eot_rounds > 0.0, dot_eot_damage, 0.0)
         if has_dot_eot_elem:
@@ -5826,13 +6219,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # like the TE block above -- per-actor advance never ticks.
         _ending_zone = ((team == acting[:, None]) & alive
                         & (flip & still_running)[:, None])
-        _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+        _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+        _sh_pre_e = shield if has_shield else None
         hp, _zone_shield, zones = _zone_glyph_tick(
             hp, shield if has_shield else None, zones, cell, _ending_zone,
             1, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
                         contrat_rounds=contrat_rounds if has_contrat else None)
         if has_erosion:
-            eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+            _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+            if has_shield:
+                _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+            eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
         if has_shield:
             shield = _zone_shield
 
@@ -5849,13 +6246,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         tick_amt = (jnp.where(_vec_amt > 0.0, _vec_amt, dot_damage)
                     if has_dot_elem else dot_damage)
         tick_amt = jnp.where(tick_now, tick_amt, 0.0)
+        _tick_nom = tick_amt  # pre-shield nominal (fidelity1 booking point)
         if has_shield:
             s_abs = jnp.minimum(shield, tick_amt)
             tick_amt = tick_amt - s_abs
             shield = shield - s_abs
         hp = hp - tick_amt
         if has_erosion:
-            eroded = _erode_vec(eroded, erosion_bonus, tick_amt)
+            eroded = _erode_vec(eroded, erosion_bonus, _tick_nom)
         dot_rounds = jnp.where(tick_now, dot_rounds - 1.0, dot_rounds)
         dot_damage = jnp.where(dot_rounds > 0.0, dot_damage, 0.0)
         if has_dot_elem:
@@ -5870,13 +6268,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # tick glyphs -- flip-only, matching seq TB semantics.
         _incoming_zone = ((team == (1 - acting)[:, None]) & (hp > 0.0)
                           & (flip & still_running)[:, None])
-        _hp_pre_e = hp  # zone/collision damage below erodes by measured HP delta
+        _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
+        _sh_pre_e = shield if has_shield else None
         hp, _zone_shield, zones = _zone_glyph_tick(
             hp, shield if has_shield else None, zones, cell,
             _incoming_zone, 0, team, power_eff, res_eff, contrat_source=contrat_source if has_contrat else None,
                         contrat_rounds=contrat_rounds if has_contrat else None)
         if has_erosion:
-            eroded = _erode_vec(eroded, erosion_bonus, jnp.maximum(_hp_pre_e - hp, 0.0))
+            _nom_e = jnp.maximum(_hp_pre_e - hp, 0.0)
+            if has_shield:
+                _nom_e = _nom_e + jnp.maximum(_sh_pre_e - _zone_shield, 0.0)
+            eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
         if has_shield:
             shield = _zone_shield
 
@@ -5917,6 +6319,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     alive = hp > 0.0
     if has_shield:
         shield = jnp.where(alive, shield, 0.0)
+    if has_shield_expiry:
+        # Death clears the expiry timer beside the pool (revive rules
+        # must not resurrect shield timing, fidelity1).
+        shield_rounds = jnp.where(alive, shield_rounds, 0.0)
     if has_summons:
         # Summons die with the summoner (w49-summonowner): the dead owner's
         # whole pool -- hp, damage, bodies -- is zeroed beside shield. This
@@ -5989,6 +6395,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         range_source = jnp.where(range_rounds == 0.0, 0.0, range_source)
         range_spell_source = jnp.where(
             range_spell_rounds == 0.0, 0.0, range_spell_source)
+    if has_shield_expiry:
+        # Shield expiry at the flip that closes the holder's turn,
+        # seq twin of the team acted tick (fidelity1).
+        shield_rounds, shield = _pool_tick(shield_rounds, shield, _pb)
     if has_erosion:
         # Seq twin of the team acted-boundary bonus tick: once per
         # holder turn, spent at the flip that closes it (`_pb`).
@@ -6075,6 +6485,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["state_rounds"] = state_rounds
     if has_shield:
         out["shield"] = shield
+    if has_shield_expiry:
+        out["shield_rounds"] = shield_rounds
     if has_erosion:
         out["erosion_total"] = eroded
         out["erosion_bonus"] = erosion_bonus
