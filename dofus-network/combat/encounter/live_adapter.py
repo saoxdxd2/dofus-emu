@@ -1583,6 +1583,7 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "range_steal": 0.0, "range_lock": 0.0, "range_lock_spell": 0.0,
            "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
            "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
+           "zone_shape": 0.0,
            "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
            "zone_endturn": 0.0, "zone_duration": 0.0, "zone_elem": 0.0,
            "aura": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
@@ -1911,6 +1912,7 @@ def _apply_telezone_columns(row: dict, mech: dict) -> dict:
     row["throw"] = float(mech.get("throw", 0.0) or 0.0)
     row["zone_kind"] = float(mech.get("zone_kind", 0.0) or 0.0)
     row["zone_radius"] = float(mech.get("zone_radius", 0.0) or 0.0)
+    row["zone_shape"] = float(mech.get("zone_shape", 0.0) or 0.0)
     row["zone_damage"] = float(mech.get("zone_damage", 0.0) or 0.0)
     row["zone_spell"] = float(mech.get("zone_spell", 0.0) or 0.0)
     # Zone timing columns verbatim (`zone_duration` -1 permanent is
@@ -2120,6 +2122,7 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_throw", "throw"),
     ("spell_zone_kind", "zone_kind"),
     ("spell_zone_radius", "zone_radius"),
+    ("spell_zone_shape", "zone_shape"),
     ("spell_zone_damage", "zone_damage"),
     ("spell_zone_spell", "zone_spell"),
     ("spell_zone_endturn", "zone_endturn"),
@@ -3428,7 +3431,7 @@ class FightAdapter:
             # the columns above: the env position/zone application
             # consuming them is follow-up work, so `observe` never emits
             # them and width is unchanged). Presence-gated on this same
-            # flag: with `mech_tables=False` none of the twelve keys exist
+            # flag: with `mech_tables=False` none of the thirteen keys exist
             # and the fight is bit-identical. Shapes follow the
             # spell-keyed conventions: `spell_teleport_kind` is the
             # variant code (1 dest-cell 4, 2 symmetric 1106, 3
@@ -3469,6 +3472,8 @@ class FightAdapter:
                 "zone_kind", lambda r: r.get("zone_kind", 0.0))
             tables["spell_zone_radius"] = table(
                 "zone_radius", lambda r: r.get("zone_radius", 0.0))
+            tables["spell_zone_shape"] = table(
+                "zone_shape", lambda r: r.get("zone_shape", 0.0))
             tables["spell_zone_damage"] = table(
                 "zone_damage", lambda r: r.get("zone_damage", 0.0))
             tables["spell_zone_spell"] = table(
