@@ -71,17 +71,40 @@ except Exception:
 # the damage component of a steal is modelled (see `mechanics.STEAL_ELEMENTS`):
 # heal-back-to-caster is not, so no steal id belongs in this set.
 HEAL_EFFECTS = {81, 108, 143}
+# Damage-type heal routing (w49 bestelemheal, census family #1): the rest
+# of the client's HEALING set (`class_Effects` wordings verified 2026-12:
+# 3005 Air, 3007 Water, 3009 Earth, 3011 Neutral, 3013 best element, 407
+# no boost-name) plus 1109 %-of-max. These ids stay OUT of HEAL_EFFECTS
+# above -- that set is the legacy `expected_damage` heal line (`{81,108,
+# 143}` pinned by test) -- and price only under mech gating, through
+# `_heal_routing_component` -> `spell_heal_elem`/`spell_heal_pct`/
+# `spell_heal_bonus`, exactly the `_steal_component` shape. Values are
+# env element indices (neutral 0, earth 1, fire 2, water 3, air 4) with
+# env's sentinels 5 = best-element argmax (3013) and 6 = without-boost
+# (143: client WITHOUT_BOOST multiplier 1). 81/108/407 route to the fire
+# slot -- 108 is worded "(Fire)"; 81 "without element" and 407 carry no
+# element word, and the client heal switch's default branch is the
+# intelligence stat (script.js:86853-55); 3011 Neutral hits the same
+# default. 90 (dispatch %-of-caster-HP) is NOT routed: 0 class spells
+# and its base is caster current HP, not target max -- follow-up.
+HEAL_ROUTED_ELEMENT = {81: 2, 108: 2, 143: 6, 407: 2, 3005: 4, 3007: 3,
+                       3009: 1, 3011: 0, 3013: 5}
+HEAL_PCT_EFFECTS = frozenset({1109})
+_HEAL_BONUS_KEYS = ("heals", "heal_bonus", "healBonus")
 # Steal ids stay out of HEAL_EFFECTS: their heal-back half is priced apart
 # (`_steal_component` -> `spell_steal_damage`) and paid by the env at half the
 # steal component's post-resist damage, client-preview style.
-# Effect 1200 "(best element)" is deliberately absent from EFFECT_ELEMENT: no
-# shipped handler prices it caster-independently -- `battle_solver` /
-# `data.game_data_extractor.ELEMENT_BY_EFFECT`, `monster_mech.DAMAGE_EFFECTS`
-# and `touch_source.DAMAGE_KINDS` all omit it, and the one shipped resolver,
-# `advisor.spells._best_element_roll`, needs the caster's focus element (and
-# defaults to earth without one, a build choice, not a fact). Row-building
-# here carries no caster stats, so any element chosen here would be invented;
-# 1200 contributes zero damage until a caster-stat channel exists.
+# Effect 1200 "(best element)" is still absent from EFFECT_ELEMENT and
+# from the legacy `expected_damage` line (zero damage there, pinned by
+# test): no shipped handler prices it caster-independently, and picking
+# an element at row-build would invent caster stats row-building does
+# not carry. Under mech gating it prices like the 1207 steal component
+# (`_best_component` -> `spell_best_damage`, pre-power/resist EV), and
+# the ENV picks the element at cast time from the caster's power slots
+# (argmax, client tie-break; scalar omni boards pick earth). Row-build
+# therefore never chooses an element for 1200 -- it only carries the
+# amount across. See env.BEST_ELEM_TABLES for the full verdict.
+BEST_DAMAGE_EFFECT_ID = 1200
 
 GG = ROOT / "data" / "game_graph"
 DSV2 = ROOT / "data" / "dataset_v2"
@@ -490,7 +513,11 @@ def _crit_ctx_from_actor(actor) -> Dict[str, float]:
     defaults to 0 -- exactly the sampled-capture value -- when absent.
     """
     return {"critical_hit": _ctx_stat(actor, _CRIT_HIT_KEYS),
-            "damage_critical": _ctx_stat(actor, _CRIT_DMG_KEYS)}
+            "damage_critical": _ctx_stat(actor, _CRIT_DMG_KEYS),
+            # Flat healBonus (`heals` on duel/battle_solver stat dicts):
+            # carries on the same ctx so `_heal_routing_component` reads
+            # it under mech gating; absence is 0, the sampled-capture value.
+            "heals": _ctx_stat(actor, _HEAL_BONUS_KEYS)}
 
 
 def _crit_ctx_from_grade(grade, actor=None) -> Dict[str, float]:
@@ -1079,20 +1106,26 @@ def _triggered_heal(level_row: dict, trigger: str, caster_ctx=None,
                     level_resolver=None):
     """`(per_tick_expected_heal, duration)` for one heal trigger partition.
 
-    Mirror of the damage TB/TE partition guards: heal effects (81/108/143 --
-    `HEAL_EFFECTS`) carrying `triggers == trigger` with a positive, uniform
-    duration. Shipped counts (raw `class_SpellLevels`): TB 89 instances over
-    25 spells (e.g. spell 728 level 4100, effect 108 16-20 for 4), TE 5 over
-    1 (spell 283 level 1411, effect 108 11-40 for 3). The per-tick EV is the
-    `_price_effects` max-heal rule over the partition, normal tier only --
-    `expected_damage` likewise keeps heal on the normal line (the crit blend
-    prices damage only). `None` when the partition is empty or its durations
-    are non-uniform/non-positive: the heal then stays on the lumped instant
-    line exactly as before (fallback, stated not hidden).
+    Mirror of the damage TB/TE partition guards: heal effects (the legacy
+    81/108/143 `HEAL_EFFECTS` plus the routed family -- 3005/3007/3009/
+    3011/3013/407, w49 bestelemheal) carrying `triggers == trigger` with a
+    positive, uniform duration. Shipped counts (raw `class_SpellLevels`):
+    TB 89 instances over 25 spells (e.g. spell 728 level 4100, effect 108
+    16-20 for 4), TE 5 over 1 (spell 283 level 1411, effect 108 11-40 for
+    3). The per-tick EV is the `_price_effects` max-heal rule over the
+    partition, normal tier only -- `expected_damage` likewise keeps heal
+    on the normal line (the crit blend prices damage only). The routed
+    ids price here by direct max-avg (legacy `_price_effects` still only
+    counts `HEAL_EFFECTS`, unchanged); on a legacy-id partition the two
+    computations are identical. `None` when the partition is empty or its
+    durations are non-uniform/non-positive: the heal then stays on the
+    lumped instant line exactly as before (fallback, stated not hidden).
+    Mech-gated caller only (`_apply_triggered_split`).
     """
     part = [eff for eff in _expand_effects(
                 level_row, level_row.get("effects") or [], level_resolver)
-            if eff.get("effect_id") in HEAL_EFFECTS
+            if (eff.get("effect_id") in HEAL_EFFECTS
+                or eff.get("effect_id") in HEAL_ROUTED_ELEMENT)
             and str(eff.get("triggers") or "") == trigger]
     if not part:
         return None
@@ -1101,7 +1134,14 @@ def _triggered_heal(level_row: dict, trigger: str, caster_ctx=None,
     # never expires (2 shipped TB heal rows). 0 is not a timer at all.
     if len(durations) != 1 or next(iter(durations)) == 0:
         return None
-    _by_elem, heal = _price_effects(part)
+    heal = 0.0
+    for eff in part:
+        lo = eff.get("dice_num") or 0
+        hi = eff.get("dice_side") or lo
+        if lo >= 10000 or hi >= 100000:
+            continue
+        avg = (lo + hi) / 2.0 if (lo or hi) else float(eff.get("value") or 0)
+        heal = max(heal, avg)
     return heal, next(iter(durations))
 
 
@@ -1222,6 +1262,140 @@ def _steal_component(level_row: dict, caster_ctx=None) -> Tuple[float, int]:
     return by_elem[elem][0], elem
 
 
+def _strongest_dice_tier(effects):
+    """Strongest-tier `(avg, lo, hi)` over dice rows, sentinel-guarded
+    exactly like `_price_effects` (tiers: duplicate rows, strongest)."""
+    best = None
+    for eff in effects:
+        lo = eff.get("dice_num") or 0
+        hi = eff.get("dice_side") or lo
+        if lo >= 10000 or hi >= 100000:
+            continue
+        avg = (lo + hi) / 2.0 if (lo or hi) else float(eff.get("value") or 0)
+        if best is None or avg > best[0]:
+            best = (avg, float(lo), float(hi))
+    return best
+
+
+def _best_component(level_row: dict, caster_ctx=None) -> float:
+    """`(expected_best_element_damage)` -- the 1200 component's EV.
+
+    Mirror of `_steal_component`'s 1207 half: strongest 1200 tier,
+    crit-blended exactly like instant damage (crit bonus only when a
+    crit tier exists), partition-aware (instant `I` rows only when the
+    level splits by trigger; TB/TE best ticks are not priced -- no
+    shipped class level carries a triggered 1200 row). The ELEMENT is
+    deliberately not resolved here: row-building carries no per-element
+    caster stats to argmax over (see the note at `BEST_DAMAGE_EFFECT_ID`),
+    so the amount rides mech-only `spell_best_damage` and the env picks
+    the element at cast time from the caster's power slots. Only called
+    under mech tables (`_apply_family_columns`): the legacy damage
+    column and `expected_damage` stay bit-identical (1200 contributes
+    zero there, pinned by test)."""
+    def best_rows(effects):
+        return [eff for eff in (effects or [])
+                if eff.get("effect_id") == BEST_DAMAGE_EFFECT_ID
+                and (eff.get("dice_num") or eff.get("dice_side"))]
+
+    split = _partition_damage(level_row, caster_ctx)
+    if split is not None:
+        normal = [eff for eff in best_rows(level_row.get("effects") or [])
+                  if str(eff.get("triggers") or "") == "I"]
+        crit = [eff for eff in best_rows(_critical_effects(level_row))
+                if str(eff.get("triggers") or "") == "I"]
+    else:
+        normal = best_rows(level_row.get("effects") or [])
+        crit = best_rows(_critical_effects(level_row))
+    priced = _strongest_dice_tier(normal)
+    if priced is None:
+        return 0.0
+    p = _crit_probability(level_row, caster_ctx)
+    if p > 0:
+        crit_priced = _strongest_dice_tier(crit)
+        if crit_priced is not None:
+            return ((1.0 - p) * priced[0]
+                    + p * (crit_priced[0] + _critical_damage_bonus(caster_ctx)))
+    return priced[0]
+
+
+def _heal_routing_component(level_row: dict, caster_ctx=None,
+                            level_resolver=None):
+    """`(heal_elem, instant_heal_or_None, heal_pct, heal_bonus)` for one
+    level row -- the builder half of env's routed heal.
+
+    Flat component: strongest row among `HEAL_ROUTED_ELEMENT` (normal
+    tier only, like every heal line here), its env element code, and its
+    EV -- or `None` when the row carries no flat heal row, leaving the
+    caller's heal column exactly as priced. Partition-aware like the
+    instant line `_apply_triggered_split` leaves: when a TB/TE heal
+    partition split off (extended `_triggered_heal`), only non-TB/TE
+    rows price the instant; on a guard-failed/fallback level every flat
+    row stays lumped instant. Pct component: strongest 1109 `dice_num`
+    (percent points -- client `e.diceNum * targetEffMax / 100`,
+    script.js:86592; `dice_side` is 0 on shipped 1109 rows and is not
+    averaged). Bonus: the caster ctx's flat `heals` stat (0 when the
+    caster carries none -- every shipped monster grade). Mech-gated
+    caller only (`_apply_family_columns`)."""
+    effects = _expand_effects(level_row, level_row.get("effects") or [],
+                              level_resolver)
+    hot = (_triggered_heal(level_row, "TB", caster_ctx, level_resolver)
+           or _triggered_heal(level_row, "TE", caster_ctx, level_resolver))
+
+    def instant(eff):
+        return not hot or str(eff.get("triggers") or "") not in ("TB", "TE")
+
+    flat = [eff for eff in effects
+            if eff.get("effect_id") in HEAL_ROUTED_ELEMENT
+            and (eff.get("dice_num") or eff.get("dice_side")) and instant(eff)]
+    priced = _strongest_dice_tier(flat)
+    tick_elem = None
+    if priced is None and hot:
+        # Pure TB/TE routed heal (e.g. spell 11221's 3013 tick): no
+        # instant row prices, but the HoT arm must still route by the
+        # tick partition's element -- strongest routed row overall.
+        _tick_rows = [eff for eff in effects
+                      if eff.get("effect_id") in HEAL_ROUTED_ELEMENT
+                      and (eff.get("dice_num") or eff.get("dice_side"))]
+        _tick_priced = _strongest_dice_tier(_tick_rows)
+        if _tick_priced is not None:
+            tick_elem = 2
+            for eff in _tick_rows:
+                lo = eff.get("dice_num") or 0
+                hi = eff.get("dice_side") or lo
+                if lo >= 10000 or hi >= 100000:
+                    continue
+                avg = (lo + hi) / 2.0 if (lo or hi) else float(eff.get("value") or 0)
+                if avg == _tick_priced[0]:
+                    tick_elem = HEAL_ROUTED_ELEMENT[int(eff["effect_id"])]
+                    break
+    if priced is not None:
+        # Element of the strongest row (first strongest wins ties, the
+        # `_price_effects` tier walk's keep-> rule).
+        heal_elem = 2
+        for eff in flat:
+            lo = eff.get("dice_num") or 0
+            hi = eff.get("dice_side") or lo
+            if lo >= 10000 or hi >= 100000:
+                continue
+            avg = (lo + hi) / 2.0 if (lo or hi) else float(eff.get("value") or 0)
+            if avg == priced[0]:
+                heal_elem = HEAL_ROUTED_ELEMENT[int(eff["effect_id"])]
+                break
+        instant_heal = priced[0]
+    else:
+        heal_elem, instant_heal = (tick_elem if tick_elem is not None else 2), None
+    heal_pct = 0.0
+    for eff in effects:
+        if eff.get("effect_id") not in HEAL_PCT_EFFECTS or not instant(eff):
+            continue
+        lo = eff.get("dice_num") or 0
+        if lo >= 10000:
+            continue
+        heal_pct = max(heal_pct, float(lo))
+    heal_bonus = _ctx_stat(caster_ctx, _HEAL_BONUS_KEYS)
+    return heal_elem, instant_heal, heal_pct, heal_bonus
+
+
 def _apply_triggered_split(row: dict, level_row: dict, caster_ctx=None,
                            level_resolver=None) -> dict:
     """Set the mech-table tick columns and the I-only instant on `row` in place.
@@ -1330,6 +1504,7 @@ def _rank_damage(row: dict) -> float:
     Aqueous Pecking (7653), not at its old dominant-only 9.
     """
     return (float(row.get("damage", 0.0))
+            + float(row.get("best_damage", 0.0))
             + float(row.get("triggered_start_of_turn", 0.0))
             + float(row.get("triggered_end_of_turn", 0.0))
             + float(row.get("triggered_start_of_turn_heal", 0.0))
@@ -1680,6 +1855,27 @@ def _apply_family_columns(row: dict, level_row: dict, mech: dict,
     steal_damage, steal_element = _steal_component(level_row, caster_ctx)
     row["steal_damage"] = steal_damage
     row["steal_element"] = float(steal_element)
+    # Best-element 1200 + routed-heal components (w49 bestelemheal):
+    # amounts only -- the env resolves the element at cast time from the
+    # caster's power slots (1200 and the 3013 heal share that pick).
+    # The flat heal amount reprices the instant line for the routed ids
+    # the legacy `HEAL_EFFECTS` pricer never counted (3005/3007/3009/
+    # 3011/3013/407), under the same heal-if-no-damage rule
+    # `spell_row_from_level` applies; a pure routed/pct heal row becomes
+    # an ally row so the env can land it (a 1109-only row priced heal 0 /
+    # ally False before this wave and could never mend). Mech-gated by
+    # the caller, exactly like the steal pair above.
+    row["best_damage"] = _best_component(level_row, caster_ctx)
+    _heal_elem, _instant_heal, _heal_pct, _heal_bonus = \
+        _heal_routing_component(level_row, caster_ctx)
+    row["heal_elem"] = float(_heal_elem)
+    row["heal_pct"] = float(_heal_pct)
+    row["heal_bonus"] = float(_heal_bonus)
+    if _instant_heal is not None and float(row.get("damage", 0.0)) == 0.0:
+        row["heal"] = _instant_heal
+    if float(row.get("damage", 0.0)) == 0.0 and (
+            float(row.get("heal", 0.0)) > 0.0 or _heal_pct > 0.0):
+        row["ally"] = True
     row["immunity_spell"] = mech.get("immunity_spell", 0.0)
     row["immunity_duration"] = mech.get("immunity_duration", 0.0)
     row["cooldown_mod_spell"] = mech.get("cooldown_mod_spell", 0.0)
@@ -2016,6 +2212,10 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_roll_clamp_duration", "roll_clamp_duration"),
     ("spell_steal_damage", "steal_damage"),
     ("spell_steal_element", "steal_element"),
+    ("spell_best_damage", "best_damage"),
+    ("spell_heal_elem", "heal_elem"),
+    ("spell_heal_pct", "heal_pct"),
+    ("spell_heal_bonus", "heal_bonus"),
     ("spell_triggered_start_of_turn_heal", "triggered_start_of_turn_heal"),
     ("spell_triggered_end_of_turn_heal", "triggered_end_of_turn_heal"),
     ("spell_immunity_spell", "immunity_spell"),
@@ -3240,6 +3440,20 @@ class FightAdapter:
                 "steal_damage", lambda r: r.get("steal_damage", 0.0))
             tables["spell_steal_element"] = table(
                 "steal_element", lambda r: r.get("steal_element", 0.0))
+            # Best-element 1200 amount + routed-heal triple (physics-only,
+            # `env.BEST_ELEM_TABLES` / `env.HEAL_ROUTE_TABLES`): env picks
+            # the 1200/heal elements at cast time from the caster's power
+            # slots; `observe` never emits them. Presence-gated on this
+            # same flag: with `mech_tables=False` none of the four keys
+            # exist, 1200 prices zero and heals keep the legacy fire slot.
+            tables["spell_best_damage"] = table(
+                "best_damage", lambda r: r.get("best_damage", 0.0))
+            tables["spell_heal_elem"] = table(
+                "heal_elem", lambda r: r.get("heal_elem", 0.0))
+            tables["spell_heal_pct"] = table(
+                "heal_pct", lambda r: r.get("heal_pct", 0.0))
+            tables["spell_heal_bonus"] = table(
+                "heal_bonus", lambda r: r.get("heal_bonus", 0.0))
             tables["spell_triggered_start_of_turn_heal"] = table(
                 "triggered_start_of_turn_heal",
                 lambda r: r.get("triggered_start_of_turn_heal", 0.0))
