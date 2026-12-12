@@ -26,8 +26,9 @@ from dataclasses import replace
 import numpy as np
 
 from combat.encounter.backend import XP
-from combat.encounter.env import (Config, _contrat_mult, initial_state,
-                                  step)
+from combat.encounter.env import (Config, _ZONE_CELLS, _contrat_mult,
+                                  _contrat_on_death, _zone_glyph_tick,
+                                  _zone_trap_fire, initial_state, step)
 
 CFG = Config(allies=2, enemies=2, spells=3, max_rounds=16, max_dist=12,
              casts_per_turn=1)
@@ -114,6 +115,29 @@ class ArmAndAmplifyTests(unittest.TestCase):
                          [2, -1, -1, -1])
         self.assertEqual(row(state, "hp")[2], 895.0)
 
+    def test_second_caster_steals_target_and_clears_first_link(self):
+        spec, tables = board()
+        # Ally (slot1) becomes a second Contrat caster: 8731 row, no dmg.
+        ids = np.asarray(tables["spell_ids"]).copy()
+        ids[0, 1, 0] = 8731.0
+        tables["spell_ids"] = XP.asarray(ids)
+        dmg = np.asarray(tables["spell_damage"]).copy()
+        dmg[0, 1, 0] = 0.0
+        tables["spell_damage"] = XP.asarray(dmg)
+        state = initial_state(spec, tables, CFG)
+        state = step(state, acts([0, PASS, PASS, PASS], [2, 0, 0, 0]),
+                     tables, CFG)
+        self.assertEqual(row(state, "contrat_source")[2], 0)
+        self.assertEqual(row(state, "contractueur_target")[0], 2)
+        state = step(state, passes(), tables, CFG)  # enemy turn
+        # Ally casts 8731 on the same target: link moves, caster0 clears.
+        state = step(state, acts([PASS, 0, PASS, PASS], [0, 2, 0, 0]),
+                     tables, CFG)
+        self.assertEqual(row(state, "contrat_source")[2], 1)
+        self.assertEqual(row(state, "contrat_rounds")[2], -1.0)
+        self.assertEqual(row(state, "contractueur_target"),
+                         [-1, 2, -1, -1])
+
     def test_caster_and_ally_spell_damage_amplified_exact(self):
         spec, tables = board()
         state = carry_contrat(initial_state(spec, tables, CFG))
@@ -154,6 +178,66 @@ class ArmAndAmplifyTests(unittest.TestCase):
             100.0)
 
 
+class ZoneAmplificationTests(unittest.TestCase):
+    """Trap/glyph payloads from the source's team onto a Contrat
+    target pay the post-resist x1.05 floor. Direct-helper pins (the
+    test_env_mechanics zone fixtures price far more board than this
+    gate needs): zones are fabricated tuples, occupant slot2 carries
+    Contrat from slot0, owner is slot0, damage 100 vs 50% resist ->
+    floor(100*0.5)=50, floor(50*1.05)=52 (a -5 resist-points reading
+    would pay 55)."""
+
+    def _zones(self, kind, owner=0, dmg=100.0, cell=5):
+        kind_c = np.zeros((1, _ZONE_CELLS), dtype=np.int32)
+        kind_c[0, cell] = kind
+        owner_c = np.full((1, _ZONE_CELLS), -1, dtype=np.int32)
+        owner_c[0, cell] = owner
+        dmg_c = np.zeros((1, _ZONE_CELLS), dtype=np.float32)
+        dmg_c[0, cell] = dmg
+        elem_c = np.zeros((1, _ZONE_CELLS), dtype=np.int32)
+        spell_c = np.zeros((1, _ZONE_CELLS), dtype=np.int32)
+        endturn_c = np.zeros((1, _ZONE_CELLS), dtype=np.int32)
+        rounds_c = np.full((1, _ZONE_CELLS), -1, dtype=np.int32)
+        return tuple(XP.asarray(a) for a in
+                     (kind_c, owner_c, dmg_c, elem_c, spell_c,
+                      endturn_c, rounds_c))
+
+    def _zone_arrays(self):
+        hp = XP.asarray([[1000.0] * 4], dtype="float32")
+        team = XP.asarray([[0, 0, 1, 1]], dtype="int32")
+        power = XP.zeros((1, 4))
+        res = np.zeros((1, 4, 5), dtype=np.float32)
+        res[0, 2, :] = 50.0
+        src = XP.asarray([[-1, -1, 0, -1]], dtype="int32")
+        rnd = XP.asarray([[0.0, 0.0, -1.0, 0.0]], dtype="float32")
+        return hp, team, power, XP.asarray(res), src, rnd
+
+    def test_trap_payload_gets_post_resist_x105(self):
+        hp, team, power, res, src, rnd = self._zone_arrays()
+        out, _, _ = _zone_trap_fire(
+            hp, None, self._zones(kind=1), 2, XP.asarray([5]),
+            XP.asarray([True]), team, power, res,
+            contrat_source=src, contrat_rounds=rnd)
+        self.assertEqual(float(np.asarray(out)[0][2]), 1000.0 - 52.0)
+        plain, _, _ = _zone_trap_fire(
+            hp, None, self._zones(kind=1), 2, XP.asarray([5]),
+            XP.asarray([True]), team, power, res)
+        self.assertEqual(float(np.asarray(plain)[0][2]), 1000.0 - 50.0)
+
+    def test_glyph_payload_gets_post_resist_x105(self):
+        hp, team, power, res, src, rnd = self._zone_arrays()
+        cell = XP.asarray([[-1, -1, 5, -1]], dtype="int32")
+        boundary = XP.asarray([[False, False, True, False]])
+        out, _, _ = _zone_glyph_tick(
+            hp, None, self._zones(kind=2), cell, boundary, 0,
+            team, power, res, contrat_source=src, contrat_rounds=rnd)
+        self.assertEqual(float(np.asarray(out)[0][2]), 1000.0 - 52.0)
+        plain, _, _ = _zone_glyph_tick(
+            hp, None, self._zones(kind=2), cell, boundary, 0,
+            team, power, res)
+        self.assertEqual(float(np.asarray(plain)[0][2]), 1000.0 - 50.0)
+
+
 class KillCreditTests(unittest.TestCase):
     def test_kill_by_ally_grants_caster_temporary_ap(self):
         spec, tables = board(hp=(1000.0, 1000.0, 200.0, 1000.0))
@@ -179,10 +263,36 @@ class KillCreditTests(unittest.TestCase):
         state = step(state, passes(), tables, CFG)
         self.assertEqual(row(state, "ap")[0], 14.0)
 
+    def test_enemy_kill_grants_no_ap_credit(self):
+        # Direct-helper pin of the credit gate: integrated casts cannot
+        # produce an enemy-of-source kill of a contracted target here
+        # (team_ok refuses cross-team friendly targets), so drive
+        # _contrat_on_death with killer_team = the enemy team (1) vs
+        # source slot0 (team 0). Links clear, but no AP is credited.
+        hp = XP.asarray([[1000.0, 1000.0, 0.0, 1000.0]], dtype="float32")
+        zeros = XP.zeros((1, 4))
+        src = XP.asarray([[-1, -1, 0, -1]], dtype="int32")
+        rnd = XP.asarray([[0.0, 0.0, -1.0, 0.0]], dtype="float32")
+        held = XP.asarray([[2, -1, -1, -1]], dtype="int32")
+        team = XP.asarray([[0, 0, 1, 1]], dtype="int32")
+        rows = XP.arange(1)
+        tgt = XP.asarray([2], dtype="int32")
+        killer_team = XP.asarray([1], dtype="int32")
+        alive_pre = XP.asarray([True])
+        (_, ap_mod, mod_rounds, src2, rnd2,
+         held2) = _contrat_on_death(hp, zeros, zeros, src, rnd, held,
+                                    team, rows, tgt, killer_team,
+                                    alive_pre)
+        self.assertEqual(np.asarray(ap_mod)[0].tolist(), [0.0] * 4)
+        self.assertEqual(np.asarray(mod_rounds)[0].tolist(), [0.0] * 4)
+        self.assertEqual(int(np.asarray(src2)[0][2]), -1)
+        self.assertEqual(float(np.asarray(rnd2)[0][2]), 0.0)
+        self.assertEqual(int(np.asarray(held2)[0][0]), -1)
+
 
 class RecastPenaltyTests(unittest.TestCase):
-    def _armed(self):
-        spec, tables = board()
+    def _armed(self, hp=(1000.0, 1000.0, 1000.0, 1000.0)):
+        spec, tables = board(hp=hp)
         state = initial_state(spec, tables, CFG)
         state = step(state, acts([0, PASS, PASS, PASS], [2, 0, 0, 0]),
                      tables, CFG)
@@ -212,6 +322,32 @@ class RecastPenaltyTests(unittest.TestCase):
         self.assertEqual(row(state, "hp")[0], 800.0)
         self.assertEqual(row(state, "contrat_source"), [-1, -1, -1, 0])
         self.assertEqual(row(state, "contractueur_target")[0], 3)
+
+    def test_low_hp_recast_tracks_actual_deducted_not_full_amt(self):
+        # Caster at 100 HP, amt = 20% of 1000 max = 200: the cut floors
+        # at 1 HP, so only 99 was actually deducted; expiry must restore
+        # exactly 100 (tracking full amt restored 201 before the fix).
+        state, tables = self._armed(hp=(100.0, 1000.0, 1000.0, 1000.0))
+        state = step(state, acts([0, PASS, PASS, PASS], [2, 0, 0, 0]),
+                     tables, CFG)
+        self.assertEqual(row(state, "hp")[0], 1.0)
+        self.assertEqual(row(state, "contrat_hp_cut")[0], 99.0)
+        state = step(state, passes(), tables, CFG)  # enemy turn
+        self.assertEqual(row(state, "hp")[0], 1.0)
+        state = step(state, passes(), tables, CFG)  # caster turn ends
+        self.assertEqual(row(state, "hp")[0], 100.0)
+        self.assertEqual(row(state, "contrat_hp_cut")[0], 0.0)
+
+    def test_recast_at_1hp_deducts_zero_and_expires_at_1(self):
+        state, tables = self._armed(hp=(1.0, 1000.0, 1000.0, 1000.0))
+        state = step(state, acts([0, PASS, PASS, PASS], [2, 0, 0, 0]),
+                     tables, CFG)
+        self.assertEqual(row(state, "hp")[0], 1.0)
+        self.assertEqual(row(state, "contrat_hp_cut")[0], 0.0)
+        state = step(state, passes(), tables, CFG)  # enemy turn
+        state = step(state, passes(), tables, CFG)  # caster turn ends
+        self.assertEqual(row(state, "hp")[0], 1.0)
+        self.assertEqual(row(state, "contrat_hp_cut")[0], 0.0)
 
 
 class DurationTickTests(unittest.TestCase):
