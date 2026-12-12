@@ -490,19 +490,25 @@ SELF_TABLES = ("spell_self_damage", "spell_self_damage_elem", "spell_self_heal")
 # present -- absent tables (or a pairwise board) create no arrays
 # and play bit-for-bit as before. Physics-only like the shield
 # tables: NOT in MECH_TABLES, `observe` never emits them, widths
-# unchanged. Spawn shape v1 is a diamond (arena BFS distance from
-# the center cell <= `spell_zone_radius`) -- the shipped zone-string
-# shape decode (`C3,0,0` ring vs disc, `X` cross, ...) is deferred;
-# radius is the first zone-string integer verbatim
-# (`mechanics.zone_radius_of`), sentinels included. Kind 3 (the
-# mechanics lump 1009/1190/1191) is the bomb mark: placement by this
-# spawn, detonation by stepping on a wall-valid mark or by an
-# own-bomb-at-center cast (see the zone helpers). Kinds 4/5
-# (1025/1026 force verbs) stay a documented no-op (unwired); the
+# unchanged. Spawn shape: `spell_zone_shape` (the zone string's first
+# letter, `mechanics.ZONE_SHAPE_BY_LETTER` -- client EFFECT_SHAPES fns)
+# selects the raster: 1 circle (Manhattan disc), 2 cross (`X` orth
+# rays), 3 diagonal cross (`+`), 4 square (`G` Chebyshev),
+# 5 point (`P`), 6 forward line (`L`/`/`, caster->centre direction),
+# 7 both-ways line (`T`/`-`, along (dir_y, -dir_x)); 0/absent =
+# legacy diamond (arena BFS distance from the center cell <=
+# `spell_zone_radius`), bit-identical to the pre-shape packs. Radius
+# is the first zone-string integer verbatim (`mechanics.zone_radius_of`),
+# sentinels included. Kind 3 (the mechanics lump 1009/1190/1191) is
+# the bomb mark: placement by this spawn, detonation by stepping on
+# a wall-valid mark or by an own-bomb-at-center cast (see the zone
+# helpers). Kinds 4/5 (1025/1026 force verbs) stay a documented
+# no-op (unwired); the
 # dissipate kinds (6/7) clear stored cells on a landed cast.
 ZONE_TABLES = ("spell_zone_kind", "spell_zone_radius", "spell_zone_damage",
                "spell_zone_spell", "spell_zone_endturn",
-               "spell_zone_duration", "spell_zone_elem")
+               "spell_zone_duration", "spell_zone_elem",
+               "spell_zone_shape")
 
 # Tackle (grid movement point loss; REPORT invisspec 2): per-actor fighter
 # stats `tackle_block` (on the tackler) / `tackle_evade` (on the mover),
@@ -2310,6 +2316,61 @@ def _zone_trap_landings(hp, shield, zones, cell, landing_mask, team,
     return hp, shield, zones
 
 
+def _zone_shape_mask(grid, center, caster_cell, radius, shape_rows):
+    """Geometric zone cells [B, 560] for one spawn, in lattice point
+    space (the client's `getSpellEffectZone` shape fns, module 496):
+    circle `C`/`O` = Manhattan disc, cross `X` = orth rays, `+` =
+    diagonal rays, square `G` = Chebyshev disc, point `P` = centre,
+    line `L`/`/` = forward ray along sign(centre - caster), `T`/`-`
+    = both-ways ray along (dir_y, -dir_x). `shape_rows` is the
+    per-batch `spell_zone_shape` code; code 0 (legacy) is NOT decided
+    here -- the caller keeps the arena-BFS diamond for it. Cells are
+    gated to walkable lattice cells per arena (client walkable flag);
+    unwalkable/off-lattice candidates never spawn. Shared by both
+    step twins via `_zone_cast_apply` (single implementation)."""
+    cand = jnp.arange(_ZONE_CELLS)
+    cen = jnp.clip(center, 0, _ZONE_CELLS - 1)
+    cas = jnp.clip(caster_cell, 0, _ZONE_CELLS - 1)
+    dx = _POINTS_XP[cand, 0][None, :] - _POINTS_XP[cen, 0][:, None]
+    dy = _POINTS_XP[cand, 1][None, :] - _POINTS_XP[cen, 1][:, None]
+    adx = jnp.abs(dx)
+    ady = jnp.abs(dy)
+    r = radius[:, None]
+    dirx = jnp.sign(_POINTS_XP[cen, 0] - _POINTS_XP[cas, 0])[:, None]
+    diry = jnp.sign(_POINTS_XP[cen, 1] - _POINTS_XP[cas, 1])[:, None]
+    fwd = (dx * dirx + dy * diry)
+    perp = jnp.abs(dx * diry - dy * dirx)
+    circle = (adx + ady) <= r
+    cross = ((dy == 0) & (adx <= r)) | ((dx == 0) & (ady <= r))
+    diag_cross = (adx == ady) & (adx <= r)
+    square = (jnp.maximum(adx, ady) <= r)
+    point = (dx == 0) & (dy == 0)
+    has_dir = ((dirx != 0) | (diry != 0))
+    line = (((perp == 0) & (fwd >= 0) & (fwd <= r * jnp.maximum(
+        jnp.abs(dirx) + jnp.abs(diry), 1)) & has_dir) | point)
+    # `T` both-ways along (dir_y, -dir_x): zero dir (centre == caster)
+    # degenerates to the centre, matching the client's sign vector.
+    tdx = diry
+    tdy = -dirx
+    tfwd = jnp.abs(dx * tdx + dy * tdy)
+    tperp = jnp.abs(dx * tdy - dy * tdx)
+    diag_line = (((tperp == 0) & (tfwd <= r * jnp.maximum(
+        jnp.abs(tdx) + jnp.abs(tdy), 1)) & has_dir) | point)
+    shape = shape_rows[:, None]
+    geom = jnp.where(shape == 1, circle,
+                     jnp.where(shape == 2, cross,
+                               jnp.where(shape == 3, diag_cross,
+                                         jnp.where(shape == 4, square,
+                                                   jnp.where(shape == 5, point,
+                                                             jnp.where(shape == 6, line,
+                                                                       diag_line))))))
+    p = grid["wstack"].shape[0]
+    walk = jnp.take(grid["wstack"].reshape(-1),
+                    jnp.clip(grid["arena"], 0, p - 1)[:, None] * _ZONE_CELLS
+                    + cand[None, :]).astype(bool)
+    return geom & walk
+
+
 def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
                      res_eff, rows, i, tgt, f, landed, dest_row=None,
                      contrat_source=None, contrat_rounds=None):
@@ -2319,24 +2380,25 @@ def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
     (1025/1026 force verbs) are a documented no-op (unwired).
 
     Spawn: center is the target actor's cell as it stands now;
-    shape is the diamond of arena-BFS distance <= zone radius
-    (approximation of the shipped zone-string shapes, which stay
-    undecoded). Multi-mark: the new mark takes the cell's first
-    free placement slot (first slot with kind 0, so a hole left by
-    a consumed mark is reused rather than overwriting a live mark;
-    full cells drop the spawn) instead of overwriting -- traps,
-    glyphs and bombs coexist per cell.
-    A trap (kind 1) freshly spawned over a living enemy-of-owner
-    occupant fires on that occupant immediately (that slot only);
-    glyphs and bombs never fire at spawn. Bomb activate: a kind-3
-    cast whose center cell carries a bomb owned by the caster
-    detonates that bomb's whole chain (client :87580-600; the
-    mechanics kind-3 lump 1009/1190/1191 is indistinguishable in
-    the tables, so env reads center-occupancy as the activate
-    signal and places otherwise) paying the cast target, combo
-    unfiltered. Dissipate: effect 2018 (kind 6) clears stored
-    glyph slots, 2019 (kind 7) trap slots, whose owner sits on
-    the TARGET's team (the `target's glyphs/traps` reading)."""
+    shape code 0/absent-table keeps the legacy diamond of arena-BFS
+    distance <= zone radius bit for bit, codes 1..7 rasterize
+    geometrically via `_zone_shape_mask` (client EFFECT_SHAPES).
+    Multi-mark: the new mark takes the cell's first free placement
+    slot (first slot with kind 0, so a hole left by a consumed mark
+    is reused rather than overwriting a live mark; full cells drop
+    the spawn) instead of overwriting -- traps, glyphs and bombs
+    coexist per cell. A trap (kind 1) freshly spawned over a living
+    enemy-of-owner occupant fires on that occupant immediately
+    (that slot only); glyphs and bombs never fire at spawn. Bomb
+    activate: a kind-3 cast whose center cell carries a bomb owned
+    by the caster detonates that bomb's whole chain (client
+    :87580-600; the mechanics kind-3 lump 1009/1190/1191 is
+    indistinguishable in the tables, so env reads center-occupancy
+    as the activate signal and places otherwise) paying the cast
+    target, combo unfiltered. Dissipate: effect 2018 (kind 6)
+    clears stored glyph slots, 2019 (kind 7) trap slots, whose
+    owner sits on the TARGET's team (the `target's glyphs/traps`
+    reading)."""
     kind_f = f["zone_kind"]
     center = cell[rows, tgt]
     if dest_row is not None:
@@ -2371,8 +2433,14 @@ def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
                        jnp.broadcast_to(center[:, None], _shape),
                        jnp.broadcast_to(cand, _shape))
     radius = jnp.maximum(f["zone_radius"], 0.0)
-    in_shape = (spawn_on[:, None] & (dists <= radius[:, None])
-                & (dists < 999))
+    legacy = (spawn_on[:, None] & (dists <= radius[:, None])
+              & (dists < 999))
+    shape_rows = f["zone_shape"].astype(jnp.int32)
+    shaped = (spawn_on[:, None]
+              & _zone_shape_mask(grid, center, cell[rows, i], radius,
+                                 shape_rows)
+              & (center[:, None] >= 0))
+    in_shape = jnp.where((shape_rows != 0)[:, None], shaped, legacy)
     # Placement slots: the new mark takes the cell's first free
     # slot (kind == 0), so a consumption hole is reused instead of
     # overwriting the live mark at the occupancy count. The count
@@ -2958,6 +3026,7 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("throw", "spell_throw", 0.0),
             ("zone_kind", "spell_zone_kind", 0.0),
             ("zone_radius", "spell_zone_radius", 0.0),
+            ("zone_shape", "spell_zone_shape", 0.0),
             ("zone_damage", "spell_zone_damage", 0.0),
             ("zone_spell", "spell_zone_spell", 0.0),
             ("zone_endturn", "spell_zone_endturn", 0.0),
