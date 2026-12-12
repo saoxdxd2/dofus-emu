@@ -171,7 +171,12 @@ class Config:
     allies: int = 1
     enemies: int = 4
     spells: int = 4
-    max_rounds: int = 16
+    # Round cap (w49-cap60): 60 everywhere -- train.py's --max-rounds
+    # parser default and both entry argv sites in
+    # tools/build_encounter_training.py pin the same value, so a
+    # rendered kernel cannot drift back to 24/16. Beyond 60 rounds a
+    # fight is hanging/stalling: erosion + damage must conclude.
+    max_rounds: int = 60
     max_dist: int = 12
     casts_per_turn: int = 4
     moves: int = 3
