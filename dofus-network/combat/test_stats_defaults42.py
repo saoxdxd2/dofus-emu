@@ -420,6 +420,85 @@ class BdSummonRetentionTests(unittest.TestCase):
         self.assertGreater(stats.get("player_slots_with_a_summon", 0), 0)
 
 
+class BdUtilityRetentionTests(unittest.TestCase):
+    """w49-utilityretain (BD archetype path): regime/default player kits
+    retain one utility spell (invis/teleport/swap/AP-MP-power buff);
+    legacy kits are untouched (hash above).
+
+    Rule as built (`build_dataset.pick_loadout`): regime only, after the
+    summon retention, the representative is the highest-damage utility
+    row (graph `utility` join or a priced teleport/swap/buff column;
+    ties to the lowest spell id, `_utility_representative`); it replaces
+    the single lowest-damage picked slot that is neither kill, heal nor
+    a retained summon (kitpins order kill>heal>summon>weapon>
+    powerbuff>utility -- BD carries no weapon/power pins, so those
+    slots are the protected set). A representative already picked frees
+    the slot (pinned once, no double displacement).
+    """
+
+    def _row(self, sid, damage, heal=0.0, ally=False, **kw):
+        r = {"id": sid, "ap": 3.0, "rmin": 0.0, "rmax": 3.0,
+             "damage": float(damage), "heal": float(heal),
+             "element": 1, "ally": ally}
+        r.update(kw)
+        return r
+
+    def _rows(self):
+        return [
+            self._row(1, 100.0, kill=1.0),       # kill slot: never victim
+            self._row(2, 80.0),
+            self._row(3, 60.0),
+            self._row(4, 0.0, heal=50.0, ally=True),
+            self._row(5, 0.0, summon_ids=[999]),  # retained summon
+            self._row(6, 0.0, utility=True),      # pure utility (invis-like)
+            self._row(7, 5.0, teleport_kind=1.0),  # utility rep (damage 5 > 0)
+        ]
+
+    def _ids(self, rows, regime):
+        picked = build_dataset.pick_loadout(
+            rows, slots=4, rng=np.random.default_rng(0), level=10,
+            regime=regime)
+        self.assertEqual(4, len(picked))
+        return [r.get("id") for r in picked]
+
+    def test_regime_loadout_retains_utility_after_summon(self):
+        # Damage picks [1, 2, 3] + heal 4; summon 5 replaces 3, then
+        # utility 7 (highest-damage utility candidate) replaces 2 --
+        # kill, heal and the retained summon are never victims.
+        self.assertEqual([1, 7, 5, 4], self._ids(self._rows(), "default"))
+
+    def test_legacy_loadout_unchanged_no_utility_pick(self):
+        self.assertEqual([1, 2, 3, 4], self._ids(self._rows(), None))
+
+    def test_utility_already_picked_frees_slot_iop_like(self):
+        # Iop-like: the buff-power row is already a damage pick, so it
+        # satisfies utility itself -- the loadout is exactly the stripped
+        # baseline (no double-displacement surprise).
+        rows = [
+            self._row(1, 100.0, kill=1.0),
+            self._row(2, 90.0, buff_power=20.0),
+            self._row(3, 80.0),
+            self._row(4, 70.0),
+            self._row(5, 0.0, heal=50.0, ally=True),
+        ]
+        stripped = [{k: v for k, v in r.items() if k != "buff_power"}
+                    for r in rows]
+        self.assertEqual([1, 2, 3, 5], self._ids(rows, "default"))
+        self.assertEqual(self._ids(stripped, "default"),
+                         self._ids(rows, "default"))
+
+    def test_real_loadouts_carry_utility_join(self):
+        by_name = {n: r for n, r in build_dataset.load_class_loadouts(60)}
+        self.assertTrue(
+            any(r.get("utility") and r["id"] == 6145
+                for r in by_name["Sram"]),
+            "Sram invisibility 6145 must join as a utility row")
+        self.assertTrue(
+            any(r.get("utility") and r["id"] == 8113
+                for r in by_name["Iop"]),
+            "Iop teleport 8113 must join as a utility row")
+
+
 class BdSummonParityTests(unittest.TestCase):
     """w49-summonfix1: the BD summon damage leg is an exact mirror of live.
 
