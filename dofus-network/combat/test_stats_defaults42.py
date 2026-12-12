@@ -74,7 +74,17 @@ GENERATOR = DN / "tools" / "generate_encounters.py"
 # was stale. (Touch-priced enemy kits DO change under the same wave --
 # mechanic_columns now prices summon-replace 141s at kill=0 -- but the
 # legacy regime=None/no-touch build prices none of them.)
-LEGACY_SHA256 = "d253d6df24a69faef59e0e166443e826a34dec114794fe11a45e399a34090825"
+# w49-killgate integration re-baseline (main moved 2829628->87dc50e
+# during flock queue: invisimpl+zoneshape landed): zoneshape registered
+# the additive all-zero spell_zone_shape key in the legacy build, so
+# current main alone hashes 77136afc... (main's 3192cb69 pin is stale
+# there; minus spell_zone_shape it hashes 3192cb69... bit-for-bit).
+# A/B on the merged tree: dropping spell_kill_* hashes 8121c180...,
+# dropping also spell_eroded_*/spell_splash_pct hashes 77136afc...
+# (current main actual), and dropping also spell_zone_shape hashes
+# 3192cb69... (the previous pin) -- every pre-existing array stays
+# byte-identical, all added keys are all-zero in the legacy build.
+LEGACY_SHA256 = "0ec92a4f4050b2823086c17ba9886ea4dd883c50ed8eb363bd6fc31ab658fa6a"
 
 EXPECTED_REGIME = {
     "ap_max": 12.0,
