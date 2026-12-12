@@ -613,7 +613,7 @@ def main() -> int:
                         # variants (train.py splits the global minibatch across
                         # them, keeping loss memory flat);
                         # DOFUS_TRAIN_DEVICES kill-switch overrides/clamps.
-                        "--devices", _train_devices(),
+                        "--devices", _train_devices(), "--max-rounds", "60",
                         "--sequential", "--stochastic-damage"]
                 if current_init is not None:
                     argv += ["--init", str(current_init)]
@@ -782,7 +782,8 @@ def main() -> int:
                     # win rates; plateau + wall-clock bound the stage.
                     "--patience-evals", "3",
                     "--max-minutes", os.environ.get("DOFUS_BOSS_MINUTES", "25"),
-                    "--devices", _train_devices(), "--sequential", "--stochastic-damage"]
+                    "--devices", _train_devices(), "--max-rounds", "60",
+                    "--sequential", "--stochastic-damage"]
             if boss_init is not None:
                 argv += ["--init", str(boss_init)]
             _kits = _find_kits()
