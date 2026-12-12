@@ -4524,8 +4524,9 @@ class StealPayOnceTests(unittest.TestCase):
 
 class BuffPoolEnvTests(unittest.TestCase):
     """Buff/range pools execute (SPEC s1): resist/power arm beside shield on
-    the shield recipient (ADD + max-rounds, -1 permanent), tick at the acted
-    boundary, clear on death, fold into damage/steal at step entry, and move
+    the shield recipient (ADD + max-rounds, -1 permanent), tick at the
+    SOURCE actor's turn start (w49-damageorder; dead source -> holder
+    fallback), clear on death, fold into damage/steal at step entry, and move
     effective max range through f["rmax_eff"] (can_boost-gated, ref-matched
     per-spell, floored at rmin). Boards are 1v1 pairwise: slot0 damage
     (100 earth, AP12), slot1 ally buff (AP12), slots2-3 per-test carriers.
@@ -4612,7 +4613,13 @@ class BuffPoolEnvTests(unittest.TestCase):
         return bool(np.asarray(masks["target"])[0, actor, slot, tgt])
 
     def test_resist_pool_arms_ticks_expires_and_permanent(self):
-        for dur, want_hits in ((2.0, (60.0, 100.0)), (1.0, (100.0, 100.0)),
+        # Source-anchored ticking (w49-damageorder): a self-buff armed
+        # during the player's step spends a round at the player's NEXT
+        # turn start -- the flip into team 0 ending the enemy's step --
+        # so it stands through the arming step at full duration and
+        # covers that many enemy hits: dur1 covers 1 hit (60, then raw
+        # 100), dur2 covers 2 (60, 60), -1 is permanent.
+        for dur, want_hits in ((2.0, (60.0, 60.0)), (1.0, (60.0, 100.0)),
                                (-1.0, (60.0, 60.0))):
             with self.subTest(duration=dur):
                 spec, tables, cfg = self._pool_board(duration=dur)
@@ -4621,18 +4628,14 @@ class BuffPoolEnvTests(unittest.TestCase):
                 state = initial_state(spec, tables, cfg)
                 obs0, _, _ = observe(state, tables, cfg)
                 state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0), tables, cfg)
-                if dur == 1.0:
-                    # Duration-1 self-buff ticks out at its own step's end.
-                    self.assertEqual(0.0, self._pl(state, "resist_rounds"))
-                    self.assertEqual(0.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
-                else:
-                    self.assertEqual(40.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
-                    self.assertEqual(-1.0 if dur < 0 else dur - 1.0,
-                                     self._pl(state, "resist_rounds"))
-                    obs1, _, _ = observe(state, tables, cfg)
-                    self.assertEqual(obs0.shape, obs1.shape)
-                    # Earth resist feat: scalar board slot 8+1 at 40/100.
-                    self.assertAlmostEqual(0.4, float(np.asarray(obs1)[0, 0, 9]), places=5)
+                self.assertEqual(40.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
+                self.assertEqual(dur, self._pl(state, "resist_rounds"),
+                                 "no source tick at the arming step's end")
+                self.assertEqual(0.0, self._pl(state, "resist_actor_src"))
+                obs1, _, _ = observe(state, tables, cfg)
+                self.assertEqual(obs0.shape, obs1.shape)
+                # Earth resist feat: scalar board slot 8+1 at 40/100.
+                self.assertAlmostEqual(0.4, float(np.asarray(obs1)[0, 0, 9]), places=5)
                 state = step(state, self._acts(cfg, cfg.spells, 0, 0, 0), tables, cfg)
                 self.assertEqual(300.0 - want_hits[0], self._hp(state, 0),
                                  "resist_mod must cut the exact 100-damage hit")
@@ -4640,8 +4643,13 @@ class BuffPoolEnvTests(unittest.TestCase):
                 if dur < 0:
                     self.assertEqual(40.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
                     self.assertEqual(-1.0, self._pl(state, "resist_rounds"))
-                else:
+                elif dur == 1.0:
+                    # Expired at the source flip ending the enemy hit step.
                     self.assertEqual(0.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
+                    self.assertEqual(0.0, self._pl(state, "resist_rounds"))
+                else:
+                    self.assertEqual(40.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
+                    self.assertEqual(1.0, self._pl(state, "resist_rounds"))
                 state = step(state, self._acts(cfg, cfg.spells, 0, 0, 0), tables, cfg)
                 self.assertEqual(300.0 - want_hits[0] - want_hits[1], self._hp(state, 0))
 
@@ -4651,15 +4659,18 @@ class BuffPoolEnvTests(unittest.TestCase):
         state = initial_state(spec, tables, cfg)
         state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0), tables, cfg)
         self.assertEqual(100.0, self._pl(state, "power_mod"))
-        self.assertEqual(1.0, self._pl(state, "power_rounds"))  # dur2 ticked once
+        self.assertEqual(2.0, self._pl(state, "power_rounds"),
+                         "source anchor: no tick at the arming step's end")
         obs, _, _ = observe(state, tables, cfg)
         self.assertAlmostEqual(0.5, float(np.asarray(obs)[0, 0, 7]), places=5)
         state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0), tables, cfg)
         state = step(state, self._acts(cfg, 0, 1, cfg.spells, 0), tables, cfg)
         self.assertEqual(300.0, self._hp(state, 1),
                          "100 base at +100% power must pay exactly 200")
-        self.assertEqual(0.0, self._pl(state, "power_mod"),
-                         "duration-2 pool expires at the holder's second turn end")
+        self.assertEqual(100.0, self._pl(state, "power_mod"),
+                         "duration-2 pool spent one round at the player's "
+                         "turn start before this hit (2->1), still live")
+        self.assertEqual(1.0, self._pl(state, "power_rounds"))
         state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0), tables, cfg)
         state = step(state, self._acts(cfg, 0, 1, cfg.spells, 0), tables, cfg)
         self.assertEqual(200.0, self._hp(state, 1), "expired pool pays the raw 100")
@@ -5029,7 +5040,11 @@ class BuffPoolEnvTests(unittest.TestCase):
         tables["spell_buff_resist"] = XP.asarray(arr)
         state = initial_state(spec, tables, cfg)
         queue = [(0, 0, 1, 0), (1, 1, 0, 0), (0, 0, cfg.spells, 0), (1, 1, 0, 0)]
-        want_hp = [300.0, 240.0, 240.0, 140.0]
+        # Source anchor (w49-damageorder): the dur-2 self-resist spends
+        # its rounds at the player's turn starts (flips onto slot 0
+        # ending seq steps 1 and 3), so the second enemy hit is still
+        # cut to 60 -- hp 180, not the old holder-tick 140.
+        want_hp = [300.0, 240.0, 240.0, 180.0]
         for step_no, (team_want, pos_want, spell, tgt) in enumerate(queue):
             self.assertEqual(team_want, int(np.asarray(state["acting_team"])[0]))
             self.assertEqual(pos_want, int(np.asarray(state["turn_pos"])[0]))
@@ -5041,9 +5056,13 @@ class BuffPoolEnvTests(unittest.TestCase):
                              "seq step %d" % step_no)
             if step_no == 0:
                 self.assertEqual(40.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
-                self.assertEqual(1.0, self._pl(state, "resist_rounds"))
+                self.assertEqual(2.0, self._pl(state, "resist_rounds"),
+                                 "no tick at the arming flip (dest is the "
+                                 "enemy, not the source slot 0)")
             if step_no == 2:
-                self.assertEqual(0.0, float(np.asarray(state["resist_mod"])[0, 0, 1]))
+                self.assertEqual(40.0, float(np.asarray(state["resist_mod"])[0, 0, 1]),
+                                 "one source tick spent (flip onto slot 0 "
+                                 "ending step 1): dur-2 rounds 2->1, live")
 
     def test_no_pool_tables_no_pool_state_and_zero_identity(self):
         spec, tables = board()
@@ -5087,8 +5106,10 @@ class BuffPoolEnvTests(unittest.TestCase):
                 state = step(state, self._acts(cfg, 1, 0, cfg.spells, 0),
                              tables, cfg)
                 self.assertEqual(100.0, self._pl(state, "power_mod"))
-                self.assertEqual(-1.0 if dur1 < 0 else 1.0,
-                                 self._pl(state, "power_rounds"))
+                self.assertEqual(-1.0 if dur1 < 0 else 2.0,
+                                 self._pl(state, "power_rounds"),
+                                 "source anchor: finite arm stands at full "
+                                 "duration through its arming step")
                 state = step(state, self._acts(cfg, cfg.spells, 0, cfg.spells, 0),
                              tables, cfg)
                 state = step(state, self._acts(cfg, 2, 0, cfg.spells, 0),
@@ -5158,10 +5179,13 @@ class BuffPoolEnvTests(unittest.TestCase):
             self.assertEqual(-1.0, self._pl(state, "mod_rounds"))
 
     def test_pool_finite_rearm_keeps_max_rounds(self):
-        # Guard pin (passes on the pre-fix formula too): finite+finite
-        # re-arms keep max(old, dur), ticked once at the casting boundary.
-        for label, dur1, dur2, want in (("long_then_short", 5.0, 2.0, 3.0),
-                                        ("short_then_long", 2.0, 5.0, 4.0)):
+        # Guard pin: finite+finite re-arms keep max(old, dur); between
+        # the arms exactly one SOURCE tick lands (the flip into team 0
+        # ending the enemy pass, w49-damageorder), so the stored rounds
+        # after the re-arm step are max(dur1 - 1, dur2): (5,2)->4,
+        # (2,5)->5. (Holder-acted ticking gave 3/4.)
+        for label, dur1, dur2, want in (("long_then_short", 5.0, 2.0, 4.0),
+                                        ("short_then_long", 2.0, 5.0, 5.0)):
             with self.subTest(order=label):
                 spec, tables, cfg = self._pool_board(enemy_hp=500.0)
                 self._set(tables, "spell_ally", 0, 2, True)
@@ -5178,7 +5202,7 @@ class BuffPoolEnvTests(unittest.TestCase):
                              tables, cfg)
                 self.assertEqual(200.0, self._pl(state, "power_mod"))
                 self.assertEqual(want, self._pl(state, "power_rounds"),
-                                 "max(old, dur) ticked once at the boundary")
+                                 "max(old, dur) after one source tick")
                 for rounds in (want - 1.0, want - 2.0):
                     state = step(state, self._acts(cfg, cfg.spells, 0,
                                                    cfg.spells, 0), tables, cfg)
