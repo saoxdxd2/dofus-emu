@@ -3376,11 +3376,17 @@ def _contrat_arm(hp, max_hp, contrat_source, contrat_rounds,
         jnp.where(steal, -1, contractueur_target[rows, prev_c]))
     amt = jnp.floor(max_hp[rows, i] * CONTRAT_RECAST_HP_PCT / 100.0)
     hp_i = hp[rows, i]
+    # The cut is a stat malus floored at 1 HP for a living caster, so it
+    # cannot kill by construction; track the ACTUAL deducted amount only
+    # (hp_i already at 1 -> deducted 0) -- tracking full `amt` would
+    # restore HP never taken on expiry (100 HP, amt 200 -> restored 201).
+    new_hp_i = jnp.maximum(hp_i - amt, 1.0)
+    deducted = jnp.where(hp_i > 0.0, hp_i - new_hp_i, 0.0)
     hp = at(hp)[rows, i].set(jnp.where(
-        pen, jnp.where(hp_i > 0.0, jnp.maximum(hp_i - amt, 1.0), hp_i),
+        pen, jnp.where(hp_i > 0.0, new_hp_i, hp_i),
         hp_i))
     contrat_hp_cut = at(contrat_hp_cut)[rows, i].add(
-        jnp.where(pen, amt, 0.0))
+        jnp.where(pen, deducted, 0.0))
     contrat_hp_rounds = at(contrat_hp_rounds)[rows, i].set(
         _pool_rounds_after(contrat_hp_rounds[rows, i], pen,
                            CONTRAT_RECAST_HP_ROUNDS))
@@ -3410,7 +3416,10 @@ def _contrat_boundary(contrat_source, contrat_rounds,
     the other pools: a dead target's Contract and a dead caster's
     held link drop, and any holder link whose target is no longer
     sourced by the holder is invalidated; a dead caster's HP cut
-    clears without restore."""
+    clears without restore.
+    # BLOCKED-rider: glyph-tick kills and non-target rider-landing trap
+    # kills clear Contrat via the dead-clear below, without AP credit --
+    # killer-team attribution plumbing at those sites is still pending."""
     batch, n = contrat_source.shape
     dec = acted & (contrat_rounds > 0.0)
     new_rounds = jnp.where(dec, contrat_rounds - 1.0, contrat_rounds)
