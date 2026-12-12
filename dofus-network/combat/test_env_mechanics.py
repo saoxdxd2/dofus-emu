@@ -5919,9 +5919,11 @@ class ZoneEnvTests(unittest.TestCase):
                                  elem=2)
         state = step(state, self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
         self.assertEqual(land, self._cell(state, 1),
-                         "unwalkable (3,0) stops the slide on (2,0)")
-        # Trap first: floor(30 * 0.5) = 15; collision: flat 50 neutral.
-        self.assertAlmostEqual(200.0 - 15.0 - 50.0, self._hp(state, 1))
+                         "slide stops ON the trap cell (2,0)")
+        # Trapchain pin (was 200-15-50): the in-slide mark stop
+        # consumes the push force, so no collision damage.
+        # Trap only: floor(30 * 0.5) = 15.
+        self.assertAlmostEqual(200.0 - 15.0, self._hp(state, 1))
         self.assertEqual(0, self._zone_at(state, "zone_kind_cell", land))
 
     def _seed_carried(self, state, rider, carrier):
@@ -5985,18 +5987,22 @@ class ZoneEnvTests(unittest.TestCase):
                                "the trap fires on the rider")
         self.assertEqual(0, self._zone_at(state, "zone_kind_cell", land))
 
-    def test_swap_landing_on_trap_fires(self):
+    def test_swap_landing_on_trap_does_not_fire(self):
+        # Trapchain amendment pin (was ..._fires): swap-onto a
+        # trap cell does NOT trigger it (ExchangePositions). The
+        # swap still happens; the trap stays armed.
         arena, aid, base, cells, spec, tables, cfg = self._pair(999906)
         self._set(tables, "spell_swap", 0, 0, 1.0)
         state = initial_state(spec, tables, cfg)
         # Trap owned by slot0 sitting on slot0's cell: the swap puts
-        # the enemy there, and the positional landing fires it.
+        # the enemy there, but swap landings never trigger marks.
         state = self._seed_zone(state, cells[0], kind=1, owner=0, dmg=33.0)
         state = step(state, self._acts([1, 1], [0, 3], [1, 0]), tables, cfg)
         self.assertEqual(cells[1], self._cell(state, 0))
         self.assertEqual(cells[0], self._cell(state, 1))
-        self.assertAlmostEqual(200.0 - 33.0, self._hp(state, 1))
-        self.assertEqual(0, self._zone_at(state, "zone_kind_cell", cells[0]))
+        self.assertAlmostEqual(200.0, self._hp(state, 1))
+        self.assertEqual(1, self._zone_at(state, "zone_kind_cell", cells[0]),
+                         "trap survives the swap armed")
 
     # -- glyph ticks -----------------------------------------------------------
 

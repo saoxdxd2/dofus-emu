@@ -460,6 +460,19 @@ def resolve_monster_id(name, hp, name_to_id, names_to_ids, monsters) -> Optional
 _CRIT_HIT_KEYS = ("critical_hit", "criticalHit", "critical_hit_bonus", "crit_bonus")
 _CRIT_DMG_KEYS = ("damage_critical", "critical_damage", "damage_critical_bonus",
                   "crit_damage")
+# Push-damage stats for the collision formula (client effects 414/416/417
+# are ACTION_CHARACTER_BOOST_PUSH_DAMAGE/*_REDUCTION spell effects, not
+# payload fields -- see combat/world_model.py's effect-id table). The
+# character-stats field spellings are the client's own (`pushDamageBonus` /
+# `pushDamageReduction` on the stats object script.js builds from the
+# server payload). No Python live payload carries them today -- traced:
+# `observation.STAT_KEYS`, harvested `my_stats` samples (strength/int/.../
+# critical_hit only), and `class_Monsters` grades (level/hp/ap/mp/dodges/
+# wisdom/resists/agility/tackleBlock) have no push field -- so both read
+# 0.0 by construction until a capture builder threads the character-sheet
+# stats through (follow-up, not invented here).
+_PUSH_BONUS_KEYS = ("pushDamageBonus", "push_damage_bonus")
+_PUSH_REDUCTION_KEYS = ("pushDamageReduction", "push_damage_reduction")
 
 
 def _ctx_stat(ctx, keys) -> float:
@@ -505,6 +518,30 @@ def _crit_ctx_from_grade(grade, actor=None) -> Dict[str, float]:
     ctx = _crit_ctx_from_actor(grade)
     if actor is not None:
         actor_ctx = _crit_ctx_from_actor(actor)
+        ctx = {key: ctx[key] or actor_ctx[key] for key in ctx}
+    return ctx
+
+
+def _push_ctx_from_actor(actor) -> Dict[str, float]:
+    """Push bonus/reduction readable from a fighter/actor dict, defensively.
+
+    Same seam as `_crit_ctx_from_actor` (fighter dict or its nested
+    `stats`/`my_stats`/`characteristics` dicts, 0.0 when absent): shipped
+    captures carry no push fields, so live boards price the collision
+    formula at the client base until the capture builder threads the
+    character-sheet `pushDamageBonus`/`pushDamageReduction` through.
+    """
+    return {"push_bonus": _ctx_stat(actor, _PUSH_BONUS_KEYS),
+            "push_reduction": _ctx_stat(actor, _PUSH_REDUCTION_KEYS)}
+
+
+def _push_ctx_from_grade(grade, actor=None) -> Dict[str, float]:
+    """Push bonus/reduction for a monster grade: none shipped, so 0 by
+    construction (grades carry no push field -- see `_crit_ctx_from_grade`);
+    read defensively from grade then actor exactly like the crit ctx."""
+    ctx = _push_ctx_from_actor(grade)
+    if actor is not None:
+        actor_ctx = _push_ctx_from_actor(actor)
         ctx = {key: ctx[key] or actor_ctx[key] for key in ctx}
     return ctx
 
@@ -2996,6 +3033,12 @@ class FightAdapter:
             "enemy power = 10 (harvested permanent_damage_percent, every "
             "live_fights2 fighter)",
             "enemy grade chosen by closest life_points to recorded start hp",
+            "actor level: fighter `level` (player also `my_stats.level`), "
+            "else the enemy grade's level, else 1 (the documented "
+            "last-resort fallback this build already uses for initiative); "
+            "push bonus/reduction from payload pushDamageBonus/"
+            "pushDamageReduction when present, else 0 (no shipped live "
+            "payload or monster grade carries them)",
         ]
 
         def apply_pins(rows: List[dict], pin_ids: List[int]) -> List[dict]:
@@ -3417,6 +3460,17 @@ class FightAdapter:
         initiative = np.zeros((1, n), dtype=np.float32)
         alive = np.zeros((1, n), dtype=bool)
         power = np.zeros((1, n), dtype=np.float32)
+        # Actor level + push stats for the env collision formula
+        # (w49-fidelity1): presence-gated there on spec `level`, exactly
+        # like build_dataset, whose spec carries `level` unconditionally
+        # (player fill in `_fill_ally`, enemy fill from the drawn grade).
+        # Emitted unconditionally here too -- NOT under mech_tables -- so
+        # live boards reach the client formula in both modes; padding
+        # slots keep the build_dataset 0 fill. Push rows are 0 unless the
+        # payload carries them (see `_push_ctx_from_actor`).
+        level = np.zeros((1, n), dtype=np.float32)
+        push_bonus = np.zeros((1, n), dtype=np.float32)
+        push_reduction = np.zeros((1, n), dtype=np.float32)
         base_dist = 0
         grades_used = {}
 
@@ -3471,6 +3525,19 @@ class FightAdapter:
                     initiative[0, idx] = float(stats["strength"])
                 else:
                     initiative[0, idx] = 4.0 * float(actor.get("level") or 1)
+                # Collision-formula level: the fighter's own `level` when
+                # the caller/payload carries it (generator fighters do --
+                # "level": args.player_level / boss_level; battle_solver
+                # fighter rows do), else `my_stats.level` through the same
+                # nested-stats seam as strength above, else the documented
+                # last-resort 1 (captures' player fighters carry neither:
+                # verified lack at `row_for` above -- a picked spell's
+                # `min_player_level` is that spell's requirement, not the
+                # actor's level, so it is not substituted here).
+                level[0, idx] = float(actor.get("level") or stats.get("level") or 1)
+                _push = _push_ctx_from_actor(actor)
+                push_bonus[0, idx] = _push["push_bonus"]
+                push_reduction[0, idx] = _push["push_reduction"]
             else:
                 mid = self.resolve_actor(actor.get("name"), actor.get("hp") or 0)
                 mon = self.monsters.get(mid) if mid is not None else None
@@ -3506,6 +3573,14 @@ class FightAdapter:
                 # exactly that percent bonus. Enemies carry the constant;
                 # the player slot stays 0 (callers own player power).
                 power[0, idx] = 10.0
+                # Collision-formula level: a fighter-carried `level` wins
+                # (the `_identity_profile` precedence), else the resolved
+                # grade's own level -- the same grade build() already
+                # prices resists/initiative from -- else the last-resort 1.
+                level[0, idx] = float(actor.get("level") or grade.get("level") or 1)
+                _push = _push_ctx_from_grade(grade, actor)
+                push_bonus[0, idx] = _push["push_bonus"]
+                push_reduction[0, idx] = _push["push_reduction"]
         if len(actors) > 1 and actors[0].get("cell") is not None and actors[1].get("cell") is not None:
             base_dist = manhattan(actors[0]["cell"], actors[1]["cell"])
         # Pairwise Manhattan from the recorded cells, exact for every pair
@@ -3526,6 +3601,8 @@ class FightAdapter:
             "power": power, "res": res, "dist": dist,
             "initiative": initiative, "alive": alive,
             "first_team": np.zeros((1,), dtype=np.int32),
+            "level": level, "push_bonus": push_bonus,
+            "push_reduction": push_reduction,
         }
         # Boss identity, live style: resolve each enemy slot from its priced
         # kit + observable profile (`boss_spec_columns`, lazy
