@@ -92,13 +92,22 @@ RANGE_COLUMNS = ("spell_range_delta", "spell_range_spell_delta",
                  "spell_range_spell", "spell_range_steal",
                  "spell_range_lock", "spell_range_lock_spell")
 
+# Best-element 1200 amount + routed-heal triple the adapter emits under
+# mech_tables=True (tools/generate_encounters.BESTELEM_HEAL_COLUMNS, env
+# BEST_ELEM_TABLES / HEAL_ROUTE_TABLES): generated packs dropped these at
+# savez until registered, so the env presence gates stayed closed.
+# All four are scalar [B, N, S] tables (spell_heal_elem is a scalar
+# element-index code, NOT a trailing-5 _elem vector).
+BESTELEM_HEAL_COLUMNS = ("spell_best_damage", "spell_heal_elem",
+                         "spell_heal_pct", "spell_heal_bonus")
+
 # Every optional column a --mech-tables generated pack carries. Kept apart
 # from OPTIONAL_MECH_COLUMNS above, which is shared with the build_dataset
 # parity pin at the bottom of this file (build_dataset emits the physics
 # columns but not the buff/HoT ones).
 GENERATED_MECH_COLUMNS = OPTIONAL_MECH_COLUMNS + CAST_LIMIT_COLUMNS \
     + PHYSICS_COLUMNS + BUFF_COLUMNS + HOT_COLUMNS + GRID_ALIGN_COLUMNS \
-    + TELEZONE_COLUMNS + RANGE_COLUMNS
+    + TELEZONE_COLUMNS + RANGE_COLUMNS + BESTELEM_HEAL_COLUMNS
 
 # Columns whose pack shape carries a trailing element axis. Membership in
 # ELEM_COLUMNS is NOT this set: it also holds the scalar summon-damage and
@@ -188,6 +197,11 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
         # enemy kits in the same pack carry mixed/pure shield rows) -- the
         # seed-11 pack carries nonzero spell_shield (verified: 9 cells).
         cls.feca_mech = _generate(tmp / "feca_mech.npz", "Feca", 64, mech=True)
+        # Sacrier's kill-retained 5901 carries an effect-1200 component, so
+        # this small pack is the spell_best_damage pricing witness (the
+        # level-20 Sram/Sadida/Feca packs price it zero: no retained 1200).
+        cls.sacrier_mech = _generate(tmp / "sacrier_mech.npz", "Sacrier", 8,
+                                     mech=True)
         cls.sram_legacy = _generate(tmp / "sram_legacy.npz", "Sram", 16, mech=False)
         cls.sram_mech_a = _generate(tmp / "sram_mech_a.npz", "Sram", 16, mech=True)
         cls.sram_mech_b = _generate(tmp / "sram_mech_b.npz", "Sram", 16, mech=True)
@@ -313,6 +327,60 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
                                 self.feca_mech))
         self.assertGreater(hits, 0,
                            "spell_buff_duration must reach generated packs")
+
+    def test_mech_tables_carry_bestelem_heal_columns(self):
+        # w49-bestelemheal emission gap (reviewer FAIL on dd12d0e): the
+        # four BESTELEM_HEAL_COLUMNS were priced by the adapter under
+        # --mech-tables but never registered in `rows`, so generated packs
+        # dropped them at savez and the env presence gates stayed closed.
+        # Shape/presence here (also via GENERATED_MECH_COLUMNS above);
+        # pricing witnesses are the seeded fixtures themselves:
+        # - spell_heal_elem: priced on every priced row (default fire
+        #   code 2, routed codes where the level carries them) --
+        #   nonzero on heal>0 slots in the 64-board packs.
+        # - spell_heal_pct: enemy 1109 rows reach the seed-11 64-board
+        #   packs (verified: 2 cells at 10.0).
+        # - spell_best_damage: Sacrier's kill-retained 5901 carries a
+        #   1200 component on the player slot of every board (verified:
+        #   28.175); the level-20 Sram/Sadida packs retain no 1200 spell,
+        #   so they price it zero.
+        # - spell_heal_bonus: explicit zero witness -- no generated
+        #   caster carries a `heals` ctx stat (the generator's fighter
+        #   dicts and every shipped monster grade lack heals/heal_bonus/
+        #   healBonus, live_adapter._HEAL_BONUS_KEYS), so the column is
+        #   present-but-zero in every generated fixture by construction.
+        #   Nonzero bonus pricing is pinned at the builder in
+        #   combat/test_bestelemheal.py (`_heal_routing_component` with
+        #   ctx {"heals": 7} -> bonus 7.0).
+        cfg = Config()
+        for pack in (self.sram_mech, self.sadida_mech, self.sacrier_mech):
+            b = pack["hp"].shape[0]
+            for col in BESTELEM_HEAL_COLUMNS:
+                self.assertIn(col, pack, col)
+                self.assertEqual((b, cfg.n_actors, cfg.spells),
+                                 pack[col].shape, col)
+                self.assertTrue(np.all(np.isfinite(pack[col])), col)
+            self.assertTrue(bool((pack["spell_heal_bonus"] == 0.0).all()),
+                            "generated fixtures carry no heals ctx stat")
+            self.assertNotIn("spell_best_damage", self.sram_legacy)
+            self.assertNotIn("spell_heal_bonus", self.sram_legacy)
+        for pack in (self.sram_mech, self.sadida_mech):
+            heal_slots = pack["spell_heal"] > 0
+            self.assertGreater(int(heal_slots.sum()), 0)
+            self.assertGreater(
+                int(np.count_nonzero(pack["spell_heal_elem"][heal_slots])),
+                0, "routed-heal element codes must reach generated packs")
+            self.assertGreater(
+                int(np.count_nonzero(pack["spell_heal_pct"])), 0,
+                "1109 pct pricing must reach generated packs")
+        sacrier = self.sacrier_mech
+        ids = sacrier["spell_ids"][:, 0, :]
+        self.assertTrue(bool((ids == 5901).any(axis=1).all()),
+                        f"1200 spell 5901 crowded out: {ids.tolist()}")
+        best_at_5901 = sacrier["spell_best_damage"][:, 0, :][ids == 5901]
+        self.assertGreater(best_at_5901.size, 0)
+        self.assertTrue(bool((best_at_5901 > 0).all()),
+                        "5901 slots must carry priced spell_best_damage")
 
     def test_mech_registration_is_additive_over_the_legacy_pack(self):
         # Same seed/samples/class: --mech-tables adds exactly the

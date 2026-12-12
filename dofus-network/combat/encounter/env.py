@@ -2218,8 +2218,13 @@ def _routed_heal(base: jax.Array, power_row: jax.Array, heal_elem: jax.Array,
     points of the TARGET's effective max HP; efficiencyMultiplier is 1
     in this env everywhere (no zone-efficiency channel)."""
     scaled = jnp.floor(base * (100.0 + _heal_routed_power(power_row, heal_elem)) / 100.0)
-    bonus = jnp.where(base > 0.0, heal_bonus, 0.0)
-    pct_term = jnp.floor(heal_pct * jnp.maximum(eff_max_tgt, 0.0) / 100.0)
+    # Partial family (only spell_heal_elem carried): the gather leaves any
+    # absent pct/bonus table as None; coerce to 0 so the elem routing still
+    # applies instead of crashing on None arithmetic.
+    bonus = (jnp.where(base > 0.0, heal_bonus, 0.0)
+             if heal_bonus is not None else jnp.zeros_like(base))
+    pct_term = (jnp.floor(heal_pct * jnp.maximum(eff_max_tgt, 0.0) / 100.0)
+                if heal_pct is not None else jnp.zeros_like(base))
     return scaled + bonus + pct_term
 
 

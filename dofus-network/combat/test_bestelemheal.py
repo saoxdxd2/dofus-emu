@@ -274,6 +274,20 @@ class HealRoutingEnvTests(unittest.TestCase):
             heal_bonus=(0.0, 10.0, 0.0)))
         self.assertEqual(1410.0, got)
 
+    def test_partial_family_elem_only_coerces_missing_pct_bonus(self):
+        # Only spell_heal_elem carried: the gather leaves heal_pct /
+        # heal_bonus as None (partial family); _routed_heal must coerce
+        # them to 0 and still route by element, not crash on None
+        # arithmetic. Water code 3 on HEAL_POW: floor(100*4.0)=400.
+        spells = [_slot(), _slot(heal=100.0, ally=True), _slot(ally=True)]
+        extra = {"spell_heal_elem": [[[2.0, 3.0, 2.0], [2.0, 3.0, 2.0]]]}
+        spec, tables = board(power=[HEAL_POW, ZERO5], hp=(500.0, 1000.0),
+                             max_hp=(5000.0, 1000.0), spells=spells,
+                             extra=extra)
+        state = step(initial_state(spec, tables, CFG), acts(1, 0),
+                     tables, CFG)
+        self.assertEqual(900.0, row(state, "hp")[0])
+
     def test_legacy_no_tables_uses_fire_slot(self):
         spells = [_slot(), _slot(heal=100.0, element=3, ally=True),
                   _slot(ally=True)]
