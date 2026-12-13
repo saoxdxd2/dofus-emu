@@ -144,6 +144,23 @@ RANGE_COLUMNS = (
     "spell_range_steal", "spell_range_lock", "spell_range_lock_spell",
 )
 
+# Living Aura family (live_adapter emits spell_aura_* only under
+# mech_tables=True, priced by `_aura_columns_for_effects` in
+# mechanic_columns_jsonl; env AURA_TABLES consumption): eight scalars
+# [B, N, S] plus the ring vectors [B, N, S, R] priced per payload
+# effect position. Registered only under --mech-tables like every
+# other optional column, so legacy packs keep their exact key set;
+# values flow from the adapter tables through `_pack_row_source` in
+# both write loops (boss and non-boss) like every other mech column.
+# R is the adapter's widest shipped spawn payload list, constant
+# across one generator run, so packs stack.
+AURA_COLUMNS = (
+    "spell_aura_kind", "spell_aura_radius", "spell_aura_delta",
+    "spell_aura_elem", "spell_aura_spell", "spell_aura_duration",
+    "spell_aura_stride", "spell_aura_blocks", "spell_aura_ring_dmg",
+    "spell_aura_ring_heal",
+)
+
 # w42/w49 player-stat ladder, slow-descent order: the user-declared
 # default sheet STARTS the ladder, then the reduced tiers descend
 # slowly as FULL-REGIME scalings of that sheet (max -> high -> mid ->
@@ -685,8 +702,9 @@ def main() -> int:
         # summon columns, the physics-only shield column, the
         # physics-only erosion columns (effect 776), the w35/w36
         # PHYSICS_COLUMNS, the BUFF_COLUMNS and the HOT_COLUMNS, the
-        # GRID_ALIGN_COLUMNS, and the TELEZONE_COLUMNS + RANGE_COLUMNS
-        # (teleport/swap/carry/throw/zone + range-modifier amounts).
+        # GRID_ALIGN_COLUMNS, the TELEZONE_COLUMNS + RANGE_COLUMNS
+        # (teleport/swap/carry/throw/zone + range-modifier amounts),
+        # and the AURA_COLUMNS (Living Aura scalars + ring vectors).
         # Registering
         # only the five left generated packs
         # without ticks/state/summons even though the adapter computed them.
@@ -711,7 +729,7 @@ def main() -> int:
                     "spell_initial_cooldown", "spell_global_cooldown",
                     "spell_min_cast_interval") + PHYSICS_COLUMNS \
                 + BUFF_COLUMNS + HOT_COLUMNS + GRID_ALIGN_COLUMNS \
-                + TELEZONE_COLUMNS + RANGE_COLUMNS:
+                + TELEZONE_COLUMNS + RANGE_COLUMNS + AURA_COLUMNS:
             rows[_mk] = []
     _preset_regime = regime_for_stats_preset(args.stats_preset)
     if _preset_regime is not None:
