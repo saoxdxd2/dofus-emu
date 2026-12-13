@@ -833,8 +833,11 @@ class UnifiedSelfPlayTests(unittest.TestCase):
 class UnifiedMaxEnemyTurnTests(unittest.TestCase):
     """Max-length enemy turn: limit-table board (spell_max_cast_turn=2,
     move + 2 casts + pass per enemy) drives a legacy enemy run of
-    exactly ENEMY_BOUND=8 micros; the unified absorb completes it
-    (flips==2, no truncation, acting back to ally for the next row)."""
+    exactly 8 micros; the unified absorb completes it
+    (flips==2, no truncation, acting back to ally for the next row).
+    w51-unifieds2fix: the traced tray+tables bound at this fixture is
+    12 (see the deviation note in the test body), so the legacy run
+    now fits inside the bound instead of equalling it."""
 
     def test_bound_length_enemy_turn_absorbed(self):
         import jax
@@ -846,8 +849,14 @@ class UnifiedMaxEnemyTurnTests(unittest.TestCase):
             ap_max=4.0, dmg=5.0, dist_val=5.0, limit_cast_turn=2)
         tables = dict(tables)
         tables["spell_ap"] = tables["spell_ap"].at[:, 0, :].set(99.0)
-        bound = train._enemy_absorb_bound(cfg)
-        self.assertEqual(2 * (2 + 2), bound)
+        # DEVIATION (w51-unifieds2fix, flagged for reviewer): the traced
+        # bound replaces the old enemies*(casts_per_turn+2) formula.
+        # At this fixture max(ceil(ap_max/min_cost)=ceil(4/1)=4,
+        # finite sum spell_max_cast_turn=2+2=4) = 4 casts/enemy, so
+        # bound = 2*(2+4) = 12, not the old 2*(2+2) = 8 -- the call and
+        # the two assertions below are the unavoidable edits.
+        bound = train._enemy_absorb_bound(cfg, state0, tables)
+        self.assertEqual(2 * (2 + 4), bound)
         # Legacy fixed rollout: longest consecutive enemy-team run.
         legacy_roll, _c, _p = train.make_rollout(
             cfg, 30, opponent="heuristic")
@@ -857,7 +866,8 @@ class UnifiedMaxEnemyTurnTests(unittest.TestCase):
         for t in np.asarray(legacy["team"])[:, 0].tolist():
             run = run + 1 if t == 1 else 0
             worst = max(worst, run)
-        self.assertEqual(bound, worst)
+        self.assertEqual(8, worst)
+        self.assertLessEqual(worst, bound)
         # Unified: the same turns absorb whole (flips 2 on pass rows).
         _roll, chunked, _pmap = train.make_rollout(
             cfg, 4, opponent="heuristic", unified=True, pbrs=True)
@@ -960,6 +970,201 @@ class UnifiedFlagOffTests(unittest.TestCase):
                     "boot_value", "boot_phi_comp", "boot_team",
                     "episodes_done"):
             self.assertNotIn(key, traj)
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedApRichBoundTests(unittest.TestCase):
+    """AP-rich regression (w51-unifieds2fix): ap_max=12, min spell
+    cost 1, casts_per_turn=4. Sequential mode enforces AP only (no
+    aggregate cast cap), so one enemy turn runs 12 casts -- beyond
+    the OLD bound enemies*(casts_per_turn+2) = 6. The traced bound
+    is 1*(2 + ceil(12/1)) = 14; unified absorbs whole turns:
+    flips==2 on learn->enemy->learn rows, zero team-1 learned rows,
+    every row terminates acting!=1 (next row + boot_team ally)."""
+
+    def _setup(self):
+        import jax.numpy as jnp
+        cfg, tables, state0, params = _uni_setup(
+            batch=1, casts=4, ap_max=12.0, dmg=1.0)
+        tables = dict(tables)
+        # Ally pass-only (99 > ap_max 12: never castable); enemy cost 1.
+        tables["spell_ap"] = tables["spell_ap"].at[:, 0, :].set(99.0)
+        tables["spell_ap"] = tables["spell_ap"].at[:, 1, :].set(1.0)
+        return cfg, tables, state0, params
+
+    def test_ap_rich_turn_exceeds_old_bound_unified_absorbs(self):
+        import jax
+        from combat.encounter import train
+
+        cfg, tables, state0, params = self._setup()
+        old_bound = cfg.enemies * (cfg.casts_per_turn + 2)
+        self.assertEqual(6, old_bound)
+        self.assertEqual(1 * (2 + 12),
+                         train._enemy_absorb_bound(cfg, state0, tables))
+        # Legacy sequential run: one enemy turn exceeds the old bound.
+        legacy_roll, _c, _p = train.make_rollout(
+            cfg, 30, opponent="heuristic")
+        legacy = legacy_roll(params, state0, tables,
+                             jax.random.PRNGKey(1234))
+        run = worst = 0
+        for t in np.asarray(legacy["team"])[:, 0].tolist():
+            run = run + 1 if t == 1 else 0
+            worst = max(worst, run)
+        self.assertEqual(12, worst)
+        self.assertGreater(worst, old_bound)
+        # Unified: whole turns absorbed, no enemy row ever stamped.
+        _roll, chunked, _pmap = train.make_rollout(
+            cfg, 4, opponent="heuristic", unified=True, pbrs=True)
+        traj = chunked(params, state0, tables, jax.random.PRNGKey(1234))
+        self.assertEqual([[0], [0], [0], [0]],
+                         np.asarray(traj["team"]).tolist())
+        self.assertEqual([[True]] * 4,
+                         np.asarray(traj["learned"]).tolist())
+        self.assertEqual(0, int(np.sum(
+            np.asarray(traj["learned"]) & (np.asarray(traj["team"]) == 1))))
+        self.assertEqual([[0], [2], [0], [2]],
+                         np.asarray(traj["flips"]).tolist())
+        self.assertEqual([[False]] * 4,
+                         np.asarray(traj["seg_end"]).tolist())
+        self.assertEqual([0], np.asarray(traj["boot_team"]).tolist())
+
+    def test_refuses_when_no_finite_bound_derivable(self):
+        import jax
+        import jax.numpy as jnp
+        from combat.encounter import train
+
+        cfg, tables, state0, params = self._setup()
+        tables = dict(tables)
+        tables["spell_ap"] = jnp.zeros_like(tables["spell_ap"])
+        with self.assertRaisesRegex(ValueError,
+                                    "no finite enemy-turn bound"):
+            train._enemy_absorb_bound(cfg, state0, tables)
+        _roll, chunked, _pmap = train.make_rollout(
+            cfg, 4, opponent="heuristic", unified=True, pbrs=True)
+        with self.assertRaisesRegex(ValueError,
+                                    "no finite enemy-turn bound"):
+            chunked(params, state0, tables, jax.random.PRNGKey(1234))
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedZeroCostBoundTests(unittest.TestCase):
+    """Mixed zero-cost hole (w51-unifieds2fix2): one enemy-usable
+    spell with spell_ap=0 and no finite spell_max_cast_turn>0 for
+    that slot, plus one positive-cost spell. The positive AP
+    candidate exists, but the 0-cost slot casts unboundedly
+    (ap >= 0 always, auto_done never fires), so every unified
+    entry point must refuse: the host helper directly, chunked
+    and pmap_chunked via the pre-scan `_refuse_unbounded_enemy_absorb`
+    gate (option (b): no traced-raise pattern exists in train.py),
+    and eager `rollout` via `_scan_chunk_unified` -> `_scan_enemy_bound`'s
+    concrete branch. Positive control: the same 0-cost slot WITH a
+    finite cap does not refuse and the traced bound equals the
+    host bound."""
+
+    def _setup(self, cap_zero_slot=None):
+        cfg, tables, state0, params = _uni_setup(
+            batch=1, casts=4, ap_max=12.0, dmg=1.0,
+            limit_cast_turn=(2 if cap_zero_slot is not None else None))
+        tables = dict(tables)
+        # Ally pass-only (99 > ap_max 12); enemy slot 0 free, slot 1 cost 1.
+        tables["spell_ap"] = tables["spell_ap"].at[:, 0, :].set(99.0)
+        tables["spell_ap"] = tables["spell_ap"].at[:, 1, 0].set(0.0)
+        tables["spell_ap"] = tables["spell_ap"].at[:, 1, 1].set(1.0)
+        if cap_zero_slot is not None:
+            tables["spell_max_cast_turn"] = (
+                tables["spell_max_cast_turn"].at[:, 1, 0].set(
+                    float(cap_zero_slot)))
+        return cfg, tables, state0, params
+
+    def test_mixed_zero_cost_uncapped_refused_helper_and_drivers(self):
+        import jax
+        from combat.encounter import train
+
+        # Absent cap table, and cap table present but 0 for the
+        # zero-cost slot (the other slot's finite cap must not cover it).
+        for cap_zero_slot in (None, 0.0):
+            cfg, tables, state0, params = self._setup(cap_zero_slot)
+            with self.assertRaisesRegex(ValueError,
+                                        "no finite enemy-turn bound"):
+                train._enemy_absorb_bound(cfg, state0, tables)
+            rollout, chunked, pmap_chunked = train.make_rollout(
+                cfg, 4, opponent="heuristic", unified=True, pbrs=True)
+            with self.assertRaisesRegex(ValueError,
+                                        "no finite enemy-turn bound"):
+                chunked(params, state0, tables, jax.random.PRNGKey(1234))
+            # Eager rollout -> _scan_chunk_unified (concrete) host refuse.
+            with self.assertRaisesRegex(ValueError,
+                                        "no finite enemy-turn bound"):
+                rollout(params, state0, tables, jax.random.PRNGKey(1234))
+            # pmap driver: gate fires pre-scan, so sharded inputs are
+            # only shaped (never pmap-compiled) on this path.
+            n_dev = int(jax.device_count())
+            shard = lambda x: np.broadcast_to(
+                np.asarray(x)[None, ...], (n_dev,) + np.asarray(x).shape)
+            state0_d = jax.tree_util.tree_map(shard, state0)
+            tables_d = jax.tree_util.tree_map(shard, tables)
+            key_d = jax.random.split(jax.random.PRNGKey(1234), n_dev)
+            with self.assertRaisesRegex(ValueError,
+                                        "no finite enemy-turn bound"):
+                pmap_chunked(params, state0_d, tables_d, key_d)
+
+    def test_zero_cost_with_finite_cap_not_refused(self):
+        from combat.encounter import train
+
+        cfg, tables, state0, _params = self._setup(cap_zero_slot=2.0)
+        # max(ceil(12/1)=12 AP casts, finite sum 2+2=4) -> 1*(2+12).
+        bound = train._enemy_absorb_bound(cfg, state0, tables)
+        self.assertEqual(1 * (2 + 12), bound)
+        self.assertEqual(bound,
+                         train._scan_enemy_bound(cfg, state0, tables))
+        # Traced twin does not understate the host bound (equal here).
+        traced = int(np.asarray(
+            train._traced_enemy_absorb_bound(cfg, state0, tables)))
+        self.assertEqual(bound, traced)
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedNoEnemyFallbackBoundTests(unittest.TestCase):
+    """No-enemy fallback (w51-unifieds2fix3 reviewer counterexample):
+    enemies=1, team=[[0,0]], costs=[[0,1],[0,1]],
+    caps=[[2,2],[2,2]], ap_max=12. The 0-cost slots carry finite
+    caps, so the host allows: budget_max=0 (no enemy rows) -> AP
+    term ceil(0/1)=0, finite-sum 4 -> bound 1*(2+4)=6. Pre-fix the
+    traced twin selected over enemy rows only (min_pos=inf,
+    limit_bound=0 -> bound 2), understating the host. Shapes add
+    the batch dim existing fixtures drive ((1,2,2) tables); values
+    are exact."""
+
+    def test_no_enemy_fallback_traced_matches_host(self):
+        import jax
+        import jax.numpy as jnp
+        from combat.encounter import train
+
+        cfg = Config(allies=1, enemies=1, spells=2)
+        tray = {
+            "ap_max": jnp.full((1, 2), 12.0),
+            "team": jnp.zeros((1, 2), dtype=jnp.int32),
+        }
+        tables = {
+            "spell_ap": jnp.asarray([[[0.0, 1.0], [0.0, 1.0]]],
+                                    dtype=jnp.float32),
+            "spell_max_cast_turn": jnp.asarray(
+                [[[2.0, 2.0], [2.0, 2.0]]], dtype=jnp.float32),
+        }
+        host = train._enemy_absorb_bound(cfg, tray, tables)
+        self.assertEqual(6, host)
+        traced = int(np.asarray(
+            train._traced_enemy_absorb_bound(cfg, tray, tables)))
+        self.assertEqual(6, traced)
+        scanned = int(np.asarray(jax.jit(
+            lambda tr, ta: train._scan_enemy_bound(cfg, tr, ta))(
+                tray, tables)))
+        self.assertEqual(6, scanned)
+        self.assertEqual(host, traced)
+        self.assertEqual(host, scanned)
 
 
 if __name__ == "__main__":
