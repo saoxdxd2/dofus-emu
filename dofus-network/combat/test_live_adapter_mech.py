@@ -18,11 +18,13 @@ from pathlib import Path
 import numpy as np
 
 from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
-                                           FightAdapter, _CONDITION_KINDS,
-                                           _apply_family_columns,
+                                           FightAdapter, _CONDITION_IDS,
+                                           _CONDITION_KINDS, _PULL_IDS,
+                                           _PUSH_IDS, _apply_family_columns,
                                            _apply_limit_columns,
                                            _apply_state_columns,
                                            _apply_triggered_split,
+                                           _crit_ctx_from_actor,
                                            _crit_ctx_from_grade,
                                            _crit_probability,
                                            _expanded_level_row,
@@ -2512,6 +2514,30 @@ class CritBlendTests(unittest.TestCase):
         # Clamp at 1 from below for cp>0.
         self.assertEqual(0.01, _crit_probability(lvl(5), {"critical_hit": -10}))
 
+    def test_regime_crit_aliases_price_crit(self):
+        # w49-livefixes: DEFAULT_REGIME (build_dataset) spells the crit
+        # stats crit_chance/crit_damage; crit_damage was already a
+        # _CRIT_DMG_KEYS alias, crit_chance joins _CRIT_HIT_KEYS (last,
+        # so existing spellings keep precedence -- additive only).
+        def lvl(cp):
+            return {"effects": [{"effect_id": 100, "dice_num": 20,
+                                 "dice_side": 20, "value": 0}],
+                    "critical_effects": [{"effect_id": 100, "dice_num": 30,
+                                          "dice_side": 30, "value": 0}],
+                    "crit_probability": cp}
+        actor = {"crit_chance": 50, "crit_damage": 100}
+        self.assertEqual({"critical_hit": 50.0, "damage_critical": 100.0},
+                         _crit_ctx_from_actor(actor))
+        self.assertEqual(0.55, _crit_probability(lvl(5), actor))
+        self.assertGreater(_crit_probability(lvl(5), actor), 0.0)
+        # 0.45*20 + 0.55*(30+100) = 80.5.
+        self.assertAlmostEqual(80.5, expected_damage(lvl(5), actor)[0])
+        # Existing spellings unchanged and keep precedence over the alias.
+        self.assertEqual(0.15, _crit_probability(
+            lvl(5), {"critical_hit": 10, "crit_chance": 50}))
+        self.assertAlmostEqual(20.7, expected_damage(
+            lvl(5), {"damage_critical": 4})[0])
+
     def test_player_fighter_bonus_threads_through_build(self):
         # Synthetic labelled fighter stats (captures sample 0 / absent):
         # critical_hit 10 + damage_critical 4 on 202/1006 (cp5) prices
@@ -3330,6 +3356,25 @@ class ShieldPricingTests(unittest.TestCase):
         self.assertEqual(1.0, mechanic_columns_jsonl(adapter.levels[1546], vocab)["push"])
         # Spell 11473 level 41182: 3029 dice 3/4 -> pull -(3+4)/2 cells.
         self.assertEqual(-3.5, mechanic_columns_jsonl(adapter.levels[41182], vocab)["push"])
+
+    def test_push_pull_id_sets_include_1103_3029_pins(self):
+        # w49-livefixes: the second (stale) _PUSH_IDS/_PULL_IDS assignment
+        # dropped 1103/3029; the sets (and _CONDITION_IDS built from them)
+        # must carry the full ids documented above -- they classify in
+        # mechanics.NAMED_KIND and rescue the columns on a vocabulary miss.
+        self.assertEqual({5, 1041, 1103}, _PUSH_IDS)
+        self.assertEqual({6, 1042, 3029}, _PULL_IDS)
+        self.assertIn(1103, _CONDITION_IDS)
+        self.assertIn(3029, _CONDITION_IDS)
+        empty = MechanicVocabulary({})
+        push_lv = {"effects": [{"effect_id": 1103, "dice_num": 2,
+                                "dice_side": 2, "value": 0, "duration": 0}]}
+        pull_lv = {"effects": [{"effect_id": 3029, "dice_num": 3,
+                                "dice_side": 3, "value": 0, "duration": 0}]}
+        self.assertEqual(2.0, mechanic_columns_jsonl(push_lv, empty)["push"])
+        self.assertEqual(-3.0, mechanic_columns_jsonl(pull_lv, empty)["push"])
+        self.assertTrue(_spell_conditions(push_lv, empty))
+        self.assertTrue(_spell_conditions(pull_lv, empty))
 
     def test_teleport_variant_and_glyph402_are_retained_conditions(self):
         adapter = FightAdapter(Config())
