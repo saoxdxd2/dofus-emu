@@ -566,7 +566,49 @@ BUFF_POOL_TABLES = ("spell_buff_resist", "spell_buff_power", "spell_buff_ap",
                     "spell_buff_mp", "spell_range_delta",
                     "spell_range_spell_delta", "spell_range_spell",
                     "spell_range_steal", "spell_range_lock",
-                    "spell_range_lock_spell", "spell_buff_duration")
+                    "spell_range_lock_spell", "spell_buff_duration",
+                    # Punishment-power (below) rides the power pool, so its
+                    # tables join the pool gate: a punishment-only board
+                    # still gets power_mod/power_rounds state.
+                    "spell_punishment_cap", "spell_punishment_duration")
+# Trigger rules (w49): buffs that accrue from fight events instead of
+# granting at cast. Presence-gated like the pools: no trigger table (and
+# no trigger state carried in), no trigger arrays, no fold -- legacy
+# packs play bit for bit. Physics-only like SHIELD_TABLES: not in
+# MECH_TABLES, observe widths unchanged (punishment gains ride the
+# existing power_mod fold; charge boosts base damage at pricing).
+#   Punishment-power (effect 788 with diceNum 138, see
+#     mechanics.punishment_columns_for_effects): casting a carrier arms
+#     `punishment_cap` (the 788 diceSide, e.g. Martyr Punishment 5937
+#     100-300 by level) on the buff recipient beside the flat 138 power
+#     the pool already arms, and resets `punishment_accum` to 0. Each
+#     later hostile hit on the holder adds THIS cast's nominal damage
+#     (post-resist, pre-shield -- the `hit` the damage branch computed;
+#     the rules path measures the HP+shield delta instead) to both the
+#     accumulator and `power_mod`, capped so the accumulator never
+#     exceeds the armed cap (+1 per HP taken -- the client's server-sent
+#     punishment stacks, script.js :61187-88). The dynamic gain rides
+#     `power_rounds`: arming refreshes it, and expiry / 1075-cut / 406 /
+#     132 / death clear accumulator+cap beside the pool (1075/406/132
+#     match on the power origin this cast stamps). Gains bite from the
+#     next step's entry fold, exactly like every pool arm.
+#   Charge (effect 293, see mechanics.charge_columns_for_effects): one
+#     spell-scoped slot per actor (`charge_ref`/`charge_mod`/
+#     `charge_rounds`, the range_spell precedent). A legal carrier cast
+#     stacks `charge_basic` points (same-ref rows sum at emission, e.g.
+#     Enutrof Prime of Life 12507: +30 x2 = 60 per cast) for
+#     `charge_duration` rounds; casting the referenced spell while the
+#     slot is live adds the accumulated points to its base damage before
+#     power/resist scaling (the basic-damage reading; on the per-element
+#     path the boost is the floored dominant-element term -- residual).
+#     No origin source is tracked: 1075/406/132 do not reach the charge
+#     slot in v1 (residual, like the range-lock slot).
+PUNISHMENT_TABLES = ("spell_punishment_cap", "spell_punishment_duration")
+CHARGE_TABLES = ("spell_charge_basic", "spell_charge_spell",
+                 "spell_charge_duration")
+TRIGGER_TABLES = PUNISHMENT_TABLES + CHARGE_TABLES
+TRIGGER_STATE_KEYS = ("punishment_accum", "punishment_cap", "charge_mod",
+                      "charge_ref", "charge_rounds")
 BUFF_POOL_STATE_KEYS = ("resist_mod", "power_mod", "range_mod",
                         "range_spell_mod", "range_spell_ref", "range_lock_ref",
                         "range_lock_val", "resist_rounds", "power_rounds",
@@ -3293,6 +3335,16 @@ def initial_state(spec: Dict[str, jax.Array],
         state["received_mult"] = jnp.zeros((batch, cfg.n_actors, 5))
         state["dealt_mult_rounds"] = jnp.zeros((batch, cfg.n_actors))
         state["received_mult_rounds"] = jnp.zeros((batch, cfg.n_actors))
+    if any(key in tables for key in TRIGGER_TABLES):
+        # Trigger-rule state (see PUNISHMENT_TABLES): punishment cap +
+        # accumulator per actor, and the one spell-scoped charge slot.
+        # Presence-gated like the pools: a corpus without the columns
+        # carries none of the five keys and plays bit for bit.
+        state["punishment_accum"] = jnp.zeros((batch, cfg.n_actors))
+        state["punishment_cap"] = jnp.zeros((batch, cfg.n_actors))
+        state["charge_mod"] = jnp.zeros((batch, cfg.n_actors))
+        state["charge_ref"] = jnp.zeros((batch, cfg.n_actors))
+        state["charge_rounds"] = jnp.zeros((batch, cfg.n_actors))
     if any(key in tables for key in LIMIT_TABLES):
         # Presence-gated like the dot/state timers: a corpus without the
         # columns has no counter arrays and plays bit-for-bit as before.
@@ -3605,6 +3657,10 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("range_steal", "spell_range_steal", 0.0),
             ("range_lock", "spell_range_lock", 0.0),
             ("range_lock_spell", "spell_range_lock_spell", 0.0),
+            ("punishment_cap", "spell_punishment_cap", 0.0),
+            ("charge_basic", "spell_charge_basic", 0.0),
+            ("charge_spell", "spell_charge_spell", 0.0),
+            ("charge_duration", "spell_charge_duration", 0.0),
             # Absent table reads boostable (1.0): explicit-False rows were
             # already priced 0 at emission, so an absent gate applies the
             # emitted delta exactly as today.
@@ -3670,6 +3726,11 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
     out["mult_received_duration"] = (
         tables["spell_mult_received_duration"][b, i, idx]
         if "spell_mult_received_duration" in tables else None)
+    # Punishment duration is None when the table is absent (the arm site
+    # falls back to the buff duration, like `buff_duration` above).
+    out["punishment_duration"] = (
+        tables["spell_punishment_duration"][b, i, idx]
+        if "spell_punishment_duration" in tables else None)
     if ("spell_self_damage_elem" in tables
             and tables["spell_self_damage_elem"].ndim == 3):
         # Legacy live_adapter emission: a scalar dominant-element index per
@@ -4005,6 +4066,16 @@ def _contrat_boundary(contrat_source, contrat_rounds,
     contrat_hp_rounds = jnp.where(dead, 0.0, contrat_hp_rounds)
     return (contrat_source, contrat_rounds, contractueur_target,
             contrat_hp_cut, contrat_hp_rounds, hp)
+def _trigger_gain(accum, cap, nominal, active):
+    """Punishment-power accrual from one nominal hit (see TRIGGER_TABLES):
+    +nominal per HP taken, floored so the accumulator never exceeds the
+    armed cap, zero while the punishment is not live on the victim.
+    Broadcastable; returns (new_accum, delta) with the delta ready to add
+    into `power_mod`."""
+    room = jnp.maximum(cap - accum, 0.0)
+    delta = jnp.where(active, jnp.minimum(jnp.maximum(nominal, 0.0), room),
+                      0.0)
+    return accum + delta, delta
 
 
 def erosion_rate(bonus):
@@ -5009,7 +5080,22 @@ def step(state: Dict[str, jax.Array],
         ("spell_aura_kind" in tables and "spell_aura_ring_dmg" in tables)
         or any(key in state for key in AURA_STATE_KEYS))
     has_pools = (any(key in tables for key in BUFF_POOL_TABLES)
-                 or any(key in state for key in BUFF_POOL_STATE_KEYS))
+                 or any(key in state for key in BUFF_POOL_STATE_KEYS)
+                 or any(key in state for key in TRIGGER_STATE_KEYS))
+    has_punishment = (any(key in tables for key in PUNISHMENT_TABLES)
+                      or "punishment_accum" in state)
+    has_charge = (any(key in tables for key in CHARGE_TABLES)
+                  or "charge_mod" in state)
+    has_triggers = has_punishment or has_charge
+    if has_triggers:
+        punishment_accum = state.get(
+            "punishment_accum", jnp.zeros((batch, cfg.n_actors)))
+        punishment_cap = state.get(
+            "punishment_cap", jnp.zeros((batch, cfg.n_actors)))
+        charge_mod = state.get("charge_mod", jnp.zeros((batch, cfg.n_actors)))
+        charge_ref = state.get("charge_ref", jnp.zeros((batch, cfg.n_actors)))
+        charge_rounds = state.get(
+            "charge_rounds", jnp.zeros((batch, cfg.n_actors)))
     if has_pools:
         resist_mod = state.get("resist_mod", jnp.zeros((batch, cfg.n_actors, 5)))
         power_mod = state.get("power_mod", jnp.zeros((batch, cfg.n_actors)))
@@ -5447,6 +5533,19 @@ def step(state: Dict[str, jax.Array],
         spell_power = _power_for(power_eff, i, f["element"])
         heal_power = _heal_power(power_eff, i)
         base_dmg = f["damage"]
+        _charge_amt = jnp.zeros((batch,))
+        if has_charge:
+            # 293 charge (see TRIGGER_TABLES): a live slot referencing THIS
+            # spell adds its accumulated basic points to the base before
+            # power/resist scaling. Zero while no slot is live or the slot
+            # names another spell, so the pricing below is unchanged.
+            _charge_live = (((charge_rounds[rows, i] > 0.0)
+                             | (charge_rounds[rows, i] < 0.0))
+                            & (charge_ref[rows, i] == cast_spell_id)
+                            & (cast_spell_id > 0.0)
+                            & (charge_mod[rows, i] > 0.0))
+            _charge_amt = jnp.where(_charge_live, charge_mod[rows, i], 0.0)
+            base_dmg = base_dmg + _charge_amt
         if has_timer_family:
             # 781/782 roll clamp (client :86617 caster's 781 minimizes outgoing
             # damage, :86630 target's 782 maximizes incoming). Maximize wins.
@@ -5483,8 +5582,18 @@ def step(state: Dict[str, jax.Array],
             # sum. A mono-element vector takes exactly the scalar line's
             # arithmetic on its one element. A zero raw vector pays
             # `scalar_damage` instead (per-row fallback).
+            # 293 charge enters at base exactly once on this path
+            # too: its points join the dominant-element slot before
+            # staged pricing; the zero-vector scalar fallback carries
+            # them in `base_dmg` instead -- `_vec_or_scalar` picks one.
+            _dmg_elem = f["damage_elem"]
+            if has_charge:
+                _ce = jnp.clip(f["element"].astype(jnp.int32), 0, 4)
+                _dmg_elem = _dmg_elem + ((jnp.arange(5)[None, :] == _ce[:, None])
+                                         .astype(_dmg_elem.dtype)
+                                         * _charge_amt[:, None])
             damage = _vec_or_scalar(
-                _elem_total(f["damage_elem"], _power_for_elems(power_eff, i),
+                _elem_total(_dmg_elem, _power_for_elems(power_eff, i),
                             _gather_target(res_eff, tgt), flat_vec, tgt_player,
                             mult_pct=_epct),
                 scalar_damage, f["damage_elem"])
@@ -5588,6 +5697,14 @@ def step(state: Dict[str, jax.Array],
                 # this repetition took.
                 _splash_hp_pre = hp[rows, tgt]
                 _splash_sh_pre = shield[rows, tgt]
+            # Nominal damage this repetition (post-resist, pre-shield) for
+            # the punishment trigger below: the no-rules branch sets it to
+            # its `hit`; the rules branch measures the victim's HP+shield
+            # delta across the cast instead (its damage is internal).
+            _nominal = jnp.zeros((batch,))
+            _hp_pre_tgt = _gather_target(hp, tgt)
+            _sh_pre_tgt = (_gather_target(shield, tgt) if has_shield
+                           else _hp_pre_tgt)
             if has_rules:
                 # The rule path recomputes the damage per repetition: a strip applied by the
                 # previous hit, or a window the previous hit opened, must bite on this one.
@@ -5617,9 +5734,16 @@ def step(state: Dict[str, jax.Array],
                     shield = out["shield"]
                 if has_summons:
                     pool_bodies = out["pool_bodies"]
+                _nominal = jnp.where(
+                    landed,
+                    jnp.maximum(_hp_pre_tgt - _gather_target(hp, tgt)
+                                + (_sh_pre_tgt - _gather_target(shield, tgt)
+                                   if has_shield else 0.0), 0.0),
+                    0.0)
             else:
                 hit = jnp.where(legal & ~f["ally"],
                                 jnp.maximum(damage, 0.0), 0.0)
+                _nominal = hit
                 mend = jnp.where(legal & f["ally"], heal, 0.0)
                 # A single scatter per cast: valid hits can overkill; healing caps
                 # below. The next repetition sees the target's updated life.
@@ -5721,6 +5845,22 @@ def step(state: Dict[str, jax.Array],
                     parry_ap, parry_mp, parry_rounds, parry_duration,
                     parry_mask,
                     rows, i, tgt, landed, damage, f["element"])
+            if has_punishment and has_pools:
+                # 788-power accrual (see TRIGGER_TABLES): this repetition's
+                # nominal damage on the victim joins the victim's power
+                # pool, capped at the armed punishment cap. Runs before
+                # the pool arm below, so a cast that both hits and arms
+                # punishment never feeds its own hit (erosion precedent).
+                # Self-hit (1017) damage is not fed -- residual.
+                _p_rounds = power_rounds[rows, tgt]
+                _p_active = (landed & (punishment_cap[rows, tgt] > 0.0)
+                             & ((_p_rounds > 0.0) | (_p_rounds < 0.0)))
+                _new_accum, _p_delta = _trigger_gain(
+                    punishment_accum[rows, tgt], punishment_cap[rows, tgt],
+                    _nominal, _p_active)
+                punishment_accum = at(punishment_accum)[rows, tgt].set(
+                    _new_accum)
+                power_mod = at(power_mod)[rows, tgt].add(_p_delta)
             if has_dot:
                 # A pure start-of-turn damage effect (poison) arms a timer on the
                 # target instead of hitting now. A second cast refreshes it rather
@@ -5982,6 +6122,28 @@ def step(state: Dict[str, jax.Array],
                     _pool_rounds_after(power_rounds[rows, recip], _parm, _bdur))
                 power_source = at(power_source)[rows, recip].set(
                     jnp.where(_parm, cast_spell_id, power_source[rows, recip]))
+                if has_punishment:
+                    # 788-power arm (see TRIGGER_TABLES): cap + fresh
+                    # accumulator on the recipient, rounds refreshed on
+                    # the power pool it rides. The flat 138 above already
+                    # armed for this same cast when the spell carries it.
+                    _pdur = (f["punishment_duration"]
+                             if f["punishment_duration"] is not None else _bdur)
+                    _pdur = jnp.where(_pdur == 0.0, _bdur, _pdur)
+                    _pan = legal & (f["punishment_cap"] > 0.0)
+                    punishment_cap = at(punishment_cap)[rows, recip].set(
+                        jnp.where(_pan, f["punishment_cap"],
+                                  punishment_cap[rows, recip]))
+                    punishment_accum = at(punishment_accum)[rows, recip].set(
+                        jnp.where(_pan, 0.0, punishment_accum[rows, recip]))
+                    power_rounds = at(power_rounds)[rows, recip].set(
+                        _pool_rounds_after(power_rounds[rows, recip], _pan,
+                                           _pdur))
+                    power_source = at(power_source)[rows, recip].set(
+                        jnp.where(_pan, cast_spell_id,
+                                  power_source[rows, recip]))
+                    power_actor_src = at(power_actor_src)[rows, recip].set(
+                        jnp.where(_pan, float(i), power_actor_src[rows, recip]))
                 power_actor_src = at(power_actor_src)[rows, recip].set(
                     jnp.where(_parm, float(i), power_actor_src[rows, recip]))
                 _rup = legal & (f["range_delta"] > 0.0)
@@ -6082,6 +6244,28 @@ def step(state: Dict[str, jax.Array],
                     received_mult_rounds = at(received_mult_rounds)[rows, tgt].set(
                         _pool_rounds_after(received_mult_rounds[rows, tgt],
                                            _rarm_m, _mdur_r))
+            if has_charge:
+                # 293 charge arm (see TRIGGER_TABLES): a legal carrier cast
+                # stacks its points on the caster's one slot -- same-ref
+                # adds, a different ref replaces (range-spell precedent).
+                # Cast-armed like the pools beside it: the shipped carriers
+                # are damaging hits (Prime of Life), so legal == landed
+                # there; the boost bites from the next pricing of the
+                # referenced spell.
+                _charm = (legal & (f["charge_spell"] > 0.0)
+                          & (f["charge_basic"] != 0.0))
+                _same_ref = charge_ref[rows, i] == f["charge_spell"]
+                _charge_new = jnp.where(
+                    _same_ref, charge_mod[rows, i] + f["charge_basic"],
+                    f["charge_basic"])
+                charge_mod = at(charge_mod)[rows, i].set(
+                    jnp.where(_charm, _charge_new, charge_mod[rows, i]))
+                charge_ref = at(charge_ref)[rows, i].set(
+                    jnp.where(_charm, f["charge_spell"], charge_ref[rows, i]))
+                charge_rounds = at(charge_rounds)[rows, i].set(
+                    _pool_rounds_after(charge_rounds[rows, i], _charm,
+                                       f["charge_duration"]))
+
 
             if has_timer_family:
                 # HoT (108/143 TB, 81 TE): arm timer on target, tick at holder
@@ -6146,6 +6330,11 @@ def step(state: Dict[str, jax.Array],
                         jnp.where(_nr == 0.0, 0.0, power_mod[rows, tgt]))
                     power_source = at(power_source)[rows, tgt].set(
                         jnp.where(_nr == 0.0, 0.0, power_source[rows, tgt]))
+                    if has_punishment:
+                        punishment_accum = at(punishment_accum)[rows, tgt].set(
+                            jnp.where(_nr == 0.0, 0.0, punishment_accum[rows, tgt]))
+                        punishment_cap = at(punishment_cap)[rows, tgt].set(
+                            jnp.where(_nr == 0.0, 0.0, punishment_cap[rows, tgt]))
                     power_actor_src = at(power_actor_src)[rows, tgt].set(
                         jnp.where(_nr == 0.0, -1.0, power_actor_src[rows, tgt]))
                     _nr = _cut(range_rounds[rows, tgt])
@@ -6195,6 +6384,9 @@ def step(state: Dict[str, jax.Array],
                     power_rounds = at(power_rounds)[rows, tgt].set(_rv); power_source = at(power_source)[rows, tgt].set(_sv)
                     power_actor_src = at(power_actor_src)[rows, tgt].set(jnp.where(_rv == 0.0, -1.0, power_actor_src[rows, tgt]))
                     power_mod = at(power_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, power_mod[rows, tgt]))
+                    if has_punishment:
+                        punishment_accum = at(punishment_accum)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, punishment_accum[rows, tgt]))
+                        punishment_cap = at(punishment_cap)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, punishment_cap[rows, tgt]))
                     _rv, _sv = _dispel_by_sid(range_rounds[rows, tgt], range_source[rows, tgt])
                     range_rounds = at(range_rounds)[rows, tgt].set(_rv); range_source = at(range_source)[rows, tgt].set(_sv)
                     range_actor_src = at(range_actor_src)[rows, tgt].set(jnp.where(_rv == 0.0, -1.0, range_actor_src[rows, tgt]))
@@ -6231,6 +6423,9 @@ def step(state: Dict[str, jax.Array],
                     power_rounds = at(power_rounds)[rows, tgt].set(_nr)
                     power_mod = at(power_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, power_mod[rows, tgt]))
                     power_source = at(power_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, power_source[rows, tgt]))
+                    if has_punishment:
+                        punishment_accum = at(punishment_accum)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, punishment_accum[rows, tgt]))
+                        punishment_cap = at(punishment_cap)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, punishment_cap[rows, tgt]))
                     power_actor_src = at(power_actor_src)[rows, tgt].set(jnp.where(_nr == 0.0, -1.0, power_actor_src[rows, tgt]))
                     _nr = _dall(range_rounds[rows, tgt])
                     range_rounds = at(range_rounds)[rows, tgt].set(_nr)
@@ -6961,6 +7156,15 @@ def step(state: Dict[str, jax.Array],
         received_mult = jnp.where(_dead_m[:, :, None], 0.0, received_mult)
         dealt_mult_rounds = jnp.where(_dead_m, 0.0, dealt_mult_rounds)
         received_mult_rounds = jnp.where(_dead_m, 0.0, received_mult_rounds)
+    if has_triggers:
+        # Death clears the trigger slots beside the pools: a revive must
+        # not resurrect a punishment cap or a charge (see TRIGGER_TABLES).
+        _tdead = ~alive
+        punishment_accum = jnp.where(_tdead, 0.0, punishment_accum)
+        punishment_cap = jnp.where(_tdead, 0.0, punishment_cap)
+        charge_mod = jnp.where(_tdead, 0.0, charge_mod)
+        charge_ref = jnp.where(_tdead, 0.0, charge_ref)
+        charge_rounds = jnp.where(_tdead, 0.0, charge_rounds)
 
     team_alive = jnp.stack([
         jnp.any(alive & (team == t), axis=1) for t in range(2)
@@ -7016,6 +7220,13 @@ def step(state: Dict[str, jax.Array],
             power_rounds, power_mod = _pool_tick(power_rounds, power_mod, _bnd)
             power_source = jnp.where(power_rounds == 0.0, 0.0, power_source)
             power_actor_src = jnp.where(power_rounds == 0.0, -1.0, power_actor_src)
+            if has_punishment:
+                # Punishment rides power_rounds (TRIGGER_TABLES):
+                # its cap+accumulator expire on the same
+                # source-anchored power tick, clearing here.
+                _pexp = power_rounds == 0.0
+                punishment_accum = jnp.where(_pexp, 0.0, punishment_accum)
+                punishment_cap = jnp.where(_pexp, 0.0, punishment_cap)
             _bnd = _pool_boundary(team, alive, range_actor_src,
                                   next_acting, _running)
             range_rounds, range_mod = _pool_tick(range_rounds, range_mod, _bnd)
@@ -7047,6 +7258,12 @@ def step(state: Dict[str, jax.Array],
         # tick zeroes the remaining pool when the timer spends out
         # (-1 permanent never moves, like every pool family).
         shield_rounds, shield = _pool_tick(shield_rounds, shield, acted)
+    if has_charge:
+        # The charge slot ticks at the same acted boundary (see
+        # TRIGGER_TABLES); expiry drops the ref beside the points.
+        charge_rounds, charge_mod = _pool_tick(charge_rounds, charge_mod,
+                                               acted)
+        charge_ref = jnp.where(charge_rounds == 0.0, 0.0, charge_ref)
     if has_parry:
         # Parry pool tick on the holder's acted boundary (see
         # PARRY_TABLES): one timer spent, both deltas + mask clear
@@ -7178,6 +7395,12 @@ def step(state: Dict[str, jax.Array],
         out["received_mult"] = received_mult
         out["dealt_mult_rounds"] = dealt_mult_rounds
         out["received_mult_rounds"] = received_mult_rounds
+    if has_triggers:
+        out["punishment_accum"] = punishment_accum
+        out["punishment_cap"] = punishment_cap
+        out["charge_mod"] = charge_mod
+        out["charge_ref"] = charge_ref
+        out["charge_rounds"] = charge_rounds
     if has_limits:
         out["cast_turn_counts"] = cast_turn_counts
         out["cast_target_counts"] = cast_target_counts
@@ -7393,7 +7616,19 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         ("spell_aura_kind" in tables and "spell_aura_ring_dmg" in tables)
         or any(key in state for key in AURA_STATE_KEYS))
     has_pools = (any(key in tables for key in BUFF_POOL_TABLES)
-                 or any(key in state for key in BUFF_POOL_STATE_KEYS))
+                 or any(key in state for key in BUFF_POOL_STATE_KEYS)
+                 or any(key in state for key in TRIGGER_STATE_KEYS))
+    has_punishment = (any(key in tables for key in PUNISHMENT_TABLES)
+                      or "punishment_accum" in state)
+    has_charge = (any(key in tables for key in CHARGE_TABLES)
+                  or "charge_mod" in state)
+    has_triggers = has_punishment or has_charge
+    if has_triggers:
+        punishment_accum = state.get("punishment_accum", jnp.zeros((batch, n)))
+        punishment_cap = state.get("punishment_cap", jnp.zeros((batch, n)))
+        charge_mod = state.get("charge_mod", jnp.zeros((batch, n)))
+        charge_ref = state.get("charge_ref", jnp.zeros((batch, n)))
+        charge_rounds = state.get("charge_rounds", jnp.zeros((batch, n)))
     if has_pools:
         resist_mod = state.get("resist_mod", jnp.zeros((batch, n, 5)))
         power_mod = state.get("power_mod", jnp.zeros((batch, n)))
@@ -7707,11 +7942,22 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # damage/ticks (neutral -> earth), fire slot for heals.
         spell_power = _power_for(power_eff, i, f["element"])
         heal_power = _heal_power(power_eff, i)
+        _charge_amt = jnp.zeros((batch,))
+        if has_charge:
+            # 293 charge, seq twin of the team pricing (see there); the
+            # spell id reads f directly (cast_spell_id is stamped below).
+            _csp = f.get("spell_id", jnp.full((batch,), -1.0))
+            _charge_live = (((charge_rounds[rows, i] > 0.0)
+                             | (charge_rounds[rows, i] < 0.0))
+                            & (charge_ref[rows, i] == _csp)
+                            & (_csp > 0.0)
+                            & (charge_mod[rows, i] > 0.0))
+            _charge_amt = jnp.where(_charge_live, charge_mod[rows, i], 0.0)
         # 781/782 roll clamp, mirroring the team body: bounds come from
         # spell_dmg_min/max, maximize wins, and the clamped base prices
         # only the scalar path (a nonzero per-element vector prices its
         # own elements; a zero vector falls back to the clamped scalar).
-        base_dmg = f["damage"]
+        base_dmg = f["damage"] + _charge_amt
         if has_timer_family:
             dmin = f.get("dmg_min", base_dmg)
             dmax = f.get("dmg_max", base_dmg)
@@ -7749,8 +7995,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             # keeps the scalar summed-bounds roll at the dominant element
             # (one roll cannot price five elements); that residual is
             # unchanged from the dominant-only bounds.
+            # 293 charge at base, seq twin of the team path: points join
+            # the dominant-element slot before staged pricing (scalar
+            # fallback carries them in base_dmg); exactly once either way.
+            _dmg_elem = f["damage_elem"]
+            if has_charge:
+                _ce = jnp.clip(f["element"].astype(jnp.int32), 0, 4)
+                _dmg_elem = _dmg_elem + ((jnp.arange(5)[None, :] == _ce[:, None])
+                                         .astype(_dmg_elem.dtype)
+                                         * _charge_amt[:, None])
             damage = _vec_or_scalar(
-                _elem_total(f["damage_elem"], _power_for_elems(power_eff, i),
+                _elem_total(_dmg_elem, _power_for_elems(power_eff, i),
                             _gather_target(res_eff, tgt), flat_vec, tgt_player,
                             mult_pct=_epct),
                 scalar_damage, f["damage_elem"])
@@ -7821,6 +8076,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             # HP + shield standing on the target.
             _splash_hp_pre = hp[rows, tgt]
             _splash_sh_pre = shield[rows, tgt]
+        # Nominal damage this cast for the punishment trigger, seq twin
+        # of the team capture (see there).
+        _nominal = jnp.zeros((batch,))
+        _hp_pre_tgt = _gather_target(hp, tgt)
+        _sh_pre_tgt = (_gather_target(shield, tgt) if has_shield
+                       else _hp_pre_tgt)
         if has_rules:
             out = _rule_cast(hp, max_hp, team, alive, dist, dist_legacy, power_eff[:, i], res_eff,
                              state["round"], acting, rule_kind, rule_p1, rule_p2,
@@ -7844,8 +8105,15 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 shield = out["shield"]
             if has_summons:
                 pool_bodies = out["pool_bodies"]
+            _nominal = jnp.where(
+                landed,
+                jnp.maximum(_hp_pre_tgt - _gather_target(hp, tgt)
+                            + (_sh_pre_tgt - _gather_target(shield, tgt)
+                               if has_shield else 0.0), 0.0),
+                0.0)
         else:
             hit = jnp.where(legal & ~f["ally"], jnp.maximum(damage, 0.0), 0.0)
+            _nominal = hit
             mend = jnp.where(legal & f["ally"], heal, 0.0)
             pool_absorb = jnp.zeros_like(hit)
             if has_summons:
@@ -7911,6 +8179,16 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 parry_ap, parry_mp, parry_rounds, parry_duration,
                 parry_mask,
                 rows, i, tgt, landed, damage, f["element"])
+        if has_punishment and has_pools:
+            # 788-power accrual, seq twin of the team gain (see there).
+            _p_rounds = power_rounds[rows, tgt]
+            _p_active = (landed & (punishment_cap[rows, tgt] > 0.0)
+                         & ((_p_rounds > 0.0) | (_p_rounds < 0.0)))
+            _new_accum, _p_delta = _trigger_gain(
+                punishment_accum[rows, tgt], punishment_cap[rows, tgt],
+                _nominal, _p_active)
+            punishment_accum = at(punishment_accum)[rows, tgt].set(_new_accum)
+            power_mod = at(power_mod)[rows, tgt].add(_p_delta)
         if has_dot:
             armed = landed & (f["triggered_start_of_turn"] > 0.0) & (f["duration"] > 0.0)
             dot_rounds = at(dot_rounds)[rows, tgt].set(
@@ -8108,6 +8386,25 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _pool_rounds_after(power_rounds[rows, recip], _parm, _bdur))
             power_source = at(power_source)[rows, recip].set(
                 jnp.where(_parm, cast_spell_id, power_source[rows, recip]))
+            if has_punishment:
+                # 788-power arm, seq twin of the team arm (see there).
+                _pdur = (f["punishment_duration"]
+                         if f["punishment_duration"] is not None else _bdur)
+                _pdur = jnp.where(_pdur == 0.0, _bdur, _pdur)
+                _pan = legal & (f["punishment_cap"] > 0.0)
+                punishment_cap = at(punishment_cap)[rows, recip].set(
+                    jnp.where(_pan, f["punishment_cap"],
+                              punishment_cap[rows, recip]))
+                punishment_accum = at(punishment_accum)[rows, recip].set(
+                    jnp.where(_pan, 0.0, punishment_accum[rows, recip]))
+                power_rounds = at(power_rounds)[rows, recip].set(
+                    _pool_rounds_after(power_rounds[rows, recip], _pan,
+                                       _pdur))
+                power_source = at(power_source)[rows, recip].set(
+                    jnp.where(_pan, cast_spell_id,
+                              power_source[rows, recip]))
+                power_actor_src = at(power_actor_src)[rows, recip].set(
+                    jnp.where(_pan, float(i), power_actor_src[rows, recip]))
             power_actor_src = at(power_actor_src)[rows, recip].set(
                 jnp.where(_parm, float(i), power_actor_src[rows, recip]))
             _rup = legal & (f["range_delta"] > 0.0)
@@ -8199,6 +8496,21 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 received_mult_rounds = at(received_mult_rounds)[rows, tgt].set(
                     _pool_rounds_after(received_mult_rounds[rows, tgt],
                                        _rarm_m, _mdur_r))
+        if has_charge:
+            # 293 charge arm, seq twin of the team arm (see there).
+            _charm = (legal & (f["charge_spell"] > 0.0)
+                      & (f["charge_basic"] != 0.0))
+            _same_ref = charge_ref[rows, i] == f["charge_spell"]
+            _charge_new = jnp.where(
+                _same_ref, charge_mod[rows, i] + f["charge_basic"],
+                f["charge_basic"])
+            charge_mod = at(charge_mod)[rows, i].set(
+                jnp.where(_charm, _charge_new, charge_mod[rows, i]))
+            charge_ref = at(charge_ref)[rows, i].set(
+                jnp.where(_charm, f["charge_spell"], charge_ref[rows, i]))
+            charge_rounds = at(charge_rounds)[rows, i].set(
+                _pool_rounds_after(charge_rounds[rows, i], _charm,
+                                   f["charge_duration"]))
 
         if has_timer_family:
             # Timer-family cast physics mirroring the team body exactly:
@@ -8262,6 +8574,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     jnp.where(_nr == 0.0, 0.0, power_mod[rows, tgt]))
                 power_source = at(power_source)[rows, tgt].set(
                     jnp.where(_nr == 0.0, 0.0, power_source[rows, tgt]))
+                if has_punishment:
+                    punishment_accum = at(punishment_accum)[rows, tgt].set(
+                        jnp.where(_nr == 0.0, 0.0, punishment_accum[rows, tgt]))
+                    punishment_cap = at(punishment_cap)[rows, tgt].set(
+                        jnp.where(_nr == 0.0, 0.0, punishment_cap[rows, tgt]))
                 power_actor_src = at(power_actor_src)[rows, tgt].set(
                     jnp.where(_nr == 0.0, -1.0, power_actor_src[rows, tgt]))
                 _nr = _cut(range_rounds[rows, tgt])
@@ -8312,6 +8629,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 power_rounds = at(power_rounds)[rows, tgt].set(_rv); power_source = at(power_source)[rows, tgt].set(_sv)
                 power_actor_src = at(power_actor_src)[rows, tgt].set(jnp.where(_rv == 0.0, -1.0, power_actor_src[rows, tgt]))
                 power_mod = at(power_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, power_mod[rows, tgt]))
+                if has_punishment:
+                    punishment_accum = at(punishment_accum)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, punishment_accum[rows, tgt]))
+                    punishment_cap = at(punishment_cap)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, punishment_cap[rows, tgt]))
                 _rv, _sv = _dispel_by_sid(range_rounds[rows, tgt], range_source[rows, tgt])
                 range_rounds = at(range_rounds)[rows, tgt].set(_rv); range_source = at(range_source)[rows, tgt].set(_sv)
                 range_actor_src = at(range_actor_src)[rows, tgt].set(jnp.where(_rv == 0.0, -1.0, range_actor_src[rows, tgt]))
@@ -8349,6 +8669,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 power_rounds = at(power_rounds)[rows, tgt].set(_nr)
                 power_mod = at(power_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, power_mod[rows, tgt]))
                 power_source = at(power_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, power_source[rows, tgt]))
+                if has_punishment:
+                    punishment_accum = at(punishment_accum)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, punishment_accum[rows, tgt]))
+                    punishment_cap = at(punishment_cap)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, punishment_cap[rows, tgt]))
                 power_actor_src = at(power_actor_src)[rows, tgt].set(jnp.where(_nr == 0.0, -1.0, power_actor_src[rows, tgt]))
                 _nr = _dall(range_rounds[rows, tgt])
                 range_rounds = at(range_rounds)[rows, tgt].set(_nr)
@@ -9020,6 +9343,15 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         received_mult = jnp.where(_dead_m[:, :, None], 0.0, received_mult)
         dealt_mult_rounds = jnp.where(_dead_m, 0.0, dealt_mult_rounds)
         received_mult_rounds = jnp.where(_dead_m, 0.0, received_mult_rounds)
+    if has_triggers:
+        # Death clears the trigger slots beside the pools, seq twin of
+        # the team clear (see there).
+        _tdead = ~alive
+        punishment_accum = jnp.where(_tdead, 0.0, punishment_accum)
+        punishment_cap = jnp.where(_tdead, 0.0, punishment_cap)
+        charge_mod = jnp.where(_tdead, 0.0, charge_mod)
+        charge_ref = jnp.where(_tdead, 0.0, charge_ref)
+        charge_rounds = jnp.where(_tdead, 0.0, charge_rounds)
     acted = (team == acting[:, None])
     _pb = flip[:, None] & acted
     # ap/mp expiry is post-decrement at this flip, exactly like the team
@@ -9038,6 +9370,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # Shield expiry at the flip that closes the holder's turn,
         # seq twin of the team acted tick (fidelity1).
         shield_rounds, shield = _pool_tick(shield_rounds, shield, _pb)
+    if has_charge:
+        # Seq twin of the team charge tick (see there).
+        charge_rounds, charge_mod = _pool_tick(charge_rounds, charge_mod, _pb)
+        charge_ref = jnp.where(charge_rounds == 0.0, 0.0, charge_ref)
     if has_parry:
         # Parry pool tick at the flip closing the holder's turn,
         # seq twin of the team acted tick.
@@ -9121,6 +9457,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _pool_boundary_seq(alive, power_actor_src, new_turn_pos, _evt))
             power_source = jnp.where(power_rounds == 0.0, 0.0, power_source)
             power_actor_src = jnp.where(power_rounds == 0.0, -1.0, power_actor_src)
+            if has_punishment:
+                # Punishment rides power_rounds (TRIGGER_TABLES): its
+                # cap+accumulator expire on this source-anchored tick,
+                # seq twin of the team expiry clear (see there).
+                _pexp = power_rounds == 0.0
+                punishment_accum = jnp.where(_pexp, 0.0, punishment_accum)
+                punishment_cap = jnp.where(_pexp, 0.0, punishment_cap)
             range_rounds, range_mod = _pool_tick(
                 range_rounds, range_mod,
                 _pool_boundary_seq(alive, range_actor_src, new_turn_pos, _evt))
@@ -9230,6 +9573,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["received_mult"] = received_mult
         out["dealt_mult_rounds"] = dealt_mult_rounds
         out["received_mult_rounds"] = received_mult_rounds
+    if has_triggers:
+        out["punishment_accum"] = punishment_accum
+        out["punishment_cap"] = punishment_cap
+        out["charge_mod"] = charge_mod
+        out["charge_ref"] = charge_ref
+        out["charge_rounds"] = charge_rounds
     if has_limits:
         out["cast_turn_counts"] = cast_turn_counts
         out["cast_target_counts"] = cast_target_counts

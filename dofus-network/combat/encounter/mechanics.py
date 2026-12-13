@@ -1074,6 +1074,110 @@ def multiplier_columns_for_effects(effects) -> Dict[str, Any]:
     return out
 
 
+# Trigger-rule families (env physics only; see env.TRIGGER_TABLES): effects
+# whose amount is NOT granted at cast time but accrues from later fight
+# events on the holder. Census over spells.jsonl + class_Effects (w49):
+#   Punishment 788 "Punishment of #2 for #3 turn(s)" (ACTION_CHARACTER_
+#             PUNISHMENT): `diceNum` is the punished characteristic's effect
+#             id, `diceSide` the accumulation cap, `duration` the buff
+#             turns. The power flavour (diceNum 138, the Power boost) ships
+#             on Sacrier Martyr Punishment 5937 (cap 100-300 by level,
+#             duration 4; official text "increases it again each time
+#             damage is received", flat 138 row beside it) and Spectral
+#             Glow 12355 (138 row cap 400 dur 2 beside a 407 row). The
+#             client accumulates the server-sent per-hit amount into the
+#             buff's param1 (BasicBuff.addBuff, beautified script.js
+#             :61187-88 `setParam1(getParam1() + e.getParam2())`), i.e. +1
+#             power per HP of damage taken, capped at diceSide; env adds
+#             the cast's nominal (post-resist, pre-shield) damage. The 407
+#             (heal) and 118/123/126 punishment flavours (Vital Punishment
+#             6313, Bloodthirsty Punishment 3055, Heroism 6805's siblings)
+#             are NOT priced here -- deferred, never guessed.
+#   Charge     293 "Increases #1's basic damage by #3": `diceNum` is the
+#             referenced spell whose basic damage grows, `value` the flat
+#             points per row, `duration` the buff turns. Player-kit
+#             carriers are few (census over breeds.jsonl kits): Enutrof
+#             Prime of Life 12507 (two rows, ref 12507, +30 each, dur 1 --
+#             "the spell's damage increases for subsequent castings"),
+#             Iop Sword of Fate 8293 / Iop's Wrath 8119, Cra Punitive
+#             Arrow 5811 / Plaguing Arrow 12439, Sadida 191/4762,
+#             Eniripsa Exhausting Word 5701. Rows for one referenced spell
+#             SUM (the client stacks 293 buffs, addBuff :61184-85); a row
+#             for a different spell overwrites the one slot (the
+#             range-spell precedent). 293 is deliberately NOT settled in
+#             NAMED_KIND: it falls through to `damage` today but prices 0
+#             there (diceNum is a spell id, >= 10000 sentinel in
+#             `_shield_base_roll`), so retyping would only churn pins.
+PUNISHMENT_EFFECT = 788
+PUNISHMENT_POWER_EFFECT = 138
+CHARGE_EFFECT = 293
+
+
+def punishment_columns_for_effects(effects) -> Dict[str, float]:
+    """Punishment-power cap + duration one cast arms (effect 788/138).
+
+    Returns `{"punishment_cap", "punishment_duration"}` -- the row keys
+    the adapters stage into env's `spell_punishment_cap` /
+    `spell_punishment_duration` tables. `diceSide` is the cap verbatim
+    (never a roll: `useDice` is False on the 788 template) and the last
+    138-flavoured row wins (one scalar slot; shipped levels carry at
+    most one). Non-138 flavours price 0 here (see the census note).
+    """
+    out = {"punishment_cap": 0.0, "punishment_duration": 0.0}
+    for effect in effects or []:
+        if not isinstance(effect, dict):
+            continue
+        eid = _int_field(effect, "effectId", "effect_id", default=-1)
+        if eid != PUNISHMENT_EFFECT:
+            continue
+        if _int_field(effect, "diceNum", "dice_num") != PUNISHMENT_POWER_EFFECT:
+            continue
+        cap = float(_int_field(effect, "diceSide", "dice_side"))
+        if cap <= 0:
+            continue
+        out["punishment_cap"] = cap
+        out["punishment_duration"] = float(int(effect.get("duration") or 0))
+    return out
+
+
+def charge_columns_for_effects(effects) -> Dict[str, float]:
+    """Spell-scoped basic-damage charge one cast arms (effect 293).
+
+    Returns `{"charge_basic", "charge_spell", "charge_duration"}` --
+    the row keys staged into env's `spell_charge_basic` /
+    `spell_charge_spell` / `spell_charge_duration` tables. `value` is
+    the flat points verbatim (NOT a roll: diceNum is the referenced
+    spell id, diceSide ships 0); rows for the same referenced spell
+    sum their points and keep the last row's duration, a row for a
+    different spell overwrites (one slot, range-spell precedent).
+    """
+    out = {"charge_basic": 0.0, "charge_spell": 0.0, "charge_duration": 0.0}
+    for effect in effects or []:
+        if not isinstance(effect, dict):
+            continue
+        eid = _int_field(effect, "effectId", "effect_id", default=-1)
+        if eid != CHARGE_EFFECT:
+            continue
+        ref = _int_field(effect, "diceNum", "dice_num")
+        if not ref:
+            continue
+        amount = float(effect.get("value") or 0.0)
+        if out["charge_spell"] == float(ref):
+            out["charge_basic"] += amount
+        else:
+            out["charge_spell"] = float(ref)
+            out["charge_basic"] = amount
+        out["charge_duration"] = float(int(effect.get("duration") or 0))
+    return out
+
+
+def trigger_columns_for_effects(effects) -> Dict[str, float]:
+    """Both trigger families one cast arms (788-power + 293 charge)."""
+    out = punishment_columns_for_effects(effects)
+    out.update(charge_columns_for_effects(effects))
+    return out
+
+
 # Buff-grant families priced into `heuristic._buff_info`'s optional columns
 # (`spell_buff_ap`/`spell_buff_mp`/`spell_buff_power`/`spell_buff_range`/
 # `spell_buff_resist`/`spell_buff_shield`, heuristic.py:30-80: any positive

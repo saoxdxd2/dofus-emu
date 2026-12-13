@@ -174,7 +174,10 @@ class MechanicColumnsJsonlTests(unittest.TestCase):
                           "mult_dealt": [0.0] * 5,
                           "mult_received": [0.0] * 5,
                           "mult_dealt_duration": 0.0,
-                          "mult_received_duration": 0.0}, got)
+                          "mult_received_duration": 0.0,
+              "punishment_cap": 0.0, "punishment_duration": 0.0,
+              "charge_basic": 0.0, "charge_spell": 0.0,
+              "charge_duration": 0.0}, got)
 
 
 class FightAdapterMechEmissionTests(unittest.TestCase):
@@ -278,6 +281,22 @@ class FightAdapterMechEmissionTests(unittest.TestCase):
         self.assertFalse(bool(tables["spell_ally"][0, 0, 0]))
         for key in MECH_TABLES:
             self.assertEqual(0.0, float(tables[key][0, 0, 0]), key)
+
+    def test_adapter_spec_carries_no_tackle_keys_presence0(self):
+        # w49-tackleemit: FightAdapter stamps no lock/dodge (captures and
+        # graph grades carry none), so it emits no tackle pair either --
+        # env's gate stays off on live boards instead of activating on
+        # invented 0/0 stats. Regime packs derive the pair from the
+        # lock/dodge stamp in generate_encounters._write_default_regime.
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        sp = {"id": 999999, "ap_cost": 2, "min_range": 1, "range": 4,
+              "spell_level_id": None}
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        spec, _tables, slots, _grades = adapter.build(fighters, [sp])
+        self.assertEqual([999999], slots[0])
+        for key in ("lock", "dodge", "tackle_block", "tackle_evade"):
+            self.assertNotIn(key, spec)
 
     def test_mechanic_columns_do_not_add_missing_pushed_spell(self):
         adapter = FightAdapter(Config(spells=4, enemies=0), mech_tables=True)
@@ -988,6 +1007,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "buff_shield": 0.0, "buff_duration": 0.0,
               "mult_dealt": [0.0] * 5, "mult_received": [0.0] * 5,
               "mult_dealt_duration": 0.0, "mult_received_duration": 0.0,
+              "punishment_cap": 0.0, "punishment_duration": 0.0,
+              "charge_basic": 0.0, "charge_spell": 0.0, "charge_duration": 0.0,
               "duration_cut": 0.0, "dispel_spell": 0.0,
               "dispel_all": 0.0, "roll_clamp": 0.0,
               "roll_clamp_duration": 0.0,
@@ -1041,6 +1062,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "buff_shield": 0.0, "buff_duration": 0.0,
               "mult_dealt": [0.0] * 5, "mult_received": [0.0] * 5,
               "mult_dealt_duration": 0.0, "mult_received_duration": 0.0,
+              "punishment_cap": 0.0, "punishment_duration": 0.0,
+              "charge_basic": 0.0, "charge_spell": 0.0, "charge_duration": 0.0,
               "duration_cut": 0.0, "dispel_spell": 0.0,
               "dispel_all": 0.0, "roll_clamp": 0.0,
               "roll_clamp_duration": 0.0,
@@ -1095,6 +1118,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "buff_shield": 0.0, "buff_duration": 0.0,
               "mult_dealt": [0.0] * 5, "mult_received": [0.0] * 5,
               "mult_dealt_duration": 0.0, "mult_received_duration": 0.0,
+              "punishment_cap": 0.0, "punishment_duration": 0.0,
+              "charge_basic": 0.0, "charge_spell": 0.0, "charge_duration": 0.0,
               "duration_cut": 0.0, "dispel_spell": 0.0,
               "dispel_all": 0.0, "roll_clamp": 0.0,
               "roll_clamp_duration": 0.0,
@@ -1150,6 +1175,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "buff_shield": 0.0, "buff_duration": 0.0,
               "mult_dealt": [0.0] * 5, "mult_received": [0.0] * 5,
               "mult_dealt_duration": 0.0, "mult_received_duration": 0.0,
+              "punishment_cap": 0.0, "punishment_duration": 0.0,
+              "charge_basic": 0.0, "charge_spell": 0.0, "charge_duration": 0.0,
               "duration_cut": 0.0, "dispel_spell": 0.0,
               "dispel_all": 0.0, "roll_clamp": 0.0,
               "roll_clamp_duration": 0.0,
@@ -1204,6 +1231,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "buff_shield": 0.0, "buff_duration": 0.0,
               "mult_dealt": [0.0] * 5, "mult_received": [0.0] * 5,
               "mult_dealt_duration": 0.0, "mult_received_duration": 0.0,
+              "punishment_cap": 0.0, "punishment_duration": 0.0,
+              "charge_basic": 0.0, "charge_spell": 0.0, "charge_duration": 0.0,
               "duration_cut": 0.0, "dispel_spell": 0.0,
               "dispel_all": 0.0, "roll_clamp": 0.0,
               "roll_clamp_duration": 0.0,
@@ -2041,6 +2070,8 @@ class PositionalConditionRetentionTests(unittest.TestCase):
                  "parry_trigger_mask",
                  "buff_ap", "buff_mp", "buff_power", "buff_range",
                  "buff_resist", "buff_shield", "buff_duration",
+                 "punishment_cap", "punishment_duration", "charge_basic",
+                 "charge_spell", "charge_duration",
                  "duration_cut", "dispel_spell", "dispel_all",
                  "roll_clamp", "roll_clamp_duration",
                  "immunity_spell", "immunity_duration",
@@ -2286,6 +2317,8 @@ class SummonEmissionTests(unittest.TestCase):
                  "parry_trigger_mask",
                          "buff_ap", "buff_mp", "buff_power", "buff_range",
                          "buff_resist", "buff_shield", "buff_duration",
+                         "punishment_cap", "punishment_duration",
+                         "charge_basic", "charge_spell", "charge_duration",
                          "duration_cut", "dispel_spell", "dispel_all",
                          "roll_clamp", "roll_clamp_duration",
                          "immunity_spell", "immunity_duration",

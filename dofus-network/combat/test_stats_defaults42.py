@@ -176,6 +176,10 @@ class LegacyBitIdenticalTests(unittest.TestCase):
         for key in build_dataset.CARRIED_SPEC_KEYS:
             self.assertNotIn(key, self.data)
         self.assertNotIn("element", self.data)
+        # w49-tackleemit: legacy packs stamp no lock/dodge, so no tackle
+        # pair either -- env's tackle presence gate stays OFF there.
+        self.assertNotIn("tackle_block", self.data)
+        self.assertNotIn("tackle_evade", self.data)
 
 
 class RegimeUnitTests(unittest.TestCase):
@@ -253,6 +257,22 @@ class RegimeBuildTests(unittest.TestCase):
         np.testing.assert_array_equal(d["max_summons"][:, 1], [0.0, 0.0])
         np.testing.assert_array_equal(d["crit_chance"][:, 1], [0.0, 0.0])
 
+    def test_tackle_keys_derive_from_spec_lock_dodge(self):
+        # w49-tackleemit: env presence-gates tackle on both [B, N] float32
+        # spec keys; a regime pack derives them verbatim from the carried
+        # lock/dodge -- player declared 50/50, enemy slots keep their
+        # unwritten carried 0.0 (no grade derivation invented here).
+        d = self.data
+        for key, src in (("tackle_block", "lock"), ("tackle_evade", "dodge")):
+            self.assertIn(key, d)
+            self.assertEqual(np.float32, d[key].dtype)
+            self.assertEqual((2, 5), d[key].shape)
+            np.testing.assert_array_equal(d[key], d[src])
+        np.testing.assert_array_equal(d["tackle_block"][:, 0], [50.0, 50.0])
+        np.testing.assert_array_equal(d["tackle_evade"][:, 0], [50.0, 50.0])
+        np.testing.assert_array_equal(d["tackle_block"][:, 1], [0.0, 0.0])
+        np.testing.assert_array_equal(d["tackle_evade"][:, 1], [0.0, 0.0])
+
 
 def _load_generator():
     spec = importlib.util.spec_from_file_location(
@@ -313,6 +333,31 @@ class GeneratePresetTests(unittest.TestCase):
             self.assertEqual(float(spec[key][0, 0]),
                              EXPECTED_REGIME[key], key)
             self.assertEqual(float(spec[key][0, 1]), 0.0, key)
+
+    def test_write_default_regime_stamps_tackle_from_lock_dodge(self):
+        # w49-tackleemit: the tackle pair copies the stamped spec
+        # lock/dodge -- player regime row verbatim, slow-descent scaling
+        # included (max x0.90 of 50 = 45); other slots keep the adapter's
+        # lock/dodge (absent on a bare spec, so 0.0).
+        for preset, want in (("default", 50.0), ("max", 45.0)):
+            spec = {
+                "hp": np.zeros((1, 3), dtype=np.float32),
+                "max_hp": np.zeros((1, 3), dtype=np.float32),
+                "ap_max": np.full((1, 3), 6.0, dtype=np.float32),
+                "mp_max": np.full((1, 3), 3.0, dtype=np.float32),
+                "power": np.zeros((1, 3), dtype=np.float32),
+                "res": np.zeros((1, 3, 5), dtype=np.float32),
+            }
+            self.gen._write_default_regime(
+                spec, self.gen.regime_for_stats_preset(preset))
+            self.assertEqual(spec["tackle_block"].dtype, np.float32)
+            self.assertEqual(spec["tackle_block"].shape, (1, 3))
+            np.testing.assert_array_equal(
+                spec["tackle_block"][0], [want, 0.0, 0.0], err_msg=preset)
+            np.testing.assert_array_equal(
+                spec["tackle_evade"][0], [want, 0.0, 0.0], err_msg=preset)
+            np.testing.assert_array_equal(spec["tackle_block"], spec["lock"])
+            np.testing.assert_array_equal(spec["tackle_evade"], spec["dodge"])
 
 
 class _BossStubTouch(_StubTouch):
