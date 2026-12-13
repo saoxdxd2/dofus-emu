@@ -3854,8 +3854,9 @@ def _power_for_elems(power: jax.Array, i: int) -> jax.Array:
 #       no trunc between the S5 subtraction and its multipliers on this
 #       path -- the `applyResistanceAndReduction` helper at L86781 does
 #       truncate there, a distinct preview path env does not take)
-# Resist cap: `l = max(MAX_RESISTANCE=50, 100 - res)` only when the target
-# type is GameFightCharacterInformations (L87093, L66885); monsters are
+# Resist cap: Touch caps PLAYER-actor resists at 35% (user-verified live
+# rule; the PC script's `l = max(MAX_RESISTANCE=50, 100 - res)`, L87093 /
+# L66885, is superseded for Touch actors). Monsters/summons are
 # uncapped. Env team 0 is the player side (`team_of`: slots < allies, the
 # live solo character side, module docstring), so the cap keys on the
 # TARGET's team == 0. Divergence note: builder EV pricing
@@ -3863,15 +3864,16 @@ def _power_for_elems(power: jax.Array, i: int) -> jax.Array:
 # flat characteristic and no staged truncations; runtime now floors at
 # S1 and again at S6 and caps player resists, so runtime <= builder EV
 # (by <1 per element on fractional cases, more where a player resist
-# exceeds 50). Builder pricing is deliberately unchanged here.
-MAX_PLAYER_RESIST = 50.0
+# exceeds 35). Builder pricing is deliberately unchanged here.
+MAX_PLAYER_RESIST = 35.0
 
 
 def _cap_player_resist(res: jax.Array, player=None) -> jax.Array:
-    """Effective resistance (%) with the client 50% cap for player
-    characters only (`l = max(50, 100 - res)` <=> `res := min(res, 50)`,
-    L87093). `player` is a [B] bool mask (broadcast over a trailing
-    element axis when `res` is [B, 5]); None means uncapped."""
+    """Effective resistance (%) with the Touch 35% cap for player
+    characters only (`l = max(35, 100 - res)` <=> `res := min(res, 35)`;
+    PC script L87093 says 50, superseded by the Touch live rule).
+    `player` is a [B] bool mask (broadcast over a trailing element axis
+    when `res` is [B, 5]); None means uncapped."""
     if player is None:
         return res
     pl = player[:, None] if res.ndim == player.ndim + 1 else player
@@ -4884,7 +4886,7 @@ def step(state: Dict[str, jax.Array],
             base_dmg = jnp.where(target_max, dmax, base_dmg)
         # Client damage order (w49-damageorder): staged pricing -- S1
         # floor after power, flat reduction pre-resist, player resist
-        # cap 50 on the target, S6 final truncation (see `_price_damage`).
+        # cap 35 (Touch) on the target, S6 final truncation (see `_price_damage`).
         tgt_player = _gather_target(team, tgt) == 0
         flat_vec = None if flat_red is None else _gather_target(flat_red, tgt)
         flat_scalar = (0.0 if flat_red is None else _element_resist(

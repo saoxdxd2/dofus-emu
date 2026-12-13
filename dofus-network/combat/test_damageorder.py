@@ -14,10 +14,12 @@ the builder EV base, so S2-S4 are identities except lifesteal (S2
 efficiency 50%, truncated at S3 before S5). The flat reduction is the
 target's element characteristic (`flat_reduction` spec state, [B,N,5],
 default absent = 0), subtracted at S5 BEFORE the resist %. The resist
-cap `l = max(50, 100 - res)` (L87093, MAX_RESISTANCE L66885) applies
-only to GameFightCharacterInformations targets; env team 0 is the
-player side (slots < allies) and team 1 the monsters, so the cap keys
-on the victim's team == 0 and monsters stay uncapped.
+cap for Touch PLAYER actors is 35% (`l = max(35, 100 - res)`,
+user-verified live rule; the PC script reads MAX_RESISTANCE=50 at
+L87093/L66885, superseded for Touch). It applies only to player
+characters: env team 0 is the player side (slots < allies) and team 1
+the monsters/summons, so the cap keys on the victim's team == 0 and
+monsters/summons stay uncapped.
 
 (B) Duration anchor (script.js:60086, L60753-64, L61124-25): at a
 fighter's turn start, buffs whose `aliveSource` is that fighter
@@ -119,27 +121,38 @@ class StageFormulaTests(unittest.TestCase):
         self.assertEqual(got, 0.0)
 
     def test_player_resist_cap_vs_monster_uncapped(self):
-        # Player victim (cap): resist 80 -> effective 50 -> 100*.5 = 50.
+        # Touch cap 35: player resist 80 -> effective 35 -> 100*.65 = 65.
         got = float(np.asarray(_price_damage(
             XP.asarray(100.0), XP.asarray(0.0), XP.asarray(80.0),
             player=XP.asarray(True))))
-        self.assertEqual(got, 50.0)
+        self.assertEqual(got, 65.0)
         # Monster victim (uncapped): resist 80 -> 100*.2 = 20.
         got = float(np.asarray(_price_damage(
             XP.asarray(100.0), XP.asarray(0.0), XP.asarray(80.0),
             player=XP.asarray(False))))
         self.assertEqual(got, 20.0)
-        # Negative resist is untouched by the cap (min(res, 50)).
+        # Negative resist is untouched by the cap (min(res, 35)).
         got = float(np.asarray(_price_damage(
             XP.asarray(100.0), XP.asarray(0.0), XP.asarray(-20.0),
             player=XP.asarray(True))))
         self.assertEqual(got, 120.0)
-        # Resist exactly 50: both scopes agree.
-        for pl in (True, False):
+        # Boundary 35/36/50: at the Touch cap and above it the player
+        # victim still takes 65 (effective resist clamped to 35); the
+        # monster victim at resist 50 is uncapped and takes 50.
+        for res in (35.0, 36.0, 50.0):
             got = float(np.asarray(_price_damage(
-                XP.asarray(100.0), XP.asarray(0.0), XP.asarray(50.0),
-                player=XP.asarray(pl))))
-            self.assertEqual(got, 50.0)
+                XP.asarray(100.0), XP.asarray(0.0), XP.asarray(res),
+                player=XP.asarray(True))))
+            self.assertEqual(got, 65.0)
+        got = float(np.asarray(_price_damage(
+            XP.asarray(100.0), XP.asarray(0.0), XP.asarray(50.0),
+            player=XP.asarray(False))))
+        self.assertEqual(got, 50.0)
+        # Below the cap the player resist stands: 30 -> 70.
+        got = float(np.asarray(_price_damage(
+            XP.asarray(100.0), XP.asarray(0.0), XP.asarray(30.0),
+            player=XP.asarray(True))))
+        self.assertEqual(got, 70.0)
 
     def test_steal_truncates_halving_before_flat_and_resist(self):
         # Lifesteal (L86825-27, extraMultiplier 0.5 as efficiency 50):
@@ -155,14 +168,14 @@ class StageFormulaTests(unittest.TestCase):
 
     def test_per_element_stages_and_flat_slot(self):
         # Earth 33 at +10 power, resist 80, flat 6, player victim:
-        # S1 floor(36.3)=36; (36-6)*.5 (capped resist) = 15.
+        # S1 floor(36.3)=36; (36-6)*.65 (Touch-capped resist 35) = 19.5 -> 19.
         dmg = XP.asarray([[0.0, 33.0, 0.0, 0.0, 0.0]], dtype="float32")
         pwr = XP.asarray([[0.0, 10.0, 0.0, 0.0, 0.0]], dtype="float32")
         res = XP.asarray([[0.0, 80.0, 0.0, 0.0, 0.0]], dtype="float32")
         flat = XP.asarray([[0.0, 6.0, 0.0, 0.0, 0.0]], dtype="float32")
         got = float(np.asarray(_elem_total(
             dmg, pwr, res, flat, XP.asarray([True])))[0])
-        self.assertEqual(got, 15.0)
+        self.assertEqual(got, 19.0)
         # Monster victim: (36-6)*.2 = 6.
         got = float(np.asarray(_elem_total(
             dmg, pwr, res, flat, XP.asarray([False])))[0])
@@ -180,18 +193,19 @@ class StepDamageOrderTests(unittest.TestCase):
                      tables, CFG1)
         self.assertEqual(hp_row(state), [1000.0, 980.0])
 
-    def test_player_victim_resist_capped_at_50(self):
-        # Monster hits player with 80% resist: capped to 50 -> takes 50.
+    def test_player_victim_resist_capped_at_35(self):
+        # Monster hits player with 80% resist: Touch-capped to 35 ->
+        # takes 65.
         res = [[[80.0] * 5, [0.0] * 5]]
         spec, tables = board1(res=res)
         state = initial_state(spec, tables, CFG1)
         state = step(state, acts1(CFG1.spells, 0), tables, CFG1)  # pass
         state = step(state, acts1(0, 0), tables, CFG1)  # monster hits
-        self.assertEqual(hp_row(state), [950.0, 1000.0])
+        self.assertEqual(hp_row(state), [935.0, 1000.0])
 
     def test_flat_pre_resist_through_step(self):
         # Player hits monster: dmg 100, monster neutral flat 30, resist
-        # 50 (monster uncapped but 50 either way): (100-30)*.5 = 35.
+        # 50 (monster uncapped): (100-30)*.5 = 35.
         res = [[[0.0] * 5, [50.0] * 5]]
         flat = [[[0.0] * 5, [30.0, 0.0, 0.0, 0.0, 0.0]]]
         spec, tables = board1(res=res, flat=flat)

@@ -4625,10 +4625,12 @@ class BuffPoolEnvTests(unittest.TestCase):
         # during the player's step spends a round at the player's NEXT
         # turn start -- the flip into team 0 ending the enemy's step --
         # so it stands through the arming step at full duration and
-        # covers that many enemy hits: dur1 covers 1 hit (60, then raw
-        # 100), dur2 covers 2 (60, 60), -1 is permanent.
-        for dur, want_hits in ((2.0, (60.0, 60.0)), (1.0, (60.0, 100.0)),
-                               (-1.0, (60.0, 60.0))):
+        # covers that many enemy hits: dur1 covers 1 hit (65, then raw
+        # 100), dur2 covers 2 (65, 65), -1 is permanent. The +40 buff
+        # meets the Touch player resist cap 35 on the slot-0 victim,
+        # so a covered 100 hit lands 65, not 60.
+        for dur, want_hits in ((2.0, (65.0, 65.0)), (1.0, (65.0, 100.0)),
+                               (-1.0, (65.0, 65.0))):
             with self.subTest(duration=dur):
                 spec, tables, cfg = self._pool_board(duration=dur)
                 self._set_vec(tables, "spell_buff_resist", 0, 1,
@@ -5051,8 +5053,9 @@ class BuffPoolEnvTests(unittest.TestCase):
         # Source anchor (w49-damageorder): the dur-2 self-resist spends
         # its rounds at the player's turn starts (flips onto slot 0
         # ending seq steps 1 and 3), so the second enemy hit is still
-        # cut to 60 -- hp 180, not the old holder-tick 140.
-        want_hp = [300.0, 240.0, 240.0, 180.0]
+        # cut to 65 (Touch player cap 35 on the +40 buff) -- hp 170,
+        # not the old holder-tick 140.
+        want_hp = [300.0, 235.0, 235.0, 170.0]
         for step_no, (team_want, pos_want, spell, tgt) in enumerate(queue):
             self.assertEqual(team_want, int(np.asarray(state["acting_team"])[0]))
             self.assertEqual(pos_want, int(np.asarray(state["turn_pos"])[0]))
