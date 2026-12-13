@@ -47,7 +47,8 @@ from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
                                         resolve_executed_effects,
                                         resolve_executed_effects_framed,
                                         shield_points_for_effects,
-                                        telezone_columns_for_effects)  # noqa: E402
+                                        telezone_columns_for_effects,
+                                        trigger_columns_for_effects)  # noqa: E402
 
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 # effect_id -> element index, per combat/duel.py EFFECT_BY_ELEMENT order
@@ -1583,6 +1584,10 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
     # `mechanics.erosion_columns_for_effects`); exec-carried rows lump
     # onto the parent (the range/buff attribution residual).
     out.update(erosion_columns_for_effects(expanded))
+    # Trigger rules (788-power punishment + 293 charge; see
+    # `mechanics.trigger_columns_for_effects`) off the same expanded
+    # list, exec-carried rows lumping onto the parent like erosion.
+    out.update(trigger_columns_for_effects(expanded))
     # Cast-geometry carriage (grid-align): the graph level's own
     # need_los/cast_in_line/cast_in_diagonal fields, never effect-priced
     # (see `mechanics.grid_align_columns_for_level`).
@@ -1745,6 +1750,23 @@ def _apply_erosion_columns(row: dict, mech: dict) -> dict:
     """
     row["erosion_pct"] = float(mech.get("erosion_pct", 0.0) or 0.0)
     row["erosion_duration"] = float(mech.get("erosion_duration", 0.0) or 0.0)
+    return row
+
+
+def _apply_trigger_columns(row: dict, mech: dict) -> dict:
+    """Copy the 788/293 trigger columns onto a build row, in place.
+
+    Callers gate this on `mech_tables=True` only, exactly like the
+    erosion keys: off, rows carry no trigger keys and stay
+    bit-identical. Zero on every non-trigger row; physics-only like
+    erosion (`env.TRIGGER_TABLES`, never observed).
+    """
+    row["punishment_cap"] = float(mech.get("punishment_cap", 0.0) or 0.0)
+    row["punishment_duration"] = float(
+        mech.get("punishment_duration", 0.0) or 0.0)
+    row["charge_basic"] = float(mech.get("charge_basic", 0.0) or 0.0)
+    row["charge_spell"] = float(mech.get("charge_spell", 0.0) or 0.0)
+    row["charge_duration"] = float(mech.get("charge_duration", 0.0) or 0.0)
     return row
 
 
@@ -2003,6 +2025,11 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_shield", "shield_points"),
     ("spell_erosion_pct", "erosion_pct"),
     ("spell_erosion_duration", "erosion_duration"),
+    ("spell_punishment_cap", "punishment_cap"),
+    ("spell_punishment_duration", "punishment_duration"),
+    ("spell_charge_basic", "charge_basic"),
+    ("spell_charge_spell", "charge_spell"),
+    ("spell_charge_duration", "charge_duration"),
     ("spell_buff_ap", "buff_ap"),
     ("spell_buff_mp", "buff_mp"),
     ("spell_buff_power", "buff_power"),
@@ -2852,6 +2879,7 @@ class FightAdapter:
                 _apply_state_columns(row, mech)
                 _apply_shield_columns(row, mech)
                 _apply_erosion_columns(row, mech)
+                _apply_trigger_columns(row, mech)
                 _apply_buff_columns(row, mech)
                 _apply_range_columns(row, lv, mech)
                 _apply_telezone_columns(row, mech)
@@ -3047,6 +3075,7 @@ class FightAdapter:
                             _apply_state_columns(row, mech)
                             _apply_shield_columns(row, mech)
                             _apply_erosion_columns(row, mech)
+                            _apply_trigger_columns(row, mech)
                             _apply_buff_columns(row, mech)
                             _apply_range_columns(row, lv, mech)
                             _apply_telezone_columns(row, mech)
@@ -3177,6 +3206,23 @@ class FightAdapter:
                 "erosion_pct", lambda r: r.get("erosion_pct", 0.0))
             tables["spell_erosion_duration"] = table(
                 "erosion_duration", lambda r: r.get("erosion_duration", 0.0))
+            # Trigger rules (788-power / 293 charge; physics-only like
+            # erosion: env accrues them from fight events, `observe`
+            # never emits them -- `env.TRIGGER_TABLES`, not MECH_TABLES).
+            # Zero on every non-trigger row; absent entirely with
+            # mech_tables=False, so legacy packs keep the exact key set
+            # and no trigger state is created.
+            tables["spell_punishment_cap"] = table(
+                "punishment_cap", lambda r: r.get("punishment_cap", 0.0))
+            tables["spell_punishment_duration"] = table(
+                "punishment_duration",
+                lambda r: r.get("punishment_duration", 0.0))
+            tables["spell_charge_basic"] = table(
+                "charge_basic", lambda r: r.get("charge_basic", 0.0))
+            tables["spell_charge_spell"] = table(
+                "charge_spell", lambda r: r.get("charge_spell", 0.0))
+            tables["spell_charge_duration"] = table(
+                "charge_duration", lambda r: r.get("charge_duration", 0.0))
             # Heuristic buff columns (`heuristic._buff_info` reads them via
             # `tables.get`: any positive column signs the row an ally buff
             # and prices it per kind). Presence-gated on this same flag, so
