@@ -4165,6 +4165,13 @@ class FightAdapter:
                     dist[0, i, j] = float(manhattan(actors[i]["cell"], actors[j]["cell"]))
                 else:
                     dist[0, i, j] = float(base_dist)
+        # Tackle presence0 (w49-tackleemit): this spec stamps no lock/dodge
+        # (capture fighters/my_stats carry no tackle fields and graph
+        # grades carry no lock/dodge), so NO tackle_block/tackle_evade keys
+        # are emitted here -- env's gate stays OFF on live boards rather
+        # than activating on invented 0/0 stats. generate_encounters'
+        # _write_default_regime derives the pair from its regime lock/dodge
+        # stamp on this spec for regime packs.
         spec = {
             "hp": hp, "max_hp": max_hp, "ap_max": ap_max, "mp_max": mp_max,
             "power": power, "res": res, "dist": dist,

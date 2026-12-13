@@ -55,6 +55,14 @@ ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 # scope). `dodge50` is carried both as the generic `dodge` and as the
 # shipped grade pair `pa_dodge`/`pm_dodge` (the keys monster grades
 # carry), so a grade-real enemy and a regime player share one schema.
+# `lock`/`dodge` additionally derive the env tackle stats at the end of
+# `build` (regime packs only): `tackle_block` := spec `lock`,
+# `tackle_evade` := spec `dodge`, the [B, N] float32 pair
+# `env.initial_state` presence-gates on -- player 50/50 at the declared
+# sheet, enemy slots 0.0 (their carried lock/dodge are never written;
+# grade-derived monster tackle is the deferred formula-vs-Touch
+# follow-up, not invented here). Legacy `regime=None` packs stamp
+# neither pair, so tackle stays OFF bit-identical there.
 # Legacy behaviour is the default: `regime=None` everywhere below, which
 # adds no spec keys and consumes no different RNG draws (proven by the
 # w42 SHA pin over build(8, 5) in test_stats_defaults42.py).
@@ -1629,6 +1637,18 @@ def build(samples: int, seed: int, max_enemies: int = 4,
         # S6 own-cell marker: a grid pack's spec carries it, so `observe`
         # end-appends the 5-dim cell block; non-grid packs never stamp it.
         spec["cell_obs"] = np.ones((samples,), dtype=np.int32)
+    if resolved_regime is not None:
+        # Tackle emission (w49-tackleemit): env's presence gate reads the
+        # FINAL [B, N] float32 stats `tackle_block`/`tackle_evade` off the
+        # spec (`initial_state` stamps state iff BOTH keys are present).
+        # Derived verbatim from the carried regime lock/dodge stamped in
+        # the loops above -- player slots carry the declared (or partial-
+        # regime) lock/dodge, enemy slots keep their unwritten carried
+        # 0.0. No grade derivation: monster tackleBlock/agility pricing
+        # is the separate formula-vs-Touch follow-up. Legacy regime=None
+        # packs never reach here: no keys, tackle OFF bit-identical.
+        spec["tackle_block"] = spec["lock"].astype(np.float32)
+        spec["tackle_evade"] = spec["dodge"].astype(np.float32)
     data = {**tables, **spec, "_classes": np.asarray(meta_classes)}
     if allies > 1:
         data["_party_classes"] = party_classes
