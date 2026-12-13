@@ -1448,6 +1448,20 @@ _SUMMON_IDS = {181, 1011, 1008}
 # today. Retention only: the pin guarantees the cast is in the kit; the env
 # still has no double/replace physics to apply.
 _SUMMON_RETENTION_IDS = _SUMMON_IDS | {180, 405}
+# Retention-only utility category for `player_kit_pins` /
+# `_utility_pin_for_spell_ids` (w49-utilityretain): effect 150 "Makes the
+# character invisible" (monster 462's spell 6323, Sram-family invisibility)
+# ranks ~0 damage, so the top-`cfg.spells` damage cut always evicted it and
+# `spell_invis_duration` read all-zero on kits whose book carried the cast.
+# Retention is by effect id alone -- the range-family precedent above (a
+# gated-to-zero row still retains, labelled unpriced) -- because the priced
+# `invis_duration` column rides the separate w49-invisbuilder chain
+# (`mechanics.invis_columns_for_effects`); the predicate is identical on the
+# expanded effect rows either way. Teleport/swap and AP/MP/power buffs join
+# via their priced columns (`telezone_columns_for_effects`
+# teleport_kind/swap, `buff_columns_for_effects` buff_ap/mp/power) -- see
+# `_is_utility_effects`.
+_INVIS_IDS = {150}
 # Shield grants (kind `other` in mechanics; amount rides the explicit id
 # set) and priced buff grants (`mechanics.BUFF_EFFECT_IDS`: AP/MP/range/
 # power/%resist) compete for kit slots like summons: a priced shield/buff
@@ -1512,6 +1526,24 @@ def _spell_conditions(level_row: dict, vocab=None, level_resolver=None) -> bool:
             for e in effects if isinstance(e, dict)):
         return True
     return any(kinds.get(eid) in (_CONDITION_KINDS - {"kill"}) for eid in ids)
+
+
+def _is_utility_effects(effects) -> bool:
+    """Utility retention predicate (w49-utilityretain): one cast carries
+    invisibility (effect 150, `_INVIS_IDS` retention), a teleport/swap line
+    (priced `teleport_kind != 0` / `swap > 0`), or a positive AP/MP/power
+    buff grant (priced `buff_ap`/`buff_mp`/`buff_power > 0` -- power is the
+    established power-buff pin's column, reused here so a power row picked
+    by that pin also satisfies utility and frees the slot)."""
+    effs = [e for e in (effects or []) if isinstance(e, dict)]
+    if any(int(e.get("effect_id") or e.get("effectId") or -1) in _INVIS_IDS
+           for e in effs):
+        return True
+    tz = telezone_columns_for_effects(effs)
+    if tz["teleport_kind"] != 0 or tz["swap"] > 0:
+        return True
+    buff = buff_columns_for_effects(effs)
+    return buff["buff_ap"] > 0 or buff["buff_mp"] > 0 or buff["buff_power"] > 0
 
 
 # ------------------------------------------------------------------ mech tables
@@ -3351,7 +3383,7 @@ class FightAdapter:
 
     def player_kit_pins(self, player_spells: List[dict]) -> List[int]:
         """Retention pins for the player slot (slot 0):
-        [kill?, heal?, summon?, weapon?, power-buff?].
+        [kill?, heal?, summon?, weapon?, power-buff?, utility?].
 
         Kit policy (tools/generate_encounters.py passes the result as
         `pins={0: ...}` into `build`; enemy slots never receive these
@@ -3397,18 +3429,34 @@ class FightAdapter:
             effect 138, the %power characteristic). Its damage rank is
             typically 0, so the same cut evicts it and the
             `spell_buff_power` column reads all-zero on the player
-            slot even though the book (and the pricing) carry the buff.
+            slot even though the book (and the pricing) carry the buff;
+          * utility (w49-utilityretain): a spell whose expanded level is
+            utility-typed (`_is_utility_effects`: invisibility effect 150,
+            a teleport/swap line, or a positive AP/MP/power buff grant).
+            The power-buff pin above covers only the power leg; AP/MP
+            buffs, teleports and invisibility ranked ~0 damage and were
+            crowded out the same way (the mobmechanics evidence is
+            enemy-side -- monster 462's invisibility 6323 -- and player
+            books carry the same shapes: Sram 6145 invisibility, Iop
+            teleport 8113, Feca swap 6801). Order justification: utility
+            joins LAST, after power-buff, so the five established pins
+            keep their relative order (kits already saturated by them
+            change only by displacing damage fill, never by reordering
+            or double-displacing an established pin) while still ranking
+            above pure damage fill -- an invisibility/teleport cast is a
+            survival/positional option the damage top-`cfg.spells` cut
+            must not silently delete.
 
         One spell may satisfy several categories (e.g. Enutrof 6821 is
         kill+summon); it is pinned once and frees the slot. Classes
         lacking a category reserve nothing; a kit with none of the
-        five returns [] and `apply_pins` then reproduces the legacy
+        six returns [] and `apply_pins` then reproduces the legacy
         damage-ranked top-`cfg.spells` kit bit for bit. Pin order is
         the truncation priority when categories exceed the slot cap
         (weapon replaces the lowest-ranked damage spell first, the
-        power-buff next). Representative per category: highest
-        `_rank_damage`, ties to the lowest spell id (heal: pure first,
-        then highest raw heal, then rank).
+        power-buff next, utility last). Representative per category:
+        highest `_rank_damage`, ties to the lowest spell id (heal: pure
+        first, then highest raw heal, then rank).
 
         Hard damage floor (w49-foldfix, applied last): utility pins are
         capped at `cfg.spells - 2`, and the simulated final kit must
@@ -3419,12 +3467,14 @@ class FightAdapter:
         Foggernaut's book damage spells were previously evicted by
         heal+weapon+buff pins, leaving the weapon as its only damage
         column; the floor retains two book damage spells there.
-        Player path only: this prices `player_spells` rows the same
-        way `build`'s player branch does and never touches an enemy
-        kit.
+        This method prices `player_spells` rows the same way `build`'s
+        player branch does; the enemy branch of `build` derives only
+        the utility pin via `_utility_pin_for_spell_ids` (same predicate
+        and representative rule) when the caller pinned nothing for
+        that slot.
         """
         level_resolver = _level_resolver_for(self.levels)
-        kill_c, heal_c, summon_c, weapon_c, buff_c = [], [], [], [], []
+        kill_c, heal_c, summon_c, weapon_c, buff_c, utility_c = [], [], [], [], [], []
         # Per-spell record for the damage-floor pass below (w49-foldfix):
         # (sid, rank, is_nonweapon_damage, repeatable) in input order.
         _floor_rows = []
@@ -3489,6 +3539,8 @@ class FightAdapter:
             if buff_columns_for_effects(
                     lvx.get("effects") or [])["buff_power"] > 0:
                 buff_c.append((-rank, sid))
+            if _is_utility_effects(lvx.get("effects") or []):
+                utility_c.append((-rank, sid))
             _is_weapon_cand = bool(sp.get("is_weapon")) or (
                 bool(eff_ids & _WEAPON_HIT_IDS) and rank > 0)
             _repeatable = (
@@ -3502,7 +3554,8 @@ class FightAdapter:
                      min(heal_c) if heal_c else None,
                      min(summon_c) if summon_c else None,
                      min(weapon_c) if weapon_c else None,
-                     min(buff_c) if buff_c else None):
+                     min(buff_c) if buff_c else None,
+                     min(utility_c) if utility_c else None):
             if cand is not None and cand[-1] not in pins:
                 pins.append(cand[-1])
         # Hard damage floor (w49-foldfix): the final kit (pins, then rest
@@ -3552,6 +3605,37 @@ class FightAdapter:
                 forced.append(cand)
             pins = utility + forced
         return pins
+
+    def _utility_pin_for_spell_ids(self, spell_ids: List[int],
+                                   ref_level: int,
+                                   caster_ctx=None) -> Optional[int]:
+        """Enemy-side utility retention representative (w49-utilityretain).
+
+        The shared `apply_pins` truncation in `build` is the code path
+        GE enemy kits ride (GE passes pins only for slot 0), so enemy
+        kits were truncated purely by damage rank and dropped utility
+        casts -- monster 462's invisibility 6323 (effect 150) ranked
+        below the top-`cfg.spells` damage spells and never survived.
+        Same predicate and representative rule as `player_kit_pins`'
+        utility category (`_is_utility_effects`; highest `_rank_damage`,
+        ties to the lowest spell id) on the enemy kit's id list at the
+        selected grade's level: the one utility spell the kit keeps.
+        `None` when the kit carries no utility spell (legacy kit).
+        """
+        level_resolver = _level_resolver_for(self.levels)
+        best = None
+        for sid in spell_ids or []:
+            lv = _pick_level(self.levels, sid, ref_level)
+            if lv is None:
+                continue
+            lvx = _expanded_level_row(lv, level_resolver)
+            if not _is_utility_effects(lvx.get("effects") or []):
+                continue
+            cand = (-_rank_damage(spell_row_from_level(lvx, caster_ctx)),
+                    int(sid))
+            if best is None or cand < best:
+                best = cand
+        return best[1] if best is not None else None
 
     def build(self, fighters: List[dict], player_spells: List[dict],
               pins: Optional[Dict[int, List[int]]] = None,
@@ -3609,7 +3693,13 @@ class FightAdapter:
 
         def row_for(actor, slot_idx):
             is_player = slot_idx == 0
-            pin_ids = (pins or {}).get(slot_idx, [])
+            # Absent key (not an empty list) means the caller pinned
+            # nothing for this slot: the player branch keeps the legacy
+            # damage-ranked kit (GE passes {} for harvested kits), the
+            # enemy branch derives the shared utility pin below. An
+            # explicit pin list -- even empty -- always wins.
+            caller_pins = (pins or {}).get(slot_idx)
+            pin_ids = caller_pins if caller_pins is not None else []
             if is_player:
                 rows = []
                 # Player crit bonuses come off the fighter dict when a
@@ -3698,6 +3788,18 @@ class FightAdapter:
             # damage_critical field, so this is 0 on every shipped enemy
             # (read defensively in `_crit_ctx_from_grade`).
             crit_ctx = _crit_ctx_from_grade(grade, actor)
+            if caller_pins is None:
+                # Enemy utility retention (w49-utilityretain): GE passes
+                # pins only for slot 0, so this branch truncated purely
+                # by damage rank and dropped utility casts (monster
+                # 462's invisibility 6323). Derive the same utility pin
+                # the player path uses (`_utility_pin_for_spell_ids`)
+                # through the shared `apply_pins` truncation; it
+                # displaces only the lowest-ranked damage fill.
+                _upin = self._utility_pin_for_spell_ids(
+                    kit, grade.get("level") or 1, crit_ctx)
+                if _upin is not None:
+                    pin_ids = [_upin]
             # Shield %HP scales on the grade's life_points (the same source
             # build() writes into the enemy max_hp slot below); %level on
             # the grade level via `ref_level`.
