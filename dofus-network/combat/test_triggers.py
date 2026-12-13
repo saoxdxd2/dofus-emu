@@ -204,14 +204,24 @@ class PunishmentPowerTests(unittest.TestCase):
                              tables, cfg)  # hit while rounds==1 live
                 self.assertEqual(100.0, _st(state, "punishment_accum"))
                 state = step(state, _acts(cfg, 0, 1, cfg.spells, 0),
-                             tables, cfg)  # boosted hit, then expiry tick
+                             tables, cfg)  # boosted hit
                 self.assertEqual(5000.0 - 210.0, _hp(state, 1))
+                # w49-damageorder source-anchored power tick: the pool
+                # spends a round at its SOURCE (player) team turn start,
+                # so the duration-2 pool armed on step 1 (tick at step
+                # 2's boundary: 2->1) is still live after this cast and
+                # expires at the next player turn start (step 4's
+                # boundary: 1->0), clearing power+punishment together.
+                self.assertEqual(110.0, _st(state, "power_mod"))
+                state = step(state, _acts(cfg, cfg.spells, 0, 0, 0),
+                             tables, cfg)  # enemy hit; expiry tick at boundary
                 self.assertEqual(0.0, _st(state, "power_mod"))
                 self.assertEqual(0.0, _st(state, "punishment_accum"))
                 self.assertEqual(0.0, _st(state, "punishment_cap"))
-                state = step(state, _acts(cfg, cfg.spells, 0, 0, 0),
-                             tables, cfg)  # later hit feeds nothing
-                self.assertEqual(0.0, _st(state, "punishment_accum"))
+                # (Step count preserved vs the pre-damageorder version:
+                # the hit above lands while rounds==1 and the boundary
+                # tick clears it, subsuming the former separate
+                # post-expiry hit -- an extra step would flip parity.)
                 state = step(state, _acts(cfg, 0, 1, cfg.spells, 0),
                              tables, cfg)
                 self.assertEqual(5000.0 - 310.0, _hp(state, 1),
