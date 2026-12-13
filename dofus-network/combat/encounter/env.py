@@ -193,7 +193,10 @@ class Config:
     # Faithful per-hit erosion (w49-erosionimpl; scout REPORT.md §1):
     # every hit's HP-bound loss permanently lowers the victim's effective
     # max HP by clamp((10 + bonus776)/100, 0, 0.50) of that loss, for the
-    # fight. Default True: the real game always erodes and no shipped pack
+    # fight. Touch rule (w49-erosiontouch): cast-site bookings price that
+    # loss against BASE (equipment) resist only (`res` state), ignoring
+    # spell-granted `resist_mod` buffs and shield absorption.
+    # Default True: the real game always erodes and no shipped pack
     # carries a marker that could gate it (builders emit no 776 table), so
     # legacy boards get base erosion too. `erosion=False` reproduces the
     # pre-erosion fight bit for bit (no erosion state is created).
@@ -1487,15 +1490,20 @@ def _collision_pay(caster_level, push_bonus, push_reduction, force, chain_index)
     return jnp.trunc(jnp.maximum(base * force / denom, 0.0))
 
 
-def _apply_grid_collision(hp, shield, res, rows, tgt, collided, team=None):
-    """Flat slide-collision damage to the pushed/slid actor, once per slide:
+def _apply_grid_collision(hp, shield, res, rows, tgt, collided, team=None,
+                          res_base=None):
+    """Flat LEGACY slide-collision damage (boards with no actor `level`
+    state) to the pushed/slid actor, once per slide:
     _GRID_COLLISION_DAMAGE neutral through the victim's neutral resistance
     (S1 floor at power 0, then the shield pool, exactly like a normal hit
     -- see the constant's declaration for its source; the magnitude stays
     the flat-50 placeholder, the client collision formula is a separate
     task). The player resist cap applies when `team` is given (team-0
-    victims cap at 50%, w49-damageorder). `shield` is None on boards
-    without the shield table. Returns (hp, shield)."""
+    victims cap at 35%, w49-damageorder). Level-carrying boards pay
+    `_collision_pay` instead. `shield` is None on boards
+    without the shield table. Returns (hp, shield, pay_base): `pay_base`
+    is the same flat pay priced against BASE resist (`res_base`) through
+    the same staged factors (w49-erosiontouch), for erosion booking."""
     neutral_resist = _element_resist(
         res, tgt, jnp.zeros((hp.shape[0],), dtype=jnp.int32))
     if team is not None:
@@ -1507,12 +1515,30 @@ def _apply_grid_collision(hp, shield, res, rows, tgt, collided, team=None):
                                     0.0, neutral_resist),
                                 0.0),
                     0.0)
+    # Touch erosion booking (w49-erosiontouch): the same flat pay priced
+    # against BASE resist (`res_base`, the raw `res` state) when handed
+    # in, else the payout itself. Pre-shield by construction.
+    if res_base is not None:
+        base_neutral = _element_resist(
+            res_base, tgt, jnp.zeros((hp.shape[0],), dtype=jnp.int32))
+        if team is not None:
+            base_neutral = _cap_player_resist(
+                base_neutral, _gather_target(team, tgt) == 0)
+        pay_base = jnp.where(collided,
+                             jnp.maximum(_dmg_final(
+                                             _dmg_powered(
+                                                 _GRID_COLLISION_DAMAGE, 0.0),
+                                             0.0, base_neutral),
+                                         0.0),
+                             0.0)
+    else:
+        pay_base = pay
     hp = at(hp)[rows, tgt].add(-pay)
     if shield is not None:
         s_abs = jnp.minimum(pay, shield[rows, tgt])
         hp = at(hp)[rows, tgt].add(s_abs)
         shield = at(shield)[rows, tgt].set(shield[rows, tgt] - s_abs)
-    return hp, shield
+    return hp, shield, pay_base
 
 
 def _grid_slide(ctx, cell, i, tgt, push, landed, alive, team=None,
@@ -2842,7 +2868,7 @@ def _aura_inside(grid, cell, aura, team, hp):
 
 def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
                res_eff, eff_max, tables, eroded=None, erosion_bonus=None,
-               contrat_source=None, contrat_rounds=None):
+               contrat_source=None, contrat_rounds=None, heals_flat=None, res_base=None):
     """Pay every not-yet-triggered (source, victim) pair whose victim
     is a candidate and stands effectively inside the source's aura.
 
@@ -2853,9 +2879,12 @@ def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
     Enemy-of-source victims take the damage vector priced
     source-power vs victim-resist for the aura element (floor,
     shield-absorbed once, Contrat x1.05 where gated); allied victims
-    take the heal vector priced on the fire/heal power slot, as
-    shield points when a shield pool exists (the 1040 shield block)
-    else HP, capped at the effective max. Marks the once-set.
+    take the heal vector priced on the source's INT-only heal stat
+    (the `_heal_stat_row` derivation: fire slot minus slot 0, scalar
+    rows read themselves) plus the regime flat heal bonus once per
+    positive pair on vec boards (`heals_flat`, the direct-heal rule),
+    as shield points when a shield pool exists (the 1040 shield
+    block) else HP, capped at the effective max. Marks the once-set.
     `candidates` [B, N] is the caller's victim gate (landing sweep /
     turn-start sweep / explicit 3069 cast)."""
     (active, radius, base_radius, anchor, detached, elem, spell_slot,
@@ -2891,8 +2920,15 @@ def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
     src_idx = jnp.broadcast_to(jnp.arange(n)[None, :], (batch, n))
     elem_c = jnp.clip(elem, 0, 4)
     pwr_d = _zone_power(power_eff, src_idx, elem_c)
-    pwr_h = _zone_power(power_eff, src_idx,
-                        jnp.full_like(elem_c, _HEAL_POWER_INDEX))
+    if power_eff.ndim == 3:
+        # Per-source `_heal_stat_row` (w49-foldfix2): heals scale on the
+        # INT element stat alone (fire slot minus the slot-0 power
+        # anchor), never on the folded fire slot incl. %power.
+        pwr_h = jnp.maximum(power_eff[:, :, _HEAL_POWER_INDEX]
+                            - power_eff[:, :, 0], 0.0)
+    else:
+        pwr_h = _zone_power(power_eff, src_idx,
+                            jnp.full_like(elem_c, _HEAL_POWER_INDEX))
     if res_eff.ndim == 3:
         res_expand = jnp.broadcast_to(res_eff[:, None, :, :],
                                       (batch, n, n, 5))
@@ -2910,6 +2946,28 @@ def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
         _dmg_final(_dmg_powered(raw_dmg, pwr_d[:, :, None]), 0.0,
                    _cap_player_resist(res_sv, team[:, None, :] == 0)),
         0.0), 0.0)
+    # Touch erosion booking (w49-erosiontouch): the same payload priced
+    # against BASE resist, pre-shield, when `res_base` is handed in.
+    # Staged mirror parity (w49-damageorder): S1 floor after power and
+    # the S6 trunc wrap the base twin exactly once, with only the
+    # resist source swapped (cap applied to the base resist as well).
+    pay_sv_base = None
+    if res_base is not None:
+        if res_base.ndim == 3:
+            _rb_expand = jnp.broadcast_to(res_base[:, None, :, :],
+                                          (batch, n, n, 5))
+            res_sv_base = jnp.take_along_axis(
+                _rb_expand,
+                jnp.broadcast_to(elem_c[:, :, None, None], (batch, n, n, 1)),
+                axis=3)[..., 0]
+        else:
+            res_sv_base = jnp.broadcast_to(res_base[:, None, :],
+                                           (batch, n, n))
+        pay_sv_base = jnp.where(fire & is_enemy, jnp.maximum(
+            _dmg_final(_dmg_powered(raw_dmg, pwr_d[:, :, None]), 0.0,
+                       _cap_player_resist(res_sv_base,
+                                          team[:, None, :] == 0)),
+            0.0), 0.0)
     if contrat_source is not None:
         # Contrat x1.05, glyph/trap precedent: gated when the
         # victim's Contract source sits on the aura source's team.
@@ -2920,10 +2978,22 @@ def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
                  & (cs_team == team[:, :, None]))
         pay_sv = jnp.where(fire & is_enemy & gated, jnp.floor(
             pay_sv * (100.0 + CONTRAT_SPELL_RESIST_PCT) / 100.0), pay_sv)
+        if pay_sv_base is not None:
+            pay_sv_base = jnp.where(fire & is_enemy & gated, jnp.floor(
+                pay_sv_base * (100.0 + CONTRAT_SPELL_RESIST_PCT) / 100.0),
+                pay_sv_base)
     pay_v = jnp.sum(pay_sv, axis=1)
+    pay_v_base = (jnp.sum(pay_sv_base, axis=1)
+                  if pay_sv_base is not None else pay_v)
     heal_sv = jnp.where(fire & ~is_enemy, jnp.maximum(
         jnp.floor(raw_heal * (100.0 + pwr_h[:, :, None]) / 100.0), 0.0),
         0.0)
+    if heals_flat is not None:
+        # Flat heal bonus once per positive (source, victim) pair,
+        # mirroring the direct-heal `heals` rule on vec boards.
+        heal_sv = heal_sv + jnp.where(
+            fire & ~is_enemy & (raw_heal > 0.0),
+            heals_flat[:, :, None], 0.0)
     gain_v = jnp.sum(heal_sv, axis=1)
     hp_pre = hp
     if shield is not None:
@@ -2936,8 +3006,10 @@ def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
         hp = hp - pay_v + gain_v
         hp = jnp.where(gain_v > 0.0, jnp.minimum(hp, eff_max), hp)
     if eroded is not None:
-        eroded = _erode_vec(eroded, erosion_bonus,
-                            jnp.maximum(hp_pre - hp, 0.0))
+        # Touch booking: pre-shield base-resist pay (w49-erosiontouch).
+        # The old hp_pre-hp delta booked the post-shield, heal-netted
+        # fall, under-eroding shielded victims outright.
+        eroded = _erode_vec(eroded, erosion_bonus, pay_v_base)
     triggered = triggered | fire
     aura = (active, radius, base_radius, anchor, detached, elem,
             spell_slot, spell_id, stride, blocks, rounds, triggered)
@@ -2981,7 +3053,7 @@ def _aura_cast_apply(grid, cell, hp, shield, aura, tables, team,
                      power_eff, res_eff, eff_max, rows, i, tgt, f, legal,
                      spell_idx, carried_by, eroded=None,
                      erosion_bonus=None, contrat_source=None,
-                     contrat_rounds=None):
+                     contrat_rounds=None, heals_flat=None, res_base=None):
     """One landed (legal) cast's aura arms at caster slot `i`: spawn
     (kind 1, anchored at the caster's cell), resize (2), element
     (3), detach/recall toggle (4), reset (5), explicit 3069 trigger
@@ -3062,7 +3134,9 @@ def _aura_cast_apply(grid, cell, hp, shield, aura, tables, team,
     hp, shield, aura, eroded = _aura_fire(
         hp, shield, aura, grid, cell, team, cand, power_eff, res_eff,
         eff_max, tables, eroded=eroded, erosion_bonus=erosion_bonus,
-        contrat_source=contrat_source, contrat_rounds=contrat_rounds)
+        contrat_source=contrat_source, contrat_rounds=contrat_rounds,
+        heals_flat=heals_flat,
+        res_base=res_base)
     # Push-out (7) / pull-in (8) of an inside target.
     (active, radius, base_radius, anchor, detached, elem, spell_slot,
      spell_id, stride, blocks, rounds, triggered) = aura
@@ -3088,7 +3162,9 @@ def _aura_cast_apply(grid, cell, hp, shield, aura, tables, team,
         row_valid[:, None] & (hp > 0.0) & legal[:, None], power_eff,
         res_eff, eff_max,
         tables, eroded=eroded, erosion_bonus=erosion_bonus,
-        contrat_source=contrat_source, contrat_rounds=contrat_rounds)
+        contrat_source=contrat_source, contrat_rounds=contrat_rounds,
+        heals_flat=heals_flat,
+        res_base=res_base)
     return hp, shield, aura, cell, eroded
 
 
@@ -3253,6 +3329,33 @@ def initial_state(spec: Dict[str, jax.Array],
             jnp.asarray(spec["push_reduction"], dtype=jnp.float32)
             if "push_reduction" in spec
             else jnp.zeros((batch, cfg.n_actors), dtype=jnp.float32))
+    # Regime flat stats (w49-foldfix): carried spec keys `heals` (flat
+    # heal bonus, client healBonus) and `fixed_damage` (flat damage added
+    # pre-resist after the power multiplier) ride into state only when the
+    # pack carries them, so legacy boards create no keys and play
+    # bit-identical. `crit_chance`/`crit_damage` are carried-only by the
+    # same packs with NO consumer here (deferred v19 regime, traced
+    # w49-foldfix): Touch crit is additive per spell -- p = 0 if the
+    # spell's base cp is 0 else (cp + gear crit_chance), no 50% cap --
+    # and the pricing seam already implements exactly that
+    # (`live_adapter._crit_probability`: `0 if cp==0 else
+    # clamp(cp+bonus,1,100)/100`, bonus = caster_ctx critical_hit),
+    # but no generated-pack path ever injects the regime crit stats
+    # into caster_ctx (GE fighters carry no crit fields -> bonus 0;
+    # BD `_spell_row` prices normal effects only, no crit tier), so
+    # shipped EVs are spell-cp-only (weapon 5.65 = .95*5.5+.05*8.5).
+    # Env runtime has no crit roll (the sequential stochastic branch
+    # rolls inside crit-blended bounds only). Wiring needs builder ctx
+    # injection (with the weapon row excluded -- weapon crit damage =
+    # its own flat bonus, generic-CD applicability Poutch-open (a), so
+    # weapon pricing stays exactly at base) or seeded per-cast rolls
+    # in EV mode through the PPO scan. Named dead fields until then;
+    # distortion acknowledged, not silent.
+    if "heals" in spec:
+        state["heals"] = jnp.asarray(spec["heals"], dtype=jnp.float32)
+    if "fixed_damage" in spec:
+        state["fixed_damage"] = jnp.asarray(spec["fixed_damage"],
+                                            dtype=jnp.float32)
     if getattr(cfg, "erosion", True):
         # Per-fighter permanent erosion for this fight (see EROSION_TABLES):
         # `erosion_total` only ever grows, the effective ceiling is derived
@@ -4093,9 +4196,14 @@ def erosion_rate(bonus):
 def _eff_max(max_hp, eroded):
     """Effective HP ceiling for a fighter: base max minus the permanent
     erosion accumulated this fight (`erosionLifePoints = baseMax -
-    effectiveMax`, script.js:86649), floored at 0. Base `max_hp` is
-    never mutated; every caller derives the ceiling from `eroded`."""
-    return jnp.maximum(max_hp - eroded, 0.0)
+    effectiveMax`, script.js:86649), floored at 1. Base `max_hp` is
+    never mutated; every caller derives the ceiling from `eroded`.
+    Touch floor (w49-erosiontouch): erosion NEVER kills -- the
+    effective max can be cut to 1 but never to (or below) 0, so a
+    lethal damage hit is always required to finish the target.
+    (script.js has no such floor -- it is a damage preview, and
+    `effectiveMaxLifePoints` there is server/state-derived.)"""
+    return jnp.maximum(max_hp - eroded, 1.0)
 
 
 def _erode_at(eroded, bonus, rows, tgt, loss):
@@ -4109,7 +4217,13 @@ def _erode_at(eroded, bonus, rows, tgt, loss):
     erodes too; the client preview Q never sees the shield). Not
     capped at the victim's remaining HP -- a killing blow erodes by
     its full presented loss, exactly as the nominal `dealt` the rest
-    of the cast arithmetic already carries."""
+    of the cast arithmetic already carries. Touch rule
+    (w49-erosiontouch): at the cast-site bookings the loss handed in
+    is repriced against BASE (equipment) resist only -- the raw
+    `res` state, ignoring spell-granted resist buffs (`resist_mod`)
+    and shield absorption -- so a buffed/shielded victim erodes as
+    if unbuffed. (Zone-segment and stored DOT-tick bookings still
+    reconstruct the effective-resist nominal; see those sites.)"""
     rate = erosion_rate(bonus[rows, tgt])
     return at(eroded)[rows, tgt].add(rate * jnp.maximum(loss, 0.0))
 
@@ -4126,9 +4240,15 @@ def _erode_vec(eroded, bonus, loss):
 def _cap_at_eff(hp, max_hp, eroded, rows, tgt):
     """Clamp slot `tgt`'s (`[B]` indices) current HP to its ceiling
     after this hit's erosion: heals and shield restores in the same
-    cast cannot sit above the lowered bar."""
+    cast cannot sit above the lowered bar. Touch floor
+    (w49-erosiontouch): a still-living fighter (cur > 0 before the
+    clamp) is never clamped below 1 -- erosion alone cannot kill;
+    a cur already at/below 0 (damage kill) stays dead."""
     eff_t = _eff_max(max_hp[rows, tgt], _gather_target(eroded, tgt))
-    return at(hp)[rows, tgt].set(jnp.minimum(hp[rows, tgt], eff_t))
+    cur = hp[rows, tgt]
+    capped = jnp.minimum(cur, eff_t)
+    capped = jnp.where(cur > 0.0, jnp.maximum(capped, 1.0), capped)
+    return at(hp)[rows, tgt].set(capped)
 
 
 def _rmax_eff(rmax, rmin, can_boost, spell_id, range_mod_c, spell_mod_c,
@@ -4354,13 +4474,24 @@ def _power_for(power: jax.Array, i: int, element: jax.Array) -> jax.Array:
     return _power_row_pick(power[:, i], element)
 
 
+def _heal_stat_row(power_row: jax.Array) -> jax.Array:
+    """One actor row's heal-scaling element stat (%): scalar rows read
+    themselves (legacy heal unchanged); per-element rows read the
+    fire/intelligence slot minus slot 0. Slot 0 anchors the scalar power
+    base on folded rows (150) and is 0 on budget-split rows, so the
+    difference is the fire element stat alone -- heals scale on the
+    element stat, not on %power (client `_getComputedHealDamages`:
+    floor(heal*(100+stat)/100) + healBonus, stat = heal element's stat,
+    int by default)."""
+    if power_row.ndim == 1:
+        return power_row
+    return jnp.maximum(
+        power_row[:, _HEAL_POWER_INDEX] - power_row[:, 0], 0.0)
+
+
 def _heal_power(power: jax.Array, i: int) -> jax.Array:
-    """Actor ``i``'s healing power (%): the fire/intelligence slot of a
-    per-element vector, the scalar itself on a legacy board."""
-    row = power[:, i]
-    if row.ndim == 1:
-        return row
-    return row[:, _HEAL_POWER_INDEX]
+    """Actor ``i``'s heal-scaling stat (see `_heal_stat_row`)."""
+    return _heal_stat_row(power[:, i])
 
 
 def _power_row_elems(power_row: jax.Array) -> jax.Array:
@@ -4439,7 +4570,7 @@ def _dmg_final(powered: jax.Array, flat, res: jax.Array) -> jax.Array:
 
 
 def _price_damage(base: jax.Array, power: jax.Array, res: jax.Array,
-                  flat=0.0, player=None, mult_pct=None) -> jax.Array:
+                  flat=0.0, player=None, mult_pct=None, fixed=None) -> jax.Array:
     """One scalar-element hit through the client stages S1/S5/S6
     (S2/S3 are identities on env boards: no efficiency or combo columns;
     crit is inside the EV base). `mult_pct` [B] (percent factor,
@@ -4447,10 +4578,16 @@ def _price_damage(base: jax.Array, power: jax.Array, res: jax.Array,
     the S1-floored amount BEFORE the flat reduction and resist %, with
     no truncation of its own (the S6 trunc in `_dmg_final` is the one
     final truncation). `flat` is the target's element flat reduction
-    (0 on boards carrying none)."""
+    (0 on boards carrying none). `fixed` (w49-foldfix regime flat
+    damage, [B] or scalar) is added after the S1 floor and the dealt
+    multiplier, before the flat reduction/resist -- the `_rule_cast`
+    order both twins already use; None (every legacy board) leaves the
+    staged expression verbatim, so legacy boards stay bit-identical."""
     powered = _dmg_powered(base, power)
     if mult_pct is not None:
         powered = powered * mult_pct / 100.0
+    if fixed is not None:
+        powered = powered + fixed
     return _dmg_final(powered, flat,
                       _cap_player_resist(res, player))
 
@@ -4467,27 +4604,49 @@ def _price_steal(base: jax.Array, power: jax.Array, res: jax.Array,
 
 def _elem_priced(dmg_vec: jax.Array, power_vec: jax.Array,
                 res_vec: jax.Array, flat_vec=None,
-                player=None, mult_pct=None) -> jax.Array:
+                player=None, mult_pct=None, fixed_vec=None) -> jax.Array:
     """Per-element priced damage [B, 5] through the client stages:
     S1 floor per element, dealt multiplier at S4 (pre-resist/pre-flat,
     client :86726) when `mult_pct` [B] (percent factor, 100 = identity)
-    is given, then that element's flat reduction (floor 0), the
-    (player Touch-capped) resist %, and the S6 truncation. A
-    mono-element vector takes exactly the scalar line's arithmetic."""
+    is given, then the regime fixed damage `fixed_vec` [B, 5]
+    (w49-foldfix, added pre-resist after power/mult -- the scalar
+    `_price_damage` order), then that element's flat reduction
+    `flat_vec` (floor 0), the (player Touch-capped) resist %, and the
+    S6 truncation. A mono-element vector takes exactly the scalar
+    line's arithmetic. `flat_vec` keeps the damageorder meaning
+    (flat REDUCTION, subtracted in `_dmg_final`); foldfix's fixed
+    adder rides `fixed_vec`, composed exactly once after the single
+    S1 `_dmg_powered` fold of `power_vec` (the env-side folded row)."""
     flat = 0.0 if flat_vec is None else flat_vec
     powered = _dmg_powered(dmg_vec, power_vec)
     if mult_pct is not None:
         powered = powered * mult_pct[:, None] / 100.0
+    if fixed_vec is not None:
+        powered = powered + fixed_vec
     return _dmg_final(powered, flat,
                       _cap_player_resist(res_vec, player))
 
 
 def _elem_total(dmg_vec: jax.Array, power_vec: jax.Array,
                 res_vec: jax.Array, flat_vec=None,
-                player=None, mult_pct=None) -> jax.Array:
-    """Summed per-element damage [B] (staged pricing per element, then sum)."""
+                player=None, mult_pct=None, flat=None) -> jax.Array:
+    """Summed per-element damage [B] (staged pricing per element, then sum).
+    `flat` [B] is the regime fixed damage (w49-foldfix): distributed
+    over the elements in proportion to their S1-powered (and
+    dealt-multiplier-scaled) raw damage, the `_rule_cast` share rule,
+    then priced via `fixed_vec`; a mono-element cast pays exactly the
+    scalar pre-resist flat. None leaves the damageorder sum verbatim."""
+    if flat is None:
+        return jnp.sum(_elem_priced(dmg_vec, power_vec, res_vec, flat_vec,
+                                    player, mult_pct), axis=1)
+    powered = _dmg_powered(dmg_vec, power_vec)
+    if mult_pct is not None:
+        powered = powered * mult_pct[:, None] / 100.0
+    total = jnp.sum(powered, axis=1)
+    share = powered / jnp.where(total > 0.0, total, 1.0)[:, None]
     return jnp.sum(_elem_priced(dmg_vec, power_vec, res_vec, flat_vec,
-                                player, mult_pct), axis=1)
+                                player, mult_pct,
+                                fixed_vec=share * flat[:, None]), axis=1)
 
 
 def _vec_or_scalar(vec_total: jax.Array, scalar_total: jax.Array,
@@ -4506,7 +4665,8 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
                shield=None, eroded=None, erosion_bonus=None,
                contrat_mult=None, flat_red=None,
                dealt_mult_pct=None,
-               received_mult_pct=None):
+               received_mult_pct=None, caster_heals_flat=None,
+               caster_fixed_flat=None, res_base=None):
     """One landed cast's boss-rule physics, applied at the point of the event.
 
     Only called when the state carries `rule_kind`; the no-rule path keeps the
@@ -4535,6 +4695,16 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
     strip_val = jnp.take_along_axis(strip_row, safe_e[:, None], axis=1)[:, 0]
     resist = resist - strip_val
     resist = jnp.where(vulnerable, 0.0, resist)
+    # Touch erosion booking (w49-erosiontouch): parallel BASE-resist
+    # pricing (equipment `res_base` only -- no strip, no spell-granted
+    # resist_mod fold; a vulnerable window still zeroes it, that is a
+    # rule window state, not a resist buff). None -> the bookings below
+    # keep the effective-resist nominal verbatim (legacy callers).
+    if res_base is not None:
+        resist_base = _element_resist(res_base, tgt, f["element"])
+        resist_base = jnp.where(vulnerable, 0.0, resist_base)
+    else:
+        resist_base = resist
 
     # Flat reduction applies to the power-scaled damage before resistance,
     # through the client stages (w49-damageorder): S1 floor after power,
@@ -4548,8 +4718,7 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
     char_flat_vec = (0.0 if flat_red is None
                      else _gather_target(flat_red, tgt))
     dmg_power = _power_row_pick(power_i, f["element"])
-    heal_power = (power_i if power_i.ndim == 1
-                  else power_i[:, _HEAL_POWER_INDEX])
+    heal_power = _heal_stat_row(power_i)
     if f.get("damage_elem") is not None:
         # Per-element twin of the scalar below: each element's raw damage
         # scales by its own power slot (S1-floored), takes its own
@@ -4571,6 +4740,10 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
             raw_vec = raw_vec * dealt_mult_pct[:, None] / 100.0
         total_raw = jnp.sum(raw_vec, axis=1)
         share = raw_vec / jnp.where(total_raw > 0.0, total_raw, 1.0)[:, None]
+        if caster_fixed_flat is not None:
+            # Fixed damage (w49-foldfix): distributed by the same raw
+            # shares, pre-resist, before the rule flat reduction below.
+            raw_vec = raw_vec + share * caster_fixed_flat[:, None]
         raw_vec = jnp.where(
             (kind_t == _R_FLAT)[:, None],
             jnp.maximum(raw_vec - share * p1t[:, None], 0.0), raw_vec)
@@ -4578,31 +4751,51 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         damage = jnp.sum(_dmg_final(raw_vec, 0.0,
                                     _cap_player_resist(res_vec, tgt_player)),
                          axis=1)
+        if res_base is not None:
+            res_vec_base = _gather_target(res_base, tgt)
+            res_vec_base = jnp.where(vulnerable[:, None], 0.0, res_vec_base)
+            damage_base = jnp.sum(
+                _dmg_final(raw_vec, 0.0,
+                           _cap_player_resist(res_vec_base, tgt_player)),
+                axis=1)
+        else:
+            damage_base = damage
     else:
         char_flat = (0.0 if flat_red is None else _element_resist(
             flat_red, tgt, f["element"]))
         raw = _dmg_powered(f["damage"], dmg_power)
         if dealt_mult_pct is not None:
             raw = raw * dealt_mult_pct / 100.0
+        if caster_fixed_flat is not None:
+            raw = raw + caster_fixed_flat
         raw = jnp.where(kind_t == _R_FLAT, jnp.maximum(raw - p1t, 0.0), raw)
         damage = _dmg_final(raw, char_flat,
                             _cap_player_resist(resist, tgt_player))
+        damage_base = _dmg_final(
+            raw, char_flat, _cap_player_resist(resist_base, tgt_player))
 
     # Phase damage is the caster's own outgoing multiplier while its life is low.
     kind_c = rule_kind[:, caster]
     ratio_c = hp[rows, caster] / jnp.maximum(max_hp[rows, caster], 1.0)
     phase = (kind_c == _R_PHASE) & (ratio_c < rule_p1[:, caster])
     damage = jnp.where(phase, damage * rule_p2[:, caster], damage)
+    damage_base = jnp.where(phase, damage_base * rule_p2[:, caster],
+                            damage_base)
     if received_mult_pct is not None:
         # Received multiplier post-resist (client :87160), floored once
         # like the scalar path's generic factor below.
         damage = jnp.floor(damage * received_mult_pct / 100.0)
+        damage_base = jnp.floor(damage_base * received_mult_pct / 100.0)
     if contrat_mult is not None:
         # Contrat x1.05 post-resist on the priced rule damage (floored
         # once at the hit below, like the scalar path).
         damage = jnp.floor(damage * contrat_mult / 100.0)
+        damage_base = jnp.floor(damage_base * contrat_mult / 100.0)
 
     heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
+    if caster_heals_flat is not None:
+        # Flat heal bonus (client healBonus, only on a positive base).
+        heal = heal + jnp.where(f["heal"] > 0.0, caster_heals_flat, 0.0)
     hit = jnp.where(landed & ~invuln, jnp.maximum(damage, 0.0), 0.0)
     mend = jnp.where(legal & f["ally"], heal, 0.0)
 
@@ -4612,14 +4805,22 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
     heal_hit = (kind_t == _R_HEAL_ON_HIT) & landed & ~invuln & (hit > 0.0) & on_cycle
     hit = jnp.where(heal_hit, 0.0, hit)
     mend = mend + jnp.where(heal_hit, p2t, 0.0)
+    # Base-resist twin of the hit above (Touch booking only; the payout
+    # `hit` is untouched). Heal-on-hit zeroes it on the same mask.
+    hit_base = jnp.where(landed & ~invuln, jnp.maximum(damage_base, 0.0), 0.0)
+    hit_base = jnp.where(heal_hit, 0.0, hit_base)
 
     # Bodyguard: a fraction of the damage reaching the actor is rerouted to the
     # alive enemy with the highest HP (reroute is computed before the pool absorbs).
     redir = jnp.where((kind_t == _R_BODYGUARD) & (hit > 0.0), hit * p1t, 0.0)
+    redir_base = jnp.where((kind_t == _R_BODYGUARD) & (hit_base > 0.0),
+                           hit_base * p1t, 0.0)
     hit = hit - redir
+    hit_base = hit_base - redir_base
     enemy_of_t = (team != tgt_team[:, None]) & alive
     guard_idx = jnp.argmax(jnp.where(enemy_of_t, hp, -1.0), axis=1)
     redir = jnp.where(jnp.any(enemy_of_t, axis=1), redir, 0.0)
+    redir_base = jnp.where(jnp.any(enemy_of_t, axis=1), redir_base, 0.0)
 
     hp_in = hp
     if has_summons:
@@ -4645,9 +4846,11 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
             pool_bodies = at(pool_bodies)[rows, tgt].set(
                 jnp.where(wiped, 0.0, bodies))
         dealt = hit - absorb
+        _rpool_abs = absorb
     else:
         hp = at(hp)[rows, tgt].add(mend - hit)
         dealt = hit
+        _rpool_abs = jnp.zeros_like(hit)
     dealt_pre_shield = dealt
     if shield is not None:
         # The target's own shield pool absorbs what the swarm let through,
@@ -4668,8 +4871,14 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         # is already its pre-shield nominal). The mend half of this
         # cast (ally heal / heal-on-hit) is then capped at the lowered
         # ceiling, exactly like the non-rule cast site.
-        eroded = _erode_at(eroded, erosion_bonus, rows, tgt, dealt_pre_shield)
-        eroded = _erode_at(eroded, erosion_bonus, rows, guard_idx, redir)
+        # Touch booking (w49-erosiontouch): base-resist twin of the
+        # pre-shield nominal -- `hit_base` less the guard reroute and
+        # less the summon-pool share the swarm actually absorbed.
+        # With no `res_base` handed in this is `dealt_pre_shield`
+        # verbatim (hit_base tracked the payout hit).
+        eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
+                           jnp.maximum(hit_base - _rpool_abs, 0.0))
+        eroded = _erode_at(eroded, erosion_bonus, rows, guard_idx, redir_base)
         hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
     hp = at(hp)[rows, guard_idx].add(-redir)
 
@@ -4678,7 +4887,10 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
               & ((p3t == 0.0) | (jnp.mod(rf, 2.0) == jnp.mod(p3t, 2.0))))
     _refl = jnp.where(active, dealt * p2t, 0.0)
     # Reflect bypasses the caster's shield in this code (direct HP
-    # subtraction), so `_refl` is already its pre-shield nominal.
+    # subtraction), so `_refl` is already its pre-shield nominal. No
+    # resist is priced on the caster for reflect, so the Touch
+    # base-resist repricing does not apply to this booking (its
+    # magnitude still stems from the target's post-shield `dealt`).
     hp = at(hp)[rows, caster].add(-_refl)
     if eroded is not None:
         eroded = _erode_at(eroded, erosion_bonus, rows, caster, _refl)
@@ -4941,6 +5153,13 @@ def step(state: Dict[str, jax.Array],
     batch = hp.shape[0]
     rows = jnp.arange(batch)
     pass_index = cfg.spells
+    # Regime flat stats (w49-foldfix): fixed damage binds on any board
+    # carrying the spec key; the flat heal bonus binds only on vec-power
+    # boards (scalar boards keep the legacy heal expression verbatim).
+    fixed_flat_state = state.get("fixed_damage")
+    has_fixed_flat = fixed_flat_state is not None
+    heals_flat_state = state.get("heals")
+    has_heals_flat = heals_flat_state is not None and power.ndim == 3
     # Timed characteristic reductions. Absent from a state that predates them, and zero is exactly
     # the arithmetic the old refill assumed, so boards without the columns cannot drift.
     ap_mod = state.get("ap_mod", jnp.zeros_like(ap))
@@ -5487,7 +5706,9 @@ def step(state: Dict[str, jax.Array],
                     tables, eroded=eroded if has_erosion else None,
                     erosion_bonus=(erosion_bonus if has_erosion else None),
                     contrat_source=(contrat_source if has_contrat else None),
-                    contrat_rounds=(contrat_rounds if has_contrat else None))
+                    contrat_rounds=(contrat_rounds if has_contrat else None),
+                    heals_flat=(heals_flat_state if has_heals_flat else None),
+                    res_base=res)
                 if has_erosion:
                     eroded = _aer
                 if has_shield:
@@ -5524,6 +5745,12 @@ def step(state: Dict[str, jax.Array],
         # amount is computed once; only legality and the target's life are
         # re-read on each repetition.
         resist = _element_resist(res_eff, tgt, f["element"])
+        # Touch erosion booking (w49-erosiontouch): BASE (equipment)
+        # resist twin of the payout resist -- raw `res` state only,
+        # spell-granted `resist_mod` excluded. `damage_base` below
+        # mirrors every payout factor (power, dealt/received mults,
+        # Contrat) with only this resist source swapped.
+        resist_base = _element_resist(res, tgt, f["element"])
         _cmult = (_contrat_mult(contrat_source, contrat_rounds, team,
                                 rows, tgt, i)
                   if has_contrat else None)
@@ -5572,9 +5799,15 @@ def step(state: Dict[str, jax.Array],
             # (:87160, applied below) -- see MULT_TABLES.
             _epct, _spct = _mult_factors(dealt_mult, received_mult, dist,
                                          rows, i, tgt)
-        scalar_damage = _price_damage(base_dmg, spell_power, resist,
-                                      flat_scalar, tgt_player,
-                                      mult_pct=_epct)
+        scalar_damage = _price_damage(
+            base_dmg, spell_power, resist, flat_scalar, tgt_player,
+            mult_pct=_epct,
+            fixed=fixed_flat_state[:, i] if has_fixed_flat else None)
+        scalar_damage_base = _price_damage(base_dmg, spell_power,
+                                           resist_base, flat_scalar,
+                                           tgt_player, mult_pct=_epct,
+                                           fixed=fixed_flat_state[:, i]
+                                           if has_fixed_flat else None)
         if f["damage_elem"] is not None:
             # Per-element pricing (see DAMAGE_ELEM_TABLES): each nonzero
             # element prices through the same stages against its own
@@ -5595,18 +5828,33 @@ def step(state: Dict[str, jax.Array],
             damage = _vec_or_scalar(
                 _elem_total(_dmg_elem, _power_for_elems(power_eff, i),
                             _gather_target(res_eff, tgt), flat_vec, tgt_player,
-                            mult_pct=_epct),
+                            mult_pct=_epct,
+                            flat=fixed_flat_state[:, i] if has_fixed_flat
+                            else None),
                 scalar_damage, f["damage_elem"])
+            damage_base = _vec_or_scalar(
+                _elem_total(_dmg_elem, _power_for_elems(power_eff, i),
+                            _gather_target(res, tgt), flat_vec, tgt_player,
+                            mult_pct=_epct,
+                            flat=fixed_flat_state[:, i] if has_fixed_flat
+                            else None),
+                scalar_damage_base, f["damage_elem"])
         else:
             damage = scalar_damage
+            damage_base = scalar_damage_base
         if _spct is not None:
             damage = jnp.floor(damage * _spct / 100.0)
+            damage_base = jnp.floor(damage_base * _spct / 100.0)
         if _cmult is not None:
             # Contrat x1.05, post-resist (effect 2814; see CONTRAT_*):
             # floored once after the per-element floors, the client's
             # applyMultiplier-then-truncate order.
             damage = jnp.floor(damage * _cmult / 100.0)
+            damage_base = jnp.floor(damage_base * _cmult / 100.0)
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
+        if has_heals_flat:
+            heal = heal + jnp.where(f["heal"] > 0.0,
+                                    heals_flat_state[:, i], 0.0)
         # Steal heal-back (82/91-95/1207): 50% of the steal component's
         # post-resist damage, capped at missing HP, paid to the caster. The
         # steal component is priced apart (spell_steal_damage) so it does not
@@ -5634,9 +5882,15 @@ def step(state: Dict[str, jax.Array],
                 # caster's own power slot, the caster's own per-element
                 # resistance/flat and the player cap on the caster, then
                 # sum -- the damage_elem path, power from the target row.
+                # Touch erosion base twin mirrors the stages with BASE
+                # resist swapped (res[:, i] in place of res_eff[:, i]).
                 self_damage = _elem_total(
                     f["self_damage_elem"], _power_row_elems(tgt_power),
                     res_eff[:, i],
+                    None if flat_red is None else flat_red[:, i], self_player)
+                self_damage_base = _elem_total(
+                    f["self_damage_elem"], _power_row_elems(tgt_power),
+                    res[:, i],
                     None if flat_red is None else flat_red[:, i], self_player)
             else:
                 self_resist = _element_resist(
@@ -5645,13 +5899,22 @@ def step(state: Dict[str, jax.Array],
                 self_flat = (0.0 if flat_red is None else _element_resist(
                     flat_red, jnp.full((batch,), i, dtype=jnp.int32),
                     jnp.zeros((batch,), dtype=jnp.int32)))
+                self_resist_base = _element_resist(
+                    res, jnp.full((batch,), i, dtype=jnp.int32),
+                    jnp.zeros((batch,), dtype=jnp.int32))
                 tgt_elem0_power = _power_row_pick(
                     tgt_power, jnp.zeros((batch,), dtype=jnp.int32))
                 self_damage = _price_damage(f["self_damage"], tgt_elem0_power,
                                             self_resist, self_flat, self_player)
-            tgt_heal_power = _power_row_pick(
-                tgt_power, jnp.full((batch,), _HEAL_POWER_INDEX, dtype=jnp.int32))
+                self_damage_base = _price_damage(
+                    f["self_damage"], tgt_elem0_power,
+                    self_resist_base, self_flat, self_player)
+            tgt_heal_power = _heal_stat_row(tgt_power)
             self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_heal_power) / 100.0)
+            if has_heals_flat:
+                self_heal = self_heal + jnp.where(
+                    f["self_heal"] > 0.0,
+                    _gather_target(heals_flat_state, tgt), 0.0)
 
         # Failsafe latch (mirror of the sequential actor_done guard): an
         # illegal first repetition ends this actor's casting for the turn;
@@ -5719,7 +5982,12 @@ def step(state: Dict[str, jax.Array],
                                                 else None), contrat_mult=_cmult,
                                  flat_red=flat_red,
                                  dealt_mult_pct=_epct,
-                                 received_mult_pct=_spct)
+                                 received_mult_pct=_spct,
+                                 caster_heals_flat=(heals_flat_state[:, i]
+                                                    if has_heals_flat else None),
+                                 caster_fixed_flat=(fixed_flat_state[:, i]
+                                                    if has_fixed_flat else None),
+                                 res_base=res)
                 hp = out["hp"]
                 if has_erosion:
                     eroded = out["eroded"]
@@ -5787,8 +6055,14 @@ def step(state: Dict[str, jax.Array],
                     # ceiling stays the owner's BASE max (known
                     # deviation: pools are not eroded). The mend half
                     # is capped at the lowered ceiling.
+                    # Touch (w49-erosiontouch): book the BASE-resist
+                    # twin of the pre-shield nominal (summon-pool share
+                    # excluded as before), not the buffed payout hit.
+                    _hit_base = jnp.where(legal & ~f["ally"],
+                                          jnp.maximum(damage_base, 0.0), 0.0)
                     eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
-                                       hit - pool_absorb)
+                                       jnp.maximum(_hit_base - pool_absorb,
+                                                   0.0))
                     hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
             if has_splash:
                 # Shield Splash (2850/2851): `splash_pct` percent of
@@ -5815,7 +6089,7 @@ def step(state: Dict[str, jax.Array],
                 steal_mend = jnp.where(landed, steal_heal, 0.0)
                 hp = at(hp)[rows, i].set(
                     jnp.minimum(
-                        (jnp.maximum(max_hp[rows, i] - eroded[rows, i], 0.0)
+                        (jnp.maximum(max_hp[rows, i] - eroded[rows, i], 1.0)
                          if has_erosion else max_hp[rows, i]),
                         hp[rows, i] + steal_mend))
             if has_self:
@@ -5831,10 +6105,13 @@ def step(state: Dict[str, jax.Array],
                     # it bypasses shield above, so `self_hit` is its
                     # pre-shield nominal; the net (mend - hit) is then
                     # capped at the lowered ceiling.
-                    eroded = _erode_at(eroded, erosion_bonus, rows, i, self_hit)
+                    eroded = _erode_at(
+                        eroded, erosion_bonus, rows, i,
+                        jnp.where(legal, jnp.maximum(self_damage_base, 0.0),
+                                  0.0))
                     hp = at(hp)[:, i].set(jnp.minimum(
                         hp[:, i],
-                        jnp.maximum(max_hp[rows, i] - eroded[rows, i], 0.0)))
+                        jnp.maximum(max_hp[rows, i] - eroded[rows, i], 1.0)))
             if has_parry:
                 # Triggered parry (see PARRY_TABLES): evaluated on the
                 # pre-arm pool, so this cast's own parry arm below
@@ -6032,6 +6309,18 @@ def step(state: Dict[str, jax.Array],
                     _epay_flat, _epay_res)
                 _epay = jnp.where(landed & (f["eroded_pct"] > 0.0),
                                   jnp.maximum(_epay_nom, 0.0), 0.0)
+                # Touch booking twin (w49-erosiontouch): same % of the
+                # post-hit pool priced at BASE resist. The payout above
+                # is unchanged (non-goal); only its erosion booking differs.
+                _epay_res_base = _cap_player_resist(
+                    _element_resist(res, tgt, f["eroded_elem"]),
+                    _gather_target(team, tgt) == 0)
+                _epay_base = jnp.where(
+                    landed & (f["eroded_pct"] > 0.0),
+                    jnp.maximum(_dmg_final(
+                        _dmg_powered(_gather_target(eroded, tgt)
+                                     * f["eroded_pct"] / 100.0, 0.0),
+                        _epay_flat, _epay_res_base), 0.0), 0.0)
                 _epool_abs = jnp.zeros_like(_epay)
                 if has_summons:
                     _estand = jnp.where(hp[rows, tgt] > 0.0,
@@ -6052,7 +6341,7 @@ def step(state: Dict[str, jax.Array],
                     hp = at(hp)[rows, tgt].add(_es_abs)
                     shield = at(shield)[rows, tgt].set(_es_stand - _es_abs)
                 eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
-                                   _epay - _epool_abs)
+                                   jnp.maximum(_epay_base - _epool_abs, 0.0))
                 hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
             if has_parry:
                 # Parry pool arm on the cast target (see PARRY_TABLES),
@@ -6579,7 +6868,9 @@ def step(state: Dict[str, jax.Array],
                             contrat_source=(contrat_source if has_contrat
                                             else None),
                             contrat_rounds=(contrat_rounds if has_contrat
-                                            else None))
+                                            else None),
+                            heals_flat=(heals_flat_state if has_heals_flat else None),
+                            res_base=res)
                         if has_erosion:
                             eroded = _aer
                         if has_shield:
@@ -6604,13 +6895,21 @@ def step(state: Dict[str, jax.Array],
                                 _ch_filled[:, _ck], _cpay, 0.0))
                         _coll_shield = shield if has_shield else None
                     else:
-                        hp, _coll_shield = _apply_grid_collision(
+                        hp, _coll_shield, _coll_base = _apply_grid_collision(
                             hp, shield if has_shield else None, res_eff, rows, tgt, collided,
-                            team=team)
+                            team=team, res_base=res)
                     if has_erosion:
-                        _nom_c = jnp.maximum(_hp_pre_e - hp, 0.0)
-                        if has_shield:
-                            _nom_c = _nom_c + jnp.maximum(_sh_pre_e - _coll_shield, 0.0)
+                        # Touch (w49-erosiontouch): legacy collision books
+                        # its base-resist pay; the level-formula path
+                        # bypasses resist, so hp+shield reconstruction
+                        # is already its base nominal there.
+                        if has_level:
+                            _nom_c = jnp.maximum(_hp_pre_e - hp, 0.0)
+                            if has_shield:
+                                _nom_c = _nom_c + jnp.maximum(_sh_pre_e - _coll_shield, 0.0)
+                        else:
+                            _nom_c = jnp.zeros_like(hp)
+                            _nom_c = at(_nom_c)[rows, tgt].set(_coll_base)
                         eroded = _erode_vec(eroded, erosion_bonus, _nom_c)
                     if has_shield:
                         shield = _coll_shield
@@ -6706,7 +7005,9 @@ def step(state: Dict[str, jax.Array],
                         contrat_source=(contrat_source if has_contrat
                                         else None),
                         contrat_rounds=(contrat_rounds if has_contrat
-                                        else None))
+                                        else None),
+                        heals_flat=(heals_flat_state if has_heals_flat else None),
+                        res_base=res)
                     if has_erosion:
                         eroded = _aer
                     if has_shield:
@@ -6743,7 +7044,9 @@ def step(state: Dict[str, jax.Array],
                     carried_by, eroded=eroded if has_erosion else None,
                     erosion_bonus=(erosion_bonus if has_erosion else None),
                     contrat_source=(contrat_source if has_contrat else None),
-                    contrat_rounds=(contrat_rounds if has_contrat else None))
+                    contrat_rounds=(contrat_rounds if has_contrat else None),
+                    heals_flat=(heals_flat_state if has_heals_flat else None),
+                    res_base=res)
                 if has_erosion:
                     eroded = _aer
                 if has_shield:
@@ -7037,7 +7340,9 @@ def step(state: Dict[str, jax.Array],
             eroded=eroded if has_erosion else None,
             erosion_bonus=(erosion_bonus if has_erosion else None),
             contrat_source=(contrat_source if has_contrat else None),
-            contrat_rounds=(contrat_rounds if has_contrat else None))
+            contrat_rounds=(contrat_rounds if has_contrat else None),
+            heals_flat=(heals_flat_state if has_heals_flat else None),
+            res_base=res)
         if has_erosion:
             eroded = _aer
         if has_shield:
@@ -7080,6 +7385,13 @@ def step(state: Dict[str, jax.Array],
             cast_cooldowns = jnp.where(dec_cd, cast_cooldowns - 1.0, cast_cooldowns)
 
     hp = jnp.clip(hp, 0.0, (_eff_max(max_hp, eroded) if has_erosion else max_hp))
+    if has_erosion:
+        # Touch floor (w49-erosiontouch): erosion never kills -- any
+        # fighter still above 0 HP after this step's damage stands at
+        # cur >= 1 (the eff-max ceiling above is already floored at 1,
+        # so this only lifts fractional-alive HP the erosion clamp
+        # left below 1; damage kills at <= 0 stay dead).
+        hp = jnp.where((hp > 0.0) & (hp < 1.0), 1.0, hp)
     alive = hp > 0.0
     if has_shield:
         shield = jnp.where(alive, shield, 0.0)
@@ -7466,6 +7778,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     acting = state["acting_team"]; power = state["power"]; res = state["res"]
     batch = hp.shape[0]; rows = jnp.arange(batch); n = cfg.n_actors
     pass_index = cfg.spells
+    # Regime flat stats (w49-foldfix), seq twin of the team body.
+    fixed_flat_state = state.get("fixed_damage")
+    has_fixed_flat = fixed_flat_state is not None
+    heals_flat_state = state.get("heals")
+    has_heals_flat = heals_flat_state is not None and power.ndim == 3
     turn_pos = state["turn_pos"]; actor_done = state["actor_done"]; moved = state["moved"]
     ap_mod = state.get("ap_mod", jnp.zeros_like(ap))
     mp_mod = state.get("mp_mod", jnp.zeros_like(mp))
@@ -7903,7 +8220,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     tables, eroded=eroded if has_erosion else None,
                     erosion_bonus=(erosion_bonus if has_erosion else None),
                     contrat_source=(contrat_source if has_contrat else None),
-                    contrat_rounds=(contrat_rounds if has_contrat else None))
+                    contrat_rounds=(contrat_rounds if has_contrat else None),
+                    heals_flat=(heals_flat_state if has_heals_flat else None),
+                    res_base=res)
                 if has_erosion:
                     eroded = _aer
                 if has_shield:
@@ -7935,6 +8254,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                          & (tgt_cell >= 0))
             range_ok = jnp.where(g_applies, g_ok, range_ok)
         resist = _element_resist(res_eff, tgt, f["element"])
+        # Touch erosion booking (w49-erosiontouch): BASE (equipment)
+        # resist twin of the payout resist -- raw `res` state only,
+        # spell-granted `resist_mod` excluded. `damage_base` below
+        # mirrors every payout factor (power, dealt/received mults,
+        # Contrat) with only this resist source swapped.
+        resist_base = _element_resist(res, tgt, f["element"])
         _cmult = (_contrat_mult(contrat_source, contrat_rounds, team,
                                 rows, tgt, i)
                   if has_contrat else None)
@@ -7975,9 +8300,15 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         if has_mult:
             _epct, _spct = _mult_factors(dealt_mult, received_mult, dist,
                                          rows, i, tgt)
-        scalar_damage = _price_damage(base_dmg, spell_power, resist,
-                                      flat_scalar, tgt_player,
-                                      mult_pct=_epct)
+        scalar_damage = _price_damage(
+            base_dmg, spell_power, resist, flat_scalar, tgt_player,
+            mult_pct=_epct,
+            fixed=fixed_flat_state[:, i] if has_fixed_flat else None)
+        scalar_damage_base = _price_damage(base_dmg, spell_power,
+                                           resist_base, flat_scalar,
+                                           tgt_player, mult_pct=_epct,
+                                           fixed=fixed_flat_state[:, i]
+                                           if has_fixed_flat else None)
         if getattr(cfg, "stochastic_damage", False) and key is not None \
                 and "spell_dmg_min" in tables and jax is not None:
             _idx = jnp.minimum(s, tables["spell_dmg_min"].shape[2] - 1)
@@ -7987,8 +8318,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             _roll = jnp.minimum(
                 jnp.floor(_dmin + jax.random.uniform(k_dmg, (batch,)) * (_dmax - _dmin + 1.0)),
                 _dmax)
-            damage = _price_damage(_roll, spell_power, resist, flat_scalar,
-                                   tgt_player, mult_pct=_epct)
+            damage = _price_damage(
+                _roll, spell_power, resist, flat_scalar, tgt_player,
+                mult_pct=_epct,
+                fixed=fixed_flat_state[:, i] if has_fixed_flat else None)
+            damage_base = _price_damage(_roll, spell_power, resist_base,
+                                        flat_scalar, tgt_player,
+                                        mult_pct=_epct, fixed=fixed_flat_state[:, i] if has_fixed_flat else None)
         elif f["damage_elem"] is not None:
             # Same per-element pricing as the legacy body, including the
             # zero-vector scalar fallback. The stochastic branch above
@@ -8007,18 +8343,33 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             damage = _vec_or_scalar(
                 _elem_total(_dmg_elem, _power_for_elems(power_eff, i),
                             _gather_target(res_eff, tgt), flat_vec, tgt_player,
-                            mult_pct=_epct),
+                            mult_pct=_epct,
+                            flat=fixed_flat_state[:, i] if has_fixed_flat
+                            else None),
                 scalar_damage, f["damage_elem"])
+            damage_base = _vec_or_scalar(
+                _elem_total(_dmg_elem, _power_for_elems(power_eff, i),
+                            _gather_target(res, tgt), flat_vec, tgt_player,
+                            mult_pct=_epct,
+                            flat=fixed_flat_state[:, i] if has_fixed_flat
+                            else None),
+                scalar_damage_base, f["damage_elem"])
         else:
             damage = scalar_damage
+            damage_base = scalar_damage_base
         if _spct is not None:
             damage = jnp.floor(damage * _spct / 100.0)
+            damage_base = jnp.floor(damage_base * _spct / 100.0)
         if _cmult is not None:
             # Contrat x1.05, post-resist (effect 2814; see CONTRAT_*):
             # floored once after the per-element floors, the client's
             # applyMultiplier-then-truncate order.
             damage = jnp.floor(damage * _cmult / 100.0)
+            damage_base = jnp.floor(damage_base * _cmult / 100.0)
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
+        if has_heals_flat:
+            heal = heal + jnp.where(f["heal"] > 0.0,
+                                    heals_flat_state[:, i], 0.0)
         # Steal heal-back channel, mirroring the team body: priced on
         # spell_steal_element (power and resist), paid once below.
         steal_comp = f.get("steal_damage", jnp.zeros_like(damage)) if has_timer_family else jnp.zeros_like(damage)
@@ -8038,6 +8389,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     f["self_damage_elem"], _power_row_elems(tgt_power),
                     res_eff[:, i],
                     None if flat_red is None else flat_red[:, i], self_player)
+                self_damage_base = _elem_total(
+                    f["self_damage_elem"], _power_row_elems(tgt_power),
+                    res[:, i],
+                    None if flat_red is None else flat_red[:, i], self_player)
             else:
                 self_resist = _element_resist(
                     res_eff, jnp.full((batch,), i, dtype=jnp.int32),
@@ -8045,13 +8400,22 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 self_flat = (0.0 if flat_red is None else _element_resist(
                     flat_red, jnp.full((batch,), i, dtype=jnp.int32),
                     jnp.zeros((batch,), dtype=jnp.int32)))
+                self_resist_base = _element_resist(
+                    res, jnp.full((batch,), i, dtype=jnp.int32),
+                    jnp.zeros((batch,), dtype=jnp.int32))
                 tgt_elem0_power = _power_row_pick(
                     tgt_power, jnp.zeros((batch,), dtype=jnp.int32))
                 self_damage = _price_damage(f["self_damage"], tgt_elem0_power,
                                             self_resist, self_flat, self_player)
-            tgt_heal_power = _power_row_pick(
-                tgt_power, jnp.full((batch,), _HEAL_POWER_INDEX, dtype=jnp.int32))
+                self_damage_base = _price_damage(
+                    f["self_damage"], tgt_elem0_power,
+                    self_resist_base, self_flat, self_player)
+            tgt_heal_power = _heal_stat_row(tgt_power)
             self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_heal_power) / 100.0)
+            if has_heals_flat:
+                self_heal = self_heal + jnp.where(
+                    f["self_heal"] > 0.0,
+                    _gather_target(heals_flat_state, tgt), 0.0)
         tgt_alive = _gather_target(alive, tgt)
         cast_spell_id = f.get("spell_id", jnp.full((batch,), -1.0))
         legal = act & ~is_pass & (ap[:, i] >= f["ap"]) & tgt_alive & team_ok & range_ok
@@ -8094,7 +8458,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                                             else None), contrat_mult=_cmult,
                              flat_red=flat_red,
                              dealt_mult_pct=_epct,
-                             received_mult_pct=_spct)
+                             received_mult_pct=_spct,
+                             caster_heals_flat=(heals_flat_state[:, i]
+                                                if has_heals_flat else None),
+                             caster_fixed_flat=(fixed_flat_state[:, i]
+                                                if has_fixed_flat else None),
+                             res_base=res)
             hp = out["hp"]; rule_window = out["rule_window"]
             if has_erosion:
                 eroded = out["eroded"]
@@ -8139,8 +8508,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             if has_erosion:
                 # Seq twin of the team cast-site erosion: client booking
                 # point (post-pool, pre-shield), mend capped at eff.
+                # Touch (w49-erosiontouch): BASE-resist twin of the
+                # pre-shield nominal, as at the team site.
+                _hit_base = jnp.where(legal & ~f["ally"],
+                                      jnp.maximum(damage_base, 0.0), 0.0)
                 eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
-                                   hit - pool_absorb)
+                                   jnp.maximum(_hit_base - pool_absorb, 0.0))
                 hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
         if has_splash:
             # Seq twin of the team Shield Splash payment: pct% of the
@@ -8158,7 +8531,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             steal_mend = jnp.where(landed, steal_heal, 0.0)
             hp = at(hp)[rows, i].set(
                 jnp.minimum(
-                    (jnp.maximum(max_hp[rows, i] - eroded[rows, i], 0.0)
+                    (jnp.maximum(max_hp[rows, i] - eroded[rows, i], 1.0)
                      if has_erosion else max_hp[rows, i]),
                     hp[rows, i] + steal_mend))
         if has_self:
@@ -8167,10 +8540,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             hp = at(hp)[:, i].add(self_mend - self_hit)
             if has_erosion:
                 # Seq twin of the team self-hit erosion + ceiling cap.
-                eroded = _erode_at(eroded, erosion_bonus, rows, i, self_hit)
+                eroded = _erode_at(
+                    eroded, erosion_bonus, rows, i,
+                    jnp.where(legal, jnp.maximum(self_damage_base, 0.0), 0.0))
                 hp = at(hp)[:, i].set(jnp.minimum(
                     hp[:, i],
-                    jnp.maximum(max_hp[rows, i] - eroded[rows, i], 0.0)))
+                    jnp.maximum(max_hp[rows, i] - eroded[rows, i], 1.0)))
         if has_parry:
             # Triggered parry, seq twin (see the team site).
             (ap, mp, ap_mod, mp_mod,
@@ -8307,6 +8682,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _epay_flat, _epay_res)
             _epay = jnp.where(landed & (f["eroded_pct"] > 0.0),
                               jnp.maximum(_epay_nom, 0.0), 0.0)
+            # Touch booking twin (w49-erosiontouch), as at the team site:
+            # payout unchanged, booking priced at BASE resist.
+            _epay_res_base = _cap_player_resist(
+                _element_resist(res, tgt, f["eroded_elem"]),
+                _gather_target(team, tgt) == 0)
+            _epay_base = jnp.where(
+                landed & (f["eroded_pct"] > 0.0),
+                jnp.maximum(_dmg_final(
+                    _dmg_powered(_gather_target(eroded, tgt)
+                                 * f["eroded_pct"] / 100.0, 0.0),
+                    _epay_flat, _epay_res_base), 0.0), 0.0)
             _epool_abs = jnp.zeros_like(_epay)
             if has_summons:
                 _estand = jnp.where(hp[rows, tgt] > 0.0,
@@ -8327,7 +8713,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 hp = at(hp)[rows, tgt].add(_es_abs)
                 shield = at(shield)[rows, tgt].set(_es_stand - _es_abs)
             eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
-                               _epay - _epool_abs)
+                               jnp.maximum(_epay_base - _epool_abs, 0.0))
             hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
         if has_parry:
             # Parry pool arm, seq twin of the team site.
@@ -8798,7 +9184,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                         contrat_source=(contrat_source if has_contrat
                                         else None),
                         contrat_rounds=(contrat_rounds if has_contrat
-                                        else None))
+                                        else None),
+                        heals_flat=(heals_flat_state if has_heals_flat else None),
+                        res_base=res)
                     if has_erosion:
                         eroded = _aer
                     if has_shield:
@@ -8821,13 +9209,18 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                             _ch_filled[:, _ck], _cpay, 0.0))
                     _coll_shield = shield if has_shield else None
                 else:
-                    hp, _coll_shield = _apply_grid_collision(
+                    hp, _coll_shield, _coll_base = _apply_grid_collision(
                         hp, shield if has_shield else None, res_eff, rows, tgt, collided,
-                        team=team)
+                        team=team, res_base=res)
                 if has_erosion:
-                    _nom_c = jnp.maximum(_hp_pre_e - hp, 0.0)
-                    if has_shield:
-                        _nom_c = _nom_c + jnp.maximum(_sh_pre_e - _coll_shield, 0.0)
+                    # Touch (w49-erosiontouch), seq twin of the team site.
+                    if has_level:
+                        _nom_c = jnp.maximum(_hp_pre_e - hp, 0.0)
+                        if has_shield:
+                            _nom_c = _nom_c + jnp.maximum(_sh_pre_e - _coll_shield, 0.0)
+                    else:
+                        _nom_c = jnp.zeros_like(hp)
+                        _nom_c = at(_nom_c)[rows, tgt].set(_coll_base)
                     eroded = _erode_vec(eroded, erosion_bonus, _nom_c)
                 if has_shield:
                     shield = _coll_shield
@@ -8910,7 +9303,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     contrat_source=(contrat_source if has_contrat
                                     else None),
                     contrat_rounds=(contrat_rounds if has_contrat
-                                    else None))
+                                    else None),
+                    heals_flat=(heals_flat_state if has_heals_flat else None),
+                    res_base=res)
                 if has_erosion:
                     eroded = _aer
                 if has_shield:
@@ -8942,7 +9337,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 carried_by, eroded=eroded if has_erosion else None,
                 erosion_bonus=(erosion_bonus if has_erosion else None),
                 contrat_source=(contrat_source if has_contrat else None),
-                contrat_rounds=(contrat_rounds if has_contrat else None))
+                contrat_rounds=(contrat_rounds if has_contrat else None),
+                heals_flat=(heals_flat_state if has_heals_flat else None),
+                res_base=res)
             if has_erosion:
                 eroded = _aer
             if has_shield:
@@ -9227,7 +9624,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             eroded=eroded if has_erosion else None,
             erosion_bonus=(erosion_bonus if has_erosion else None),
             contrat_source=(contrat_source if has_contrat else None),
-            contrat_rounds=(contrat_rounds if has_contrat else None))
+            contrat_rounds=(contrat_rounds if has_contrat else None),
+            heals_flat=(heals_flat_state if has_heals_flat else None),
+            res_base=res)
         if has_erosion:
             eroded = _aer
         if has_shield:
@@ -9267,6 +9666,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             cast_cooldowns = jnp.where(dec_cd, cast_cooldowns - 1.0, cast_cooldowns)
 
     hp = jnp.clip(hp, 0.0, (_eff_max(max_hp, eroded) if has_erosion else max_hp))
+    if has_erosion:
+        # Touch floor (w49-erosiontouch): erosion never kills -- any
+        # fighter still above 0 HP after this step's damage stands at
+        # cur >= 1 (the eff-max ceiling above is already floored at 1,
+        # so this only lifts fractional-alive HP the erosion clamp
+        # left below 1; damage kills at <= 0 stay dead).
+        hp = jnp.where((hp > 0.0) & (hp < 1.0), 1.0, hp)
     alive = hp > 0.0
     if has_shield:
         shield = jnp.where(alive, shield, 0.0)

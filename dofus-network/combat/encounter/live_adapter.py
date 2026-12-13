@@ -50,6 +50,8 @@ from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
                                         multiplier_columns_for_effects,
                                         grid_align_columns_for_level,
                                         kill_mask_columns,
+                                        kill_mask_permits_enemy,
+                                        EXEC_RIDER_TAG,
                                         parry_columns_for_effects,
                                         range_can_boost_of,
                                         range_columns_for_effects,
@@ -469,7 +471,8 @@ def resolve_monster_id(name, hp, name_to_id, names_to_ids, monsters) -> Optional
 # `criticalFailureProbability` is 0 on all 21,656 shipped levels
 # (`crit_failure_probability` max is 0 over spells.jsonl), so there is no
 # failure term to blend; a test sweeps the shipped graph to keep that true.
-_CRIT_HIT_KEYS = ("critical_hit", "criticalHit", "critical_hit_bonus", "crit_bonus")
+_CRIT_HIT_KEYS = ("critical_hit", "criticalHit", "critical_hit_bonus", "crit_bonus",
+                  "crit_chance")
 _CRIT_DMG_KEYS = ("damage_critical", "critical_damage", "damage_critical_bonus",
                   "crit_damage")
 # Push-damage stats for the collision formula (client effects 414/416/417
@@ -1415,8 +1418,6 @@ _WEAPON_HIT_IDS = {100}
 # unpriced for the same reason; consistency wins over inventing a force.
 _PUSH_IDS = {5, 1041, 1103}
 _PULL_IDS = {6, 1042, 3029}
-_PUSH_IDS = {5, 1041}
-_PULL_IDS = {6, 1042}
 # Timer/dispel/clamp families compete for kit slots on retention alone, like
 # the positional kinds: 1075 cuts effect durations, 406 removes the effects of
 # the spell in its `value`, 132 dispels broadly, 781/782 clamp the holder's
@@ -3355,7 +3356,10 @@ class FightAdapter:
             `_summon_ids` prices bodies from, plus the retention-only
             double/replace ids 180/405 -- Sram's double, spell 74, is
             summon-retained here while pricing no body, see
-            `_SUMMON_RETENTION_IDS`);
+            `_SUMMON_RETENTION_IDS`), unless it also carries a direct
+            creature/summoner-restricted 141 (`kill_enemy=0` priced
+            equivalent: eniripsa 5471, foggernaut 3212 -- w49-foldfix pin
+            gate below; execute-rider 141s do not restrict);
           * weapon: the weapon-hit spell -- a capture row flagged
             `is_weapon`, or an expanded level carrying effect 100
             (`_WEAPON_HIT_IDS`, neutral damage) with priced damage > 0.
@@ -3379,12 +3383,25 @@ class FightAdapter:
         power-buff next). Representative per category: highest
         `_rank_damage`, ties to the lowest spell id (heal: pure first,
         then highest raw heal, then rank).
+
+        Hard damage floor (w49-foldfix, applied last): utility pins are
+        capped at `cfg.spells - 2`, and the simulated final kit must
+        carry >= 2 non-weapon damage spells with >= 1 repeatable
+        (`min_cast_interval == 0` or `max_cast_per_turn >= 2`); a
+        missing damage/repeatable slot force-pins the best-ranked such
+        spell, dropping the lowest-priority utility pin when full.
+        Foggernaut's book damage spells were previously evicted by
+        heal+weapon+buff pins, leaving the weapon as its only damage
+        column; the floor retains two book damage spells there.
         Player path only: this prices `player_spells` rows the same
         way `build`'s player branch does and never touches an enemy
         kit.
         """
         level_resolver = _level_resolver_for(self.levels)
         kill_c, heal_c, summon_c, weapon_c, buff_c = [], [], [], [], []
+        # Per-spell record for the damage-floor pass below (w49-foldfix):
+        # (sid, rank, is_nonweapon_damage, repeatable) in input order.
+        _floor_rows = []
         for sp in player_spells or []:
             lv = self.levels.get(sp.get("spell_level_id"))
             if not lv:
@@ -3404,17 +3421,41 @@ class FightAdapter:
             # Kill pin eligibility is the enemy-eligible priced kill, not
             # the bare id (see the docstring): direct 141 with an
             # enemy-permitting (or unknown) mask, execute riders only
-            # with enemy mask + delay 0.
+            # with enemy mask + delay 0. In killgate-column terms this is
+            # exactly `kill_enemy > 0` on the priced row.
             if any(effect_prices_kill(
                     e, int(e.get("effect_id") or e.get("effectId") or -1)
                     in _KILL_IDS, mask=lvx.get("masks"), require_enemy=True)
                     for e in (lvx.get("effects") or []) if isinstance(e, dict)):
                 kill_c.append((-rank, sid))
+            # Restricted-kill pin gate (w49-foldfix): a direct 141 whose
+            # mask does not permit an enemy actor (creature/summoner
+            # shapes `a,P,F<own>` / `a,F<own>` -- eniripsa 5471, foggernaut
+            # 3212, masqueraider 9759, osamodas 9633/9643) prices
+            # `kill_enemy=0` and can never fire on an opposing actor, so
+            # it must not evict a damage spell from a 4-slot kit. The kill
+            # pin above already refuses it; the gate additionally refuses
+            # the SUMMON pin such a summon-replace would otherwise take
+            # (5471's actual retention path at base -- measured census:
+            # every eni/fog/osa level-20 summon carrier is restricted).
+            # Execute-rider 141s are excluded (Sram Double's delayed
+            # self-frame rider keeps its 180 summon pin), as are
+            # empty-mask rows (legacy permit). A gated spell can still
+            # enter the kit by damage rank; these carriers price 0 damage.
+            def _mask_of(e):
+                return (e.get("target_mask") or e.get("targetMask")
+                        or lvx.get("masks") or "")
+            restricted_kill = any(
+                int(e.get("effect_id") or e.get("effectId") or -1) in _KILL_IDS
+                and not e.get(EXEC_RIDER_TAG)
+                and str(_mask_of(e)).strip()
+                and not kill_mask_permits_enemy(str(_mask_of(e)))
+                for e in (lvx.get("effects") or []) if isinstance(e, dict))
             dmg_raw, _elem, heal_raw, _dmin, _dmax = expected_damage(lvx, None)
             if heal_raw > 0:
                 heal_c.append((0 if dmg_raw == 0 else 1,
                                 -float(heal_raw), -rank, sid))
-            if eff_ids & _SUMMON_RETENTION_IDS:
+            if eff_ids & _SUMMON_RETENTION_IDS and not restricted_kill:
                 summon_c.append((-rank, sid))
             if bool(sp.get("is_weapon")) or (eff_ids & _WEAPON_HIT_IDS
                                              and rank > 0):
@@ -3422,6 +3463,14 @@ class FightAdapter:
             if buff_columns_for_effects(
                     lvx.get("effects") or [])["buff_power"] > 0:
                 buff_c.append((-rank, sid))
+            _is_weapon_cand = bool(sp.get("is_weapon")) or (
+                bool(eff_ids & _WEAPON_HIT_IDS) and rank > 0)
+            _repeatable = (
+                float(lv.get("min_cast_interval") or 0) == 0.0
+                or float(lv.get("max_cast_per_turn") or 0) >= 2.0)
+            _floor_rows.append((sid, rank,
+                                dmg_raw > 0 and not _is_weapon_cand,
+                                _repeatable))
         pins: List[int] = []
         for cand in (min(kill_c) if kill_c else None,
                      min(heal_c) if heal_c else None,
@@ -3430,6 +3479,52 @@ class FightAdapter:
                      min(buff_c) if buff_c else None):
             if cand is not None and cand[-1] not in pins:
                 pins.append(cand[-1])
+        # Hard damage floor (w49-foldfix): the final kit (pins, then rest
+        # by rank -- `apply_pins` semantics, simulated here on the loop
+        # ranks) must carry >= 2 non-weapon damage spells, >= 1 of them
+        # repeatable (min_cast_interval == 0 or max_cast_per_turn >= 2,
+        # the shipped limit fields). Utility pins are capped at
+        # spells-2 first (priority order kept); if the simulated kit
+        # still misses the floor, the best missing damage spell (or the
+        # best missing repeatable one) is force-pinned, dropping the
+        # lowest-priority utility pin when the pin list is full. Below
+        # 4 slots the floor is unsatisfiable by construction and the
+        # category pins stand verbatim.
+        spells_cap = int(getattr(self.cfg, "spells", 4))
+        if spells_cap >= 4 and _floor_rows:
+            _ranked_all = [sid for sid, _r, _d, _rep in
+                           sorted(_floor_rows, key=lambda t: -t[1])]
+            _dmg_ids = {sid for sid, _r, d, _rep in _floor_rows if d}
+            _rep_ids = {sid for sid, _r, d, rep in _floor_rows if d and rep}
+            _by_rank_dmg = [sid for sid in _ranked_all if sid in _dmg_ids]
+
+            def _kit_of(pin_list):
+                seen = set(pin_list)
+                rest = [s for s in _ranked_all if s not in seen]
+                return (list(pin_list) + rest)[:spells_cap]
+
+            utility = pins[:max(0, spells_cap - 2)]
+            forced: List[int] = []
+            for _ in range(8):
+                planned = utility + forced
+                kit = _kit_of(planned)
+                kit_dmg = [s for s in kit if s in _dmg_ids]
+                if len(kit_dmg) >= 2 and (
+                        any(s in _rep_ids for s in kit_dmg) or not _rep_ids):
+                    break
+                if len(kit_dmg) < 2:
+                    cand = next((s for s in _by_rank_dmg if s not in kit), None)
+                else:
+                    cand = next((s for s in _by_rank_dmg
+                                 if s in _rep_ids and s not in kit), None)
+                if cand is None:
+                    break
+                if len(planned) >= spells_cap and utility:
+                    utility = utility[:-1]
+                if len(utility) + len(forced) >= spells_cap:
+                    break
+                forced.append(cand)
+            pins = utility + forced
         return pins
 
     def build(self, fighters: List[dict], player_spells: List[dict],
