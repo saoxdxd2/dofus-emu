@@ -4,10 +4,11 @@ Traced semantics (see the AURA_* block in env.py; client
 script.js): a LIVING_AURA mark anchored to its source
 (87856-91), same-team overlap subtraction (149341-74), payload
 ring s[1+zoneSize+stride*b] (87699-702), once per victim per
-source-turn (85986-99). No shipped pack emits spell_aura_* tables
-(mechanics carries only the deferred row `aura` flag), so these
-boards hand-build the planned columns; legacy boards without them
-create no aura state and play bit-identical.
+source-turn (85986-99). Builder emission of spell_aura_* tables
+(w49-auraemission: live_adapter/game-graph pricing) is pinned in
+test_live_adapter_mech.AuraEmissionTests; these boards hand-build
+equivalent columns. Legacy boards without them create no aura
+state and play bit-identical.
 
 Main board: slot0 team0 = aura source (0,0), slot1 team0 = ally
 (0,3), slot2 team1 = enemy (5,0) -> (3,0), slot3 team1 far.

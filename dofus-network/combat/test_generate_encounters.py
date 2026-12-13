@@ -92,13 +92,24 @@ RANGE_COLUMNS = ("spell_range_delta", "spell_range_spell_delta",
                  "spell_range_spell", "spell_range_steal",
                  "spell_range_lock", "spell_range_lock_spell")
 
+# Living Aura family the adapter emits under mech_tables=True
+# (tools/generate_encounters.AURA_COLUMNS, env AURA_TABLES): eight
+# scalars [B, N, S] plus ring vectors [B, N, S, R] (R = the adapter's
+# widest shipped spawn payload list, constant within one run).
+AURA_COLUMNS = ("spell_aura_kind", "spell_aura_radius",
+                "spell_aura_delta", "spell_aura_elem",
+                "spell_aura_spell", "spell_aura_duration",
+                "spell_aura_stride", "spell_aura_blocks",
+                "spell_aura_ring_dmg", "spell_aura_ring_heal")
+RING_COLUMNS = ("spell_aura_ring_dmg", "spell_aura_ring_heal")
+
 # Every optional column a --mech-tables generated pack carries. Kept apart
 # from OPTIONAL_MECH_COLUMNS above, which is shared with the build_dataset
 # parity pin at the bottom of this file (build_dataset emits the physics
 # columns but not the buff/HoT ones).
 GENERATED_MECH_COLUMNS = OPTIONAL_MECH_COLUMNS + CAST_LIMIT_COLUMNS \
     + PHYSICS_COLUMNS + BUFF_COLUMNS + HOT_COLUMNS + GRID_ALIGN_COLUMNS \
-    + TELEZONE_COLUMNS + RANGE_COLUMNS
+    + TELEZONE_COLUMNS + RANGE_COLUMNS + AURA_COLUMNS
 
 # Columns whose pack shape carries a trailing element axis. Membership in
 # ELEM_COLUMNS is NOT this set: it also holds the scalar summon-damage and
@@ -207,6 +218,10 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
                 if col == "spell_buff_active":
                     want = (pack["hp"].shape[0], cfg.n_actors, cfg.spells,
                             cfg.n_actors)
+                elif col in RING_COLUMNS:
+                    want = (pack["hp"].shape[0], cfg.n_actors, cfg.spells,
+                            pack[col].shape[-1])
+                    self.assertGreater(pack[col].shape[-1], 0, col)
                 elif col in VECTOR_COLUMNS:
                     want = (pack["hp"].shape[0], cfg.n_actors, cfg.spells, 5)
                 else:
@@ -313,6 +328,21 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
                                 self.feca_mech))
         self.assertGreater(hits, 0,
                            "spell_buff_duration must reach generated packs")
+
+    def test_mech_pack_carries_aura_ring_shapes(self):
+        # Registration alone would pass with mis-shaped rings: both
+        # vectors share one R per pack (the adapter's widest shipped
+        # spawn list) and stack over encounters; legacy absence is
+        # pinned by the GENERATED_MECH_COLUMNS loops above.
+        cfg = Config()
+        for pack in (self.sram_mech, self.sadida_mech, self.feca_mech):
+            b = pack["hp"].shape[0]
+            self.assertEqual(pack["spell_aura_ring_dmg"].shape[:3],
+                             (b, cfg.n_actors, cfg.spells))
+            self.assertEqual(pack["spell_aura_ring_dmg"].shape,
+                             pack["spell_aura_ring_heal"].shape)
+            for col in AURA_COLUMNS:
+                self.assertTrue(np.all(np.isfinite(pack[col])), col)
 
     def test_mech_registration_is_additive_over_the_legacy_pack(self):
         # Same seed/samples/class: --mech-tables adds exactly the
@@ -441,6 +471,9 @@ class BossShufflePackTests(unittest.TestCase):
             self.assertIn(col, pack, col)
             if col == "spell_buff_active":
                 want = (b, cfg.n_actors, cfg.spells, cfg.n_actors)
+            elif col in RING_COLUMNS:
+                want = (b, cfg.n_actors, cfg.spells, pack[col].shape[-1])
+                self.assertGreater(pack[col].shape[-1], 0, col)
             elif col in VECTOR_COLUMNS:
                 want = (b, cfg.n_actors, cfg.spells, 5)
             else:
