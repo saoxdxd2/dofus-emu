@@ -94,7 +94,17 @@ GENERATOR = DN / "tools" / "generate_encounters.py"
 # hashes 41543974..., and dropping also spell_parry_*/spell_zone_shape
 # hashes 3192cb69... (the pre-parry/zoneshape pin) -- every
 # pre-existing array byte-identical, all added keys all-zero legacy.
-LEGACY_SHA256 = "e01bb0ac9189d4dce85e7a685d6d555e2ddb864fed5c0d09cf2bd514ecc0091b"
+# w51-multbd integration re-baseline (merging backup/w50
+# agent_w49-multbd@9003a9a onto main@aa84602): registered the additive
+# spell_mult_dealt/spell_mult_received [8,5,4,5] vectors +
+# spell_mult_dealt_duration/spell_mult_received_duration [8,5,4]
+# scalars in build_dataset.build (2800-family damage multipliers,
+# written like the buff_resist vectors / wave2 scalars). A/B on the
+# merged tree: dropping the four spell_mult_* keys from the legacy
+# build hashes e01bb0ac... bit-for-bit (the current main pin/actual),
+# and all four keys are all-zero float32 in the legacy build, i.e.
+# every pre-existing array stays byte-identical.
+LEGACY_SHA256 = "109e0fe5588cbeefaa445526ca18d8638a45889870a7cb45f657cafef8f5a196"
 
 EXPECTED_REGIME = {
     "ap_max": 12.0,

@@ -504,7 +504,17 @@ class TouchData:
                         # ap_delta mechanic.
                         or columns.get("parry_ap", 0.0) != 0
                         or columns.get("parry_mp", 0.0) != 0
-                        or columns.get("shield_points", 0.0) > 0)
+                        or columns.get("shield_points", 0.0) > 0
+                        # A priced 2800-family multiplier row retains
+                        # the slot the same way (pure-mult rows carry
+                        # no damage/heal line): any nonzero channel
+                        # delta on either side is a cast. Sentinel/zero
+                        # rows price nothing in
+                        # `multiplier_columns_for_effects` and drop, like
+                        # a zero erosion/shield row. The vectors ride
+                        # the `**columns` spread below.
+                        or any(columns.get("mult_dealt") or [])
+                        or any(columns.get("mult_received") or []))
         if damage <= 0.0 and heal <= 0.0 and not has_mechanic:
             return None
         if triggered_element is not None:
@@ -555,7 +565,17 @@ class TouchData:
                         or (damage == 0.0 and heal == 0.0
                             and (columns.get("range_delta", 0.0) > 0
                                  or columns.get("range_spell_delta", 0.0) != 0
-                                 or columns.get("range_lock", 0.0) != 0)),
+                                 or columns.get("range_lock", 0.0) != 0))
+                        # Pure positive dealt-multiplier rows (2800s,
+                        # Exaltation shape), mirroring live
+                        # `_apply_mult_columns`: a self-buff grant is
+                        # cast on self/allies. Received-only and
+                        # negative-dealt rows never flip -- victim-side
+                        # debuffs keep their hostile flag.
+                        or (damage == 0.0 and heal == 0.0
+                            and any(v > 0
+                                    for v in (columns.get("mult_dealt")
+                                              or []))),
                 # Boostability carriage, verbatim off the Touch level
                 # (`rangeCanBeBoosted`): 1.0 unless the level explicitly
                 # carries False (absent prices ungated, the mechanics
