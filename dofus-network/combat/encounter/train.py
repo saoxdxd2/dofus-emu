@@ -1694,6 +1694,17 @@ def _enemy_absorb_bound(cfg: Config, tray, tables) -> int:
         -- the sum over slots counts as a bound only when EVERY slot
         of that enemy is finite (> 0); used via the reviewer's
         `max(ap_bound, finite_sum)`.
+      * Zero-cost slots (w51-unifieds2fix2): the min-positive AP
+        candidate covers only positive-cost casts. A slot with
+        `spell_ap <= 0` is legal at any AP (`ap >= ap_cost`,
+        env.py:10486) and, with `min_ap` taken over its slots
+        (env.py:9425), `auto_done = ap < min_ap` (env.py:9427) can
+        never fire from it -- so a zero-cost slot without a finite
+        `spell_max_cast_turn > 0` cap for that same (enemy row,
+        slot) repeats unboundedly inside one enemy turn. This is
+        the mixed-cost hole: one uncapped 0-cost spell plus one
+        positive-cost spell still has a positive AP candidate, but
+        no finite bound.
       * Per enemy: `2 + max(ap_bound, finite_sum)` -- the `+2` covers
         one move-only micro (pass_done needs `moved | ~want_move`)
         and one closing pass micro when the last cast leaves AP for
@@ -1701,7 +1712,13 @@ def _enemy_absorb_bound(cfg: Config, tray, tables) -> int:
 
     Refuses unified absorption (ValueError) when neither bound exists:
     no positive `spell_ap` cost among enemies (all free/absent, so AP
-    cannot cap casts) AND no finite `spell_max_cast_turn` cover.
+    cannot cap casts) AND no finite `spell_max_cast_turn` cover; and
+    also when ANY enemy-usable slot has `spell_ap <= 0` without a
+    finite `spell_max_cast_turn > 0` for that slot, even if a
+    positive-cost AP candidate exists. "Enemy-usable" mirrors the
+    candidate computation exactly: the same `team == 1` enemy-row
+    selection over `spell_ap` slots (all actors when the tray has
+    no `team`; all rows when no enemy row is present).
 
     Residual: AP-mod gains earned mid-turn (spell_ap_delta / contrat,
     env.py ap_mod machinery) are not tray-visible at trace time, so
@@ -1726,6 +1743,8 @@ def _enemy_absorb_bound(cfg: Config, tray, tables) -> int:
         if np.any(enemy) else 0.0
     budget_max = max(budget_max, 0.0)
     candidates = []
+    e_costs = None
+    e_caps = None
     if "spell_ap" in tables:
         costs = np.asarray(tables["spell_ap"], dtype=np.float64)
         costs = costs.reshape(-1, n, costs.shape[-1])
@@ -1740,14 +1759,28 @@ def _enemy_absorb_bound(cfg: Config, tray, tables) -> int:
         e_caps = caps[enemy] if np.any(enemy) else caps.reshape(-1, caps.shape[-1])
         if e_caps.size and bool(np.all(e_caps > 0)):
             candidates.append(int(np.max(np.sum(e_caps, axis=1))))
+    refuse_msg = (
+        "unified collector refused: no finite enemy-turn bound "
+        "derivable from tray/tables (an enemy-usable spell with "
+        "spell_ap<=0 lacks a finite spell_max_cast_turn>0 cap for "
+        "that slot, or no positive spell_ap cost / finite "
+        "spell_max_cast_turn caps cover every enemy spell); "
+        "absorb bound would be unbounded -- refusing to run "
+        "unified=True on this board")
+    if e_costs is not None and e_costs.size:
+        # Mixed-cost hole (w51-unifieds2fix2): a positive AP candidate
+        # does not bound a 0-cost slot. Refuse when any enemy slot
+        # with spell_ap<=0 has no finite >0 cap for that same slot
+        # (absent/mismatched cap table counts as no finite cap).
+        zero_cost = e_costs <= 0
+        if bool(np.any(zero_cost)):
+            if e_caps is None or e_caps.shape != e_costs.shape:
+                raise ValueError(refuse_msg)
+            finite_cap = np.isfinite(e_caps) & (e_caps > 0)
+            if bool(np.any(zero_cost & ~finite_cap)):
+                raise ValueError(refuse_msg)
     if not candidates:
-        raise ValueError(
-            "unified collector refused: no finite enemy-turn bound "
-            "derivable from tray/tables (min positive spell_ap cost "
-            "among enemies is absent/zero and no finite "
-            "spell_max_cast_turn caps cover every enemy spell); "
-            "absorb bound would be unbounded -- refusing to run "
-            "unified=True on this board")
+        raise ValueError(refuse_msg)
     return enemies * (2 + max(candidates))
 
 
@@ -1761,7 +1794,26 @@ def _traced_enemy_absorb_bound(cfg: Config, tray, tables):
     to `enemies*2`: the host refusal in `_refuse_unbounded_enemy_absorb`
     fires pre-scan on every production driver (chunked/pmap_chunked,
     and rollout when called eagerly); under a caller-side jit the
-    truncation backstop is the remaining guard."""
+    truncation backstop is the remaining guard.
+
+    Option (b) (w51-unifieds2fix2): host-gate reliance for the
+    zero-cost-uncapped refusal is EXPLICIT and authoritative. There
+    is no traced-raise pattern in train.py (only `_is_tracer`
+    dispatch in `_scan_enemy_bound`/`_refuse_unbounded_enemy_absorb`),
+    and a host raise on a traced value is impossible, so this twin
+    does not raise: chunked and pmap_chunked run
+    `_refuse_unbounded_enemy_absorb` -> `_enemy_absorb_bound`
+    BEFORE any jit/pmap scan, and eager `_scan_chunk_unified`
+    reaches the host helper via `_scan_enemy_bound`'s concrete
+    branch before its scan. Under a caller-side jit/pmap of
+    `rollout` this twin cannot refuse; the truncation /
+    learned=False backstop remains the guard there (pre-existing
+    residual). For host-allowed boards this twin does not understate
+    the host bound: its casts are >= the host AP candidate (same
+    budget/min-positive derivation) and >= the finite-sum candidate
+    when every enemy cap is finite, so traced bound >= host bound
+    (pinned equal on the zero-cost-capped positive control). The
+    `max(ap_bound, finite_sum)` semantics are otherwise unchanged."""
     enemies = int(cfg.enemies)
     if enemies <= 0:
         return jnp.int32(0)
@@ -1813,7 +1865,11 @@ def _scan_enemy_bound(cfg: Config, tray, tables):
 def _refuse_unbounded_enemy_absorb(cfg: Config, tray, tables, opponent) -> None:
     """Host-side refusal gate for the chunked/pmap drivers: raises
     ValueError (via `_enemy_absorb_bound`) when no finite bound is
-    derivable. No-op under a trace (tracer inputs) or for self-play
+    derivable, including any enemy-usable `spell_ap <= 0` slot
+    without a finite `spell_max_cast_turn > 0` cap for that slot
+    (w51-unifieds2fix2). This gate is authoritative pre-scan for
+    the traced twin (see `_traced_enemy_absorb_bound` option (b)).
+    No-op under a trace (tracer inputs) or for self-play
     (no absorption, bound unused)."""
     if opponent == "self":
         return

@@ -1047,5 +1047,83 @@ class UnifiedApRichBoundTests(unittest.TestCase):
             chunked(params, state0, tables, jax.random.PRNGKey(1234))
 
 
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedZeroCostBoundTests(unittest.TestCase):
+    """Mixed zero-cost hole (w51-unifieds2fix2): one enemy-usable
+    spell with spell_ap=0 and no finite spell_max_cast_turn>0 for
+    that slot, plus one positive-cost spell. The positive AP
+    candidate exists, but the 0-cost slot casts unboundedly
+    (ap >= 0 always, auto_done never fires), so every unified
+    entry point must refuse: the host helper directly, chunked
+    and pmap_chunked via the pre-scan `_refuse_unbounded_enemy_absorb`
+    gate (option (b): no traced-raise pattern exists in train.py),
+    and eager `rollout` via `_scan_chunk_unified` -> `_scan_enemy_bound`'s
+    concrete branch. Positive control: the same 0-cost slot WITH a
+    finite cap does not refuse and the traced bound equals the
+    host bound."""
+
+    def _setup(self, cap_zero_slot=None):
+        cfg, tables, state0, params = _uni_setup(
+            batch=1, casts=4, ap_max=12.0, dmg=1.0,
+            limit_cast_turn=(2 if cap_zero_slot is not None else None))
+        tables = dict(tables)
+        # Ally pass-only (99 > ap_max 12); enemy slot 0 free, slot 1 cost 1.
+        tables["spell_ap"] = tables["spell_ap"].at[:, 0, :].set(99.0)
+        tables["spell_ap"] = tables["spell_ap"].at[:, 1, 0].set(0.0)
+        tables["spell_ap"] = tables["spell_ap"].at[:, 1, 1].set(1.0)
+        if cap_zero_slot is not None:
+            tables["spell_max_cast_turn"] = (
+                tables["spell_max_cast_turn"].at[:, 1, 0].set(
+                    float(cap_zero_slot)))
+        return cfg, tables, state0, params
+
+    def test_mixed_zero_cost_uncapped_refused_helper_and_drivers(self):
+        import jax
+        from combat.encounter import train
+
+        # Absent cap table, and cap table present but 0 for the
+        # zero-cost slot (the other slot's finite cap must not cover it).
+        for cap_zero_slot in (None, 0.0):
+            cfg, tables, state0, params = self._setup(cap_zero_slot)
+            with self.assertRaisesRegex(ValueError,
+                                        "no finite enemy-turn bound"):
+                train._enemy_absorb_bound(cfg, state0, tables)
+            rollout, chunked, pmap_chunked = train.make_rollout(
+                cfg, 4, opponent="heuristic", unified=True, pbrs=True)
+            with self.assertRaisesRegex(ValueError,
+                                        "no finite enemy-turn bound"):
+                chunked(params, state0, tables, jax.random.PRNGKey(1234))
+            # Eager rollout -> _scan_chunk_unified (concrete) host refuse.
+            with self.assertRaisesRegex(ValueError,
+                                        "no finite enemy-turn bound"):
+                rollout(params, state0, tables, jax.random.PRNGKey(1234))
+            # pmap driver: gate fires pre-scan, so sharded inputs are
+            # only shaped (never pmap-compiled) on this path.
+            n_dev = int(jax.device_count())
+            shard = lambda x: np.broadcast_to(
+                np.asarray(x)[None, ...], (n_dev,) + np.asarray(x).shape)
+            state0_d = jax.tree_util.tree_map(shard, state0)
+            tables_d = jax.tree_util.tree_map(shard, tables)
+            key_d = jax.random.split(jax.random.PRNGKey(1234), n_dev)
+            with self.assertRaisesRegex(ValueError,
+                                        "no finite enemy-turn bound"):
+                pmap_chunked(params, state0_d, tables_d, key_d)
+
+    def test_zero_cost_with_finite_cap_not_refused(self):
+        from combat.encounter import train
+
+        cfg, tables, state0, _params = self._setup(cap_zero_slot=2.0)
+        # max(ceil(12/1)=12 AP casts, finite sum 2+2=4) -> 1*(2+12).
+        bound = train._enemy_absorb_bound(cfg, state0, tables)
+        self.assertEqual(1 * (2 + 12), bound)
+        self.assertEqual(bound,
+                         train._scan_enemy_bound(cfg, state0, tables))
+        # Traced twin does not understate the host bound (equal here).
+        traced = int(np.asarray(
+            train._traced_enemy_absorb_bound(cfg, state0, tables)))
+        self.assertEqual(bound, traced)
+
+
 if __name__ == "__main__":
     unittest.main()
