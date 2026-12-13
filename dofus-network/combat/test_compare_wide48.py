@@ -152,6 +152,47 @@ class WidthViewTests(unittest.TestCase):
         self.assertEqual(got, (49, 9))
 
 
+class TackleLoadBoardsTests(unittest.TestCase):
+    """w49-tackleadmit2: compare_policies' duplicated SPEC_KEYS whitelist
+    must carry the optional tackle columns into the spec `initial_state`
+    presence-gates on, and a legacy pack must stay tackle-free."""
+
+    BLOCK = np.array([[48.0, 0.0], [33.0, 0.0], [0.0, 24.0], [33.0, 0.0]],
+                     dtype=np.float32)
+    EVADE = np.array([[50.0, 12.0], [50.0, 0.0], [50.0, 0.0], [50.0, 7.0]],
+                     dtype=np.float32)
+
+    def _write_pack(self, *, tackle):
+        import tempfile
+
+        spec, tables = make_pack(full=False)
+        arrays = {k: np.asarray(v) for k, v in {**spec, **tables}.items()}
+        if tackle:
+            arrays["tackle_block"] = self.BLOCK
+            arrays["tackle_evade"] = self.EVADE
+        fd, name = tempfile.mkstemp(suffix=".npz")
+        os.close(fd)
+        self.addCleanup(os.unlink, name)
+        np.savez(name, **arrays)
+        return Path(name)
+
+    def test_tackle_columns_pass_through_load_boards(self):
+        spec, _tables, _ids = cp.load_boards(self._write_pack(tackle=True), B)
+        np.testing.assert_array_equal(np.asarray(spec["tackle_block"]),
+                                      self.BLOCK)
+        np.testing.assert_array_equal(np.asarray(spec["tackle_evade"]),
+                                      self.EVADE)
+        state = initial_state(spec, _tables, CFG)
+        self.assertIn("tackle_block", state)
+        self.assertIn("tackle_evade", state)
+
+    def test_absent_tackle_columns_stay_absent(self):
+        spec, _tables, _ids = cp.load_boards(self._write_pack(tackle=False), B)
+        self.assertNotIn("tackle_block", spec)
+        self.assertNotIn("tackle_evade", spec)
+        self.assertNotIn("tackle_block", initial_state(spec, _tables, CFG))
+
+
 class PairedCompareTests(unittest.TestCase):
     def test_49_vs_81_same_boards_produces_paired_fields(self):
         spec, tables = make_pack(full=True)

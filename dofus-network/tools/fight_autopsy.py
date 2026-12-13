@@ -35,7 +35,10 @@ from combat.encounter.heuristic import heuristic_actions  # noqa: E402
 TABLE_KEYS = ("spell_ap", "spell_damage", "spell_heal", "spell_rmin", "spell_rmax",
               "spell_element", "spell_ally")
 SPEC_KEYS = ("hp", "max_hp", "ap_max", "mp_max", "power", "res", "dist",
-             "initiative", "alive", "first_team")
+             "initiative", "alive", "first_team",
+             # Tackle columns (w49-tackleadmit2): optional [B,N] keys env
+             # presence-gates on; legacy packs carry neither.
+             "tackle_block", "tackle_evade")
 
 
 def policy_actions(params, state, tables, cfg):
@@ -125,7 +128,7 @@ def main() -> int:
     params, cfg = load_params_config(Path(args.checkpoint))
     d = np.load(args.data, allow_pickle=True)
     tables = {k: jnp.asarray(d[k]) for k in TABLE_KEYS}
-    spec = {k: jnp.asarray(d[k]) for k in SPEC_KEYS}
+    spec = {k: jnp.asarray(d[k]) for k in SPEC_KEYS if k in d.files}
     monster_ids = np.asarray(d["monster_id"])
     n_boards = monster_ids.shape[0]
 

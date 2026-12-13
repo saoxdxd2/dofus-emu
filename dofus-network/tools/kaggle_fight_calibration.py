@@ -54,6 +54,9 @@ from combat.fight_estimate import (  # noqa: E402
 SPEC_KEYS = (
     "hp", "max_hp", "ap_max", "mp_max", "power", "res", "dist",
     "initiative", "alive", "first_team", "level", "monster_id", "boss", "group",
+    # Tackle columns (w49-tackleadmit2): optional [B,N] keys env
+    # presence-gates on; legacy packs carry neither.
+    "tackle_block", "tackle_evade",
 )
 
 # `env.observe` widens the per-spell token when the corpus carries the optional
