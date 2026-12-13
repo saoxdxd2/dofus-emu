@@ -1624,8 +1624,53 @@ def _stamp_final(out, state, cfg: Config):
     return out
 
 
+def _padback_length(sim_steps: int, length: int, chunk: int,
+                    gather_active: bool) -> int:
+    """Trajectory length after pad-back (`make_rollout.chunked` sites).
+
+    Flag OFF (default): `length` -- the legacy full-length pad, so every
+    flag-off shape/pin is untouched. Flag ON (`--gather-active`): the
+    next chunk-multiple at or after the collected steps, capped at
+    `length` -- `sim_steps <= target < sim_steps + chunk` (or
+    `target == length` when the horizon itself was exhausted). The
+    chunk loop increments `t` by `chunk` (final chunk clipped to
+    `length`), so a collected count is already a chunk-multiple except
+    at the horizon cap, and flag-on pad-back therefore adds no rows in
+    practice; the rounding only bites if the loop's step ever changes.
+
+    Why dropping the synthetic pad rows is exact under gather-active:
+    pad rows are `done_before=True`/`learned=False` zeros, hence
+    `valid = ~done_before & learned` is False on every one -- the
+    gather in `prepare_batch` drops them regardless of how many there
+    are. The PBRS GAE recursion is also unaffected: in reverse it
+    meets the trailing done rows first, and a done row resets the
+    carry (`adv/val/phi/gam_prod=1/has_next=False`) to exactly the
+    scan's initial carry, so collected rows see identical deltas,
+    discounts and terminal injection with or without the tail. They
+    never resurrect as valid rows: truncated-away rows are absent,
+    and any retained pad rows (target > sim_steps) keep
+    `done_before=True`/`learned=False`."""
+    sim_steps, length, chunk = int(sim_steps), int(length), int(chunk)
+    if not gather_active or chunk <= 0 or sim_steps >= length:
+        return length
+    target = ((sim_steps + chunk - 1) // chunk) * chunk
+    return min(target, length)
+
+
 def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple = (),
-                 kits_mat=None, token_model: bool = False):
+                 kits_mat=None, token_model: bool = False,
+                 gather_active=None):
+    # Pad-back truncation gate: explicit `gather_active` wins (train()
+    # threads the --gather-active arg here, exactly as it threads it
+    # into `prepare_batch` -- `Config` is frozen and carries no such
+    # field, so `cfg.gather_active` alone could never be set by a real
+    # run); omitted resolves from `cfg.gather_active` for hand-built
+    # cfgs. Resolved per chunked call so a cfg mutated between
+    # construction and call is honoured.
+    def _padback_on() -> bool:
+        if gather_active is not None:
+            return bool(gather_active)
+        return bool(getattr(cfg, "gather_active", False))
     # Acting-actor slicing (w47): in sequential mode the policy heads and the
     # heuristic's mask/buff recomputation are sliced to the acting actor (see
     # `_policy_logits`); `observe`, the transformer trunk and `env.step` stay
@@ -1750,6 +1795,13 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         zero-padded back to `length` with done_before=1 rows, which the loss
         masks out (valid = ~done_before & learned), so training semantics are
         unchanged. One host sync per chunk (100 steps) is the only cost.
+
+        Under `--gather-active` (make_rollout's `gather_active` gate,
+        resolved from `cfg.gather_active` when omitted) the pad-back stops
+        at the next chunk-multiple instead of `length` (`_padback_length`):
+        the gather drops those done_before=1 rows anyway, and the PBRS
+        GAE carry reset on a trailing done row is identical to the
+        scan's initial carry, so collected/valid rows are unchanged.
         """
         state = state0
         outs = []
@@ -1771,8 +1823,9 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             out = {k: jnp.concatenate([o[k] for o in outs], axis=0)
                    for k in outs[0]}
         sim_steps = t
-        if sim_steps < length:
-            pad = length - sim_steps
+        target = _padback_length(sim_steps, length, chunk, _padback_on())
+        if sim_steps < target:
+            pad = target - sim_steps
             for k, v in list(out.items()):
                 shape = (pad,) + v.shape[1:]
                 zeros = (jnp.ones(shape, dtype=bool) if k == "done_before"
@@ -1819,8 +1872,9 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             out = {k: jnp.concatenate([o[k] for o in outs], axis=1)
                    for k in outs[0]}
         sim_steps = t
-        if sim_steps < length:
-            pad = length - sim_steps
+        target = _padback_length(sim_steps, length, chunk, _padback_on())
+        if sim_steps < target:
+            pad = target - sim_steps
             for k, v in list(out.items()):
                 shape = (v.shape[0], pad) + v.shape[2:]
                 zeros = (jnp.ones(shape, dtype=bool) if k == "done_before"
@@ -2869,7 +2923,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         token_model=token_model)
     rollout_fn, chunked_rollout, pmap_chunked_rollout = make_rollout(
         cfg, length, opponent=opponent, blind=blind, kits_mat=kits_mat,
-        token_model=token_model)
+        token_model=token_model, gather_active=gather_active)
     # Eval rollouts reuse the chunked early-exit scan (one host sync per
     # 100-step chunk, stopped when every board is done) instead of a fixed
     # full-length scan; they stay unsharded over the full corpus because
