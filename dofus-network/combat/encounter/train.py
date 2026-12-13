@@ -1643,6 +1643,44 @@ def _resolve_unified_collector(args, sequential: bool, pbrs: bool):
     return (True, horizon)
 
 
+def _resolve_absorb_forced_pass(args=None, cfg=None):
+    """Resolve `--absorb-forced-pass` (explicit > cfg attr > False).
+
+    An `absorb_forced_pass` attribute PRESENT on `args` wins outright
+    (the argparse store_true default False counts as present, exactly
+    as the explicit-arg tier in `make_rollout`'s gather-active gate);
+    an args namespace without the attribute (hand-built) falls back to
+    `cfg.absorb_forced_pass`, and absent both the result is False.
+    `train()` calls this with `args` only, threading the result into
+    the run's single `Config` construction -- the one cfg object every
+    factory in `train()` (train rollout single/pmap, eval sampled +
+    greedy, heuristic baseline) then shares, so eval/baseline see the
+    SAME absorb setting as the training rollout by construction.
+
+    Interaction verdicts (absorb ON is allowed with both collectors;
+    no refusal):
+    * Unified collector: allowed. `env.step` caps each call at <=1
+      team flip (caller's micro included), and the unified body counts
+      flips by the before/after acting-team diff around each `step`
+      call (the learned micro, and each enemy micro inside
+      `_absorb_enemy`), so each per-call diff is exact (0 or 1) and
+      `flips_total` -- hence the PBRS `gamma = 0.99**flips` -- stays
+      exact even when absorbed micros span the flip.
+    * Legacy collector: allowed. No flips stamp exists, so
+      `_pbrs_gamma` infers a flip from consecutive collected `team`
+      stamps, which is exact iff each collected transition spans <=1
+      flip -- the env cap guarantees precisely that. The legacy MC
+      terminal broadcast is unaffected (it never reads flips).
+    * Non-sequential Configs: inert -- the env dispatch gates
+      absorption on `sequential_casts`.
+    """
+    if args is not None and hasattr(args, "absorb_forced_pass"):
+        return bool(getattr(args, "absorb_forced_pass"))
+    if cfg is not None:
+        return bool(getattr(cfg, "absorb_forced_pass", False))
+    return False
+
+
 def _phi_components_from_state(state, cfg: Config):
     """Pooled per-team fractions [B, 4] for the PBRS potential:
     [frac_team0, frac_team1, eroded_team0, eroded_team1] where frac is
@@ -3550,10 +3588,15 @@ def _cast_rate(traj: Dict[str, jax.Array], cfg: Config) -> float:
 def train(args: argparse.Namespace) -> Dict[str, Any]:
     if args.hidden < 1 or args.layers < 0:
         raise ValueError("hidden must be positive and layers nonnegative")
+    # Forced-pass absorption (default OFF): resolved once here and
+    # threaded into this single construction -- the cfg object shared
+    # by the train rollout (single-dev and pmap), every eval factory
+    # and the baseline row below, so all see the same setting.
     cfg = Config(allies=args.allies, enemies=args.enemies,
                  max_rounds=args.max_rounds, spells=args.spells,
                  sequential_casts=bool(getattr(args, "sequential", False)),
                  stochastic_damage=bool(getattr(args, "stochastic_damage", False)),
+                 absorb_forced_pass=_resolve_absorb_forced_pass(args),
                  dest_cell=bool(getattr(args, "dest_cell", False)))
     # Token model (default OFF = legacy `model.py` path bit-identical):
     # hand-built namespaces without the attribute read False.
@@ -4388,6 +4431,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "last partial per-device slice is dropped and logged)")
     p.add_argument("--sequential", action="store_true",
                    help="sequential-cast micro-step turns (env flag; rollout length scales up)")
+    p.add_argument("--absorb-forced-pass", action="store_true",
+                   help="absorb forced-pass micros inside env step "
+                        "(sequential only; synthetic hold+pass while the "
+                        "next actor is pass-only, <=1 team flip per step "
+                        "call; default OFF = one micro per step "
+                        "bit-identical)")
     p.add_argument("--dest-cell", action="store_true",
                    help="dest-cell head + decode (grid specs only; "
                         "inert on pairwise corpora)")
