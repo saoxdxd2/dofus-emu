@@ -802,5 +802,130 @@ class DamagePhaseTwoTests(unittest.TestCase):
         self.assertEqual(31, int(spec["monster_id"][0, 1]))
 
 
+class KillGateServingTests(unittest.TestCase):
+    """Serving-side kill-gate staging (w49-planvaluegate).
+
+    Reviewer killgate caveat (6): `plan_value` allocated no gate
+    tables, so a serving env fell back to the legacy unconditional
+    kill -- legit `A,F<id>` kills over-fired on any boss species.
+    Gate tables now ride every mech layout (beside `spell_kill`, as
+    in `live_adapter`'s mech block / `build_dataset` emission:
+    creatures `[B, N, S, 8]` float32 0-padded, enemy/summoner
+    `[B, N, S]` float32), filled from adapter row keys; rows with no
+    gate data read the legacy permit (`kill_enemy` = own `kill`),
+    and the legacy layout allocates no gate keys at all.
+    """
+
+    CFG = Config(allies=1, enemies=1, spells=2, max_rounds=8,
+                 max_dist=12, casts_per_turn=4)
+    MECH = (False, True, False, False)
+
+    def _board(self, species, spells=None):
+        board = board_with(cell(20, 20), cell(22, 20), spells=spells)
+        # `Fighter` is frozen: the explicit generic id is the
+        # payload-declared identity `_boss_columns` prefers.
+        object.__setattr__(board.enemies[0], "creature_generic_id", species)
+        return board
+
+    def _hp_after(self, tables, spec):
+        from dataclasses import replace
+
+        from combat.encounter.backend import XP
+        from combat.encounter.env import step
+
+        def cast_once(cfg):
+            conv = {k: XP.asarray(v) for k, v in tables.items()}
+            sconv = {k: XP.asarray(v) for k, v in spec.items()}
+            act = {"move": XP.asarray([[1, 1]], dtype="int32"),
+                   "spell": XP.asarray([[0, 0]], dtype="int32"),
+                   "target": XP.asarray([[1, 1]], dtype="int32")}
+            state = step(initial_state(sconv, conv, cfg), act, conv, cfg)
+            return float(np.asarray(state["hp"])[0, 1])
+
+        return [cast_once(replace(self.CFG, sequential_casts=seq))
+                for seq in (False, True)]
+
+    def _adapter_row(self, **overrides):
+        row = {"id": 3796, "ap": 3.0, "rmin": 1.0, "rmax": 6.0,
+               "damage": 0.0, "heal": 0.0, "element": 0, "ally": False,
+               "kill": 1.0}
+        row.update(overrides)
+        return row
+
+    def test_mech_serving_state_carries_gate_tables_from_adapter_rows(self):
+        row = self._adapter_row(kill_creatures=[3459], kill_enemy=1.0,
+                                kill_summoner=0.0)
+        board = self._board(2967)
+        tables, spec = plan_value.board_encounter(
+            board, _plan(board), self.CFG,
+            first_team=0, player_rows=[row], as_jax=False,
+            obs_width=self.MECH)
+        self.assertEqual((1, 2, 2, 8), tables["spell_kill_creatures"].shape)
+        self.assertEqual(np.float32, tables["spell_kill_creatures"].dtype)
+        self.assertEqual((1, 2, 2), tables["spell_kill_enemy"].shape)
+        self.assertEqual((1, 2, 2), tables["spell_kill_summoner"].shape)
+        self.assertEqual(np.float32, tables["spell_kill_enemy"].dtype)
+        self.assertEqual(np.float32, tables["spell_kill_summoner"].dtype)
+        np.testing.assert_array_equal(
+            [3459.0] + [0.0] * 7, tables["spell_kill_creatures"][0, 0, 0])
+        self.assertEqual(1.0, float(tables["spell_kill_enemy"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_kill_summoner"][0, 0, 0]))
+        self.assertEqual(2967, int(spec["monster_id"][0, 1]))
+
+    def test_a_f_adapter_kill_does_not_fire_on_boss_in_serving_step(self):
+        row = self._adapter_row(kill_creatures=[3459], kill_enemy=1.0,
+                                kill_summoner=0.0)
+        for species, expected in ((2967, 200.0), (3459, 0.0)):
+            board = self._board(species)
+            tables, spec = plan_value.board_encounter(
+                board, _plan(board), self.CFG, first_team=0,
+                player_rows=[row], as_jax=False, obs_width=self.MECH)
+            for hp in self._hp_after(tables, spec):
+                self.assertEqual(expected, hp, species)
+
+    def test_summoner_adapter_kill_never_fires_on_matching_actor(self):
+        row = self._adapter_row(kill_creatures=[4230], kill_enemy=0.0,
+                                kill_summoner=1.0)
+        board = self._board(4230)
+        tables, spec = plan_value.board_encounter(
+            board, _plan(board), self.CFG, first_team=0,
+            player_rows=[row], as_jax=False, obs_width=self.MECH)
+        self.assertEqual(1.0, float(tables["spell_kill_summoner"][0, 0, 0]))
+        for hp in self._hp_after(tables, spec):
+            self.assertEqual(200.0, hp)
+
+    def test_absent_adapter_data_keeps_legacy_kill_outcome(self):
+        # Internal rows carry no mask (`LiveEffect` has none): the
+        # mechanics decode keeps the legacy permit, so the kill fires
+        # on the boss exactly as the pre-gate serving path did.
+        kill_spell = live_spell(id=4242, effects=(LiveEffect(141, 1, 1),))
+        board = self._board(2967, spells=[kill_spell])
+        tables, spec = plan_value.board_encounter(
+            board, _plan(board), self.CFG, first_team=0, as_jax=False,
+            obs_width=self.MECH)
+        self.assertEqual(1.0, float(tables["spell_kill"][0, 0, 0]))
+        self.assertEqual(1.0, float(tables["spell_kill_enemy"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_kill_summoner"][0, 0, 0]))
+        self.assertTrue(np.all(tables["spell_kill_creatures"] == 0))
+        for hp in self._hp_after(tables, spec):
+            self.assertEqual(0.0, hp)
+
+    def test_gate_tables_allocate_only_with_mech_layouts(self):
+        cfg = Config()
+        legacy, _spec = plan_value._allocate_encounter(cfg, 1)
+        self.assertEqual(list(plan_value.TABLE_KEYS), list(legacy))
+        for key in ("spell_kill_creatures", "spell_kill_enemy",
+                    "spell_kill_summoner"):
+            self.assertNotIn(key, legacy)
+        for width in (67, 61):  # boss-only / summon-only: no spell_kill
+            tables, _spec = plan_value._allocate_encounter(
+                cfg, 1, obs_width=width)
+            self.assertNotIn("spell_kill", tables)
+            self.assertNotIn("spell_kill_creatures", tables)
+        mech, _spec = plan_value._allocate_encounter(cfg, 1, obs_width=69)
+        self.assertEqual((1, cfg.n_actors, cfg.spells, 8),
+                         mech["spell_kill_creatures"].shape)
+
+
 if __name__ == "__main__":
     unittest.main()
