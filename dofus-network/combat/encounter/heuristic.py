@@ -25,7 +25,8 @@ from combat.encounter.backend import XP as jnp, at, jax
 from combat.encounter.env import (Config, LIMIT_TABLES, _HEAL_POWER_INDEX,
                                   _as_pairwise, _dest_abs_table,
                                   _dest_raw_from_abs, _dist_legacy, _grid_ctx,
-                                  _grid_pair, _grid_pair_matrix, _power_row_pick,
+                                  _grid_pair, _grid_pair_matrix, _heal_stat_row,
+                                  _power_row_pick,
                                   _vec_or_scalar, action_masks, dist_summary)
 
 
@@ -325,9 +326,10 @@ def action_values(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
         flat_element = element.reshape(bsz * n_actors * n_spells)
         spell_power = _power_row_pick(
             power_rows, flat_element).reshape(element.shape)  # [B,N,S]
-        heal_power = _power_row_pick(
-            power_rows,
-            jnp.full_like(flat_element, _HEAL_POWER_INDEX)).reshape(element.shape)
+        # Heal stat mirrors env `_heal_stat_row` (fire slot minus slot-0
+        # power anchor on vec boards; the flat healBonus env adds on
+        # regime vec boards is not priced here -- opponent EV only).
+        heal_power = _heal_stat_row(power_rows).reshape(element.shape)
         damage = tables["spell_damage"] * ((100.0 + spell_power) / 100.0)
         heal = tables["spell_heal"] * ((100.0 + heal_power) / 100.0)
     _onehot = pre.get("onehot") if pre is not None else None

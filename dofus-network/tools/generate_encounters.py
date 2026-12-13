@@ -29,18 +29,23 @@ sys.path.insert(0, str(ROOT))
 from combat.encounter.env import Config  # noqa: E402
 from combat.encounter.live_adapter import FightAdapter, manhattan  # noqa: E402
 from combat.encounter.build_dataset import (  # noqa: E402
-    CARRIED_SPEC_KEYS, DEFAULT_REGIME, _resolve_regime)
+    CARRIED_SPEC_KEYS, DEFAULT_REGIME, _resolve_regime, folded_power_row)
 
 GG = ROOT / "data/game_graph"
 OUT = GG / "encounters_gen.npz"
 
-# Per-class element sets (env element order indices: earth 1, fire 2, water 3,
-# air 4; neutral 0 is never a build element -- neutral damage scales with the
-# strength stat, so in `%power` terms it reads the earth slot). Every breed
-# carries exactly three of {earth, fire, water, air} plus neutral. Keyed by
-# the distinctive breed-name token (breeds.jsonl names are codename forms,
-# e.g. "Bellaphone Aura"), matched longest-first so e.g. "sacrier" wins over
-# the "cra" substring inside it.
+# Per-class element sets for the `--build` budget-split archetypes ONLY
+# (`build_shares`): env element order indices earth 1, fire 2, water 3,
+# air 4; neutral 0 is never a budget-split element -- neutral damage
+# scales with the strength stat, so in `%power` terms it reads the
+# earth slot. Every breed carries exactly three of {earth, fire, water,
+# air} plus neutral. Keyed by the distinctive breed-name token
+# (breeds.jsonl names are codename forms, e.g. "Bellaphone Aura"),
+# matched longest-first so e.g. "sacrier" wins over the "cra" substring
+# inside it. The regime fold does NOT sample from this table: its pool
+# is the kit's damage elements present per board (`_kit_damage_elements`,
+# BD `pick_loadout` semantics, neutral included) -- w49-foldfix2 no
+# longer folds over this hand table.
 ELEMENT_INDEX = {"neutral": 0, "earth": 1, "fire": 2, "water": 3, "air": 4}
 CLASS_ELEMENTS = {
     "feca": ("earth", "fire", "water"),
@@ -194,11 +199,14 @@ STATS_PRESETS = {
 }
 
 # Carried spec keys a regime pack registers (BD's carried schema
-# plus the BD primary-fold value itself: in BD element1500 is consumed
-# by the pick_loadout fold, while GE packs are priced row-by-row by
-# the adapter, which has no fold -- so here `element` is carried only,
-# scaled with its tier, and the consumed damage column is the
-# tier-channel power from the same regime).
+# plus the BD primary-fold value itself). The regime `element` stat is
+# CONSUMED by the regime fold below (`_apply_regime_fold`): written onto
+# the primary element's slot of a per-element [B, N, 5] player power row
+# (power+element there, scalar power elsewhere -- exactly one fold, in
+# the power channel the env prices through its pickers; spell damage
+# columns stay raw adapter dice EV). It is also carried as a spec key,
+# scaled with its tier, for sheet evidence. `--build` budget-split packs
+# keep their pre-existing shares semantics and take no fold.
 DEFAULT_REGIME_SPEC_KEYS = CARRIED_SPEC_KEYS + ("element",)
 
 # Tackle spec keys (env presence gate, w49-tackleemit): derived in
@@ -384,6 +392,49 @@ def _write_player_power(spec, budget, shares) -> None:
     spec["power"][0, 0] = (float(budget) * shares).astype(np.float32)
 
 
+def _apply_regime_fold(spec, regime, subset) -> None:
+    """Fold a regime's `element` stat onto the player power row.
+
+    The pack's power becomes [B, N, 5] (every actor's scalar broadcasts,
+    monsters included -- they have no per-element stats), then the player
+    row is replaced by `folded_power_row` for this board's sampled
+    subset: scalar regime power everywhere, power+element on each
+    sampled element. This is the single fold application on the
+    generated-pack path: env pricing (damage_elem / ticks / steals /
+    zones through `_power_row_elems`/`_power_for`, heals through the
+    fire slot) reads it, and the adapter's raw per-element dice EV in
+    `spell_damage_elem` is left untouched.
+    """
+    if spec["power"].ndim == 2:
+        spec["power"] = np.repeat(
+            np.asarray(spec["power"])[..., None], 5, axis=2).astype(np.float32)
+    spec["power"][0, 0] = folded_power_row(regime, subset)
+
+
+def _kit_damage_elements(tables):
+    """Env indices (0..4) the player kit actually damages with.
+
+    The regime-fold sampling pool, mirroring BD `pick_loadout`'s
+    elements-present draw (`build_dataset.pick_loadout`:
+    `elements = sorted(by_element)` over damage rows, neutral
+    included): summed `spell_damage_elem` over the player row when
+    the vector is priced, else `spell_damage` grouped by
+    `spell_element`. Neutral (0) is a sampled candidate element --
+    a neutral subset folds the earth slot in `folded_power_row`
+    (neutral prices on STR), BD's subset-conditional neutral fold.
+    """
+    vec = tables.get("spell_damage_elem")
+    if vec is not None:
+        summed = np.asarray(vec, dtype=np.float64)[0, 0].sum(axis=0)
+        if float(summed.sum()) > 0.0:
+            return [e for e in range(5) if summed[e] > 0.0]
+    elem = np.asarray(tables["spell_element"])[0, 0].astype(np.int64)
+    dmg = np.asarray(tables["spell_damage"], dtype=np.float64)[0, 0]
+    present = [int(np.clip(elem[s], 0, 4)) for s in range(dmg.shape[0])
+               if dmg[s] > 0.0]
+    return sorted(set(present))
+
+
 def _pack_row_source(k, spec, tables, cfg):
     """One encounter's [N, S] (or [N, S, 5] for `_elem`) row for pack key `k`.
 
@@ -457,7 +508,8 @@ def main() -> int:
         epilog="Player-stat ladder (--stats-preset), slow-descent order: "
                "default -> max -> high -> mid -> low -> real. `default` is "
                "the w42 declared sheet (hp4500, AP12/MP6, power150, res35, "
-               "element1500 carried, plus the carried parry/reduction/"
+               "element1500 folded per board onto the sampled subset's "
+               "power slots, plus the carried parry/reduction/"
                "wisdom/crit/lock/dodge/heals/collision/fixed-damage/"
                "max_summons/range fields); max/high/mid/low are that sheet "
                "scaled x0.90/x0.75/x0.60/x0.45 (round-half-up int per stat), "
@@ -485,7 +537,11 @@ def main() -> int:
     ap.add_argument("--build-element", default="",
                     help="mono: the one element; hybrid: a pair like 'earth,fire'. "
                          "Defaults: mono = first class element in earth/fire/water/air "
-                         "order, hybrid = first two. Must be in the class element set.")
+                         "order, hybrid = first two. Must be in the class element set. "
+                         "Without --build on a regime --stats-preset tier, fixes the "
+                         "fold subset to that one element on every board (default: "
+                         "per-board mono/hybrid/tri sample over the kit's damage "
+                         "elements present, neutral included -- BD pool).")
     ap.add_argument("--grid", action="store_true",
                     help="emit grid-mode encounters (arena_id + per-actor cell, "
                          "real-map arenas from grid_arenas.pool); default off = "
@@ -765,6 +821,51 @@ def main() -> int:
             rows[_ck] = []
         for _tk in TACKLE_SPEC_KEYS:
             rows[_tk] = []
+    # Regime fold sampling pool (w49-foldfix): resolved once, before any
+    # Regime fold sampling pool (w49-foldfix2): resolved once, before any
+    # sampling -- no RNG is consumed here. The fold subset is sampled PER
+    # BOARD at the write site (BD pick_loadout shape: focus count
+    # mono 70% / hybrid 25% / tri 5% over the BD pool, primary uniform
+    # then extras uniform without replacement; full element stat on every
+    # sampled element per the declared sheet). Pool: `--build-element`
+    # names a mono subset used on every board; else the kit's damage
+    # elements present per board (`_kit_damage_elements`, BD
+    # pick_loadout's elements-present pool, neutral included -- aligned
+    # w49-foldfix2; the hand CLASS_ELEMENTS trio no longer feeds the
+    # fold, only the --build budget shares). The fold itself applies
+    # only on regime tiers without --build shares (the budget-split
+    # archetypes keep their pinned semantics); legacy and `real` packs
+    # keep scalar power bit for bit and consume no draws here.
+    fold_named_idx = None
+    if _preset_regime is not None and build_shares_arr is None:
+        _want_el = str(args.build_element or "").strip().lower()
+        if _want_el:
+            if _want_el not in ELEMENT_INDEX:
+                raise SystemExit(
+                    f"--build-element {args.build_element!r} is not an element "
+                    f"name (known: {', '.join(ELEMENT_INDEX)})")
+            fold_named_idx = ELEMENT_INDEX[_want_el]
+            print(f"regime fold: mono subset {{{_want_el}}} on every board")
+        else:
+            print("regime fold: per-board mono/hybrid/tri sample over "
+                  "the kit's damage elements present (BD pool)")
+
+    def _fold_subset(tables):
+        """This board's sampled element subset (env indices), BD shape."""
+        if fold_named_idx is not None:
+            return {fold_named_idx}
+        pool = _kit_damage_elements(tables)
+        if not pool:
+            return set()
+        draw = rng.random()
+        count = 1 if draw < 0.70 else 2 if draw < 0.95 else 3
+        count = min(count, len(pool))
+        primary = rng.choice(pool)
+        subset = {primary}
+        rest = [e for e in pool if e != primary]
+        if count > 1 and rest:
+            subset.update(rng.sample(rest, min(count - 1, len(rest))))
+        return subset
     if args.grid:
         # Grid-mode carriage off the adapter spec: per-actor cells, the
         # arena id and the S6 `cell_obs` marker, registered only under
@@ -958,6 +1059,9 @@ def main() -> int:
             spec["max_hp"][0, 0] *= _hp_mult
             if _preset_regime is not None:
                 _write_default_regime(spec, _preset_regime)
+                if build_shares_arr is None:
+                    _apply_regime_fold(spec, _preset_regime,
+                                       _fold_subset(tables))
             for k in rows:
                 if k in boss_rules.RULE_COLUMNS:
                     continue
@@ -1083,6 +1187,12 @@ def main() -> int:
             # this pin is exact, and adds the AP/MP caps + carried keys
             # at their scaled values). Player slot only.
             _write_default_regime(spec, _preset_regime)
+            if build_shares_arr is None:
+                # Regime fold (w49-foldfix): the declared element stat
+                # lands on this board's sampled slots of a [B, N, 5]
+                # player power row; damage columns stay raw adapter EV.
+                _apply_regime_fold(spec, _preset_regime,
+                                   _fold_subset(tables))
         for k in rows:
             rows[k].append(_pack_row_source(k, spec, tables, cfg))
         levels += [0] * (cfg.n_actors - len(levels))
@@ -1140,6 +1250,14 @@ def main() -> int:
     # keep their exact legacy key set.
     if _preset_regime is not None:
         out["stats_preset"] = np.asarray(args.stats_preset)
+    # Provenance for the regime fold (w49-foldfix): written only when the
+    # fold subset is pack-constant (named `--build-element` mono); the
+    # per-board sampled-subset packs carry no key -- their subsets are
+    # readable from the folded power rows themselves -- and legacy/
+    # `real`/`--build` packs keep their exact key set.
+    if fold_named_idx is not None:
+        out["power_fold_element"] = np.asarray(
+            str(args.build_element).strip().lower())
     np.savez(args.out, **out)
     print(f"wrote {args.out}: {len(meta['group'])} encounters, group sizes {Counter(meta['group'])}")
     return 0
