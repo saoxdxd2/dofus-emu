@@ -192,7 +192,11 @@ PHYSICS_DEFAULTS = {"cooldown_set": -1.0}
 # no RNG draws, written per row in both write loops at env defaults
 # where the source types nothing (zeros, except `range_can_boost` 1.0 =
 # boostable: only an explicit False on a level gates, mirroring
-# `live_adapter._apply_range_columns`). `buff_resist` is the [B,N,S,5]
+# `live_adapter._apply_range_columns`). `invis_duration` (effect-150
+# invisibility armed rounds, `mechanics.invis_columns_for_effects`:
+# last priced row verbatim, -1 permanent) rides the same tuple -- the
+# env's physics-only `spell_invis_duration` table, 0.0 on rows pricing
+# no 150. `buff_resist` is the [B,N,S,5]
 # vector sibling and `buff_active` the all-zero [B,N,S,N] table, both
 # registered beside `spell_self_damage_elem` in `build`.
 # Damage multipliers (w49-multbd, the 2800-family follow-up BD missed):
@@ -204,7 +208,8 @@ PHYSICS_DEFAULTS = {"cooldown_set": -1.0}
 # `env.MULT_TABLES`, physics-only, never observed -- presence in a pack
 # turns the env pools on, all-zero rows arm nothing).
 WAVE2_PHYSICS_KEYS = ("buff_ap", "buff_mp", "buff_power", "buff_range",
-                      "buff_shield", "buff_duration", "range_delta",
+                      "buff_shield", "buff_duration", "invis_duration",
+                      "range_delta",
                       "range_spell_delta", "range_spell", "range_steal",
                       "range_lock",
                       "range_lock_spell", "range_can_boost",
