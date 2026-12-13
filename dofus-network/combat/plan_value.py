@@ -27,10 +27,12 @@ from combat.encounter import model
 from combat.encounter.env import (
     COOLDOWN_MOD_TABLES, DAMAGE_ELEM_TABLES, DISPEL_TABLES,
     DURATION_CUT_TABLES, GRID_ALIGN_TABLES, HOT_TABLES, IMMUNITY_TABLES,
-    LIMIT_TABLES, MECH_TABLES, ROLL_CLAMP_TABLES, SELF_TABLES,
-    SHIELD_TABLES, STATE_TABLES, STEAL_TABLES, SUMMON_TABLES,
+    KILL_GATE_TABLES, LIMIT_TABLES, MECH_TABLES, ROLL_CLAMP_TABLES,
+    SELF_TABLES, SHIELD_TABLES, STATE_TABLES, STEAL_TABLES, SUMMON_TABLES,
     Config, initial_state, observe,
 )
+from combat.encounter.mechanics import (KILL_CREATURE_SLOTS,
+                                        effect_prices_kill, kill_mask_columns)
 
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 ELEMENT_INDEX = {name: index for index, name in enumerate(ELEMENTS)}
@@ -264,6 +266,13 @@ def wide_table_keys(layout) -> Tuple[str, ...]:
     keys = ["spell_dmg_min", "spell_dmg_max", "spell_ids"]
     if mech:
         keys += list(MECH_TABLES)
+        # Kill-gate columns ride the mech block exactly as in
+        # `live_adapter`'s `mech_tables` staging (gate tables beside
+        # `spell_kill`): physics-only (`env.KILL_GATE_TABLES`, never
+        # observed), so the layout widths above are unchanged. A
+        # non-mech layout prices no `spell_kill`, so the gate would be
+        # inert there and stays unallocated bit for bit.
+        keys += list(KILL_GATE_TABLES)
     keys += list(TRIGGERED_TABLES)
     keys += list(STATE_TABLES)
     keys += list(SHIELD_TABLES)
@@ -553,6 +562,19 @@ def _spell_rows(board: Board, spells, caster: CharacterStats,
                 if protection is not None and protection.is_priced else 0.0
             # 141 is the kill effect id (`live_adapter._KILL_IDS`).
             kill = any(e.effect_id == 141 for e in spell.effects)
+            # Kill-gate columns decoded by `mechanics.kill_mask_columns`
+            # (the one mask parser; never re-derived here). `LiveEffect`
+            # carries no mask today, so the decode reads an attached
+            # `target_mask`/`targetMask` when a payload shape supplies
+            # one and otherwise keeps the legacy permit (empty-mask
+            # priced row -> `kill_enemy=1`, exactly the pre-gate kill).
+            gate_cols = kill_mask_columns(
+                [{"effect_id": e.effect_id,
+                  "target_mask": getattr(e, "target_mask", None)
+                  or getattr(e, "targetMask", None) or ""}
+                 for e in spell.effects],
+                lambda eff: effect_prices_kill(
+                    eff, eff["effect_id"] == 141, require_enemy=True))
             mech_extra = {
                 "kill": 1.0 if kill else 0.0,
                 "push": float(push_roll - pull_roll),
@@ -567,6 +589,7 @@ def _spell_rows(board: Board, spells, caster: CharacterStats,
                 "max_cast_turn": float(spell.max_cast_per_turn or 0),
                 "max_cast_target": float(spell.max_cast_per_target or 0),
                 "min_cast_interval": float(spell.min_cast_interval or 0),
+                **gate_cols,
             }
             has_mech = bool(kill or push_roll or pull_roll or ap_loss
                             or mp_loss or shield or spell.is_summon)
@@ -876,6 +899,13 @@ def _allocate_encounter(cfg: Config, batch: int, obs_width=None,
             elif key == "spell_buff_active":
                 tables[key] = np.zeros((batch, n, cfg.spells, n),
                                        dtype=np.float32)
+            elif key == "spell_kill_creatures":
+                # Gate F-id vector ([B, N, S, KILL_CREATURE_SLOTS],
+                # 0-padded) -- shape/dtype identical to the
+                # `build_dataset` emission.
+                tables[key] = np.zeros(
+                    (batch, n, cfg.spells, KILL_CREATURE_SLOTS),
+                    dtype=np.float32)
             elif key == "spell_ids":
                 tables[key] = np.full((batch, n, cfg.spells), -1,
                                       dtype=np.int32)
@@ -971,6 +1001,35 @@ def _fill_encounter(board: Board, plan: TurnPlan, cfg: Config,
                     if value is not None:
                         tables[table_key][index, actor, slot] = \
                             np.asarray(value, dtype=np.float32)
+                if "spell_kill_creatures" in tables:
+                    # Kill-gate staging, `build_dataset`/`live_adapter`
+                    # precedent verbatim: decoded row keys
+                    # (`kill_creatures`/`kill_enemy`/`kill_summoner`,
+                    # or the table-shaped spellings) land as-is; a row
+                    # predating them reads the legacy permit
+                    # (`kill_enemy` = its own `kill`), so rows with no
+                    # adapter gate data keep the pre-gate unconditional
+                    # kill outcome bit for bit while adapter-priced
+                    # rows gate for real in the env.
+                    for ci, cid in enumerate(
+                            (row.get("kill_creatures")
+                             or row.get("spell_kill_creatures") or [])
+                            [:KILL_CREATURE_SLOTS]):
+                        tables["spell_kill_creatures"][
+                            index, actor, slot, ci] = float(cid)
+                    enemy = row.get("kill_enemy")
+                    if enemy is None:
+                        enemy = row.get("spell_kill_enemy")
+                    if enemy is None:
+                        enemy = 1.0 if row.get(
+                            "kill", row.get("spell_kill")) else 0.0
+                    tables["spell_kill_enemy"][index, actor, slot] = \
+                        float(enemy)
+                    summoner = row.get("kill_summoner")
+                    if summoner is None:
+                        summoner = row.get("spell_kill_summoner", 0.0)
+                    tables["spell_kill_summoner"][index, actor, slot] = \
+                        float(summoner)
                 if "spell_ids" in tables:
                     if row.get("empty"):
                         tables["spell_ids"][index, actor, slot] = -1
