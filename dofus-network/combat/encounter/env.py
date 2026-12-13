@@ -1290,8 +1290,8 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
     flat_idx = batch_idx[:, :, None] * 560 + nb_clip
     if tackle is None:
         for step_no in range(1, _GRID_MAX_STEPS + 1):
-            reach_nb = jnp.take(reach.reshape(-1), flat_idx)
-            occ_nb = jnp.take(occ.reshape(-1), flat_idx)
+            reach_nb = jnp.take(reach.reshape(-1), flat_idx, mode="clip")
+            occ_nb = jnp.take(occ.reshape(-1), flat_idx, mode="clip")
             valid = (frontier[:, :, None] & (step_no <= budget_steps)[:, None, None]
                      & (neigh >= 0) & ~occ_nb & (reach_nb >= 999))
             hit = jnp.zeros((batch, 560), dtype=jnp.int32)
@@ -1327,11 +1327,17 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
             loss_ap = jnp.sum(
                 adj * jnp.floor(jnp.maximum(rem_ap, 0.0)[:, :, None]
                                 * frac[:, None, :] + 0.5), axis=2)
-            par_mp = jnp.take(rem_mp.reshape(-1), flat_idx)
-            par_ap = jnp.take(rem_ap.reshape(-1), flat_idx)
-            cand_mp = par_mp - jnp.take(loss_mp.reshape(-1), flat_idx) - 1.0
-            cand_ap = par_ap - jnp.take(loss_ap.reshape(-1), flat_idx)
-            par_frontier = jnp.take(frontier.reshape(-1), flat_idx)
+            # mode="clip" on every take in this loop: flat_idx is
+            # in-bounds by construction (nb_clip in [0,559] per batch row),
+            # and explicit clip is accepted by both backends -- np.take's
+            # default mode="raise" is rejected by jax Array.take when an
+            # operand is a jax array (e.g. loss_* from a train-loaded spec)
+            # while env.jnp is the numpy fallback backend.
+            par_mp = jnp.take(rem_mp.reshape(-1), flat_idx, mode="clip")
+            par_ap = jnp.take(rem_ap.reshape(-1), flat_idx, mode="clip")
+            cand_mp = par_mp - jnp.take(loss_mp.reshape(-1), flat_idx, mode="clip") - 1.0
+            cand_ap = par_ap - jnp.take(loss_ap.reshape(-1), flat_idx, mode="clip")
+            par_frontier = jnp.take(frontier.reshape(-1), flat_idx, mode="clip")
             valid = (par_frontier & (neigh >= 0)
                      & (step_no <= budget_steps)[:, None, None]
                      & ~occ[:, :, None] & (reach >= 999)[:, :, None]
