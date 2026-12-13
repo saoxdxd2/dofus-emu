@@ -2291,8 +2291,77 @@ def _pbrs_gae_returns(phi, value, team, done_before, learned, terminal_ret,
     return ret_rev[::-1].astype(jnp.float32)
 
 
+def _gather_active_batch(flat: Dict[str, jax.Array],
+                         pmap: bool = False) -> Dict[str, jax.Array]:
+    """Compact an already-flattened PPO batch to its valid (active) rows.
+
+    Flag-on path only (see `prepare_batch`): advantages/returns have
+    already been computed on the unflattened trajectory, so this helper
+    only re-indexes rows. Every leaf in `flat` is per-row -- single
+    device `[T*B, ...]`, pmap `[D, T*B, ...]` -- and is gathered by the
+    same indices (time-major order preserved): `obs/glob/amask`, every
+    `tok_*`, `move/spell/target[/dest]`, `logp/value/ret/valid`,
+    `*_mask`, `actor_mask` and, on the single-device path where the
+    flag-off flatten also emits them, `team/done_before/learned`. No
+    leaf is metadata-broadcast: `winner`, `final_*`, `phi/phi_comp` and
+    `sim_steps` never enter `flat` (they are consumed pre-gather to
+    compute `ret`). A leaf that is not per-row raises instead of being
+    silently broadcast, since a missed per-row field would corrupt the
+    loss alignment and the minibatch permute alike.
+
+    Single device: exact dense `[N_valid, ...]` with `valid` all-True
+    (its gathered values). Pmap: ragged per-shard counts would break
+    the uniform-shape grad pmap, so each shard is zero-padded to the
+    uniform width `max_d N_valid_d` (one host sync of `valid` per call
+    -- the indices/width must cross to the host either way); pad rows
+    carry `valid=False` (zeros in every other field), so the masked
+    reductions in `make_loss` give them exactly zero loss/gradient.
+    """
+    valid = np.asarray(flat["valid"])
+    if not pmap:
+        rows = int(valid.size)
+        idx = np.flatnonzero(valid.reshape(-1))
+        out = {}
+        for key, value in flat.items():
+            arr = jnp.asarray(value)
+            if arr.ndim == 0 or arr.shape[0] != rows:
+                raise ValueError(
+                    f"gather-active: batch field {key!r} with shape "
+                    f"{arr.shape} is not per-row [{rows}, ...]; refusing "
+                    "to broadcast it silently")
+            out[key] = arr[idx]
+        return out
+    if valid.ndim != 2:
+        raise ValueError(
+            f"gather-active: pmap valid must be [D, T*B], got shape "
+            f"{valid.shape}")
+    n_dev, rows = valid.shape
+    idxs = [np.flatnonzero(valid[d]) for d in range(n_dev)]
+    width = max((idx.size for idx in idxs), default=0)
+    out = {}
+    for key, value in flat.items():
+        arr = jnp.asarray(value)
+        if arr.ndim < 2 or arr.shape[0] != n_dev or arr.shape[1] != rows:
+            raise ValueError(
+                f"gather-active: pmap batch field {key!r} with shape "
+                f"{arr.shape} is not per-row [{n_dev}, {rows}, ...]; "
+                "refusing to broadcast it silently")
+        chunks = []
+        for d, idx in enumerate(idxs):
+            chunk = arr[d, idx] if idx.size else arr[d, :0]
+            missing = width - int(idx.size)
+            if missing:
+                chunk = jnp.concatenate(
+                    [chunk, jnp.zeros((missing,) + arr.shape[2:],
+                                       dtype=arr.dtype)], axis=0)
+            chunks.append(chunk)
+        out[key] = jnp.stack(chunks, axis=0)
+    return out
+
+
 def prepare_batch(traj: Dict[str, jax.Array], cfg: Config,
-                  pbrs=None, gae_lambda=None) -> Dict[str, jax.Array]:
+                  pbrs=None, gae_lambda=None,
+                  gather_active=None) -> Dict[str, jax.Array]:
     """Flatten a rollout trajectory for `make_loss` (unchanged).
 
     Flag OFF (default; `pbrs` resolves from `cfg.pbrs` when a caller
@@ -2307,7 +2376,22 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config,
     ordering; `make_loss` (adv = ret - value, normalized) is
     untouched. A PBRS trajectory without a stamped `phi` reads
     Phi=0 (GAE over the terminal reward only); `phi_comp`, when
-    stamped, supersedes the scalar for the asymmetric potential."""
+    stamped, supersedes the scalar for the asymmetric potential.
+
+    `--gather-active` (default OFF; resolves from `cfg.gather_active`
+    when a caller carries it there, mirroring `pbrs`): after `ret` is
+    computed exactly as above -- PBRS GAE pre-flatten on `[T,B]`
+    adjacency, legacy terminal broadcast likewise -- every per-row
+    leaf of the flat batch is gathered by `valid = ~done_before &
+    learned` into dense `[N_valid, ...]` (single device) or max-padded
+    `[D, max_d N_valid_d, ...]` (pmap; pad rows `valid=False`, zero
+    loss contribution -- see `_gather_active_batch`). Flag OFF returns
+    the flattened dict untouched, byte-identical to the pre-flag code.
+    Flag ON is semantics-identical, not bit-identical: the masked
+    reductions in `make_loss` sum over `N_valid` rows instead of
+    `T*B` (float32 reassociation only)."""
+    if gather_active is None:
+        gather_active = bool(getattr(cfg, "gather_active", False))
     if pbrs is None:
         pbrs = bool(getattr(cfg, "pbrs", False))
     if pbrs:
@@ -2376,7 +2460,7 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config,
         flat["ret"] = ret
         flat["valid"] = valid
         flat["actor_mask"] = _merge_time_device(traj["actor_mask"])
-        return flat
+        return _gather_active_batch(flat, pmap=True) if gather_active else flat
 
     T, B = traj["team"].shape
     flat = {}
@@ -2429,7 +2513,7 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config,
     flat["ret"] = ret
     flat["valid"] = valid
     flat["actor_mask"] = traj["actor_mask"].reshape((T * B, cfg.n_actors))
-    return flat
+    return _gather_active_batch(flat) if gather_active else flat
 
 
 def make_loss(cfg: Config, ent_coef: float = 0.01, token_model: bool = False):
@@ -2523,6 +2607,11 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             "train the token model from scratch or drop --token-model")
     if bool(getattr(args, "pbrs", False)):
         _validate_pbrs_flags(getattr(args, "gae_lambda", PBRS_LAMBDA_DEFAULT))
+    # Gather-active (default OFF): compact the PPO batch to valid rows
+    # in prepare_batch (after returns are computed), so the learner
+    # forwards/backwards only active rows. Orthogonal to --token-model
+    # and --pbrs; hand-built namespaces without the attribute read False.
+    gather_active = bool(getattr(args, "gather_active", False))
     eval_boards_mid = _resolve_eval_boards_mid(args)
     length = 2 * cfg.max_rounds
     if cfg.sequential_casts:
@@ -2897,7 +2986,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             traj = rollout(params, train_state0, train_tables, k_roll)
         batch = prepare_batch(
             traj, cfg, pbrs=bool(getattr(args, "pbrs", False)),
-            gae_lambda=getattr(args, "gae_lambda", PBRS_LAMBDA_DEFAULT))
+            gae_lambda=getattr(args, "gae_lambda", PBRS_LAMBDA_DEFAULT),
+            gather_active=gather_active)
         # Per-minibatch losses stay on device and are stacked below: one
         # host sync per iteration (the mean over the stacked array) instead
         # of a float() per minibatch step, which also blocked the async
@@ -3000,7 +3090,12 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             # Learning-signal diagnostics: a PPO update with zero valid steps
             # is a silent no-op (pg=vf=entropy=0), which is indistinguishable
             # from "the NN cannot learn" without these counters.
-            "batch_steps": int(np.asarray(batch["valid"]).size),
+            # Padded denominator (traj rows), not batch["valid"].size:
+            # under --gather-active the valid vector is the dense
+            # [N_valid] (or max-padded pmap) slice, so reading its size
+            # would silently report valid_steps twice. Flag-off the
+            # two sizes are identical.
+            "batch_steps": int(np.asarray(traj["team"]).size),
             "valid_steps": int(np.asarray(batch["valid"]).sum()),
             "learned_steps": int(np.asarray(traj["learned"]).sum()),
             "done_steps": int(np.asarray(traj["done_before"]).sum()),
@@ -3256,6 +3351,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "[0.90, 0.95] (GAE is mandatory: lambda=1 "
                         "telescopes the shaping away). Discount is "
                         "boundary-only and mode-derived, not a flag")
+    p.add_argument("--gather-active", action="store_true",
+                   help="compact the PPO batch to valid (active) rows "
+                        "in prepare_batch after returns/GAE are computed "
+                        "on the pre-gather trajectory: single-device "
+                        "exact dense [N_valid, ...], pmap max-padded to "
+                        "the largest per-shard N_valid (pad rows "
+                        "valid=False, zero loss). Default OFF = legacy "
+                        "flattened [T*B, ...] batch bit-identical")
     p.add_argument("--stochastic-damage", action="store_true",
                    help="sample dice damage in step (needs spell_dmg_min/max tables)")
     p.add_argument("--max-rounds", type=int, default=60,
