@@ -3253,6 +3253,33 @@ def initial_state(spec: Dict[str, jax.Array],
             jnp.asarray(spec["push_reduction"], dtype=jnp.float32)
             if "push_reduction" in spec
             else jnp.zeros((batch, cfg.n_actors), dtype=jnp.float32))
+    # Regime flat stats (w49-foldfix): carried spec keys `heals` (flat
+    # heal bonus, client healBonus) and `fixed_damage` (flat damage added
+    # pre-resist after the power multiplier) ride into state only when the
+    # pack carries them, so legacy boards create no keys and play
+    # bit-identical. `crit_chance`/`crit_damage` are carried-only by the
+    # same packs with NO consumer here (deferred v19 regime, traced
+    # w49-foldfix): Touch crit is additive per spell -- p = 0 if the
+    # spell's base cp is 0 else (cp + gear crit_chance), no 50% cap --
+    # and the pricing seam already implements exactly that
+    # (`live_adapter._crit_probability`: `0 if cp==0 else
+    # clamp(cp+bonus,1,100)/100`, bonus = caster_ctx critical_hit),
+    # but no generated-pack path ever injects the regime crit stats
+    # into caster_ctx (GE fighters carry no crit fields -> bonus 0;
+    # BD `_spell_row` prices normal effects only, no crit tier), so
+    # shipped EVs are spell-cp-only (weapon 5.65 = .95*5.5+.05*8.5).
+    # Env runtime has no crit roll (the sequential stochastic branch
+    # rolls inside crit-blended bounds only). Wiring needs builder ctx
+    # injection (with the weapon row excluded -- weapon crit damage =
+    # its own flat bonus, generic-CD applicability Poutch-open (a), so
+    # weapon pricing stays exactly at base) or seeded per-cast rolls
+    # in EV mode through the PPO scan. Named dead fields until then;
+    # distortion acknowledged, not silent.
+    if "heals" in spec:
+        state["heals"] = jnp.asarray(spec["heals"], dtype=jnp.float32)
+    if "fixed_damage" in spec:
+        state["fixed_damage"] = jnp.asarray(spec["fixed_damage"],
+                                            dtype=jnp.float32)
     if getattr(cfg, "erosion", True):
         # Per-fighter permanent erosion for this fight (see EROSION_TABLES):
         # `erosion_total` only ever grows, the effective ceiling is derived
@@ -4354,13 +4381,24 @@ def _power_for(power: jax.Array, i: int, element: jax.Array) -> jax.Array:
     return _power_row_pick(power[:, i], element)
 
 
+def _heal_stat_row(power_row: jax.Array) -> jax.Array:
+    """One actor row's heal-scaling element stat (%): scalar rows read
+    themselves (legacy heal unchanged); per-element rows read the
+    fire/intelligence slot minus slot 0. Slot 0 anchors the scalar power
+    base on folded rows (150) and is 0 on budget-split rows, so the
+    difference is the fire element stat alone -- heals scale on the
+    element stat, not on %power (client `_getComputedHealDamages`:
+    floor(heal*(100+stat)/100) + healBonus, stat = heal element's stat,
+    int by default)."""
+    if power_row.ndim == 1:
+        return power_row
+    return jnp.maximum(
+        power_row[:, _HEAL_POWER_INDEX] - power_row[:, 0], 0.0)
+
+
 def _heal_power(power: jax.Array, i: int) -> jax.Array:
-    """Actor ``i``'s healing power (%): the fire/intelligence slot of a
-    per-element vector, the scalar itself on a legacy board."""
-    row = power[:, i]
-    if row.ndim == 1:
-        return row
-    return row[:, _HEAL_POWER_INDEX]
+    """Actor ``i``'s heal-scaling stat (see `_heal_stat_row`)."""
+    return _heal_stat_row(power[:, i])
 
 
 def _power_row_elems(power_row: jax.Array) -> jax.Array:
@@ -4439,7 +4477,7 @@ def _dmg_final(powered: jax.Array, flat, res: jax.Array) -> jax.Array:
 
 
 def _price_damage(base: jax.Array, power: jax.Array, res: jax.Array,
-                  flat=0.0, player=None, mult_pct=None) -> jax.Array:
+                  flat=0.0, player=None, mult_pct=None, fixed=None) -> jax.Array:
     """One scalar-element hit through the client stages S1/S5/S6
     (S2/S3 are identities on env boards: no efficiency or combo columns;
     crit is inside the EV base). `mult_pct` [B] (percent factor,
@@ -4447,10 +4485,16 @@ def _price_damage(base: jax.Array, power: jax.Array, res: jax.Array,
     the S1-floored amount BEFORE the flat reduction and resist %, with
     no truncation of its own (the S6 trunc in `_dmg_final` is the one
     final truncation). `flat` is the target's element flat reduction
-    (0 on boards carrying none)."""
+    (0 on boards carrying none). `fixed` (w49-foldfix regime flat
+    damage, [B] or scalar) is added after the S1 floor and the dealt
+    multiplier, before the flat reduction/resist -- the `_rule_cast`
+    order both twins already use; None (every legacy board) leaves the
+    staged expression verbatim, so legacy boards stay bit-identical."""
     powered = _dmg_powered(base, power)
     if mult_pct is not None:
         powered = powered * mult_pct / 100.0
+    if fixed is not None:
+        powered = powered + fixed
     return _dmg_final(powered, flat,
                       _cap_player_resist(res, player))
 
@@ -4467,27 +4511,49 @@ def _price_steal(base: jax.Array, power: jax.Array, res: jax.Array,
 
 def _elem_priced(dmg_vec: jax.Array, power_vec: jax.Array,
                 res_vec: jax.Array, flat_vec=None,
-                player=None, mult_pct=None) -> jax.Array:
+                player=None, mult_pct=None, fixed_vec=None) -> jax.Array:
     """Per-element priced damage [B, 5] through the client stages:
     S1 floor per element, dealt multiplier at S4 (pre-resist/pre-flat,
     client :86726) when `mult_pct` [B] (percent factor, 100 = identity)
-    is given, then that element's flat reduction (floor 0), the
-    (player Touch-capped) resist %, and the S6 truncation. A
-    mono-element vector takes exactly the scalar line's arithmetic."""
+    is given, then the regime fixed damage `fixed_vec` [B, 5]
+    (w49-foldfix, added pre-resist after power/mult -- the scalar
+    `_price_damage` order), then that element's flat reduction
+    `flat_vec` (floor 0), the (player Touch-capped) resist %, and the
+    S6 truncation. A mono-element vector takes exactly the scalar
+    line's arithmetic. `flat_vec` keeps the damageorder meaning
+    (flat REDUCTION, subtracted in `_dmg_final`); foldfix's fixed
+    adder rides `fixed_vec`, composed exactly once after the single
+    S1 `_dmg_powered` fold of `power_vec` (the env-side folded row)."""
     flat = 0.0 if flat_vec is None else flat_vec
     powered = _dmg_powered(dmg_vec, power_vec)
     if mult_pct is not None:
         powered = powered * mult_pct[:, None] / 100.0
+    if fixed_vec is not None:
+        powered = powered + fixed_vec
     return _dmg_final(powered, flat,
                       _cap_player_resist(res_vec, player))
 
 
 def _elem_total(dmg_vec: jax.Array, power_vec: jax.Array,
                 res_vec: jax.Array, flat_vec=None,
-                player=None, mult_pct=None) -> jax.Array:
-    """Summed per-element damage [B] (staged pricing per element, then sum)."""
+                player=None, mult_pct=None, flat=None) -> jax.Array:
+    """Summed per-element damage [B] (staged pricing per element, then sum).
+    `flat` [B] is the regime fixed damage (w49-foldfix): distributed
+    over the elements in proportion to their S1-powered (and
+    dealt-multiplier-scaled) raw damage, the `_rule_cast` share rule,
+    then priced via `fixed_vec`; a mono-element cast pays exactly the
+    scalar pre-resist flat. None leaves the damageorder sum verbatim."""
+    if flat is None:
+        return jnp.sum(_elem_priced(dmg_vec, power_vec, res_vec, flat_vec,
+                                    player, mult_pct), axis=1)
+    powered = _dmg_powered(dmg_vec, power_vec)
+    if mult_pct is not None:
+        powered = powered * mult_pct[:, None] / 100.0
+    total = jnp.sum(powered, axis=1)
+    share = powered / jnp.where(total > 0.0, total, 1.0)[:, None]
     return jnp.sum(_elem_priced(dmg_vec, power_vec, res_vec, flat_vec,
-                                player, mult_pct), axis=1)
+                                player, mult_pct,
+                                fixed_vec=share * flat[:, None]), axis=1)
 
 
 def _vec_or_scalar(vec_total: jax.Array, scalar_total: jax.Array,
@@ -4506,7 +4572,8 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
                shield=None, eroded=None, erosion_bonus=None,
                contrat_mult=None, flat_red=None,
                dealt_mult_pct=None,
-               received_mult_pct=None):
+               received_mult_pct=None, caster_heals_flat=None,
+               caster_fixed_flat=None):
     """One landed cast's boss-rule physics, applied at the point of the event.
 
     Only called when the state carries `rule_kind`; the no-rule path keeps the
@@ -4548,8 +4615,7 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
     char_flat_vec = (0.0 if flat_red is None
                      else _gather_target(flat_red, tgt))
     dmg_power = _power_row_pick(power_i, f["element"])
-    heal_power = (power_i if power_i.ndim == 1
-                  else power_i[:, _HEAL_POWER_INDEX])
+    heal_power = _heal_stat_row(power_i)
     if f.get("damage_elem") is not None:
         # Per-element twin of the scalar below: each element's raw damage
         # scales by its own power slot (S1-floored), takes its own
@@ -4571,6 +4637,10 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
             raw_vec = raw_vec * dealt_mult_pct[:, None] / 100.0
         total_raw = jnp.sum(raw_vec, axis=1)
         share = raw_vec / jnp.where(total_raw > 0.0, total_raw, 1.0)[:, None]
+        if caster_fixed_flat is not None:
+            # Fixed damage (w49-foldfix): distributed by the same raw
+            # shares, pre-resist, before the rule flat reduction below.
+            raw_vec = raw_vec + share * caster_fixed_flat[:, None]
         raw_vec = jnp.where(
             (kind_t == _R_FLAT)[:, None],
             jnp.maximum(raw_vec - share * p1t[:, None], 0.0), raw_vec)
@@ -4584,6 +4654,8 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         raw = _dmg_powered(f["damage"], dmg_power)
         if dealt_mult_pct is not None:
             raw = raw * dealt_mult_pct / 100.0
+        if caster_fixed_flat is not None:
+            raw = raw + caster_fixed_flat
         raw = jnp.where(kind_t == _R_FLAT, jnp.maximum(raw - p1t, 0.0), raw)
         damage = _dmg_final(raw, char_flat,
                             _cap_player_resist(resist, tgt_player))
@@ -4603,6 +4675,9 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         damage = jnp.floor(damage * contrat_mult / 100.0)
 
     heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
+    if caster_heals_flat is not None:
+        # Flat heal bonus (client healBonus, only on a positive base).
+        heal = heal + jnp.where(f["heal"] > 0.0, caster_heals_flat, 0.0)
     hit = jnp.where(landed & ~invuln, jnp.maximum(damage, 0.0), 0.0)
     mend = jnp.where(legal & f["ally"], heal, 0.0)
 
@@ -4941,6 +5016,13 @@ def step(state: Dict[str, jax.Array],
     batch = hp.shape[0]
     rows = jnp.arange(batch)
     pass_index = cfg.spells
+    # Regime flat stats (w49-foldfix): fixed damage binds on any board
+    # carrying the spec key; the flat heal bonus binds only on vec-power
+    # boards (scalar boards keep the legacy heal expression verbatim).
+    fixed_flat_state = state.get("fixed_damage")
+    has_fixed_flat = fixed_flat_state is not None
+    heals_flat_state = state.get("heals")
+    has_heals_flat = heals_flat_state is not None and power.ndim == 3
     # Timed characteristic reductions. Absent from a state that predates them, and zero is exactly
     # the arithmetic the old refill assumed, so boards without the columns cannot drift.
     ap_mod = state.get("ap_mod", jnp.zeros_like(ap))
@@ -5572,9 +5654,10 @@ def step(state: Dict[str, jax.Array],
             # (:87160, applied below) -- see MULT_TABLES.
             _epct, _spct = _mult_factors(dealt_mult, received_mult, dist,
                                          rows, i, tgt)
-        scalar_damage = _price_damage(base_dmg, spell_power, resist,
-                                      flat_scalar, tgt_player,
-                                      mult_pct=_epct)
+        scalar_damage = _price_damage(
+            base_dmg, spell_power, resist, flat_scalar, tgt_player,
+            mult_pct=_epct,
+            fixed=fixed_flat_state[:, i] if has_fixed_flat else None)
         if f["damage_elem"] is not None:
             # Per-element pricing (see DAMAGE_ELEM_TABLES): each nonzero
             # element prices through the same stages against its own
@@ -5595,7 +5678,9 @@ def step(state: Dict[str, jax.Array],
             damage = _vec_or_scalar(
                 _elem_total(_dmg_elem, _power_for_elems(power_eff, i),
                             _gather_target(res_eff, tgt), flat_vec, tgt_player,
-                            mult_pct=_epct),
+                            mult_pct=_epct,
+                            flat=fixed_flat_state[:, i] if has_fixed_flat
+                            else None),
                 scalar_damage, f["damage_elem"])
         else:
             damage = scalar_damage
@@ -5607,6 +5692,9 @@ def step(state: Dict[str, jax.Array],
             # applyMultiplier-then-truncate order.
             damage = jnp.floor(damage * _cmult / 100.0)
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
+        if has_heals_flat:
+            heal = heal + jnp.where(f["heal"] > 0.0,
+                                    heals_flat_state[:, i], 0.0)
         # Steal heal-back (82/91-95/1207): 50% of the steal component's
         # post-resist damage, capped at missing HP, paid to the caster. The
         # steal component is priced apart (spell_steal_damage) so it does not
@@ -5649,9 +5737,12 @@ def step(state: Dict[str, jax.Array],
                     tgt_power, jnp.zeros((batch,), dtype=jnp.int32))
                 self_damage = _price_damage(f["self_damage"], tgt_elem0_power,
                                             self_resist, self_flat, self_player)
-            tgt_heal_power = _power_row_pick(
-                tgt_power, jnp.full((batch,), _HEAL_POWER_INDEX, dtype=jnp.int32))
+            tgt_heal_power = _heal_stat_row(tgt_power)
             self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_heal_power) / 100.0)
+            if has_heals_flat:
+                self_heal = self_heal + jnp.where(
+                    f["self_heal"] > 0.0,
+                    _gather_target(heals_flat_state, tgt), 0.0)
 
         # Failsafe latch (mirror of the sequential actor_done guard): an
         # illegal first repetition ends this actor's casting for the turn;
@@ -5719,7 +5810,11 @@ def step(state: Dict[str, jax.Array],
                                                 else None), contrat_mult=_cmult,
                                  flat_red=flat_red,
                                  dealt_mult_pct=_epct,
-                                 received_mult_pct=_spct)
+                                 received_mult_pct=_spct,
+                                 caster_heals_flat=(heals_flat_state[:, i]
+                                                    if has_heals_flat else None),
+                                 caster_fixed_flat=(fixed_flat_state[:, i]
+                                                    if has_fixed_flat else None))
                 hp = out["hp"]
                 if has_erosion:
                     eroded = out["eroded"]
@@ -7466,6 +7561,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     acting = state["acting_team"]; power = state["power"]; res = state["res"]
     batch = hp.shape[0]; rows = jnp.arange(batch); n = cfg.n_actors
     pass_index = cfg.spells
+    # Regime flat stats (w49-foldfix), seq twin of the team body.
+    fixed_flat_state = state.get("fixed_damage")
+    has_fixed_flat = fixed_flat_state is not None
+    heals_flat_state = state.get("heals")
+    has_heals_flat = heals_flat_state is not None and power.ndim == 3
     turn_pos = state["turn_pos"]; actor_done = state["actor_done"]; moved = state["moved"]
     ap_mod = state.get("ap_mod", jnp.zeros_like(ap))
     mp_mod = state.get("mp_mod", jnp.zeros_like(mp))
@@ -7975,9 +8075,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         if has_mult:
             _epct, _spct = _mult_factors(dealt_mult, received_mult, dist,
                                          rows, i, tgt)
-        scalar_damage = _price_damage(base_dmg, spell_power, resist,
-                                      flat_scalar, tgt_player,
-                                      mult_pct=_epct)
+        scalar_damage = _price_damage(
+            base_dmg, spell_power, resist, flat_scalar, tgt_player,
+            mult_pct=_epct,
+            fixed=fixed_flat_state[:, i] if has_fixed_flat else None)
         if getattr(cfg, "stochastic_damage", False) and key is not None \
                 and "spell_dmg_min" in tables and jax is not None:
             _idx = jnp.minimum(s, tables["spell_dmg_min"].shape[2] - 1)
@@ -7987,8 +8088,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             _roll = jnp.minimum(
                 jnp.floor(_dmin + jax.random.uniform(k_dmg, (batch,)) * (_dmax - _dmin + 1.0)),
                 _dmax)
-            damage = _price_damage(_roll, spell_power, resist, flat_scalar,
-                                   tgt_player, mult_pct=_epct)
+            damage = _price_damage(
+                _roll, spell_power, resist, flat_scalar, tgt_player,
+                mult_pct=_epct,
+                fixed=fixed_flat_state[:, i] if has_fixed_flat else None)
         elif f["damage_elem"] is not None:
             # Same per-element pricing as the legacy body, including the
             # zero-vector scalar fallback. The stochastic branch above
@@ -8007,7 +8110,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             damage = _vec_or_scalar(
                 _elem_total(_dmg_elem, _power_for_elems(power_eff, i),
                             _gather_target(res_eff, tgt), flat_vec, tgt_player,
-                            mult_pct=_epct),
+                            mult_pct=_epct,
+                            flat=fixed_flat_state[:, i] if has_fixed_flat
+                            else None),
                 scalar_damage, f["damage_elem"])
         else:
             damage = scalar_damage
@@ -8019,6 +8124,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             # applyMultiplier-then-truncate order.
             damage = jnp.floor(damage * _cmult / 100.0)
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
+        if has_heals_flat:
+            heal = heal + jnp.where(f["heal"] > 0.0,
+                                    heals_flat_state[:, i], 0.0)
         # Steal heal-back channel, mirroring the team body: priced on
         # spell_steal_element (power and resist), paid once below.
         steal_comp = f.get("steal_damage", jnp.zeros_like(damage)) if has_timer_family else jnp.zeros_like(damage)
@@ -8049,9 +8157,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     tgt_power, jnp.zeros((batch,), dtype=jnp.int32))
                 self_damage = _price_damage(f["self_damage"], tgt_elem0_power,
                                             self_resist, self_flat, self_player)
-            tgt_heal_power = _power_row_pick(
-                tgt_power, jnp.full((batch,), _HEAL_POWER_INDEX, dtype=jnp.int32))
+            tgt_heal_power = _heal_stat_row(tgt_power)
             self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_heal_power) / 100.0)
+            if has_heals_flat:
+                self_heal = self_heal + jnp.where(
+                    f["self_heal"] > 0.0,
+                    _gather_target(heals_flat_state, tgt), 0.0)
         tgt_alive = _gather_target(alive, tgt)
         cast_spell_id = f.get("spell_id", jnp.full((batch,), -1.0))
         legal = act & ~is_pass & (ap[:, i] >= f["ap"]) & tgt_alive & team_ok & range_ok
@@ -8094,7 +8205,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                                             else None), contrat_mult=_cmult,
                              flat_red=flat_red,
                              dealt_mult_pct=_epct,
-                             received_mult_pct=_spct)
+                             received_mult_pct=_spct,
+                             caster_heals_flat=(heals_flat_state[:, i]
+                                                if has_heals_flat else None),
+                             caster_fixed_flat=(fixed_flat_state[:, i]
+                                                if has_fixed_flat else None))
             hp = out["hp"]; rule_window = out["rule_window"]
             if has_erosion:
                 eroded = out["eroded"]

@@ -69,7 +69,10 @@ def _player_facts(spec: Dict[str, np.ndarray], tables: Dict[str, np.ndarray],
             idx = min(max(int(tables["spell_element"][b, 0, s]), 0), row.shape[0] - 1)
             idx = 1 if idx == 0 else idx
             damage_mult = (100.0 + float(row[idx])) / 100.0
-            heal_mult = (100.0 + float(row[_HEAL_POWER_INDEX])) / 100.0
+            # Heal stat mirrors env `_heal_stat_row` (INT slot minus the
+            # slot-0 power anchor; flat healBonus not priced here).
+            heal_mult = (100.0 + max(float(row[_HEAL_POWER_INDEX])
+                                     - float(row[0]), 0.0)) / 100.0
         else:
             damage_mult = heal_mult = (100.0 + float(power)) / 100.0
         damage = float(tables["spell_damage"][b, 0, s]) * damage_mult
