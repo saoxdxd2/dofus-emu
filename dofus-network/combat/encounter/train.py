@@ -44,6 +44,8 @@ except ImportError:  # the installed interpreter has no jax (see combat/encounte
     jnp = np
 
 from combat.encounter import model
+from combat.encounter import model2
+from combat.encounter import tokens as token_builder
 from combat.encounter.checkpoint import dest_cell_from_payload
 from combat.encounter.env import (MECH_TABLES, RULE_KINDS, SUMMON_TABLES,
                                   Config, _dest_raw_from_abs, action_masks,
@@ -361,6 +363,108 @@ def _policy_logits(params, obs, glob, amask, state, cfg):
             (batch, n_actors, dest_row.shape[-1]),
             dtype=dest_row.dtype).at[rows, idx].set(dest_row)
     return out
+
+
+def _token_policy_logits(params, toks, state, cfg):
+    """`model2.forward` on live tokens, sequential-sliced like
+    `_policy_logits`: with a `turn_pos` the acting actor's head rows
+    only (zero-padded back to full shapes inside `model2.forward`),
+    else the full-batch heads. Head shapes are the legacy contract,
+    so masks/sampling downstream are unchanged."""
+    mover = state["turn_pos"] if (
+        getattr(cfg, "sequential_casts", False) and "turn_pos" in state) else None
+    return model2.forward(
+        params, toks,
+        dest_cell=bool(getattr(cfg, "dest_cell", False)), mover_idx=mover)
+
+
+def _inject_token_static_tables(tables, spec, data_path):
+    """Host-side token statics for one corpus, injected into `tables`
+    (the `emp_has_kit` pattern; every array leads with the board axis,
+    so oversample resampling, device sharding and mid-eval slicing
+    carry them with their boards):
+
+    * `token_kg_enemy`/`token_kg_summoner`/`token_kg_cov` [B, N, S] --
+      kill-gate derivation from spells.jsonl effect-141 rows
+      (`tokens.killgate_arrays`); when the jsonl is unavailable (e.g.
+      the Kaggle bundle, which stages no game_graph file) the gated
+      pack columns `spell_kill_enemy`/`spell_kill_summoner` are the
+      fallback, and with neither the arrays are zeros with coverage
+      0 (never a crash, never read as evidence).
+    * `token_actor_boss` [B, N] from spec `boss`; 
+      `token_actor_monster_present` [B, N] is the `monster_id>0` bit
+      (the id value itself is never injected as a feature).
+    * `token_class_ids` [B] from the pack `_classes` column sliced by
+      the same tail-start `load_encounters(samples)` used, canonical
+      `tokens.CLASS_VOCAB` (unknown/absent -> 0).
+    * `token_max_summons` [B, N] from pack `max_summons` when present.
+    * `token_is_boss_pack` [B] from pack `boss_pack` (scalar or
+      per-row) else any spec boss flag.
+    """
+    spell_ids = (np.asarray(tables["spell_ids"]) if "spell_ids" in tables
+                 else np.zeros(tuple(spec["hp"].shape)
+                               + (int(np.asarray(tables["spell_ap"]).shape[2]),),
+                               dtype=np.int32))
+    spells_index = None
+    try:
+        spells_index = token_builder.load_spells_index()
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"[token-model] spells.jsonl unavailable ({exc}); "
+              "kill-gate falls back to gated pack columns / zeros")
+    kg_enemy, kg_summoner, kg_cov = token_builder.killgate_arrays(
+        spell_ids, spells_index=spells_index,
+        gated_enemy=(np.asarray(tables["spell_kill_enemy"])
+                     if "spell_kill_enemy" in tables else None),
+        gated_summoner=(np.asarray(tables["spell_kill_summoner"])
+                        if "spell_kill_summoner" in tables else None))
+    tables["token_kg_enemy"] = jnp.asarray(kg_enemy)
+    tables["token_kg_summoner"] = jnp.asarray(kg_summoner)
+    tables["token_kg_cov"] = jnp.asarray(kg_cov)
+    if "boss" in spec:
+        tables["token_actor_boss"] = jnp.asarray(
+            np.asarray(spec["boss"], dtype=np.float32))
+    if "monster_id" in spec:
+        tables["token_actor_monster_present"] = jnp.asarray(
+            (np.asarray(spec["monster_id"]) > 0).astype(np.float32))
+    n_boards = int(np.asarray(spec["hp"]).shape[0])
+    class_ids = np.zeros(n_boards, dtype=np.int32)
+    is_boss_pack = None
+    try:
+        with np.load(data_path) as z:
+            n_full = int(z["hp"].shape[0])
+            start = max(0, n_full - n_boards)
+            if "_classes" in z.files:
+                raw = [str(c) for c in z["_classes"][start:start + n_boards]]
+                class_ids = np.array(
+                    [token_builder.CLASS_VOCAB.get(c.strip().lower(), 0)
+                     for c in raw], dtype=np.int32)
+            if "max_summons" in z.files:
+                tables["token_max_summons"] = jnp.asarray(
+                    z["max_summons"][start:start + n_boards].astype(np.float32))
+            if "boss_pack" in z.files:
+                bp = np.asarray(z["boss_pack"])
+                if bp.size == 1:
+                    is_boss_pack = np.full(
+                        n_boards, float(bp.reshape(-1)[0]), np.float32)
+                elif bp.size == n_full:
+                    is_boss_pack = bp[start:start + n_boards].astype(np.float32)
+    except Exception as exc:  # unreadable pack: statics stay at defaults
+        print(f"[token-model] pack statics unavailable ({exc}); "
+              "class/max_summons/boss_pack default to zeros")
+    if is_boss_pack is None:
+        if "boss" in spec:
+            is_boss_pack = np.any(
+                np.asarray(spec["boss"]), axis=1).astype(np.float32)
+        else:
+            is_boss_pack = np.zeros(n_boards, dtype=np.float32)
+    tables["token_class_ids"] = jnp.asarray(class_ids)
+    tables["token_is_boss_pack"] = jnp.asarray(is_boss_pack)
+    valid = spell_ids > 0
+    cov_frac = float(kg_cov[valid].mean()) if bool(valid.any()) else 0.0
+    print(json.dumps({"token_model": True, "kg_coverage": cov_frac,
+                      "class_ids": sorted({int(c) for c in class_ids})},
+                     sort_keys=True))
+    return tables
 
 
 def _ensure_dest_head(params, cfg, seed: int):
@@ -1356,7 +1460,7 @@ def _stamp_final(out, state, cfg: Config):
 
 
 def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple = (),
-                 kits_mat=None):
+                 kits_mat=None, token_model: bool = False):
     # Acting-actor slicing (w47): in sequential mode the policy heads and the
     # heuristic's mask/buff recomputation are sliced to the acting actor (see
     # `_policy_logits`); `observe`, the transformer trunk and `env.step` stay
@@ -1371,7 +1475,12 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             k1, k2 = jax.random.split(key)
             obs, glob, amask = observe(state, tables, cfg, blind=blind)
             masks = action_masks(state, tables, cfg)
-            logits = _policy_logits(params, obs, glob, amask, state, cfg)
+            toks = None
+            if token_model:
+                toks = token_builder.build_tokens_from_state(state, tables, cfg)
+                logits = _token_policy_logits(params, toks, state, cfg)
+            else:
+                logits = _policy_logits(params, obs, glob, amask, state, cfg)
             acts = sample_actions(k1, logits, masks, cfg)
             policy_logp = acts["logp"]
             _policy_dest = acts.get("dest")
@@ -1409,6 +1518,19 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
                 "move_mask": masks["move"], "spell_mask": masks["spell"],
                 "target_mask": masks["target"], "actor_mask": masks["actor"],
             }
+            if toks is not None:
+                # Token trajectory the PPO loss recomputes from (the
+                # `obs` twin): prepare_batch flattens `tok_*` keys by
+                # the same leading time*board rule as obs/masks.
+                out.update({
+                    "tok_actor": toks["actor"], "tok_spell": toks["spell"],
+                    "tok_summon": toks["summon"], "tok_zone": toks["zone"],
+                    "tok_global": toks["global"],
+                    "tok_actor_mask": toks["actor_mask"],
+                    "tok_spell_mask": toks["spell_mask"],
+                    "tok_zone_mask": toks["zone_mask"],
+                    "tok_class_ids": toks["class_ids"],
+                })
             if "dest" in acts:
                 # Key names are load-bearing: `prepare_batch` flattens
                 # ndim-3 `dest` and `_mask`-suffixed `dest_mask`.
@@ -1540,7 +1662,8 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
     return rollout, chunked, pmap_chunked
 
 
-def _make_eval_body_fn(cfg: Config, opponent: str, player: str, blind: tuple):
+def _make_eval_body_fn(cfg: Config, opponent: str, player: str, blind: tuple,
+                       token_model: bool = False):
     """`make_body(params, tables) -> scan body` for one eval step, shared by
     the fixed-length and chunked eval rollouts below so the two cannot drift."""
     def make_body(params, tables):
@@ -1558,7 +1681,11 @@ def _make_eval_body_fn(cfg: Config, opponent: str, player: str, blind: tuple):
             if player == "random":
                 chosen = sample_random_actions(k1, masks, cfg)
             else:
-                logits = _policy_logits(params, obs, glob, amask, state, cfg)
+                if token_model:
+                    toks = token_builder.build_tokens_from_state(state, tables, cfg)
+                    logits = _token_policy_logits(params, toks, state, cfg)
+                else:
+                    logits = _policy_logits(params, obs, glob, amask, state, cfg)
                 _use_dest = (bool(getattr(cfg, "dest_cell", False))
                              and "dest" in masks and "dest" in logits)
                 chosen = (model.greedy_actions(logits, masks, cfg,
@@ -1593,9 +1720,11 @@ def _make_eval_body_fn(cfg: Config, opponent: str, player: str, blind: tuple):
 
 
 def make_eval_rollout(cfg: Config, length: int, opponent: str = "random",
-                      player: str = "learned", blind: tuple = ()):
+                      player: str = "learned", blind: tuple = (),
+                      token_model: bool = False):
     """A player policy (learned or uniform-random) against a fixed opponent."""
-    make_body = _make_eval_body_fn(cfg, opponent, player, blind)
+    make_body = _make_eval_body_fn(cfg, opponent, player, blind,
+                                   token_model=token_model)
 
     def rollout(params, state0, tables, key):
         (state, _), _ = jax.lax.scan(make_body(params, tables), (state0, key),
@@ -1605,7 +1734,8 @@ def make_eval_rollout(cfg: Config, length: int, opponent: str = "random",
 
 
 def make_eval_chunked_rollout(cfg: Config, length: int, opponent: str = "random",
-                              player: str = "learned", blind: tuple = ()):
+                              player: str = "learned", blind: tuple = (),
+                              token_model: bool = False):
     """Chunked early-exit eval: the training rollout's scan/break loop.
 
     Same per-chunk jitted scan as `make_rollout.chunked`, stopped once every
@@ -1616,7 +1746,8 @@ def make_eval_chunked_rollout(cfg: Config, length: int, opponent: str = "random"
     round) is the fixed scan's state at the all-done point. One host sync
     per chunk; the returned callable is the python driver, not jitted.
     """
-    make_body = _make_eval_body_fn(cfg, opponent, player, blind)
+    make_body = _make_eval_body_fn(cfg, opponent, player, blind,
+                                   token_model=token_model)
 
     def _scan_chunk(n, params, state, tables, key):
         (state, key), _ = jax.lax.scan(make_body(params, tables), (state, key),
@@ -1640,7 +1771,8 @@ def make_eval_chunked_rollout(cfg: Config, length: int, opponent: str = "random"
 
 def _make_eval_chunked_rollout_with_player(cfg: Config, length: int,
                                            opponent: str, blind: tuple,
-                                           player: str):
+                                           player: str,
+                                           token_model: bool = False):
     """`make_eval_chunked_rollout(..., player=player)`, wrapper-tolerant.
 
     External wrappers of `make_eval_chunked_rollout` that predate the
@@ -1648,18 +1780,23 @@ def _make_eval_chunked_rollout_with_player(cfg: Config, length: int,
     raise TypeError on the greedy construction; detect the parameter
     instead and fall back to their legacy (sampled) rollout so such
     wrappers keep recording the evals they always recorded. The real
-    factory always accepts `player`.
+    factory always accepts `player`. `token_model` rides the same
+    detection: a wrapper that predates it is constructed without it
+    (legacy sampled behaviour, exactly as for `player`).
     """
     make = make_eval_chunked_rollout
     try:
         params = inspect.signature(make).parameters
     except (TypeError, ValueError):
         params = {}
-    if ("player" in params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())):
-        return make(cfg, length, opponent=opponent, blind=blind,
-                    player=player)
-    return make(cfg, length, opponent=opponent, blind=blind)
+    _varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD
+                 for p in params.values())
+    kwargs = {}
+    if "player" in params or _varkw:
+        kwargs["player"] = player
+    if token_model and ("token_model" in params or _varkw):
+        kwargs["token_model"] = token_model
+    return make(cfg, length, opponent=opponent, blind=blind, **kwargs)
 
 
 def make_baseline_rollout(cfg: Config, length: int):
@@ -1856,7 +1993,11 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
     for key, value in traj.items():
         if key.startswith("final_"):
             continue
-        if key in ("obs", "glob", "amask"):
+        if key in ("obs", "glob", "amask") or key.startswith("tok_"):
+            # `tok_*` (token-model trajectories): same leading
+            # time*board flatten as obs; class_ids [T, B] flattens to
+            # [T*B] through the empty trailing shape. Legacy
+            # trajectories carry no tok_ keys, so this is inert there.
             flat[key] = value.reshape((T * B,) + value.shape[2:])
         elif key.endswith("_mask"):
             flat[key] = value.reshape((T * B,) + value.shape[2:])
@@ -1890,7 +2031,7 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
     return flat
 
 
-def make_loss(cfg: Config, ent_coef: float = 0.01):
+def make_loss(cfg: Config, ent_coef: float = 0.01, token_model: bool = False):
     def loss_fn(params, batch):
         # S5: the dest factor joins only when cfg asks AND the batch
         # carries a stored dest/dest_mask AND params carry the head --
@@ -1899,8 +2040,15 @@ def make_loss(cfg: Config, ent_coef: float = 0.01):
         use_dest = (bool(getattr(cfg, "dest_cell", False))
                     and "dest" in batch and "dest_mask" in batch
                     and model.dest_head(params) is not None)
-        logits = model.forward(params, batch["obs"], batch["glob"],
-                               batch["amask"], dest_cell=use_dest)
+        if token_model:
+            # Token loss recomputes from the stored tok_* trajectory
+            # (the obs twin); factor_logp/masks below are the legacy
+            # contract, shared unchanged.
+            logits = model2.forward(
+                params, model2.tokens_from_batch(batch), dest_cell=use_dest)
+        else:
+            logits = model.forward(params, batch["obs"], batch["glob"],
+                                   batch["amask"], dest_cell=use_dest)
         actions = {"move": batch["move"], "spell": batch["spell"],
                    "target": batch["target"]}
         masks = {"move": batch["move_mask"], "spell": batch["spell_mask"],
@@ -1963,6 +2111,15 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                  sequential_casts=bool(getattr(args, "sequential", False)),
                  stochastic_damage=bool(getattr(args, "stochastic_damage", False)),
                  dest_cell=bool(getattr(args, "dest_cell", False)))
+    # Token model (default OFF = legacy `model.py` path bit-identical):
+    # hand-built namespaces without the attribute read False.
+    token_model = bool(getattr(args, "token_model", False))
+    if token_model and getattr(args, "init", None):
+        raise ValueError(
+            "--token-model cannot warm-start from a legacy --init "
+            "checkpoint: the token param tree shares no shapes with "
+            "`model.py` (spike REPORT §6.8, no checkpoint compatibility); "
+            "train the token model from scratch or drop --token-model")
     eval_boards_mid = _resolve_eval_boards_mid(args)
     length = 2 * cfg.max_rounds
     if cfg.sequential_casts:
@@ -2032,12 +2189,28 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             f"{args.data} carries {kit_width} spell columns but --spells is "
             f"{cfg.spells}; build the corpus with --slots {cfg.spells} or train with "
             f"--spells {kit_width}")
+    if token_model:
+        _inject_token_static_tables(tables, spec, Path(args.data))
     state0 = initial_state(spec, tables, cfg)
     blind = tuple(part for part in args.blind.split(",") if part)
     obs0, glob0, _ = observe(state0, tables, cfg, blind=blind)
-    params = model.init_params(jax.random.PRNGKey(args.seed), obs0.shape[-1],
-                               glob0.shape[-1], cfg,
-                               hidden=args.hidden, layers=args.layers)
+    if token_model:
+        # Fixed spike geometry (d128/L4/4heads); --hidden/--layers are
+        # legacy-net knobs and do not resize the token trunk.
+        params = model2.init_params(
+            jax.random.PRNGKey(args.seed), cfg,
+            dest_cell=bool(getattr(cfg, "dest_cell", False)))
+        print(json.dumps({
+            "token_model": True, "params": model2.param_count(params),
+            "d_model": model2.D_MODEL, "layers": model2.LAYERS,
+            "heads": model2.HEADS, "n_classes": model2.N_CLASSES,
+            "dest_cell": bool(getattr(cfg, "dest_cell", False)),
+            "feature_widths": token_builder.FEATURE_WIDTHS,
+        }, sort_keys=True))
+    else:
+        params = model.init_params(jax.random.PRNGKey(args.seed), obs0.shape[-1],
+                                   glob0.shape[-1], cfg,
+                                   hidden=args.hidden, layers=args.layers)
     if args.init:
         with Path(args.init).open("rb") as fh:
             init_payload = pickle.load(fh)
@@ -2133,18 +2306,20 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 train_tables = jax.tree_util.tree_map(
                     lambda x: x[train_idx], tables)
 
-    loss_fn = make_loss(cfg, ent_coef=getattr(args, "ent_coef", 0.01))
+    loss_fn = make_loss(cfg, ent_coef=getattr(args, "ent_coef", 0.01),
+                        token_model=token_model)
     rollout_fn, chunked_rollout, pmap_chunked_rollout = make_rollout(
-        cfg, length, opponent=opponent, blind=blind, kits_mat=kits_mat)
+        cfg, length, opponent=opponent, blind=blind, kits_mat=kits_mat,
+        token_model=token_model)
     # Eval rollouts reuse the chunked early-exit scan (one host sync per
     # 100-step chunk, stopped when every board is done) instead of a fixed
     # full-length scan; they stay unsharded over the full corpus because
     # the eval metrics and best_iter selection cover every board, whereas
     # the pmap training rollout drops trailing boards to shard evenly.
     eval_random = make_eval_chunked_rollout(cfg, length, opponent="random",
-                                            blind=blind)
+                                            blind=blind, token_model=token_model)
     eval_heur = make_eval_chunked_rollout(cfg, length, opponent="heuristic",
-                                          blind=blind)
+                                          blind=blind, token_model=token_model)
     # Greedy beaten gate (w49-stubbornfix2): full-corpus evals -- the sole
     # authority for mobs_beaten/top-level counts/best_iter -- run the
     # player greedily (argmax) on a fixed key derived from --seed, instead
@@ -2160,9 +2335,11 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     greedy_eval_keys = None
     if eval_greedy_enabled:
         eval_random_greedy = _make_eval_chunked_rollout_with_player(
-            cfg, length, opponent="random", blind=blind, player="greedy")
+            cfg, length, opponent="random", blind=blind, player="greedy",
+            token_model=token_model)
         eval_heur_greedy = _make_eval_chunked_rollout_with_player(
-            cfg, length, opponent="heuristic", blind=blind, player="greedy")
+            cfg, length, opponent="heuristic", blind=blind, player="greedy",
+            token_model=token_model)
         _eval_seed = int(getattr(args, "seed", 1) or 0)
         greedy_eval_keys = jax.random.split(
             jax.random.PRNGKey((_eval_seed + 7919) & 0xFFFFFFFF))
@@ -2250,13 +2427,21 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     out.parent.mkdir(parents=True, exist_ok=True)
 
     def checkpoint() -> Dict[str, Any]:
-        return {
+        if token_model:
+            hidden = int(params["emb_actor"][0].shape[1])
+            feat_dim = int(token_builder.FEATURE_WIDTHS["actor"])
+            global_dim = int(token_builder.FEATURE_WIDTHS["global"])
+        else:
+            hidden = int(params["enc1"][0].shape[1])
+            feat_dim = int(obs0.shape[-1])
+            global_dim = int(glob0.shape[-1])
+        payload = {
             "params": jax.tree_util.tree_map(np.asarray, params),
             "config": cfg.__dict__,
-            "hidden": int(params["enc1"][0].shape[1]), "heads": 4,
+            "hidden": hidden, "heads": 4,
             "layers": len(params["blocks"]),
-            "feat_dim": int(obs0.shape[-1]),
-            "global_dim": int(glob0.shape[-1]),
+            "feat_dim": feat_dim,
+            "global_dim": global_dim,
             "dest_cell": bool(getattr(cfg, "dest_cell", False)),
             "samples": int(state0["hp"].shape[0]),
             "metrics": metrics,
@@ -2267,6 +2452,15 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             # this model, and the width alone cannot tell the difference -- 81 is 81 either way.
             "blind": list(blind),
         }
+        if token_model:
+            # Token checkpoints are a disjoint param tree (no legacy
+            # compatibility); the marker is added only on this path so
+            # legacy payloads keep their exact key set.
+            payload["token_model"] = True
+            payload["token_feature_widths"] = dict(
+                token_builder.FEATURE_WIDTHS)
+            payload["token_params"] = int(model2.param_count(params))
+        return payload
 
     key = jax.random.PRNGKey(args.seed)
     metrics = []
@@ -2641,6 +2835,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dest-cell", action="store_true",
                    help="dest-cell head + decode (grid specs only; "
                         "inert on pairwise corpora)")
+    p.add_argument("--token-model", action="store_true",
+                   help="token-transformer policy (combat.encounter.model2 "
+                        "+ tokens: spell-as-token pointer head, "
+                        "d128/L4/4heads; default OFF = legacy model.py "
+                        "path bit-identical)")
     p.add_argument("--stochastic-damage", action="store_true",
                    help="sample dice damage in step (needs spell_dmg_min/max tables)")
     p.add_argument("--max-rounds", type=int, default=60,
