@@ -184,6 +184,13 @@ STATS_PRESETS = {
 # tier-channel power from the same regime).
 DEFAULT_REGIME_SPEC_KEYS = CARRIED_SPEC_KEYS + ("element",)
 
+# Tackle spec keys (env presence gate, w49-tackleemit): derived in
+# `_write_default_regime` from the stamped spec lock/dodge -- NOT regime
+# dict entries, so they stay out of DEFAULT_REGIME_SPEC_KEYS (whose
+# values the regime dict carries verbatim). Registered in pack rows
+# under the same `_preset_regime` gate as the carried keys.
+TACKLE_SPEC_KEYS = ("tackle_block", "tackle_evade")
+
 
 def _scaled_regime(factor: float):
     """DEFAULT_REGIME x `factor`, round-half-up to int per stat.
@@ -249,7 +256,9 @@ def _write_default_regime(spec, regime=None) -> None:
     --build archetype splits keep working). Carried only: every
     DEFAULT_REGIME_SPEC_KEYS entry on the player slot. Enemy slots
     keep whatever the adapter wrote (zeros on the new keys --
-    grade-real elsewhere); this helper never touches them.
+    grade-real elsewhere); this helper never touches them. Tackle
+    pair: copied from the stamped lock/dodge on EVERY slot below
+    (player regime row; adapter slots carry no lock/dodge, so 0.0).
     """
     reg = dict(DEFAULT_REGIME) if regime is None else _resolve_regime(regime)
     spec["hp"][0, 0] = float(reg["hp"])
@@ -264,6 +273,17 @@ def _write_default_regime(spec, regime=None) -> None:
             arr = np.zeros((1, n), dtype=np.float32)
             spec[key] = arr
         arr[0, 0] = float(reg[key])
+    # Tackle (env.initial_state presence-gates on BOTH keys): copy the
+    # spec lock/dodge just stamped. Player slot reads the regime lock/
+    # dodge (tier-scaled under slow descent); enemy slots keep whatever
+    # lock/dodge the adapter spec carried -- FightAdapter stamps none,
+    # so 0.0 there. No grade derivation (deferred formula follow-up).
+    for _tk, _lk in (("tackle_block", "lock"), ("tackle_evade", "dodge")):
+        _arr = spec.get(_tk)
+        if _arr is None:
+            _arr = np.zeros((1, n), dtype=np.float32)
+            spec[_tk] = _arr
+        _arr[0, :] = np.asarray(spec[_lk], dtype=np.float32)[0, :]
 
 
 def _class_elements(class_name: str):
@@ -721,8 +741,12 @@ def main() -> int:
         # `real`/no-preset packs keep their exact legacy key set.
         # `_write_default_regime` fills the player slot;
         # `_pack_row_source` reads them off the spec like hp/power.
+        # The tackle pair rides the same gate (stamped by
+        # `_write_default_regime` from the spec lock/dodge).
         for _ck in DEFAULT_REGIME_SPEC_KEYS:
             rows[_ck] = []
+        for _tk in TACKLE_SPEC_KEYS:
+            rows[_tk] = []
     if args.grid:
         # Grid-mode carriage off the adapter spec: per-actor cells, the
         # arena id and the S6 `cell_obs` marker, registered only under

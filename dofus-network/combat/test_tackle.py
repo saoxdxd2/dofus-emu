@@ -165,6 +165,37 @@ class TackleGridTests(unittest.TestCase):
                      self._acts([2, 1], [3, 3], [1, 0]), tables, cfg)
         self.assertEqual(self._pt(-1, 0), self._cell(state, 0))
 
+    def test_emitted_regime_values_charge_monster_mover(self):
+        # Rows a regime pack emits (w49-tackleemit, pinned in
+        # test_stats_defaults42): player row block50/evade50, monster row
+        # 0/0. Slot0 carries the monster row (evade 0) leaving slot1's
+        # player block50: p = 2/52/2, expected MP loss at MP3 is
+        # round(3*(1-p)) = 3 -- charge > 0, no departure affordable.
+        # The legacy twin (same board, keys absent) charges 0 and makes
+        # the full three-cell retreat.
+        self.assertEqual(3.0, float(tackle_expected_loss(3.0, 0.0, 50.0)))
+        _, spec, tables, cfg, cells = self._pair(
+            999930, block=[0.0, 50.0], evade=[0.0, 50.0])
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([2, 1], [3, 3], [1, 0]), tables, cfg)
+        self.assertEqual(cells[0], self._cell(state, 0))
+
+        _, spec_l, tables_l, cfg_l, _ = self._pair(999931)
+        state_l = step(initial_state(spec_l, tables_l, cfg_l),
+                       self._acts([2, 1], [3, 3], [1, 0]), tables_l, cfg_l)
+        self.assertEqual(self._pt(-3, 0), self._cell(state_l, 0))
+
+    def test_emitted_player_row_evades_monster_block(self):
+        # Reverse emitted rows: player mover evade50 vs monster block0
+        # hits the p>=1 gate -- expected loss 0, full MP3 retreat despite
+        # both keys being present.
+        self.assertEqual(0.0, float(tackle_expected_loss(3.0, 50.0, 0.0)))
+        _, spec, tables, cfg, cells = self._pair(
+            999932, block=[50.0, 0.0], evade=[50.0, 0.0])
+        state = step(initial_state(spec, tables, cfg),
+                     self._acts([2, 1], [3, 3], [1, 0]), tables, cfg)
+        self.assertEqual(self._pt(-3, 0), self._cell(state, 0))
+
     def test_retreat_free_without_tackle_stats(self):
         _, spec, tables, cfg, cells = self._pair(999911)
         state = step(initial_state(spec, tables, cfg),
