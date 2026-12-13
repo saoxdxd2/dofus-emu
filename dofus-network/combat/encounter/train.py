@@ -1624,6 +1624,63 @@ def _stamp_final(out, state, cfg: Config):
     return out
 
 
+# Spec-static state keys for `_reset_where` (COLLECTOR.md §(b)): identity
+# fields `step` carries untouched (pinned tray-vs-step by
+# combat/test_unified_collector.py S0 static-invariance tests, arena
+# stacks `[B,560,560]` included), so the reset `where` skips them --
+# tray == carry there by construction, and resetting would be a pure
+# copy. Every other key present in the tray resets from the tray on a
+# finished board; keys absent from the tray keep the carry value.
+_STATIC_EXCLUDE = frozenset((
+    "team", "max_hp", "ap_max", "mp_max", "power", "res", "initiative",
+    "level", "push_bonus", "push_reduction", "heals", "fixed_damage",
+    "flat_reduction", "monster_id", "rule_kind", "rule_p1", "rule_p2",
+    "rule_p3", "tackle_block", "tackle_evade", "arena_id",
+    "arena_dist_stack", "arena_los_stack", "arena_walk_stack",
+    "arena_neigh_stack", "arena_pool_ids", "cell_obs",
+))
+
+
+def _reset_where(state, tray, done):
+    """Auto-reset: finished boards take the tray, live boards keep carry.
+
+    `done` is [B]; per key the mask broadcasts over trailing axes.
+    Spec-static keys (`_STATIC_EXCLUDE`) and keys absent from `tray`
+    always keep the carry value. Device-side tree `where` -- no host
+    sync, safe inside the unified scan body every iteration."""
+    done = jnp.asarray(done, dtype=bool)
+    out = {}
+    for key, value in state.items():
+        if key in _STATIC_EXCLUDE or key not in tray:
+            out[key] = value
+            continue
+        ndim = int(getattr(value, "ndim", 0))
+        if ndim == 0:
+            out[key] = value
+            continue
+        mask = done.reshape(done.shape + (1,) * (ndim - 1))
+        out[key] = jnp.where(mask, tray[key], value)
+    return out
+
+
+def _enemy_absorb_bound(cfg: Config) -> int:
+    """Worst-case micro-steps in one enemy team turn (COLLECTOR §(b)).
+
+    Per enemy actor: one move-only micro (walk, spell=pass while not yet
+    moved -- env.py pass_done requires `moved_before | ~want_move`), at
+    most `casts_per_turn` cast micros (one cast per sequential micro;
+    the per-turn cast cap of the modelled AP economy -- sequential
+    masks enforce it through AP spend/auto_done and, on limit-table
+    boards, `spell_max_cast_turn`), and one closing pass micro when the
+    last cast leaves AP for another (no auto_done). Move bundles into
+    the first cast micro on shorter turns, so `casts_per_turn + 2` per
+    enemy is the worst case under that cap -- the cap S2's max-length
+    fixture drives exactly (legacy enemy run == this bound); no
+    dead-slot micro is consumed (advance picks the first remaining
+    alive actor)."""
+    return int(cfg.enemies) * (int(cfg.casts_per_turn) + 2)
+
+
 def _padback_length(sim_steps: int, length: int, chunk: int,
                     gather_active: bool) -> int:
     """Trajectory length after pad-back (`make_rollout.chunked` sites).
@@ -1659,7 +1716,8 @@ def _padback_length(sim_steps: int, length: int, chunk: int,
 
 def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple = (),
                  kits_mat=None, token_model: bool = False,
-                 gather_active=None):
+                 gather_active=None, unified=None, horizon=None,
+                 reset_state=None, pbrs=None):
     # Pad-back truncation gate: explicit `gather_active` wins (train()
     # threads the --gather-active arg here, exactly as it threads it
     # into `prepare_batch` -- `Config` is frozen and carries no such
@@ -1671,6 +1729,37 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         if gather_active is not None:
             return bool(gather_active)
         return bool(getattr(cfg, "gather_active", False))
+    # Unified collector gate (w51 S2, COLLECTOR.md §(b)): explicit
+    # `unified` wins; omitted (None) resolves from a hand-built cfg's
+    # `unified`/`unified_collector` attr, else OFF -- the default.
+    # Flag OFF keeps every legacy body/driver below byte-identical.
+    # `horizon` is the collected-rows-per-env H (None -> `length`);
+    # `reset_state` is the factory-default reset tray (per-call
+    # `reset_state` on the drivers below wins, else the call's own
+    # state0 -- the rollout-aligned tray, cf. oversampled train_state0
+    # in train()). `pbrs` resolves exactly as prepare_batch resolves
+    # it (explicit wins, else cfg.pbrs, else False) and only selects
+    # the `pbrs_terminal` ordering of in-scan seg_term stamps.
+    def _unified_on() -> bool:
+        if unified is not None:
+            return bool(unified)
+        return bool(getattr(cfg, "unified", False)
+                    or getattr(cfg, "unified_collector", False))
+
+    def _pbrs_on() -> bool:
+        if pbrs is not None:
+            return bool(pbrs)
+        return bool(getattr(cfg, "pbrs", False))
+
+    def _horizon() -> int:
+        return int(length if horizon is None else horizon)
+
+    def _tray_for(state0, reset_state_arg):
+        if reset_state_arg is not None:
+            return reset_state_arg
+        if reset_state is not None:
+            return reset_state
+        return state0
     # Acting-actor slicing (w47): in sequential mode the policy heads and the
     # heuristic's mask/buff recomputation are sliced to the acting actor (see
     # `_policy_logits`); `observe`, the transformer trunk and `env.step` stay
@@ -1756,7 +1845,247 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             return (state, k2), out
         return body
 
-    def rollout(params, state0, tables, key):
+    # --- Unified collector body (w51 S2, COLLECTOR.md §(b)) ----------
+    # Separate body, legacy `body_fn` above untouched: one scan iteration
+    # stamps exactly one collected (learned) row. Enemy micros are
+    # absorbed inside the body (prefix + post-row), never stamped;
+    # finished boards auto-reset in place via `_reset_where`. Stamps
+    # flag-on only: flips/seg_end/seg_term/seg_winner per row, plus
+    # boot_* / episodes_done post-scan (prepare_batch S1 consumes them).
+    _ENEMY_BOUND = _enemy_absorb_bound(cfg)
+
+    def _absorb_enemy(state, key, tables, kits_mat_arg, precomputed):
+        """Absorb one enemy turn device-side; no enemy rows stamped.
+
+        Returns (state, flips[B] int32, absorbed_any[B], key_out).
+        Mirrors env.py `_step_sequential_absorb_forced_pass`'s batched
+        freeze: boards that are not absorbing (acting != 1, done, or
+        converged this call) ride a synthetic done=True state through
+        `step` (a no-op there) with done/winner restored from the
+        snapshot taken at their convergence. Per micro: masks recomputed,
+        `_opponent_actions` on a fresh key split, one `step`. Flips count
+        acting changes on absorbing boards that stay live (`~new.done`).
+        The loop bound `_ENEMY_BOUND` is the true worst-case enemy-turn
+        length (see `_enemy_absorb_bound`); exceeding it would stamp the
+        next row mid-enemy-turn and break the H-learned invariant, so
+        the bound must never be lowered below that derivation."""
+        if opponent == "self":
+            return (state, jnp.zeros_like(state["done"], dtype=jnp.int32),
+                    jnp.zeros_like(state["done"]), key)
+        absorbing0 = (state["acting_team"] == 1) & ~state["done"]
+        conv0 = ~absorbing0
+
+        def _cond(carry):
+            _st, conv, _fl, _sd, _sw, _k, cnt = carry
+            return jnp.any(~conv) & (cnt < _ENEMY_BOUND)
+
+        def _absorb_body(carry):
+            st, conv, fl, sd, sw, k, cnt = carry
+            absorb = ~conv
+            frozen = dict(st)
+            frozen["done"] = jnp.where(conv, True, st["done"])
+            frozen["winner"] = jnp.where(conv, sw, st["winner"])
+            masks_e = action_masks(frozen, tables, cfg)
+            k_e, k_next = jax.random.split(k)
+            other, _ = _opponent_actions(frozen, tables, cfg, opponent, k_e,
+                                         masks=masks_e,
+                                         precomputed=precomputed,
+                                         kits_mat=kits_mat_arg)
+            acts_e = other
+            if bool(getattr(cfg, "dest_cell", False)) and "dest" not in acts_e:
+                # Legacy mirror: a dest-less opponent decodes to its own
+                # cell (no destination instruction) under dest mode.
+                _cell = frozen.get("cell",
+                                   jnp.full_like(frozen["team"], -1))
+                acts_e = {**acts_e, "dest": _dest_raw_from_abs(_cell, _cell)}
+            nxt = step(frozen, acts_e, tables, cfg, key=k_e)
+            fl_now = absorb & (nxt["acting_team"] != st["acting_team"]) \
+                & ~nxt["done"]
+            fl = fl + fl_now.astype(fl.dtype)
+            newly = absorb & (nxt["done"] | (nxt["acting_team"] != 1))
+            conv = conv | newly
+            sd = jnp.where(newly, nxt["done"], sd)
+            sw = jnp.where(newly, nxt["winner"], sw)
+            return nxt, conv, fl, sd, sw, k_next, cnt + 1
+
+        init = (state, conv0,
+                jnp.zeros_like(state["done"], dtype=jnp.int32),
+                state["done"], state["winner"], key,
+                jnp.zeros((), dtype=jnp.int32))
+        (out_state, conv, flips, sd, sw, key_out, _cnt) = jax.lax.while_loop(
+            _cond, _absorb_body, init)
+        out_state = dict(out_state)
+        out_state["done"] = jnp.where(conv, sd, out_state["done"])
+        out_state["winner"] = jnp.where(conv, sw, out_state["winner"])
+        return out_state, flips, absorbing0, key_out
+
+    def unified_body_fn(params, tables, tray, kits_mat_arg=None,
+                        precomputed=None):
+        def body(carry, _):
+            state, key = carry
+            acting_start = state["acting_team"]
+            done_start = state["done"]
+            # (1) Prefix absorb: a fresh tray / reset board may open on
+            # the enemy team. Its flips belong to no predecessor row
+            # (discarded). A prefix that ends the fight (sole ally killed
+            # before acting) stamps a terminal-only row below.
+            if opponent != "self":
+                k_pre, _k_main = jax.random.split(key)
+                state_pa, _pre_flips, _pre_any, k_pre_out = _absorb_enemy(
+                    state, k_pre, tables, kits_mat_arg, precomputed)
+                prefix_terminal = state_pa["done"] & (acting_start == 1) \
+                    & ~done_start
+                k1, k2 = jax.random.split(k_pre_out)
+            else:
+                state_pa = state
+                prefix_terminal = jnp.zeros_like(state["done"])
+                k1, k2 = jax.random.split(key)
+            winner_pre = state_pa["winner"]
+            hp_pre = state_pa["hp"]
+            max_hp_pre = state_pa["max_hp"]
+            ero_pre = state_pa.get("erosion_total")
+            # Terminal-only boards stamp dummy finite obs/value from the
+            # post-reset (tray) state: resetting state_pa on exactly
+            # those boards merges both branches into one forward. Their
+            # seg_term still reads the pre-reset terminal snapshot.
+            state_row = _reset_where(state_pa, tray, prefix_terminal)
+            # (2) Stamp the learned row pre-step, exactly as legacy
+            # (observe/masks/policy-or-token/sample, phi/phi_comp
+            # pre-step). done_before is always False on learned rows by
+            # construction (post-prefix, post-reset carry); terminal-only
+            # rows stamp the pre-reset done=True.
+            obs, glob, amask = observe(state_row, tables, cfg, blind=blind)
+            masks = action_masks(state_row, tables, cfg)
+            toks = None
+            if token_model:
+                toks = token_builder.build_tokens_from_state(
+                    state_row, tables, cfg)
+                logits = _token_policy_logits(params, toks, state_row, cfg)
+            else:
+                logits = _policy_logits(params, obs, glob, amask,
+                                        state_row, cfg)
+            acts = sample_actions(k1, logits, masks, cfg)
+            out = {
+                "obs": obs, "glob": glob, "amask": amask,
+                "move": acts["move"], "spell": acts["spell"],
+                "target": acts["target"], "logp": acts["logp"],
+                "value": logits["value"], "team": state_row["acting_team"],
+                "phi": _phi_from_state(state_row, cfg),
+                "phi_comp": _phi_components_from_state(state_row, cfg),
+                "done_before": jnp.where(prefix_terminal, True,
+                                         state_row["done"]),
+                "learned": ~prefix_terminal,
+                "move_mask": masks["move"], "spell_mask": masks["spell"],
+                "target_mask": masks["target"], "actor_mask": masks["actor"],
+            }
+            if toks is not None:
+                out.update({
+                    "tok_actor": toks["actor"], "tok_spell": toks["spell"],
+                    "tok_summon": toks["summon"], "tok_zone": toks["zone"],
+                    "tok_global": toks["global"],
+                    "tok_actor_mask": toks["actor_mask"],
+                    "tok_spell_mask": toks["spell_mask"],
+                    "tok_zone_mask": toks["zone_mask"],
+                    "tok_class_ids": toks["class_ids"],
+                })
+            if "dest" in acts:
+                out["dest"] = acts["dest"]
+                out["dest_mask"] = masks["dest"]
+            # (3) One learned micro. Terminal-only boards ride the same
+            # step frozen (synthetic done, snapshot winner restored):
+            # their dummy acts never move the environment.
+            step_state = dict(state_row)
+            step_state["done"] = jnp.where(prefix_terminal, True,
+                                           state_row["done"])
+            step_state["winner"] = jnp.where(prefix_terminal, winner_pre,
+                                             state_row["winner"])
+            state_s1 = step(step_state, acts, tables, cfg, key=k2)
+            state_s1 = dict(state_s1)
+            state_s1["done"] = jnp.where(prefix_terminal, True,
+                                        state_s1["done"])
+            state_s1["winner"] = jnp.where(prefix_terminal, winner_pre,
+                                           state_s1["winner"])
+            flips_learned = jnp.where(
+                prefix_terminal, jnp.int32(0),
+                ((state_s1["acting_team"] != state_row["acting_team"])
+                 & ~state_s1["done"]).astype(jnp.int32))
+            # (4) Post-row enemy absorption until acting != 1 or done.
+            # opponent == "self": no absorption -- both teams are learned
+            # rows and flips are the learned micro's alone.
+            if opponent != "self":
+                state_s2, flips_abs, _abs_any, key_out = _absorb_enemy(
+                    state_s1, k2, tables, kits_mat_arg, precomputed)
+            else:
+                state_s2, flips_abs, key_out = state_s1, jnp.int32(0), k2
+            flips_total = (flips_learned + flips_abs).astype(jnp.int32)
+            # (5) Segment end on THIS row: seg_term is the acting-frame
+            # shaped terminal of the segment just finished (traced every
+            # row, masked by where(seg_end)); terminal-only rows read
+            # their pre-reset snapshot in the pre-prefix acting frame
+            # (no learned row exists to inject it -- GAE cuts carry there
+            # and emits ret=0, COLLECTOR §(b) step 1).
+            seg_end = state_s2["done"]
+            pbrs_term = _pbrs_on()
+            term_normal = shaped_terminal_reward(
+                state_s2["winner"], state_row["acting_team"], state_s2["hp"],
+                cfg, final_max_hp=state_s2["max_hp"],
+                final_erosion_total=state_s2.get("erosion_total"),
+                pbrs_terminal=pbrs_term)
+            term_prefix = shaped_terminal_reward(
+                winner_pre, acting_start, hp_pre, cfg,
+                final_max_hp=max_hp_pre, final_erosion_total=ero_pre,
+                pbrs_terminal=pbrs_term)
+            seg_term = jnp.where(
+                seg_end,
+                jnp.where(prefix_terminal, term_prefix, term_normal),
+                jnp.float32(0.0)).astype(jnp.float32)
+            seg_winner = jnp.where(
+                seg_end,
+                jnp.where(prefix_terminal, winner_pre, state_s2["winner"]),
+                jnp.asarray(-1, dtype=state_s2["winner"].dtype)
+                ).astype(jnp.int32)
+            out["flips"] = flips_total
+            out["seg_end"] = seg_end
+            out["seg_term"] = seg_term
+            out["seg_winner"] = seg_winner
+            # (6) Auto-reset in place; the next row stamps the tray.
+            state_next = _reset_where(state_s2, tray, seg_end)
+            return (state_next, key_out), out
+        return body
+
+    def _boot_stamps(state_t, params, tables):
+        """One extra forward on the post-scan carry state_T (outside the
+        scan body): boot_value (legacy observe or token logits per mode),
+        boot_phi_comp, boot_team. GAE ignores boot on columns whose last
+        row is seg_end (carry is then already the reset tray)."""
+        if token_model:
+            toks_t = token_builder.build_tokens_from_state(state_t, tables, cfg)
+            boot_value = _token_policy_logits(params, toks_t, state_t, cfg)["value"]
+        else:
+            obs_t, glob_t, amask_t = observe(state_t, tables, cfg, blind=blind)
+            boot_value = _policy_logits(params, obs_t, glob_t, amask_t,
+                                        state_t, cfg)["value"]
+        return (boot_value,
+                _phi_components_from_state(state_t, cfg),
+                state_t["acting_team"])
+
+    def rollout(params, state0, tables, key, reset_state=None):
+        if _unified_on():
+            # Fixed-H unified scan (callers jit/pmap it themselves, as
+            # legacy): one `_scan_chunk_unified(H)` + boot stamps. The
+            # tray is an explicit scan argument, never a closure const.
+            tray = _tray_for(state0, reset_state)
+            state, _, out, boot_value, boot_phi_comp, boot_team = \
+                _scan_chunk_unified(_horizon(), params, state0, tables, key,
+                                    kits_mat, tray)
+            out = dict(out)
+            _stamp_final(out, state, cfg)
+            out["boot_value"] = boot_value
+            out["boot_phi_comp"] = boot_phi_comp
+            out["boot_team"] = boot_team
+            out["episodes_done"] = jnp.sum(
+                out["seg_end"], axis=0).astype(jnp.int32)
+            return out
         # The empirical opponent's fallback leg is the heuristic, so it
         # shares the per-tables precompute bundle.
         pre = (_heuristic_precompute(tables)
@@ -1787,7 +2116,30 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
     # Static-length scan, jitted once per chunk size (full chunk + remainder).
     scan_jit = jax.jit(_scan_chunk, static_argnums=0)
 
-    def chunked(params, state0, tables, key, chunk: int = 100):
+    def _scan_chunk_unified(n, params, state, tables, key, kits_mat_arg=None,
+                            tray=None):
+        # Unified twin of `_scan_chunk`: same explicit scan args (kits
+        # matrix + reset tray threaded, never closure constants), one
+        # fixed-H scan, then the boot forward on the carry state_T
+        # inside the same jit/pmap so pmap shards boot per device.
+        # `tray=None` falls back to the scan's starting state (the
+        # rollout-aligned tray the drivers pass when no explicit tray
+        # was supplied).
+        if tray is None:
+            tray = state
+        pre = (_heuristic_precompute(tables)
+               if opponent in ("heuristic", "empirical") else None)
+        (state, key), out = jax.lax.scan(
+            unified_body_fn(params, tables, tray, kits_mat_arg, pre),
+            (state, key), None, length=n)
+        boot_value, boot_phi_comp, boot_team = _boot_stamps(
+            state, params, tables)
+        return state, key, out, boot_value, boot_phi_comp, boot_team
+
+    scan_jit_unified = jax.jit(_scan_chunk_unified, static_argnums=0)
+
+    def chunked(params, state0, tables, key, chunk: int = 100,
+                reset_state=None):
         """Single-device rollout that stops once every board is done.
 
         Measured 84-93% of the fixed-length scan is post-fight padding. The
@@ -1803,6 +2155,23 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         GAE carry reset on a trailing done row is identical to the
         scan's initial carry, so collected/valid rows are unchanged.
         """
+        if _unified_on():
+            # Unified: one static-H scan, no 100-chunk host loop, no
+            # pad-back (COLLECTOR §(b)). `chunk` is ignored flag-on.
+            horizon = _horizon()
+            tray = _tray_for(state0, reset_state)
+            state, _key, out, boot_value, boot_phi_comp, boot_team = \
+                scan_jit_unified(horizon, params, state0, tables, key,
+                                 kits_mat, tray)
+            out = dict(out)
+            _stamp_final(out, state, cfg)
+            out["boot_value"] = boot_value
+            out["boot_phi_comp"] = boot_phi_comp
+            out["boot_team"] = boot_team
+            out["episodes_done"] = jnp.sum(
+                out["seg_end"], axis=0).astype(jnp.int32)
+            out["sim_steps"] = np.asarray(horizon, dtype=np.int32)
+            return out
         state = state0
         outs = []
         t = 0
@@ -1840,8 +2209,40 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
     # The scan itself is not restructured; only the driver gains a device
     # axis, and the done check syncs once per chunk across every device.
     _pmap_chunk_fns: Dict[int, Any] = {}
+    _pmap_unified_fns: Dict[int, Any] = {}
 
-    def pmap_chunked(params, state0, tables, key, chunk: int = 100):
+    def pmap_chunked(params, state0, tables, key, chunk: int = 100,
+                     reset_state=None):
+        if _unified_on():
+            # Unified pmap: one static-H pmap scan; the reset tray rides
+            # `run_chunk`'s in_axes as a sharded arg beside state (the
+            # dev_state0 pattern), boot stamps computed per shard inside
+            # `_scan_chunk_unified`. No host loop, no pad-back.
+            horizon = _horizon()
+            tray = _tray_for(state0, reset_state)
+
+            def run_chunk_unified(params_, state_, tables_, key_, tray_):
+                fn = _pmap_unified_fns.get(horizon)
+                if fn is None:
+                    fn = jax.pmap(
+                        lambda p, s, t, k, km, tr, _n=horizon:
+                            _scan_chunk_unified(_n, p, s, t, k, km, tr),
+                        axis_name="data",
+                        in_axes=(None, 0, 0, 0, None, 0))
+                    _pmap_unified_fns[horizon] = fn
+                return fn(params_, state_, tables_, key_, kits_mat, tray_)
+
+            state, _key, out, boot_value, boot_phi_comp, boot_team = \
+                run_chunk_unified(params, state0, tables, key, tray)
+            out = dict(out)
+            _stamp_final(out, state, cfg)
+            out["boot_value"] = boot_value
+            out["boot_phi_comp"] = boot_phi_comp
+            out["boot_team"] = boot_team
+            out["episodes_done"] = jnp.sum(
+                out["seg_end"], axis=1).astype(jnp.int32)
+            out["sim_steps"] = np.asarray(horizon, dtype=np.int32)
+            return out
         def run_chunk(n, params_, state_, tables_, key_):
             fn = _pmap_chunk_fns.get(n)
             if fn is None:
