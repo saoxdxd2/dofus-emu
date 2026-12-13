@@ -913,6 +913,98 @@ def _allocate_encounter(cfg: Config, batch: int, obs_width=None,
     return tables, spec
 
 
+_FOLD_STAT_KEYS = ("strength", "intelligence", "chance", "agility",
+                   "power", "damage", "heals")
+
+
+def _serving_fold_stats(board):
+    """Published character stats for the serving fold, or None.
+
+    Present iff the board's `my_stats` payload carries a nonzero
+    fold-relevant value (element stats / power / universal flat /
+    heals): the all-zero default board keeps the legacy scalar
+    broadcast bit for bit. `Board.character_stats()` is the reader
+    (battle_solver), so the fold reads exactly the stats
+    `_player_spell_rows` priced with.
+    """
+    stats = getattr(board, "my_stats", None)
+    if not isinstance(stats, dict):
+        return None
+    present = False
+    for key in _FOLD_STAT_KEYS:
+        value = stats.get(key)
+        if value is None:
+            continue
+        try:
+            if float(value) != 0.0:
+                present = True
+                break
+        except (TypeError, ValueError):
+            continue
+    if not present:
+        return None
+    try:
+        return board.character_stats()
+    except Exception:  # noqa: BLE001 - stub boards: legacy scalar stands
+        return None
+
+
+def _raw_spell_ev(spell):
+    """(damage_elem[5], heal, element) raw normal-line EV for a LiveSpell.
+
+    Mean roll per deduped effect line (`damage_effects`/`heal_effects`
+    grade dedup), no stat/power/flat/crit/resist fold: the generated-
+    pack raw channel the per-element power fold composes with.
+    """
+    dmg_vec = [0.0] * 5
+    for eff in spell.damage_effects:
+        idx = ELEMENT_INDEX.get((eff.element or "NEUTRAL").lower(), 0)
+        dmg_vec[idx] += (float(eff.min_roll) + float(eff.max_roll)) / 2.0
+    heal = sum((float(e.min_roll) + float(e.max_roll)) / 2.0
+               for e in spell.heal_effects)
+    element = (ELEMENT_INDEX.get(
+        (spell.damage_effects[0].element or "NEUTRAL").lower(), 0)
+        if spell.damage_effects else 0)
+    return dmg_vec, heal, element
+
+
+def _rawify_rows(rows, board):
+    """Raw-EV copies of internal (``id``-keyed) serving rows.
+
+    `_spell_rows` prices damage/heal through the character's stats
+    (BattleSolver/DofusDamageCalculator), so a serving fold on the
+    power channel would compose twice; rows built that way are
+    re-priced raw here (selection already happened on folded impact).
+    Adapter rows (``spell_id``-keyed, raw-priced by contract) and
+    empty padding rows pass through untouched, as do ids the board
+    spells do not carry.
+    """
+    by_id = {}
+    for spell in getattr(board, "spells", None) or ():
+        sid = getattr(spell, "id", None)
+        if sid is not None:
+            by_id.setdefault(int(sid), spell)
+    if not by_id:
+        return rows
+    out = []
+    for row in rows:
+        if row.get("empty") or "spell_id" in row or row.get("id") is None:
+            out.append(row)
+            continue
+        spell = by_id.get(int(row["id"]))
+        if spell is None:
+            out.append(row)
+            continue
+        raw = dict(row)
+        dmg_vec, heal, element = _raw_spell_ev(spell)
+        raw["damage"] = float(sum(dmg_vec))
+        raw["heal"] = float(heal)
+        raw["element"] = int(element)
+        raw["damage_elem"] = tuple(dmg_vec)
+        out.append(raw)
+    return out
+
+
 def _fill_encounter(board: Board, plan: TurnPlan, cfg: Config,
                     tables: Dict[str, np.ndarray],
                     spec: Dict[str, np.ndarray], index: int, first_team: int,
@@ -991,17 +1083,52 @@ def _fill_encounter(board: Board, plan: TurnPlan, cfg: Config,
         mp_max[index, 0] = float(max(1, player.max_mp or board.my_mp))
         res[index, 0] = _resists(player)
         initiative[index, 0] = float(player.level)
-        power[index, 0] = 10.0 + float(player.level)
+        fold_stats = _serving_fold_stats(board) if power.ndim == 3 else None
+        if fold_stats is not None:
+            # Serving fold (w49-foldfix2): published character stats ride
+            # the per-element power channel exactly as the generated-pack
+            # regime fold does -- scalar power on the slot-0 anchor (env
+            # heals read fire minus slot 0 = intelligence), power+stat on
+            # each element slot (neutral reads earth/STR), universal flat
+            # (`fixed_damage`) and flat heals on the regime spec keys,
+            # lazily allocated so absent-stats boards keep their exact
+            # spec. Elemental flats (`damage_<elem>`) have no per-element
+            # fixed channel in the env spec and are not carried.
+            # Internal rows are re-priced raw below so the fold composes
+            # exactly once (adapter rows arrive raw-priced). Absent stats
+            # keep the legacy scalar broadcast verbatim.
+            _p = float(getattr(fold_stats, "power", 0) or 0)
+            power[index, 0] = [
+                _p,
+                _p + float(getattr(fold_stats, "strength", 0) or 0),
+                _p + float(getattr(fold_stats, "intelligence", 0) or 0),
+                _p + float(getattr(fold_stats, "chance", 0) or 0),
+                _p + float(getattr(fold_stats, "agility", 0) or 0),
+            ]
+            if "heals" not in spec:
+                spec["heals"] = np.zeros_like(hp)
+            if "fixed_damage" not in spec:
+                spec["fixed_damage"] = np.zeros_like(hp)
+            spec["heals"][index, 0] = float(
+                getattr(fold_stats, "heals", 0) or 0)
+            spec["fixed_damage"][index, 0] = float(
+                getattr(fold_stats, "damage", 0) or 0)
+        else:
+            power[index, 0] = 10.0 + float(player.level)
         alive[index, 0] = bool(player.alive and hp[index, 0] > 0)
         if player_rows is None:
             candidates = list(player_candidates) if player_candidates is not None \
                 else _player_spell_rows(board, board.character_stats(), plan,
                                          include_mech=include_mech)
+            if fold_stats is not None:
+                candidates = _rawify_rows(candidates, board)
             rows = _pick_player_spells(candidates, plan, cfg.spells)
         else:
             rows = list(player_rows)[:cfg.spells]
             while len(rows) < cfg.spells:
                 rows.append(_empty_spell_row())
+            if fold_stats is not None:
+                rows = _rawify_rows(rows, board)
         fill_rows(0, rows)
 
     for offset, fighter in enumerate(enemies[:cfg.enemies], start=1):

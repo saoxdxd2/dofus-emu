@@ -232,6 +232,58 @@ class TackleGridTests(unittest.TestCase):
                        tables_l, cfg_l)
         self.assertEqual(self._pt(-3, 0), self._cell(state_l, 0))
 
+    def test_charges_retreat_mixed_backend_jax_spec(self):
+        # Regression (w49-gridtakefix): suite-order pollution where
+        # test_compare_wide48 sets DOFUS_FIGHT_BACKEND=numpy at import,
+        # so the backend shim loads XP=numpy and env.jnp is the numpy
+        # module, while train.load_encounters (which imports jax
+        # directly, bypassing the shim) hands step() real jax arrays.
+        # np.take's default mode="raise" is rejected by jax Array.take
+        # at the _grid_exact_move loss take (pre-fix). The faithful
+        # minimal repro is a fresh interpreter with the env var set
+        # BEFORE any combat import (patching env.jnp mid-process is not
+        # equivalent: module constants were captured under the real
+        # backend). Landing must match the charged-retreat outcome.
+        import importlib.util
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        if importlib.util.find_spec("jax") is None:
+            self.skipTest("needs real jax for the loader spec arrays")
+        root = Path(__file__).resolve().parent.parent
+        script = (
+            "import sys\n"
+            "import numpy as np\n"
+            "from combat.test_tackle import TackleGridTests\n"
+            "from combat.encounter.env import initial_state, step\n"
+            "t = TackleGridTests("
+            "'test_train_loaded_tackle_spec_charges_retreat')\n"
+            "spec, tables, cfg, cells = t._loaded_pair("
+            "999933, block=[0.0, 50.0], evade=[0.0, 50.0])\n"
+            "state = step(initial_state(spec, tables, cfg),\n"
+            "             t._acts([2, 1], [3, 3], [1, 0]), tables, cfg)\n"
+            "cell = int(np.asarray(state['cell'])[0, 0])\n"
+            "ok = (cell == cells[0])\n"
+            "spec_l, tables_l, cfg_l, _ = t._loaded_pair(999934)\n"
+            "state_l = step(initial_state(spec_l, tables_l, cfg_l),\n"
+            "               t._acts([2, 1], [3, 3], [1, 0]), tables_l, cfg_l)\n"
+            "cell_l = int(np.asarray(state_l['cell'])[0, 0])\n"
+            "ok = ok and (cell_l == t._pt(-3, 0))\n"
+            "print('CELL', cell, 'EXPECT', cells[0], 'LEGACY', cell_l)\n"
+            "sys.exit(0 if ok else 3)\n"
+        )
+        env = {**os.environ, "DOFUS_FIGHT_BACKEND": "numpy",
+               "PYTHONPATH": str(root) + os.pathsep
+               + os.environ.get("PYTHONPATH", "")}
+        proc = subprocess.run([sys.executable, "-c", script], cwd=str(root),
+                              env=env, capture_output=True, text=True,
+                              timeout=600)
+        self.assertEqual(proc.returncode, 0,
+                         "mixed-backend subprocess failed:\n"
+                         + proc.stdout[-2000:] + proc.stderr[-4000:])
+
     def test_emitted_player_row_evades_monster_block(self):
         # Reverse emitted rows: player mover evade50 vs monster block0
         # hits the p>=1 gate -- expected loss 0, full MP3 retreat despite
