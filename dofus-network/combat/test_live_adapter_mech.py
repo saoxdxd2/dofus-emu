@@ -273,6 +273,22 @@ class FightAdapterMechEmissionTests(unittest.TestCase):
         for key in MECH_TABLES:
             self.assertEqual(0.0, float(tables[key][0, 0, 0]), key)
 
+    def test_adapter_spec_carries_no_tackle_keys_presence0(self):
+        # w49-tackleemit: FightAdapter stamps no lock/dodge (captures and
+        # graph grades carry none), so it emits no tackle pair either --
+        # env's gate stays off on live boards instead of activating on
+        # invented 0/0 stats. Regime packs derive the pair from the
+        # lock/dodge stamp in generate_encounters._write_default_regime.
+        adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
+        sp = {"id": 999999, "ap_cost": 2, "min_range": 1, "range": 4,
+              "spell_level_id": None}
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        spec, _tables, slots, _grades = adapter.build(fighters, [sp])
+        self.assertEqual([999999], slots[0])
+        for key in ("lock", "dodge", "tackle_block", "tackle_evade"):
+            self.assertNotIn(key, spec)
+
     def test_mechanic_columns_do_not_add_missing_pushed_spell(self):
         adapter = FightAdapter(Config(spells=4, enemies=0), mech_tables=True)
         lv = level_for(adapter, KILL_SPELL)
