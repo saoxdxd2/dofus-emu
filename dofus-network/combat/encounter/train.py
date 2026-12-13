@@ -656,6 +656,51 @@ def _win_rate(mask: np.ndarray, winner: np.ndarray) -> Optional[float]:
     return float((winner[mask] == 0).mean()) if bool(mask.any()) else None
 
 
+def _segment_win_rates(seg_winner, seg_end, board_mask=None):
+    """Unified-collector segment win/loss rates (player, enemy, draw).
+
+    Flag-on replacement for the legacy `traj["winner"]` reads in the
+    training row: `_stamp_final` stamps the post-scan carry, which
+    after a `seg_end` reset is the fresh tray -- so flag-on win rates
+    must come from the per-segment `seg_winner` stamps on `seg_end`
+    rows instead. Each finished segment counts once (a board with
+    three finished episodes weights three times, unlike the legacy
+    one-winner-per-board denominator). `seg_winner`/`seg_end` are
+    `[T, B]` single-device or `[D, T, B]` pmap; `board_mask` selects
+    boards on the flattened board axis (`[B]`, resp. `[D*B]` in
+    device-major order -- the same order the legacy
+    `rollout_*_np` arrays and a reshaped pmap `winner` use), so
+    subgroup rates keep the `_win_rate(mask, ...)` shape. Returns
+    `(None, None, None)` when the selection finished no segment,
+    mirroring `_win_rate` on an empty mask.
+    """
+    sw = np.asarray(seg_winner)
+    se = np.asarray(seg_end)
+    if sw.ndim == 3:  # pmap [D, T, B] -> boards [D*B, T]
+        sw_b = np.transpose(sw, (0, 2, 1)).reshape(-1, sw.shape[1])
+        se_b = np.transpose(se, (0, 2, 1)).reshape(-1, se.shape[1])
+    elif sw.ndim == 2:  # single-device [T, B] -> boards [B, T]
+        sw_b = sw.T
+        se_b = se.T
+    else:
+        raise ValueError(
+            f"_segment_win_rates: seg_winner must be [T, B] or "
+            f"[D, T, B], got shape {tuple(sw.shape)}")
+    if board_mask is not None:
+        mask = np.asarray(board_mask).reshape(-1)
+        if mask.shape[0] != sw_b.shape[0]:
+            raise ValueError(
+                f"_segment_win_rates: board_mask length {mask.shape[0]} "
+                f"does not match {sw_b.shape[0]} rollout boards")
+        sw_b = sw_b[mask]
+        se_b = se_b[mask]
+    winners = sw_b[se_b]
+    if winners.size == 0:
+        return (None, None, None)
+    return (float((winners == 0).mean()), float((winners == 1).mean()),
+            float((winners == 2).mean()))
+
+
 def _per_mob_win_rates(monster_ids: np.ndarray, allies: int,
                        winner: np.ndarray) -> Dict[str, Any]:
     """Per-monster win gate for the stat-ladder curriculum.
@@ -1544,6 +1589,58 @@ def _validate_pbrs_flags(gae_lambda):
         raise ValueError(
             f"PBRS requires gae_lambda in [0.90, 0.95], got {lam!r}")
     return lam
+
+
+# Unified collector (w51 S3, COLLECTOR.md §(b)): pilot horizon when
+# --unified-collector is on and --rollout-horizon is not passed.
+UNIFIED_DEFAULT_HORIZON = 256
+
+
+def _resolve_unified_collector(args, sequential: bool, pbrs: bool):
+    """Resolve + validate `--unified-collector`/`--rollout-horizon`.
+
+    Returns `(unified_on, resolved_horizon)`: flag OFF (the default;
+    hand-built namespaces without the attribute read False) returns
+    `(False, None)` and `--rollout-horizon` is ignored entirely --
+    validation-neutral, so a stray horizon value cannot refuse a
+    legacy run. Flag ON requires sequential mode and PBRS (team mode
+    is refused v1: its step is a whole team turn, so the collector's
+    flip/absorb accounting does not apply, and the legacy MC
+    broadcast has no per-segment slot for the bootstrap) and a
+    positive horizon; an omitted horizon resolves to the pilot
+    `UNIFIED_DEFAULT_HORIZON` (256). Refusals mirror the
+    token-model/init refusal in `train()` (ValueError naming the
+    flags to pass/drop).
+    """
+    if not bool(getattr(args, "unified_collector", False)):
+        return (False, None)
+    if not bool(sequential):
+        raise ValueError(
+            "--unified-collector requires --sequential: team mode is "
+            "refused in v1 (a team step is a whole team turn, so the "
+            "unified collector's per-micro flip/absorb accounting "
+            "does not apply); pass --sequential or drop "
+            "--unified-collector")
+    if not bool(pbrs):
+        raise ValueError(
+            "--unified-collector requires --pbrs: the per-segment "
+            "bootstrap/terminal injection is only defined inside the "
+            "PBRS GAE (the legacy terminal broadcast has no "
+            "per-segment slot); pass --pbrs or drop "
+            "--unified-collector")
+    raw = getattr(args, "rollout_horizon", None)
+    if raw is None:
+        return (True, UNIFIED_DEFAULT_HORIZON)
+    try:
+        horizon = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"--rollout-horizon must be an integer, got {raw!r}")
+    if horizon <= 0:
+        raise ValueError(
+            f"--rollout-horizon must be positive under "
+            f"--unified-collector, got {horizon}")
+    return (True, horizon)
 
 
 def _phi_components_from_state(state, cfg: Config):
@@ -3467,8 +3564,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             "checkpoint: the token param tree shares no shapes with "
             "`model.py` (spike REPORT §6.8, no checkpoint compatibility); "
             "train the token model from scratch or drop --token-model")
-    if bool(getattr(args, "pbrs", False)):
+    # PBRS resolved ONCE here (w51 S3): the same bool feeds the
+    # lambda validation, the make_rollout factory (`pbrs=`, selecting
+    # the in-scan seg_term ordering) and prepare_batch below -- no
+    # divergent getattr/cfg resolutions between collector and GAE.
+    pbrs_on = bool(getattr(args, "pbrs", False))
+    if pbrs_on:
         _validate_pbrs_flags(getattr(args, "gae_lambda", PBRS_LAMBDA_DEFAULT))
+    # Unified collector (default OFF = legacy chunked collector
+    # bit-identical): validates sequential+pbrs+horizon and resolves
+    # the horizon (None -> 256 flag-on; ignored flag-off).
+    unified_collector, rollout_horizon = _resolve_unified_collector(
+        args, bool(cfg.sequential_casts), pbrs_on)
     # Gather-active (default OFF): compact the PPO batch to valid rows
     # in prepare_batch (after returns are computed), so the learner
     # forwards/backwards only active rows. Orthogonal to --token-model
@@ -3662,9 +3769,20 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
 
     loss_fn = make_loss(cfg, ent_coef=getattr(args, "ent_coef", 0.01),
                         token_model=token_model)
+    # Unified (w51 S3): only the TRAIN rollout factory sees the
+    # horizon -- `train_length` replaces `length` there flag-on;
+    # eval/baseline factories below keep the legacy `length`
+    # untouched. Flag-off `train_length is length` and the explicit
+    # unified/horizon/pbrs kwargs resolve exactly as the omitted
+    # defaults did (cfg carries no such fields), so the legacy
+    # bodies are bit-identical. The reset tray is NOT a factory
+    # kwarg: it differs single-device (train_state0) vs pmap
+    # (dev_state0 shards), so it is threaded per call in the loop.
+    train_length = rollout_horizon if unified_collector else length
     rollout_fn, chunked_rollout, pmap_chunked_rollout = make_rollout(
-        cfg, length, opponent=opponent, blind=blind, kits_mat=kits_mat,
-        token_model=token_model, gather_active=gather_active)
+        cfg, train_length, opponent=opponent, blind=blind, kits_mat=kits_mat,
+        token_model=token_model, gather_active=gather_active,
+        unified=unified_collector, horizon=rollout_horizon, pbrs=pbrs_on)
     # Eval rollouts reuse the chunked early-exit scan (one host sync per
     # 100-step chunk, stopped when every board is done) instead of a fixed
     # full-length scan; they stay unsharded over the full corpus because
@@ -3841,13 +3959,23 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     t_train_start = time.time()
     for it in range(1, args.iters + 1):
         key, k_roll = jax.random.split(key)
+        # Unified reset tray (w51 S3): the rollout-aligned tray --
+        # `train_state0` single-device (oversample-resampled above,
+        # never the full-corpus state0), its `dev_state0` shard on
+        # the pmap path (the same shard args the pmap driver expects
+        # beside state). Threaded per call flag-on only; flag-off
+        # calls are byte-identical to the legacy invocations.
         if n_dev > 1:
-            traj = rollout(params, dev_state0, dev_tables,
-                           jax.random.split(k_roll, n_dev))
+            traj = rollout(
+                params, dev_state0, dev_tables,
+                jax.random.split(k_roll, n_dev),
+                **({"reset_state": dev_state0} if unified_collector else {}))
         else:
-            traj = rollout(params, train_state0, train_tables, k_roll)
+            traj = rollout(
+                params, train_state0, train_tables, k_roll,
+                **({"reset_state": train_state0} if unified_collector else {}))
         batch = prepare_batch(
-            traj, cfg, pbrs=bool(getattr(args, "pbrs", False)),
+            traj, cfg, pbrs=pbrs_on,
             gae_lambda=getattr(args, "gae_lambda", PBRS_LAMBDA_DEFAULT),
             gather_active=gather_active)
         # Per-minibatch losses stay on device and are stacked below: one
@@ -3936,14 +4064,54 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         _means = _stacked.mean(axis=1)
         losses = [(float(_means[0]),
                    {_k: float(_means[_i + 1]) for _i, _k in enumerate(_aux_keys)})]
-        win = np.asarray(traj["winner"]).reshape(-1)
-        final_hp = np.asarray(traj["final_hp"]).reshape(-1, cfg.n_actors)
-        # hp_left diagnostics read the same EFFECTIVE denominators as
-        # the reward (absent/gate-off erosion returns base verbatim).
-        final_max = np.asarray(_effective_max_hp(
-            traj["final_max_hp"], traj.get("final_erosion_total"),
-            cfg)).reshape(-1, cfg.n_actors)
-        final_round = np.asarray(traj["final_round"]).reshape(-1)
+        # Training-row metrics reads of the `_stamp_final` stamps
+        # (w51 S3 metrics gate): flag-on the traj winner/final_*
+        # stamps describe the post-scan carry -- the reset tray for
+        # any board whose last row was `seg_end` -- not the finished
+        # segments, so every such read is replaced flag-on:
+        #   * `traj["winner"]` -> seg_winner-derived segment rates
+        #     (player_win/enemy_win/draw + group/boss/first subgroups)
+        #   * `traj["final_hp"/"final_max_hp"/"final_erosion_total"/
+        #     "final_round"]` -> rounds/player_hp_left/enemy_hp_left
+        #     read None flag-on (no per-segment hp/round stamp
+        #     exists; tray full-HP values would silently corrupt).
+        # Flag-off computes the legacy values with the identical
+        # expressions below. Eval/baseline reads further down keep
+        # their legacy (non-unified) rollouts untouched.
+        if unified_collector:
+            (player_win_rate, enemy_win_rate,
+             draw_rate) = _segment_win_rates(traj["seg_winner"],
+                                             traj["seg_end"])
+            if "episodes_done" in traj:
+                episodes_done_total = int(
+                    np.asarray(traj["episodes_done"]).sum())
+            else:
+                episodes_done_total = int(
+                    np.asarray(traj["seg_end"]).sum())
+            rounds_val = None
+            player_hp_left = None
+            enemy_hp_left = None
+        else:
+            win = np.asarray(traj["winner"]).reshape(-1)
+            final_hp = np.asarray(traj["final_hp"]).reshape(-1, cfg.n_actors)
+            # hp_left diagnostics read the same EFFECTIVE denominators as
+            # the reward (absent/gate-off erosion returns base verbatim).
+            final_max = np.asarray(_effective_max_hp(
+                traj["final_max_hp"], traj.get("final_erosion_total"),
+                cfg)).reshape(-1, cfg.n_actors)
+            final_round = np.asarray(traj["final_round"]).reshape(-1)
+            player_win_rate = float((win == 0).mean())
+            enemy_win_rate = float((win == 1).mean())
+            draw_rate = float((win == 2).mean())
+            rounds_val = float(final_round.mean())
+            player_hp_left = float((
+                (final_hp * rollout_player_slots).sum(axis=1)
+                / np.maximum((final_max * rollout_player_slots).sum(axis=1), 1.0)
+            ).mean())
+            enemy_hp_left = float((
+                (final_hp * rollout_enemy_slots).sum(axis=1)
+                / np.maximum((final_max * rollout_enemy_slots).sum(axis=1), 1.0)
+            ).mean())
         # The stacked losses' one host sync per iter (above): losses[-1] is
         # already the iteration-mean (loss, aux) as python floats, read back
         # here for the row's loss/pg/vf/entropy/adv fields.
@@ -3971,27 +4139,46 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             "sim_steps": (int(np.asarray(traj["sim_steps"])) if "sim_steps" in traj
                           else int(length)),
             "adv": last_aux.get("adv"),
-            "player_win": float((win == 0).mean()),
-            "enemy_win": float((win == 1).mean()),
-            "draw": float((win == 2).mean()),
+            "player_win": player_win_rate,
+            "enemy_win": enemy_win_rate,
+            "draw": draw_rate,
             "cast_rate": _cast_rate(traj, cfg),
-            "rounds": float(final_round.mean()),
-            "player_hp_left": float((
-                (final_hp * rollout_player_slots).sum(axis=1)
-                / np.maximum((final_max * rollout_player_slots).sum(axis=1), 1.0)
-            ).mean()),
-            "enemy_hp_left": float((
-                (final_hp * rollout_enemy_slots).sum(axis=1)
-                / np.maximum((final_max * rollout_enemy_slots).sum(axis=1), 1.0)
-            ).mean()),
+            "rounds": rounds_val,
+            "player_hp_left": player_hp_left,
+            "enemy_hp_left": enemy_hp_left,
         }
-        for group_size in range(1, cfg.enemies + 1):
-            row[f"player_win_group{group_size}"] = _win_rate(
-                rollout_group_np == group_size, win)
-        row["player_win_boss"] = _win_rate(rollout_boss_np, win)
-        row["player_win_non_boss"] = _win_rate(~rollout_boss_np, win)
-        row["player_win_first"] = _win_rate(rollout_first_np == 0, win)
-        row["player_win_second"] = _win_rate(rollout_first_np == 1, win)
+        if unified_collector:
+            # Additive segment-count fields flag-on only (the
+            # eval_boards/eval_greedy pattern: existing keys keep
+            # their meaning, new keys appear only on the new path).
+            # `episodes` is the short alias of the `episodes_done`
+            # stamp sum.
+            row["episodes_done"] = episodes_done_total
+            row["episodes"] = episodes_done_total
+            for group_size in range(1, cfg.enemies + 1):
+                row[f"player_win_group{group_size}"] = _segment_win_rates(
+                    traj["seg_winner"], traj["seg_end"],
+                    board_mask=rollout_group_np == group_size)[0]
+            row["player_win_boss"] = _segment_win_rates(
+                traj["seg_winner"], traj["seg_end"],
+                board_mask=rollout_boss_np)[0]
+            row["player_win_non_boss"] = _segment_win_rates(
+                traj["seg_winner"], traj["seg_end"],
+                board_mask=~rollout_boss_np)[0]
+            row["player_win_first"] = _segment_win_rates(
+                traj["seg_winner"], traj["seg_end"],
+                board_mask=rollout_first_np == 0)[0]
+            row["player_win_second"] = _segment_win_rates(
+                traj["seg_winner"], traj["seg_end"],
+                board_mask=rollout_first_np == 1)[0]
+        else:
+            for group_size in range(1, cfg.enemies + 1):
+                row[f"player_win_group{group_size}"] = _win_rate(
+                    rollout_group_np == group_size, win)
+            row["player_win_boss"] = _win_rate(rollout_boss_np, win)
+            row["player_win_non_boss"] = _win_rate(~rollout_boss_np, win)
+            row["player_win_first"] = _win_rate(rollout_first_np == 0, win)
+            row["player_win_second"] = _win_rate(rollout_first_np == 1, win)
         _is_eval, _eval_full, _n_eval = _eval_plan(
             it, args.iters, args.eval_every, eval_boards_mid, n_boards_full)
         if _is_eval:
@@ -4228,6 +4415,18 @@ def build_parser() -> argparse.ArgumentParser:
                         "the largest per-shard N_valid (pad rows "
                         "valid=False, zero loss). Default OFF = legacy "
                         "flattened [T*B, ...] batch bit-identical")
+    p.add_argument("--unified-collector", action="store_true",
+                   help="unified collector for the TRAIN rollout only: "
+                        "one fixed-horizon scan of collected rows per env "
+                        "with in-scan enemy absorption, per-segment "
+                        "seg_term/seg_winner stamps and auto-reset to the "
+                        "rollout-aligned tray; requires --sequential and "
+                        "--pbrs (team mode refused v1). Default OFF = "
+                        "legacy chunked collector bit-identical")
+    p.add_argument("--rollout-horizon", type=int, default=None,
+                   help="collected rows per env per iteration under "
+                        "--unified-collector (default 256 when unified "
+                        "is on; ignored entirely when unified is off)")
     p.add_argument("--stochastic-damage", action="store_true",
                    help="sample dice damage in step (needs spell_dmg_min/max tables)")
     p.add_argument("--max-rounds", type=int, default=60,

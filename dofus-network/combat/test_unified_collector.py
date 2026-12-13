@@ -1167,5 +1167,353 @@ class UnifiedNoEnemyFallbackBoundTests(unittest.TestCase):
         self.assertEqual(host, scanned)
 
 
+# --- w51 S3 additions: train() flags, validation, threading, metrics gate.
+# Everything below is additive (S0-S2 pins above untouched). The
+# train()-level smokes use a tiny on-disk corpus (B=4, allies=1,
+# enemies=1, spells=2, max_rounds=2, hidden=8/layers=1, --devices 1
+# single-dev, seed 3) built after the test_ladderbudget corpus shape;
+# the wrapped `make_rollout` factory captures the exact kwargs
+# train() threads and the chunked rollout's stamps, so threading and
+# metrics assertions read the real traj without reaching into train().
+
+
+class UnifiedS3ParserValidationTests(unittest.TestCase):
+    """S3 CLI surface: parser defaults, horizon resolution semantics,
+    refusals beside the token/+init refusal, segment-rate helper."""
+
+    def test_parser_defaults_unified_off_horizon_none(self):
+        from combat.encounter import train
+
+        args = train.build_parser().parse_args(["--data", "x.npz"])
+        self.assertFalse(args.unified_collector)
+        self.assertIsNone(args.rollout_horizon)
+        args = train.build_parser().parse_args(
+            ["--data", "x.npz", "--unified-collector",
+             "--rollout-horizon", "8"])
+        self.assertTrue(args.unified_collector)
+        self.assertEqual(8, args.rollout_horizon)
+        # Parser-level raw default stays None flag-on; the 256 pilot
+        # resolution is train()'s (pinned in the resolver test).
+        args = train.build_parser().parse_args(
+            ["--data", "x.npz", "--unified-collector"])
+        self.assertTrue(args.unified_collector)
+        self.assertIsNone(args.rollout_horizon)
+
+    def test_resolver_horizon_semantics_pinned(self):
+        from types import SimpleNamespace
+
+        from combat.encounter import train
+
+        def resolve(unified, horizon, sequential=True, pbrs=True):
+            return train._resolve_unified_collector(
+                SimpleNamespace(unified_collector=unified,
+                                rollout_horizon=horizon),
+                sequential, pbrs)
+
+        # Flag-off: horizon ignored / validation-neutral (even <= 0).
+        self.assertEqual((False, None), resolve(False, None))
+        self.assertEqual((False, None), resolve(False, 0))
+        self.assertEqual((False, None),
+                         resolve(False, -3, sequential=False, pbrs=False))
+        # Flag-on: None -> pilot 256; explicit passes through.
+        self.assertEqual((True, 256), resolve(True, None))
+        self.assertEqual((True, 8), resolve(True, 8))
+        # Hand-built namespace without the attribute reads OFF.
+        self.assertEqual((False, None),
+                         train._resolve_unified_collector(
+                             SimpleNamespace(), True, True))
+
+    def test_resolver_refusals(self):
+        from types import SimpleNamespace
+
+        from combat.encounter import train
+
+        def resolve(unified=True, horizon=None, sequential=True, pbrs=True):
+            return train._resolve_unified_collector(
+                SimpleNamespace(unified_collector=unified,
+                                rollout_horizon=horizon),
+                sequential, pbrs)
+
+        with self.assertRaisesRegex(ValueError, "requires --sequential"):
+            resolve(sequential=False)  # team mode refused v1
+        with self.assertRaisesRegex(ValueError, "requires --pbrs"):
+            resolve(pbrs=False)
+        for bad in (0, -1):
+            with self.assertRaisesRegex(
+                    ValueError, "rollout-horizon must be positive"):
+                resolve(horizon=bad)
+
+    def test_train_validation_raises_before_load(self):
+        # Dummy --data proves the refusal fires in train() before
+        # load_encounters (mirrors the token+init refusal sites).
+        from combat.encounter import train
+
+        cases = [
+            (["--unified-collector", "--pbrs"], "requires --sequential"),
+            (["--unified-collector", "--sequential"], "requires --pbrs"),
+            (["--unified-collector", "--sequential", "--pbrs",
+              "--rollout-horizon", "0"], "rollout-horizon must be positive"),
+        ]
+        for extra, pattern in cases:
+            args = train.build_parser().parse_args(
+                ["--data", "x.npz", *extra])
+            with self.assertRaisesRegex(ValueError, pattern):
+                train.train(args)
+
+    def test_segment_win_rates_synthetic(self):
+        from combat.encounter import train
+
+        # seg_winner != any single final winner: segments [0, 1, 0]
+        # finished (the -1 cells are unfinished rows, not episodes).
+        sw = np.array([[0, -1], [1, 0], [-1, -1]], dtype=np.int32)
+        se = np.array([[True, False], [True, True], [False, False]])
+        self.assertEqual((2 / 3, 1 / 3, 0.0),
+                         train._segment_win_rates(sw, se))
+        # Board subgroup: board 0 finished [0, 1]; board 1 finished [0].
+        self.assertEqual((0.5, 0.5, 0.0), train._segment_win_rates(
+            sw, se, board_mask=np.array([True, False])))
+        self.assertEqual((1.0, 0.0, 0.0), train._segment_win_rates(
+            sw, se, board_mask=np.array([False, True])))
+        # No finished segment in the selection -> Nones (win_rate style).
+        self.assertEqual((None, None, None), train._segment_win_rates(
+            sw, np.zeros_like(se)))
+        # Pmap [D, T, B]: boards flatten device-major.
+        sw_p = np.broadcast_to(sw[None], (2, 3, 2))
+        se_p = np.broadcast_to(se[None], (2, 3, 2))
+        self.assertEqual((2 / 3, 1 / 3, 0.0),
+                         train._segment_win_rates(sw_p, se_p))
+        self.assertEqual((0.5, 0.5, 0.0), train._segment_win_rates(
+            sw_p, se_p,
+            board_mask=np.array([True, False, True, False])))
+        with self.assertRaisesRegex(ValueError, "board_mask length"):
+            train._segment_win_rates(sw, se, board_mask=np.array([True]))
+
+
+def _s3_tiny_corpus(tmp):
+    """Tiny train()-loadable corpus: B=4 boards, 1 ally + 1 enemy,
+    2 spell slots (the test_ladderbudget corpus shape)."""
+    from pathlib import Path
+
+    from combat.encounter import train
+
+    B, N, S = 4, 2, 2
+    data = {k: np.zeros((B, N, S), dtype=np.float32)
+            for k in train.TABLE_KEYS}
+    data["spell_ap"][:] = 1.0
+    data["spell_damage"][:] = 10.0
+    data["spell_rmax"][:] = 9.0
+    data["spell_rmin"][:] = 1.0
+    data["spell_element"] = np.zeros((B, N, S), dtype=np.int32)
+    data["spell_ally"] = np.zeros((B, N, S), dtype=bool)
+    data.update({
+        "hp": np.full((B, N), 20.0, dtype=np.float32),
+        "max_hp": np.full((B, N), 20.0, dtype=np.float32),
+        "ap_max": np.full((B, N), 3.0, dtype=np.float32),
+        "mp_max": np.full((B, N), 3.0, dtype=np.float32),
+        "power": np.zeros((B, N), dtype=np.float32),
+        "res": np.zeros((B, N, 5), dtype=np.float32),
+        "dist": np.ones((B, N), dtype=np.float32),
+        "initiative": np.zeros((B, N), dtype=np.float32),
+        "alive": np.ones((B, N), dtype=bool),
+        "first_team": np.zeros((B,), dtype=np.int32),
+        "monster_id": np.array([[0, 777]] * B, dtype=np.int32),
+    })
+    corpus = Path(tmp) / "enc.npz"
+    np.savez(corpus, **data)
+    return corpus
+
+
+def _s3_run_train(tmp, extra, iters):
+    """Run train() on the tiny corpus with make_rollout wrapped to
+    capture the factory call + each training traj's stamp/winner
+    arrays. Returns (rows, captured). Single-device (--devices 1)."""
+    import contextlib
+    import io
+    import json
+    from pathlib import Path
+    from unittest import mock
+
+    from combat.encounter import train
+
+    captured = {}
+    real_make = train.make_rollout
+
+    def wrap(cfg, length, **kw):
+        rollout_fn, chunked, pmap_chunked = real_make(cfg, length, **kw)
+        captured["factory_length"] = int(length)
+        captured["factory_kw"] = dict(kw)
+
+        def wrapped_chunked(params, state0, tables, key, chunk=100,
+                            reset_state=None):
+            traj = chunked(params, state0, tables, key, chunk=chunk,
+                           reset_state=reset_state)
+            captured.setdefault("reset_passed", []).append(
+                reset_state is not None)
+            captured.setdefault("reset_is_state0", []).append(
+                reset_state is state0)
+            captured.setdefault("trajs", []).append({
+                k: np.asarray(traj[k])
+                for k in ("seg_winner", "seg_end", "seg_term", "flips",
+                          "episodes_done", "winner", "learned", "team")
+                if k in traj})
+            return traj
+
+        return rollout_fn, wrapped_chunked, pmap_chunked
+
+    corpus = _s3_tiny_corpus(tmp)
+    args = train.build_parser().parse_args([
+        "--data", str(corpus), "--out", str(Path(tmp) / "out.pkl"),
+        "--samples", "4", "--iters", str(iters), "--epochs", "1",
+        "--eval-every", "5", "--devices", "1",
+        "--allies", "1", "--enemies", "1", "--spells", "2",
+        "--max-rounds", "2", "--hidden", "8", "--layers", "1",
+        "--seed", "3", "--report-json", str(Path(tmp) / "report.json"),
+        *extra])
+    with mock.patch.object(train, "make_rollout", wrap), \
+            contextlib.redirect_stdout(io.StringIO()):
+        train.train(args)
+    report = json.loads((Path(tmp) / "report.json").read_text())
+    return report["rows"], captured
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedS3TrainSmokeTests(unittest.TestCase):
+    """S3 train()-level wiring: factory threading (unified/horizon/
+    pbrs/train_length + per-call tray), prepare consumption, and the
+    metrics gate (seg-derived rates + additive episodes fields;
+    flag-off legacy row shape)."""
+
+    def test_unified_two_iter_threading_and_metrics_gate(self):
+        import tempfile
+
+        from combat.encounter import train
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, captured = _s3_run_train(
+                tmp, ["--sequential", "--pbrs", "--unified-collector",
+                      "--rollout-horizon", "8"], iters=2)
+        # Factory: train_length == horizon (8), resolved flags threaded.
+        self.assertEqual(8, captured["factory_length"])
+        kw = captured["factory_kw"]
+        self.assertTrue(kw["unified"])
+        self.assertEqual(8, kw["horizon"])
+        self.assertTrue(kw["pbrs"])  # the single train()-resolved bool
+        # Per-call tray: passed every iter, and it IS the rollout
+        # start state (train_state0 single-dev, never full state0
+        # divergence) -- the wrapped chunked received state0 arg.
+        self.assertEqual([True, True], captured["reset_passed"])
+        self.assertEqual([True, True], captured["reset_is_state0"])
+        self.assertEqual(2, len(rows))
+        self.assertEqual(2, len(captured["trajs"]))
+        for row, traj in zip(rows, captured["trajs"]):
+            # Stamps carried + consumed (prepare ran inside train()):
+            # horizon rows/board, all learned, valid == collected.
+            self.assertEqual((8, 4), np.asarray(traj["seg_winner"]).shape)
+            self.assertTrue(np.all(np.asarray(traj["learned"])))
+            self.assertEqual(8, row["sim_steps"])
+            self.assertEqual(32, row["batch_steps"])
+            self.assertEqual(32, row["valid_steps"])
+            # Metrics gate: rates/episodes follow the SEGMENT stamps,
+            # not the corrupt last-carry winner (final winner here
+            # is the reset tray's -1s, verified below to differ).
+            seg_rates = train._segment_win_rates(
+                traj["seg_winner"], traj["seg_end"])
+            self.assertEqual(seg_rates[0], row["player_win"])
+            self.assertEqual(seg_rates[1], row["enemy_win"])
+            self.assertEqual(seg_rates[2], row["draw"])
+            seg_events = int(np.asarray(traj["seg_end"]).sum())
+            self.assertGreater(seg_events, 0)
+            self.assertEqual(seg_events, row["episodes_done"])
+            self.assertEqual(seg_events, row["episodes"])
+            self.assertEqual(
+                seg_events,
+                int(np.asarray(traj["episodes_done"]).sum()))
+            winner_derived = float(
+                (np.asarray(traj["winner"]).reshape(-1) == 0).mean())
+            self.assertNotEqual(winner_derived, row["player_win"])
+            # Gated final_* reads: no segment hp/round stamp exists.
+            self.assertIsNone(row["rounds"])
+            self.assertIsNone(row["player_hp_left"])
+            self.assertIsNone(row["enemy_hp_left"])
+
+    def test_flag_off_train_smoke_legacy_shape(self):
+        # Golden-compatible at the make_rollout level (S0
+        # GoldenLegacyTrajectoryTests above, untouched); here the
+        # train()-level legacy contract: legacy train_length, no
+        # threading kwargs' effect, old row fields, no episodes keys.
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, captured = _s3_run_train(
+                tmp, ["--sequential"], iters=1)
+        # Legacy sequential length: 2*max_rounds * n_actors * 2 = 16.
+        self.assertEqual(16, captured["factory_length"])
+        kw = captured["factory_kw"]
+        self.assertFalse(kw["unified"])
+        self.assertIsNone(kw["horizon"])
+        self.assertFalse(kw["pbrs"])
+        self.assertEqual([False], captured["reset_passed"])
+        self.assertEqual(1, len(rows))
+        row = rows[0]
+        traj = captured["trajs"][0]
+        self.assertNotIn("seg_winner", traj)
+        self.assertNotIn("episodes_done", traj)
+        self.assertNotIn("episodes_done", row)
+        self.assertNotIn("episodes", row)
+        winner_derived = float(
+            (np.asarray(traj["winner"]).reshape(-1) == 0).mean())
+        self.assertEqual(winner_derived, row["player_win"])
+        self.assertIsInstance(row["rounds"], float)
+        self.assertIsInstance(row["player_hp_left"], float)
+
+    def test_pbrs_seg_term_band_matches_train_resolution(self):
+        # Honest level (per task): make_rollout-level with the
+        # train()-resolved values, reusing the S2 prefix-terminal
+        # fixture (enemy opens and kills the sole ally). The
+        # resolved pbrs bool is the same single expression train()
+        # computes once (`bool(getattr(args, "pbrs", False))`) and
+        # passes to BOTH make_rollout and prepare_batch; the seg_term
+        # band must follow it (PBRS win 2.0 vs legacy win 1.0), and
+        # prepare_batch's S1 path consumes the PBRS stamps.
+        import jax
+
+        from combat.encounter import train
+
+        args = train.build_parser().parse_args(
+            ["--data", "x.npz", "--sequential", "--pbrs",
+             "--unified-collector", "--rollout-horizon", "3"])
+        unified_on, horizon = train._resolve_unified_collector(
+            args, True, bool(getattr(args, "pbrs", False)))
+        self.assertEqual((True, 3), (unified_on, horizon))
+        cfg, tables, state0, params = _uni_setup(
+            casts=2, first_team=1,
+            spec_hp=[[5.0, 100.0], [5.0, 100.0]])
+
+        def run(pbrs_flag):
+            _r, chunked, _p = train.make_rollout(
+                cfg, 99, opponent="heuristic", unified=unified_on,
+                horizon=horizon, pbrs=pbrs_flag)
+            return chunked(params, state0, tables,
+                           jax.random.PRNGKey(5))
+
+        traj_pbrs = run(True)
+        np.testing.assert_allclose(
+            np.asarray(traj_pbrs["seg_term"]),
+            np.full((3, 2), 2.0, dtype=np.float32), atol=1e-6, rtol=0)
+        traj_legacy_term = run(False)
+        np.testing.assert_allclose(
+            np.asarray(traj_legacy_term["seg_term"]),
+            np.full((3, 2), 1.0, dtype=np.float32), atol=1e-6, rtol=0)
+        # S1 prepare path on the PBRS-resolved stamps: terminal-only
+        # rows are inactive, ret=0, no valid rows (S2 pin, re-derived
+        # through the train()-resolved values).
+        flat = train.prepare_batch(
+            traj_pbrs, cfg, pbrs=bool(getattr(args, "pbrs", False)))
+        np.testing.assert_array_equal(
+            np.asarray(flat["ret"]), np.zeros((6,), dtype=np.float32))
+        self.assertEqual(0, int(np.asarray(flat["valid"]).sum()))
+
+
 if __name__ == "__main__":
     unittest.main()
