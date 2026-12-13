@@ -570,7 +570,9 @@ BUFF_POOL_TABLES = ("spell_buff_resist", "spell_buff_power", "spell_buff_ap",
 BUFF_POOL_STATE_KEYS = ("resist_mod", "power_mod", "range_mod",
                         "range_spell_mod", "range_spell_ref", "range_lock_ref",
                         "range_lock_val", "resist_rounds", "power_rounds",
-                        "range_rounds", "range_spell_rounds")
+                        "range_rounds", "range_spell_rounds",
+                        "resist_actor_src", "power_actor_src",
+                        "range_actor_src", "range_spell_actor_src")
 # Damage dealt/received percent multipliers (effect ids 2800-2815,
 # 3031/3033/3035/3037, generic 1171/1172; mechanics.MULT_*_SIGNS prices the
 # signed stat deltas). Client (`beautified/script.js`): stat map :49410
@@ -1443,18 +1445,24 @@ def _collision_pay(caster_level, push_bonus, push_reduction, force, chain_index)
     return jnp.trunc(jnp.maximum(base * force / denom, 0.0))
 
 
-def _apply_grid_collision(hp, shield, res, rows, tgt, collided):
-    """Flat LEGACY slide-collision damage (boards with no actor `level`
-    state): _GRID_COLLISION_DAMAGE neutral through the victim's neutral
-    resistance (floor, then the shield pool, exactly like a normal hit --
-    see the constant's declaration for its source). Level-carrying
-    boards pay `_collision_pay` instead. `shield` is None on boards
+def _apply_grid_collision(hp, shield, res, rows, tgt, collided, team=None):
+    """Flat slide-collision damage to the pushed/slid actor, once per slide:
+    _GRID_COLLISION_DAMAGE neutral through the victim's neutral resistance
+    (S1 floor at power 0, then the shield pool, exactly like a normal hit
+    -- see the constant's declaration for its source; the magnitude stays
+    the flat-50 placeholder, the client collision formula is a separate
+    task). The player resist cap applies when `team` is given (team-0
+    victims cap at 50%, w49-damageorder). `shield` is None on boards
     without the shield table. Returns (hp, shield)."""
     neutral_resist = _element_resist(
         res, tgt, jnp.zeros((hp.shape[0],), dtype=jnp.int32))
+    if team is not None:
+        neutral_resist = _cap_player_resist(
+            neutral_resist, _gather_target(team, tgt) == 0)
     pay = jnp.where(collided,
-                    jnp.maximum(jnp.floor(_GRID_COLLISION_DAMAGE
-                                          * (100.0 - neutral_resist) / 100.0),
+                    jnp.maximum(_dmg_final(
+                                    _dmg_powered(_GRID_COLLISION_DAMAGE, 0.0),
+                                    0.0, neutral_resist),
                                 0.0),
                     0.0)
     hp = at(hp)[rows, tgt].add(-pay)
@@ -2380,9 +2388,13 @@ def _zone_trap_fire(hp, shield, zones, occ, occ_cell, extra, team,
         dmg_raw = dmg_c[rows, cellsafe] * 1.0
         pwr = _zone_power(power_eff, owner_at, elem)
         res = _zone_resist(res_eff, occ_idx, elem)
+        # Client stages (w49-damageorder): S1 floor after owner power, player
+        # cap on the occupant's resist (team arg already in hand), S6 trunc.
+        # No flat characteristic at zone sites (documented residual).
+        res = _cap_player_resist(res, team[rows, occ_idx] == 0)
         pay = jnp.where(fire, jnp.maximum(
-            jnp.floor(dmg_raw * (100.0 + pwr) / 100.0
-                      * (100.0 - res) / 100.0), 0.0), 0.0)
+            _dmg_final(_dmg_powered(dmg_raw, pwr), 0.0, res),
+            0.0), 0.0)
         if contrat_source is not None:
             # Contrat x1.05 (effect 2814): trap payloads are the owner's
             # spells (non-weapon, indirect included), so the post-resist
@@ -2446,9 +2458,12 @@ def _zone_glyph_tick(hp, shield, zones, cell, boundary, want_endturn,
         dmg_raw = dmg_c[rows_bn, cellsafe] * 1.0
         pwr = _zone_power(power_eff, owner_at, elem_at)
         res = _zone_resist(res_eff, occ_idx, elem_at)
+        # Client stages (w49-damageorder), twin of `_zone_trap_fire`: S1 floor
+        # after owner power, player cap (occupant team == 0), S6 truncation.
+        res = _cap_player_resist(res, team == 0)
         pay = jnp.where(tick, jnp.maximum(
-            jnp.floor(dmg_raw * (100.0 + pwr) / 100.0
-                      * (100.0 - res) / 100.0), 0.0), 0.0)
+            _dmg_final(_dmg_powered(dmg_raw, pwr), 0.0, res),
+            0.0), 0.0)
         if contrat_source is not None:
             # Contrat x1.05, glyph twin of the trap-fire gate above
             # (occupant source gathered per actor, owner team per cell).
@@ -2846,9 +2861,13 @@ def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
     else:
         res_sv = jnp.broadcast_to(res_eff[:, None, :], (batch, n, n))
     is_enemy = team[:, :, None] != team[:, None, :]
+    # Client stages (w49-damageorder), trap/glyph twin: S1 floor after
+    # owner power, Touch player cap on the victim's resist, S6 trunc.
+    # No flat characteristic at aura sites (documented zone residual).
     pay_sv = jnp.where(fire & is_enemy, jnp.maximum(
-        jnp.floor(raw_dmg * (100.0 + pwr_d[:, :, None]) / 100.0
-                  * (100.0 - res_sv) / 100.0), 0.0), 0.0)
+        _dmg_final(_dmg_powered(raw_dmg, pwr_d[:, :, None]), 0.0,
+                   _cap_player_resist(res_sv, team[:, None, :] == 0)),
+        0.0), 0.0)
     if contrat_source is not None:
         # Contrat x1.05, glyph/trap precedent: gated when the
         # victim's Contract source sits on the aura source's team.
@@ -3202,6 +3221,11 @@ def initial_state(spec: Dict[str, jax.Array],
         state["erosion_total"] = jnp.zeros((batch, cfg.n_actors))
         state["erosion_bonus"] = jnp.zeros((batch, cfg.n_actors))
         state["erosion_rounds"] = jnp.zeros((batch, cfg.n_actors))
+        # 776 source actor slot per holder (-1 = none recorded; a resumed
+        # state without the key default-fills -1 in step, i.e. the client
+        # dead/missing-source fallback ticks at the holder's turn start).
+        state["erosion_actor_src"] = jnp.full(
+            (batch, cfg.n_actors), -1.0, dtype=jnp.float32)
     if any(key in tables for key in PARRY_TABLES):
         # Parry pools (see PARRY_TABLES): presence-gated like the buff
         # pools, so a corpus without the columns has no pool arrays
@@ -3226,6 +3250,13 @@ def initial_state(spec: Dict[str, jax.Array],
             (batch, cfg.n_actors), -1, dtype=jnp.int32)
         state["contrat_hp_cut"] = jnp.zeros((batch, cfg.n_actors))
         state["contrat_hp_rounds"] = jnp.zeros((batch, cfg.n_actors))
+    if "flat_reduction" in spec:
+        # Target element flat damage reduction characteristic [B, N, 5]
+        # in env element order (client NAME_REDUCTION_ELEMENT stats,
+        # subtracted pre-resist at S5; w49-damageorder). Spec-gated like
+        # the pools: absent, every pricing site reads 0 and plays as
+        # before. Physics-only, never observed.
+        state["flat_reduction"] = spec["flat_reduction"].astype(jnp.float32)
     if any(key in tables for key in BUFF_POOL_TABLES):
         # Buff/range pools beside shield (see BUFF_POOL_TABLES): resist is a
         # per-element vector like `res`, power/range scalars, one per-spell
@@ -3246,6 +3277,14 @@ def initial_state(spec: Dict[str, jax.Array],
         state["power_source"] = jnp.zeros((batch, cfg.n_actors))
         state["range_source"] = jnp.zeros((batch, cfg.n_actors))
         state["range_spell_source"] = jnp.zeros((batch, cfg.n_actors))
+        # Buff-pool source ACTOR slot per holder (-1 = none recorded ->
+        # holder-turn fallback tick, the client dead/missing-source rule
+        # at L60764; w49-damageorder). The `*_source` arrays above keep
+        # the origin SPELL id for dispel matching.
+        for _k in ("resist_actor_src", "power_actor_src", "range_actor_src",
+                   "range_spell_actor_src"):
+            state[_k] = jnp.full((batch, cfg.n_actors), -1.0,
+                                 dtype=jnp.float32)
     if any(key in tables for key in MULT_TABLES):
         # Multiplier pools beside the buff pools (see MULT_TABLES): signed
         # stat deltas per channel [B, N, 5] per side, one rounds timer per
@@ -3664,12 +3703,53 @@ def _pool_rounds_after(old, armed, dur):
                      old)
 
 
+def _pool_boundary(team, alive, src, event_team, running):
+    """Source-anchored tick boundary [B, N] for the TEAM step
+    (w49-damageorder; client script.js:60086 turn-start decrement,
+    L60753-64 SOURCE mode, L61124-25 duration rules).
+
+    One team step aggregates every actor of the acting team, so a
+    fighter's turn start is the flip INTO that fighter's team
+    (`event_team` = the incoming acting team, `running` = the fight was
+    not already done at step entry). An entry ticks when its SOURCE
+    actor's team turn starts; when the source is dead/missing/unrecorded
+    (-1, the client `!aliveSource` clause at L60764) it falls back to
+    ticking at the HOLDER's team turn start. Permanent -1 rounds never
+    move under either anchor (`_pool_tick` skips non-positive rounds)."""
+    bidx = jnp.arange(team.shape[0])
+    sidx = jnp.clip(src.astype(jnp.int32), 0, team.shape[1] - 1)
+    src_alive = alive[bidx[:, None], sidx]
+    src_ok = (src >= 0.0) & (src < float(team.shape[1])) & src_alive
+    src_team = team[bidx[:, None], sidx]
+    src_start = running[:, None] & (src_team == event_team[:, None])
+    holder_start = running[:, None] & (team == event_team[:, None])
+    return jnp.where(src_ok, src_start, holder_start)
+
+
+def _pool_boundary_seq(alive, src, dest, event):
+    """Source-anchored tick boundary [B, N] for the SEQUENTIAL step: a
+    micro-step's turn-start event is the transition of `turn_pos` to
+    `dest` (per-actor advance within a team, or the flip's first actor
+    of the incoming team), gated on `event` (advance|flip). An entry
+    ticks at its SOURCE actor's turn start; dead/missing/unrecorded
+    sources (-1) fall back to the HOLDER's turn start (L60764)."""
+    sidx = jnp.clip(src.astype(jnp.int32), 0, alive.shape[1] - 1)
+    src_alive = alive[jnp.arange(alive.shape[0])[:, None], sidx]
+    src_ok = (src >= 0.0) & (src < float(alive.shape[1])) & src_alive
+    src_start = event[:, None] & (dest[:, None] == sidx)
+    holder = jnp.arange(alive.shape[1])[None, :]
+    holder_start = event[:, None] & (holder == dest[:, None])
+    return jnp.where(src_ok, src_start, holder_start)
+
+
 def _pool_tick(rounds, pool, boundary):
     """One acted-boundary tick for a buff/range pool family: decrement
     positive rounds at `boundary`, zero the pool where the timer reaches 0
     (a rounds==0 pool is cleaned at the same boundary). Permanent -1 never
     decrements and never expires. Returns (new_rounds, new_pool); a [B,N,5]
-    pool broadcasts the expiry mask over its element axis."""
+    pool broadcasts the expiry mask over its element axis. The boundary is
+    now source-anchored (`_pool_boundary`/`_pool_boundary_seq`), not the
+    holder's acted mask; `_pool_tick` itself is anchor-agnostic."""
     new_rounds = jnp.where(boundary & (rounds > 0.0), rounds - 1.0, rounds)
     expired = boundary & (rounds >= 0.0) & (new_rounds <= 0.0)
     if pool.ndim == 3:
@@ -4227,23 +4307,116 @@ def _power_for_elems(power: jax.Array, i: int) -> jax.Array:
     return _power_row_elems(power[:, i])
 
 
-def _elem_priced(dmg_vec: jax.Array, power_vec: jax.Array,
-                 res_vec: jax.Array, mult_pct=None) -> jax.Array:
-    """Per-element priced damage [B, 5]: power then resistance then floor,
-    element by element -- the scalar expression's association, per element.
-    `mult_pct` [B] (percent points, 100 = identity) is the dealt-multiplier
-    factor (client :86726, pre-resist): when None the expression is the
-    pre-multiplier one verbatim, so legacy boards stay bit-identical."""
-    priced = dmg_vec * (100.0 + power_vec) / 100.0
+# Client damage order (w49-damageorder; beautified/script.js `_computeDamage`
+# L87044-65 + helper `d` L86719-29). The stages as executed by the client:
+#   S1  o = floor(base * (100 + stat)/100) + flatDamageBonus   (L86723;
+#       `stat` carries element stat + power % + instant buffs, L87088-92)
+#   S2  a = (o + spellModifBonus) * efficiencyPercent/100      (L86724)
+#   S3  r = trunc(a) * (1 + comboBonus/100)                    (L86725 --
+#       trunc BEFORE combo; with combo absent in env this is the identity
+#       on the already-integral S1 output, except lifesteal where
+#       efficiency is 50%: `_price_steal` truncates the halving here)
+#   S4  s = r * (1 + dealtMultiplierBonus/100)                 (L86726;
+#       env carries no dealt/received multiplier tables -- identity)
+#   S5  Q = max(0, s - flatReduction) * resistPercent/100
+#             * (100 - receivedMult)/100, unsigned            (L87160;
+#       flatReduction = element flat reduction + buff moderator values,
+#       L87093/86754-71, applied BEFORE the resist %; crit folds
+#       criticalDamageReduction into it, L87096 -- env crit lives inside
+#       the builder EV base, so there is no runtime crit branch)
+#   S6  Q.truncate()                                           (L87163;
+#       no trunc between the S5 subtraction and its multipliers on this
+#       path -- the `applyResistanceAndReduction` helper at L86781 does
+#       truncate there, a distinct preview path env does not take)
+# Resist cap: Touch caps PLAYER-actor resists at 35% (user-verified live
+# rule; the PC script's `l = max(MAX_RESISTANCE=50, 100 - res)`, L87093 /
+# L66885, is superseded for Touch actors). Monsters/summons are
+# uncapped. Env team 0 is the player side (`team_of`: slots < allies, the
+# live solo character side, module docstring), so the cap keys on the
+# TARGET's team == 0. Divergence note: builder EV pricing
+# (labels.py/heuristic.py) is unfloored float EV with no resist cap, no
+# flat characteristic and no staged truncations; runtime now floors at
+# S1 and again at S6 and caps player resists, so runtime <= builder EV
+# (by <1 per element on fractional cases, more where a player resist
+# exceeds 35). Builder pricing is deliberately unchanged here.
+MAX_PLAYER_RESIST = 35.0
+
+
+def _cap_player_resist(res: jax.Array, player=None) -> jax.Array:
+    """Effective resistance (%) with the Touch 35% cap for player
+    characters only (`l = max(35, 100 - res)` <=> `res := min(res, 35)`;
+    PC script L87093 says 50, superseded by the Touch live rule).
+    `player` is a [B] bool mask (broadcast over a trailing element axis
+    when `res` is [B, 5]); None means uncapped."""
+    if player is None:
+        return res
+    pl = player[:, None] if res.ndim == player.ndim + 1 else player
+    return jnp.where(pl, jnp.minimum(res, MAX_PLAYER_RESIST), res)
+
+
+def _dmg_powered(base: jax.Array, power: jax.Array) -> jax.Array:
+    """Stage S1 (L86723): floor(base * (100 + power%)/100)."""
+    return jnp.floor(base * (100.0 + power) / 100.0)
+
+
+def _dmg_final(powered: jax.Array, flat, res: jax.Array) -> jax.Array:
+    """Stages S5+S6 (L87160-63): subtract the flat reduction (floored at
+    0, unsigned), apply the resist %, then the final truncation. Values
+    are >= 0 on this path, so floor is the client's truncate."""
+    return jnp.floor(jnp.maximum(powered - flat, 0.0)
+                     * (100.0 - res) / 100.0)
+
+
+def _price_damage(base: jax.Array, power: jax.Array, res: jax.Array,
+                  flat=0.0, player=None, mult_pct=None) -> jax.Array:
+    """One scalar-element hit through the client stages S1/S5/S6
+    (S2/S3 are identities on env boards: no efficiency or combo columns;
+    crit is inside the EV base). `mult_pct` [B] (percent factor,
+    100 = identity) is the dealt multiplier at S4 (:86726): applied to
+    the S1-floored amount BEFORE the flat reduction and resist %, with
+    no truncation of its own (the S6 trunc in `_dmg_final` is the one
+    final truncation). `flat` is the target's element flat reduction
+    (0 on boards carrying none)."""
+    powered = _dmg_powered(base, power)
     if mult_pct is not None:
-        priced = priced * mult_pct[:, None] / 100.0
-    return jnp.floor(priced * (100.0 - res_vec) / 100.0)
+        powered = powered * mult_pct / 100.0
+    return _dmg_final(powered, flat,
+                      _cap_player_resist(res, player))
+
+
+def _price_steal(base: jax.Array, power: jax.Array, res: jax.Array,
+                 flat=0.0, player=None) -> jax.Array:
+    """Lifesteal heal-back through the client pipeline (L86825-27): the
+    50% `extraMultiplier` enters as efficiencyPercent=50 at S2, so the
+    client's trunc-before-combo (S3, L86725) truncates the halved amount
+    BEFORE the flat reduction and resist % at S5."""
+    halved = jnp.floor(_dmg_powered(base, power) * 0.5)
+    return _dmg_final(halved, flat, _cap_player_resist(res, player))
+
+
+def _elem_priced(dmg_vec: jax.Array, power_vec: jax.Array,
+                res_vec: jax.Array, flat_vec=None,
+                player=None, mult_pct=None) -> jax.Array:
+    """Per-element priced damage [B, 5] through the client stages:
+    S1 floor per element, dealt multiplier at S4 (pre-resist/pre-flat,
+    client :86726) when `mult_pct` [B] (percent factor, 100 = identity)
+    is given, then that element's flat reduction (floor 0), the
+    (player Touch-capped) resist %, and the S6 truncation. A
+    mono-element vector takes exactly the scalar line's arithmetic."""
+    flat = 0.0 if flat_vec is None else flat_vec
+    powered = _dmg_powered(dmg_vec, power_vec)
+    if mult_pct is not None:
+        powered = powered * mult_pct[:, None] / 100.0
+    return _dmg_final(powered, flat,
+                      _cap_player_resist(res_vec, player))
 
 
 def _elem_total(dmg_vec: jax.Array, power_vec: jax.Array,
-                res_vec: jax.Array, mult_pct=None) -> jax.Array:
-    """Summed per-element damage [B] (floor per element, then sum)."""
-    return jnp.sum(_elem_priced(dmg_vec, power_vec, res_vec, mult_pct), axis=1)
+                res_vec: jax.Array, flat_vec=None,
+                player=None, mult_pct=None) -> jax.Array:
+    """Summed per-element damage [B] (staged pricing per element, then sum)."""
+    return jnp.sum(_elem_priced(dmg_vec, power_vec, res_vec, flat_vec,
+                                player, mult_pct), axis=1)
 
 
 def _vec_or_scalar(vec_total: jax.Array, scalar_total: jax.Array,
@@ -4260,7 +4433,8 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
                strip_rounds, boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
                pool_bodies, pool_cap, caster, tgt, f, legal, has_summons,
                shield=None, eroded=None, erosion_bonus=None,
-               contrat_mult=None, dealt_mult_pct=None,
+               contrat_mult=None, flat_red=None,
+               dealt_mult_pct=None,
                received_mult_pct=None):
     """One landed cast's boss-rule physics, applied at the point of the event.
 
@@ -4291,41 +4465,57 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
     resist = resist - strip_val
     resist = jnp.where(vulnerable, 0.0, resist)
 
-    # Flat reduction applies to the power-scaled damage before resistance.
-    # `power_i` is the caster's [B] scalar row or [B, 5] per-element row:
-    # damage reads the spell element's slot (neutral -> earth), heals the
-    # fire/intelligence slot, exactly like the non-rule cast sites.
+    # Flat reduction applies to the power-scaled damage before resistance,
+    # through the client stages (w49-damageorder): S1 floor after power,
+    # then the boss-rule p1 flat AND the target's element flat-reduction
+    # characteristic (`flat_red`, None = 0) subtract pre-resist, the
+    # player resist cap, and the S6 final truncation. `power_i` is the
+    # caster's [B] scalar row or [B, 5] per-element row: damage reads the
+    # spell element's slot (neutral -> earth), heals the fire/intelligence
+    # slot, exactly like the non-rule cast sites.
+    tgt_player = tgt_team == 0
+    char_flat_vec = (0.0 if flat_red is None
+                     else _gather_target(flat_red, tgt))
     dmg_power = _power_row_pick(power_i, f["element"])
     heal_power = (power_i if power_i.ndim == 1
                   else power_i[:, _HEAL_POWER_INDEX])
     if f.get("damage_elem") is not None:
         # Per-element twin of the scalar below: each element's raw damage
-        # scales by its own power slot, takes its own (stripped) resistance
-        # -- a vulnerable window zeroes every element's resistance -- and
-        # floors; the cast pays the sum. The flat reduction is a cast-level
-        # number, so it is distributed over the elements in proportion to
-        # their raw damage (`raw_e - p1 * raw_e / total`, clamped at 0):
-        # a mono-element cast then reduces by exactly p1 before resistance,
-        # bit-identical to the scalar line. Rule triggers below still key
-        # on the dominant `spell_element` column, as before.
+        # scales by its own power slot (S1-floored), takes its own
+        # (stripped) resistance -- a vulnerable window zeroes every
+        # element's resistance -- and truncates at S6; the cast pays the
+        # sum. The boss flat reduction is a cast-level number, so it is
+        # distributed over the elements in proportion to their raw damage
+        # (`raw_e - p1 * raw_e / total`, clamped at 0): a mono-element
+        # cast then reduces by exactly p1 before resistance, bit-identical
+        # to the scalar line. The characteristic flat is per-element and
+        # subtracts per element. Rule triggers below still key on the
+        # dominant `spell_element` column, as before.
         res_vec = _gather_target(res, tgt) - strip_row
         res_vec = jnp.where(vulnerable[:, None], 0.0, res_vec)
-        raw_vec = f["damage_elem"] * (100.0 + _power_row_elems(power_i)) / 100.0
+        raw_vec = _dmg_powered(f["damage_elem"], _power_row_elems(power_i))
         if dealt_mult_pct is not None:
-            # Dealt multiplier pre-resist/pre-flat (client :86726).
+            # Dealt multiplier at S4 (client :86726): after the S1
+            # floor above, before flat/resist; no truncation here.
             raw_vec = raw_vec * dealt_mult_pct[:, None] / 100.0
         total_raw = jnp.sum(raw_vec, axis=1)
         share = raw_vec / jnp.where(total_raw > 0.0, total_raw, 1.0)[:, None]
         raw_vec = jnp.where(
             (kind_t == _R_FLAT)[:, None],
             jnp.maximum(raw_vec - share * p1t[:, None], 0.0), raw_vec)
-        damage = jnp.sum(jnp.floor(raw_vec * (100.0 - res_vec) / 100.0), axis=1)
+        raw_vec = jnp.maximum(raw_vec - char_flat_vec, 0.0)
+        damage = jnp.sum(_dmg_final(raw_vec, 0.0,
+                                    _cap_player_resist(res_vec, tgt_player)),
+                         axis=1)
     else:
-        raw = f["damage"] * (100.0 + dmg_power) / 100.0
+        char_flat = (0.0 if flat_red is None else _element_resist(
+            flat_red, tgt, f["element"]))
+        raw = _dmg_powered(f["damage"], dmg_power)
         if dealt_mult_pct is not None:
             raw = raw * dealt_mult_pct / 100.0
         raw = jnp.where(kind_t == _R_FLAT, jnp.maximum(raw - p1t, 0.0), raw)
-        damage = jnp.floor(raw * (100.0 - resist) / 100.0)
+        damage = _dmg_final(raw, char_flat,
+                            _cap_player_resist(resist, tgt_player))
 
     # Phase damage is the caster's own outgoing multiplier while its life is low.
     kind_c = rule_kind[:, caster]
@@ -4773,6 +4963,9 @@ def step(state: Dict[str, jax.Array],
             "erosion_bonus", jnp.zeros((batch, cfg.n_actors)))
         erosion_rounds = state.get(
             "erosion_rounds", jnp.zeros((batch, cfg.n_actors)))
+        erosion_actor_src = state.get(
+            "erosion_actor_src",
+            jnp.full((batch, cfg.n_actors), -1.0, dtype=jnp.float32))
     has_parry = (any(key in tables for key in PARRY_TABLES)
                  or any(key in state for key in PARRY_STATE_KEYS))
     if has_parry:
@@ -4802,6 +4995,9 @@ def step(state: Dict[str, jax.Array],
             "contrat_hp_cut", jnp.zeros((batch, cfg.n_actors)))
         contrat_hp_rounds = state.get(
             "contrat_hp_rounds", jnp.zeros((batch, cfg.n_actors)))
+    # Element flat damage reduction characteristic (spec-gated; None
+    # reads as 0 at every pricing site -- the client S5 subtraction).
+    flat_red = state.get("flat_reduction")
     has_teleport = ("spell_teleport_kind" in tables or "spell_swap" in tables
                     or "spell_carry" in tables or "spell_throw" in tables)
     has_zone = "spell_zone_kind" in tables
@@ -4831,6 +5027,11 @@ def step(state: Dict[str, jax.Array],
         range_source = state.get("range_source", jnp.zeros((batch, cfg.n_actors)))
         range_spell_source = state.get(
             "range_spell_source", jnp.zeros((batch, cfg.n_actors)))
+        _no_src = jnp.full((batch, cfg.n_actors), -1.0, dtype=jnp.float32)
+        resist_actor_src = state.get("resist_actor_src", _no_src)
+        power_actor_src = state.get("power_actor_src", _no_src)
+        range_actor_src = state.get("range_actor_src", _no_src)
+        range_spell_actor_src = state.get("range_spell_actor_src", _no_src)
     has_mult = (any(key in tables for key in MULT_TABLES)
                 or any(key in state for key in MULT_STATE_KEYS))
     if has_mult:
@@ -5257,29 +5458,35 @@ def step(state: Dict[str, jax.Array],
             target_max = clamp_max_rounds[rows, tgt] > 0.0
             base_dmg = jnp.where(caster_min, dmin, base_dmg)
             base_dmg = jnp.where(target_max, dmax, base_dmg)
+        # Client damage order (w49-damageorder): staged pricing -- S1
+        # floor after power, flat reduction pre-resist, player resist
+        # cap 35 (Touch) on the target, S6 final truncation (see `_price_damage`).
+        tgt_player = _gather_target(team, tgt) == 0
+        flat_vec = None if flat_red is None else _gather_target(flat_red, tgt)
+        flat_scalar = (0.0 if flat_red is None else _element_resist(
+            flat_red, tgt, f["element"]))
+        _epct = _spct = None
         if has_mult:
-            # Dealt/received multiplier factors snapped at step entry like
-            # the power pools (SPEC s1.4): pools armed during this step
-            # bite from the next cast on. Dealt pays pre-resist (:86726),
-            # received post-resist (:87160) -- see MULT_TABLES.
+            # Dealt/received factors snapped at step entry like the
+            # power pools (SPEC s1.4): dealt pays pre-resist at S4
+            # (:86726, inside `_price_damage`), received post-resist
+            # (:87160, applied below) -- see MULT_TABLES.
             _epct, _spct = _mult_factors(dealt_mult, received_mult, dist,
                                          rows, i, tgt)
-            scalar_damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
-                                      * _epct / 100.0
-                                      * (100.0 - resist) / 100.0)
-        else:
-            _epct = _spct = None
-            scalar_damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
-                                      * (100.0 - resist) / 100.0)
+        scalar_damage = _price_damage(base_dmg, spell_power, resist,
+                                      flat_scalar, tgt_player,
+                                      mult_pct=_epct)
         if f["damage_elem"] is not None:
             # Per-element pricing (see DAMAGE_ELEM_TABLES): each nonzero
-            # element floors against its own resistance and power slot,
-            # then the cast pays the sum. A mono-element vector takes
-            # exactly the scalar line's arithmetic on its one element. A
-            # zero raw vector pays `scalar_damage` instead (per-row fallback).
+            # element prices through the same stages against its own
+            # resistance, flat slot and power slot, then the cast pays the
+            # sum. A mono-element vector takes exactly the scalar line's
+            # arithmetic on its one element. A zero raw vector pays
+            # `scalar_damage` instead (per-row fallback).
             damage = _vec_or_scalar(
                 _elem_total(f["damage_elem"], _power_for_elems(power_eff, i),
-                            _gather_target(res_eff, tgt), _epct),
+                            _gather_target(res_eff, tgt), flat_vec, tgt_player,
+                            mult_pct=_epct),
                 scalar_damage, f["damage_elem"])
         else:
             damage = scalar_damage
@@ -5303,28 +5510,36 @@ def step(state: Dict[str, jax.Array],
         steal_comp = f.get("steal_damage", jnp.zeros_like(damage)) if has_timer_family else jnp.zeros_like(damage)
         steal_power = _power_for(power_eff, i, f["steal_element"])
         steal_resist = _element_resist(res_eff, tgt, f["steal_element"])
-        steal_heal = jnp.floor(steal_comp * (100.0 + steal_power) / 100.0
-                               * (100.0 - steal_resist) / 100.0 * 0.5)
+        steal_flat = (0.0 if flat_red is None else _element_resist(
+            flat_red, tgt, f["steal_element"]))
+        steal_heal = _price_steal(steal_comp, steal_power, steal_resist,
+                                  steal_flat, tgt_player)
         if has_self:
             # 1017 inverted: exec caster = parent target, victim = parent caster.
             # Scale by target's power (exec caster), resist by caster's own.
             tgt_power = _gather_target(power_eff, tgt)
+            self_player = team[:, i] == 0
             if f["self_damage_elem"] is not None:
-                # Canonical amounts [B, 5] (sum == spell_self_damage): floor
-                # each element against the exec caster's own power slot and
-                # the caster's own per-element resistance, then sum -- the
-                # damage_elem path, with power read from the target row.
-                self_damage = _elem_total(f["self_damage_elem"],
-                                          _power_row_elems(tgt_power),
-                                          res_eff[:, i])
+                # Canonical amounts [B, 5] (sum == spell_self_damage): price
+                # each element through the client stages against the exec
+                # caster's own power slot, the caster's own per-element
+                # resistance/flat and the player cap on the caster, then
+                # sum -- the damage_elem path, power from the target row.
+                self_damage = _elem_total(
+                    f["self_damage_elem"], _power_row_elems(tgt_power),
+                    res_eff[:, i],
+                    None if flat_red is None else flat_red[:, i], self_player)
             else:
                 self_resist = _element_resist(
                     res_eff, jnp.full((batch,), i, dtype=jnp.int32),
                     jnp.zeros((batch,), dtype=jnp.int32))
+                self_flat = (0.0 if flat_red is None else _element_resist(
+                    flat_red, jnp.full((batch,), i, dtype=jnp.int32),
+                    jnp.zeros((batch,), dtype=jnp.int32)))
                 tgt_elem0_power = _power_row_pick(
                     tgt_power, jnp.zeros((batch,), dtype=jnp.int32))
-                self_damage = jnp.floor(f["self_damage"] * (100.0 + tgt_elem0_power) / 100.0
-                                        * (100.0 - self_resist) / 100.0)
+                self_damage = _price_damage(f["self_damage"], tgt_elem0_power,
+                                            self_resist, self_flat, self_player)
             tgt_heal_power = _power_row_pick(
                 tgt_power, jnp.full((batch,), _HEAL_POWER_INDEX, dtype=jnp.int32))
             self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_heal_power) / 100.0)
@@ -5385,6 +5600,7 @@ def step(state: Dict[str, jax.Array],
                                  eroded=eroded if has_erosion else None,
                                  erosion_bonus=(erosion_bonus if has_erosion
                                                 else None), contrat_mult=_cmult,
+                                 flat_red=flat_red,
                                  dealt_mult_pct=_epct,
                                  received_mult_pct=_spct)
                 hp = out["hp"]
@@ -5513,9 +5729,9 @@ def step(state: Dict[str, jax.Array],
                 armed = landed & (f["triggered_start_of_turn"] > 0.0) & (f["duration"] > 0.0)
                 dot_rounds = at(dot_rounds)[rows, tgt].set(
                     jnp.where(armed, f["duration"], dot_rounds[rows, tgt]))
-                scalar_tick = jnp.floor(f["triggered_start_of_turn"]
-                                        * (100.0 + spell_power) / 100.0
-                                        * (100.0 - resist) / 100.0)
+                scalar_tick = _price_damage(f["triggered_start_of_turn"],
+                                            spell_power, resist, flat_scalar,
+                                            tgt_player)
                 if has_dot_elem and f["triggered_start_of_turn_elem"] is not None:
                     # Armed per element, priced at cast time (power and
                     # resistance as they stand now), stored as a vector so
@@ -5527,7 +5743,8 @@ def step(state: Dict[str, jax.Array],
                     # fallback, like the cast-damage path.
                     tick_vec = _elem_priced(f["triggered_start_of_turn_elem"],
                                             _power_for_elems(power_eff, i),
-                                            _gather_target(res_eff, tgt))
+                                            _gather_target(res_eff, tgt),
+                                            flat_vec, tgt_player)
                     tick = _vec_or_scalar(jnp.sum(tick_vec, axis=1), scalar_tick,
                                           f["triggered_start_of_turn_elem"])
                     dot_damage_elem = at(dot_damage_elem)[rows, tgt].set(
@@ -5548,13 +5765,14 @@ def step(state: Dict[str, jax.Array],
                 armed_eot = landed & (f["triggered_end_of_turn"] > 0.0) & (f["duration"] > 0.0)
                 dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(
                     jnp.where(armed_eot, f["duration"], dot_eot_rounds[rows, tgt]))
-                scalar_tick_eot = jnp.floor(f["triggered_end_of_turn"]
-                                            * (100.0 + spell_power) / 100.0
-                                            * (100.0 - resist) / 100.0)
+                scalar_tick_eot = _price_damage(f["triggered_end_of_turn"],
+                                                spell_power, resist,
+                                                flat_scalar, tgt_player)
                 if has_dot_eot_elem and f["triggered_end_of_turn_elem"] is not None:
                     tick_vec_eot = _elem_priced(
                         f["triggered_end_of_turn_elem"],
-                        _power_for_elems(power_eff, i), _gather_target(res_eff, tgt))
+                        _power_for_elems(power_eff, i), _gather_target(res_eff, tgt),
+                        flat_vec, tgt_player)
                     tick_eot = _vec_or_scalar(
                         jnp.sum(tick_vec_eot, axis=1), scalar_tick_eot,
                         f["triggered_end_of_turn_elem"])
@@ -5646,6 +5864,8 @@ def step(state: Dict[str, jax.Array],
                     jnp.where(_earm, f["erosion_pct"], 0.0))
                 erosion_rounds = at(erosion_rounds)[rows, tgt].set(
                     _pool_rounds_after(erosion_rounds[rows, tgt], _earm, _edur))
+                erosion_actor_src = at(erosion_actor_src)[rows, tgt].set(
+                    jnp.where(_earm, float(i), erosion_actor_src[rows, tgt]))
             if has_eroded:
                 # Eroded-HP damage (1092-1096): `eroded_pct`% of the
                 # target's erosion_total as it stands AFTER this
@@ -5657,10 +5877,19 @@ def step(state: Dict[str, jax.Array],
                 # nominal then erodes at the pre-shield booking point
                 # like any hit. A pure-1094 row (no direct damage)
                 # still pays on the pre-existing pool.
-                _epay_res = _element_resist(res_eff, tgt, f["eroded_elem"])
-                _epay_nom = jnp.floor(
-                    _gather_target(eroded, tgt) * f["eroded_pct"] / 100.0
-                    * (100.0 - _epay_res) / 100.0)
+                _epay_res = _cap_player_resist(
+                    _element_resist(res_eff, tgt, f["eroded_elem"]),
+                    _gather_target(team, tgt) == 0)
+                _epay_flat = (0.0 if flat_red is None else _element_resist(
+                    flat_red, tgt, f["eroded_elem"]))
+                # w49-damageorder staging on the eroded-HP amount (this
+                # block postdates the agent base): S1 floor at power 0,
+                # flat pre-resist, player cap, S6 trunc -- once, on this
+                # distinct damage instance (not again on the direct hit).
+                _epay_nom = _dmg_final(
+                    _dmg_powered(_gather_target(eroded, tgt)
+                                 * f["eroded_pct"] / 100.0, 0.0),
+                    _epay_flat, _epay_res)
                 _epay = jnp.where(landed & (f["eroded_pct"] > 0.0),
                                   jnp.maximum(_epay_nom, 0.0), 0.0)
                 _epool_abs = jnp.zeros_like(_epay)
@@ -5744,6 +5973,8 @@ def step(state: Dict[str, jax.Array],
                         _pool_rounds_after(resist_rounds[rows, recip], _rarm, _bdur))
                     resist_source = at(resist_source)[rows, recip].set(
                         jnp.where(_rarm, cast_spell_id, resist_source[rows, recip]))
+                    resist_actor_src = at(resist_actor_src)[rows, recip].set(
+                        jnp.where(_rarm, float(i), resist_actor_src[rows, recip]))
                 _parm = legal & (f["buff_power"] > 0.0)
                 power_mod = at(power_mod)[rows, recip].add(
                     jnp.where(_parm, f["buff_power"], 0.0))
@@ -5751,6 +5982,8 @@ def step(state: Dict[str, jax.Array],
                     _pool_rounds_after(power_rounds[rows, recip], _parm, _bdur))
                 power_source = at(power_source)[rows, recip].set(
                     jnp.where(_parm, cast_spell_id, power_source[rows, recip]))
+                power_actor_src = at(power_actor_src)[rows, recip].set(
+                    jnp.where(_parm, float(i), power_actor_src[rows, recip]))
                 _rup = legal & (f["range_delta"] > 0.0)
                 range_mod = at(range_mod)[rows, i].add(
                     jnp.where(_rup, f["range_delta"], 0.0))
@@ -5758,6 +5991,8 @@ def step(state: Dict[str, jax.Array],
                     _pool_rounds_after(range_rounds[rows, i], _rup, _bdur))
                 range_source = at(range_source)[rows, i].set(
                     jnp.where(_rup, cast_spell_id, range_source[rows, i]))
+                range_actor_src = at(range_actor_src)[rows, i].set(
+                    jnp.where(_rup, float(i), range_actor_src[rows, i]))
                 _rdn = legal & (f["range_delta"] < 0.0)
                 range_mod = at(range_mod)[rows, tgt].add(
                     jnp.where(_rdn, f["range_delta"], 0.0))
@@ -5765,6 +6000,8 @@ def step(state: Dict[str, jax.Array],
                     _pool_rounds_after(range_rounds[rows, tgt], _rdn, _bdur))
                 range_source = at(range_source)[rows, tgt].set(
                     jnp.where(_rdn, cast_spell_id, range_source[rows, tgt]))
+                range_actor_src = at(range_actor_src)[rows, tgt].set(
+                    jnp.where(_rdn, float(i), range_actor_src[rows, tgt]))
                 _sarm = legal & (f["range_spell"] != 0.0)
                 range_spell_mod = at(range_spell_mod)[rows, recip].set(
                     jnp.where(_sarm, f["range_spell_delta"], range_spell_mod[rows, recip]))
@@ -5774,6 +6011,8 @@ def step(state: Dict[str, jax.Array],
                     _pool_rounds_after(range_spell_rounds[rows, recip], _sarm, _bdur))
                 range_spell_source = at(range_spell_source)[rows, recip].set(
                     jnp.where(_sarm, cast_spell_id, range_spell_source[rows, recip]))
+                range_spell_actor_src = at(range_spell_actor_src)[rows, recip].set(
+                    jnp.where(_sarm, float(i), range_spell_actor_src[rows, recip]))
                 _tarm = landed & (f["range_steal"] > 0.0)
                 range_mod = at(range_mod)[rows, tgt].add(
                     jnp.where(_tarm, -f["range_steal"], 0.0))
@@ -5785,8 +6024,12 @@ def step(state: Dict[str, jax.Array],
                     _pool_rounds_after(range_rounds[rows, i], _tarm, _bdur))
                 range_source = at(range_source)[rows, tgt].set(
                     jnp.where(_tarm, cast_spell_id, range_source[rows, tgt]))
+                range_actor_src = at(range_actor_src)[rows, tgt].set(
+                    jnp.where(_tarm, float(i), range_actor_src[rows, tgt]))
                 range_source = at(range_source)[rows, i].set(
                     jnp.where(_tarm, cast_spell_id, range_source[rows, i]))
+                range_actor_src = at(range_actor_src)[rows, i].set(
+                    jnp.where(_tarm, float(i), range_actor_src[rows, i]))
                 _larm = legal & (f["range_lock"] != 0.0)
                 range_lock_ref = at(range_lock_ref)[rows, i].set(
                     jnp.where(_larm, f["range_lock_spell"], range_lock_ref[rows, i]))
@@ -5895,18 +6138,24 @@ def step(state: Dict[str, jax.Array],
                         jnp.where((_nr == 0.0)[:, None], 0.0, resist_mod[rows, tgt]))
                     resist_source = at(resist_source)[rows, tgt].set(
                         jnp.where(_nr == 0.0, 0.0, resist_source[rows, tgt]))
+                    resist_actor_src = at(resist_actor_src)[rows, tgt].set(
+                        jnp.where(_nr == 0.0, -1.0, resist_actor_src[rows, tgt]))
                     _nr = _cut(power_rounds[rows, tgt])
                     power_rounds = at(power_rounds)[rows, tgt].set(_nr)
                     power_mod = at(power_mod)[rows, tgt].set(
                         jnp.where(_nr == 0.0, 0.0, power_mod[rows, tgt]))
                     power_source = at(power_source)[rows, tgt].set(
                         jnp.where(_nr == 0.0, 0.0, power_source[rows, tgt]))
+                    power_actor_src = at(power_actor_src)[rows, tgt].set(
+                        jnp.where(_nr == 0.0, -1.0, power_actor_src[rows, tgt]))
                     _nr = _cut(range_rounds[rows, tgt])
                     range_rounds = at(range_rounds)[rows, tgt].set(_nr)
                     range_mod = at(range_mod)[rows, tgt].set(
                         jnp.where(_nr == 0.0, 0.0, range_mod[rows, tgt]))
                     range_source = at(range_source)[rows, tgt].set(
                         jnp.where(_nr == 0.0, 0.0, range_source[rows, tgt]))
+                    range_actor_src = at(range_actor_src)[rows, tgt].set(
+                        jnp.where(_nr == 0.0, -1.0, range_actor_src[rows, tgt]))
                     _nr = _cut(range_spell_rounds[rows, tgt])
                     range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_nr)
                     range_spell_mod = at(range_spell_mod)[rows, tgt].set(
@@ -5915,6 +6164,8 @@ def step(state: Dict[str, jax.Array],
                         jnp.where(_nr == 0.0, 0.0, range_spell_ref[rows, tgt]))
                     range_spell_source = at(range_spell_source)[rows, tgt].set(
                         jnp.where(_nr == 0.0, 0.0, range_spell_source[rows, tgt]))
+                    range_spell_actor_src = at(range_spell_actor_src)[rows, tgt].set(
+                        jnp.where(_nr == 0.0, -1.0, range_spell_actor_src[rows, tgt]))
 
                 # 406 dispel by origin spell id (STRONG, dispellable buffs only).
                 dispel_sid = jnp.where(landed, f.get("dispel_spell", jnp.zeros_like(heal)), 0.0)
@@ -5938,15 +6189,19 @@ def step(state: Dict[str, jax.Array],
                     # matched rounds value expires its pool at the same site.
                     _rv, _sv = _dispel_by_sid(resist_rounds[rows, tgt], resist_source[rows, tgt])
                     resist_rounds = at(resist_rounds)[rows, tgt].set(_rv); resist_source = at(resist_source)[rows, tgt].set(_sv)
+                    resist_actor_src = at(resist_actor_src)[rows, tgt].set(jnp.where(_rv == 0.0, -1.0, resist_actor_src[rows, tgt]))
                     resist_mod = at(resist_mod)[rows, tgt].set(jnp.where((_rv == 0.0)[:, None], 0.0, resist_mod[rows, tgt]))
                     _rv, _sv = _dispel_by_sid(power_rounds[rows, tgt], power_source[rows, tgt])
                     power_rounds = at(power_rounds)[rows, tgt].set(_rv); power_source = at(power_source)[rows, tgt].set(_sv)
+                    power_actor_src = at(power_actor_src)[rows, tgt].set(jnp.where(_rv == 0.0, -1.0, power_actor_src[rows, tgt]))
                     power_mod = at(power_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, power_mod[rows, tgt]))
                     _rv, _sv = _dispel_by_sid(range_rounds[rows, tgt], range_source[rows, tgt])
                     range_rounds = at(range_rounds)[rows, tgt].set(_rv); range_source = at(range_source)[rows, tgt].set(_sv)
+                    range_actor_src = at(range_actor_src)[rows, tgt].set(jnp.where(_rv == 0.0, -1.0, range_actor_src[rows, tgt]))
                     range_mod = at(range_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_mod[rows, tgt]))
                     _rv, _sv = _dispel_by_sid(range_spell_rounds[rows, tgt], range_spell_source[rows, tgt])
                     range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_rv); range_spell_source = at(range_spell_source)[rows, tgt].set(_sv)
+                    range_spell_actor_src = at(range_spell_actor_src)[rows, tgt].set(jnp.where(_rv == 0.0, -1.0, range_spell_actor_src[rows, tgt]))
                     range_spell_mod = at(range_spell_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_spell_mod[rows, tgt]))
                     range_spell_ref = at(range_spell_ref)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_spell_ref[rows, tgt]))
 
@@ -5971,19 +6226,23 @@ def step(state: Dict[str, jax.Array],
                     resist_rounds = at(resist_rounds)[rows, tgt].set(_nr)
                     resist_mod = at(resist_mod)[rows, tgt].set(jnp.where((_nr == 0.0)[:, None], 0.0, resist_mod[rows, tgt]))
                     resist_source = at(resist_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, resist_source[rows, tgt]))
+                    resist_actor_src = at(resist_actor_src)[rows, tgt].set(jnp.where(_nr == 0.0, -1.0, resist_actor_src[rows, tgt]))
                     _nr = _dall(power_rounds[rows, tgt])
                     power_rounds = at(power_rounds)[rows, tgt].set(_nr)
                     power_mod = at(power_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, power_mod[rows, tgt]))
                     power_source = at(power_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, power_source[rows, tgt]))
+                    power_actor_src = at(power_actor_src)[rows, tgt].set(jnp.where(_nr == 0.0, -1.0, power_actor_src[rows, tgt]))
                     _nr = _dall(range_rounds[rows, tgt])
                     range_rounds = at(range_rounds)[rows, tgt].set(_nr)
                     range_mod = at(range_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_mod[rows, tgt]))
                     range_source = at(range_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_source[rows, tgt]))
+                    range_actor_src = at(range_actor_src)[rows, tgt].set(jnp.where(_nr == 0.0, -1.0, range_actor_src[rows, tgt]))
                     _nr = _dall(range_spell_rounds[rows, tgt])
                     range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_nr)
                     range_spell_mod = at(range_spell_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_mod[rows, tgt]))
                     range_spell_ref = at(range_spell_ref)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_ref[rows, tgt]))
                     range_spell_source = at(range_spell_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_source[rows, tgt]))
+                    range_spell_actor_src = at(range_spell_actor_src)[rows, tgt].set(jnp.where(_nr == 0.0, -1.0, range_spell_actor_src[rows, tgt]))
 
                 # 1035/1036/1045 cooldown mods by spell id (diceNum), amount in value.
                 mod_sid = f.get("cooldown_mod_spell", jnp.zeros_like(heal))
@@ -6151,7 +6410,8 @@ def step(state: Dict[str, jax.Array],
                         _coll_shield = shield if has_shield else None
                     else:
                         hp, _coll_shield = _apply_grid_collision(
-                            hp, shield if has_shield else None, res_eff, rows, tgt, collided)
+                            hp, shield if has_shield else None, res_eff, rows, tgt, collided,
+                            team=team)
                     if has_erosion:
                         _nom_c = jnp.maximum(_hp_pre_e - hp, 0.0)
                         if has_shield:
@@ -6649,6 +6909,7 @@ def step(state: Dict[str, jax.Array],
         # for the fight -- the eroded ceiling survives death/revive.
         erosion_bonus = jnp.where(alive, erosion_bonus, 0.0)
         erosion_rounds = jnp.where(alive, erosion_rounds, 0.0)
+        erosion_actor_src = jnp.where(alive, erosion_actor_src, -1.0)
     if has_parry:
         # Death clears the parry pool beside the 776 bonus (a revive
         # must not resurrect the readiness).
@@ -6689,6 +6950,10 @@ def step(state: Dict[str, jax.Array],
         power_source = jnp.where(_dead, 0.0, power_source)
         range_source = jnp.where(_dead, 0.0, range_source)
         range_spell_source = jnp.where(_dead, 0.0, range_spell_source)
+        resist_actor_src = jnp.where(_dead, -1.0, resist_actor_src)
+        power_actor_src = jnp.where(_dead, -1.0, power_actor_src)
+        range_actor_src = jnp.where(_dead, -1.0, range_actor_src)
+        range_spell_actor_src = jnp.where(_dead, -1.0, range_spell_actor_src)
     if has_mult:
         # Death clears the multiplier pools beside the buff pools.
         _dead_m = ~alive
@@ -6729,29 +6994,59 @@ def step(state: Dict[str, jax.Array],
     expired = acted & (_old_mod_rounds >= 0) & (mod_rounds <= 0)
     ap_mod = jnp.where(expired, 0.0, ap_mod)
     mp_mod = jnp.where(expired, 0.0, mp_mod)
-    if has_pools:
-        # Buff/range pools tick at the same acted boundary (see _pool_tick).
-        resist_rounds, resist_mod = _pool_tick(resist_rounds, resist_mod, acted)
-        resist_source = jnp.where(resist_rounds == 0.0, 0.0, resist_source)
-        power_rounds, power_mod = _pool_tick(power_rounds, power_mod, acted)
-        power_source = jnp.where(power_rounds == 0.0, 0.0, power_source)
-        range_rounds, range_mod = _pool_tick(range_rounds, range_mod, acted)
-        range_spell_rounds, range_spell_mod = _pool_tick(
-            range_spell_rounds, range_spell_mod, acted)
-        range_spell_ref = jnp.where(range_spell_rounds == 0.0, 0.0, range_spell_ref)
-        range_source = jnp.where(range_rounds == 0.0, 0.0, range_source)
-        range_spell_source = jnp.where(
-            range_spell_rounds == 0.0, 0.0, range_spell_source)
+    if has_pools or has_erosion:
+        # Source-anchored buff ticking (w49-damageorder; client
+        # script.js:60086 turn-start decrement, L60753-64 SOURCE mode):
+        # at this flip the incoming team (`next_acting`) starts its turn,
+        # so an entry spends a round when its SOURCE actor's team turn
+        # starts; dead/missing/unrecorded sources fall back to the
+        # holder's team turn start (L60764). Permanent -1 never ticks.
+        # `running` keys on step entry (not the just-computed terminal
+        # `done`) so a fight-ending step still spends its boundary tick,
+        # mirroring the old acted tick on that step.
+        _running = ~state["done"]
+        if has_pools:
+            _bnd = _pool_boundary(team, alive, resist_actor_src,
+                                  next_acting, _running)
+            resist_rounds, resist_mod = _pool_tick(resist_rounds, resist_mod, _bnd)
+            resist_source = jnp.where(resist_rounds == 0.0, 0.0, resist_source)
+            resist_actor_src = jnp.where(resist_rounds == 0.0, -1.0, resist_actor_src)
+            _bnd = _pool_boundary(team, alive, power_actor_src,
+                                  next_acting, _running)
+            power_rounds, power_mod = _pool_tick(power_rounds, power_mod, _bnd)
+            power_source = jnp.where(power_rounds == 0.0, 0.0, power_source)
+            power_actor_src = jnp.where(power_rounds == 0.0, -1.0, power_actor_src)
+            _bnd = _pool_boundary(team, alive, range_actor_src,
+                                  next_acting, _running)
+            range_rounds, range_mod = _pool_tick(range_rounds, range_mod, _bnd)
+            range_spell_rounds, range_spell_mod = _pool_tick(
+                range_spell_rounds, range_spell_mod,
+                _pool_boundary(team, alive, range_spell_actor_src,
+                               next_acting, _running))
+            range_spell_ref = jnp.where(range_spell_rounds == 0.0, 0.0, range_spell_ref)
+            range_source = jnp.where(range_rounds == 0.0, 0.0, range_source)
+            range_actor_src = jnp.where(range_rounds == 0.0, -1.0, range_actor_src)
+            range_spell_source = jnp.where(
+                range_spell_rounds == 0.0, 0.0, range_spell_source)
+            range_spell_actor_src = jnp.where(
+                range_spell_rounds == 0.0, -1.0, range_spell_actor_src)
+        if has_erosion:
+            # The 776 bonus is a buff on the victim sourced from the
+            # attacker (client erosionPercentBonus buff; aliveSource =
+            # caster at arm, L60963-66), so it ticks at the ATTACKER's
+            # team turn start through the same boundary -- not the
+            # victim's acted boundary it used before (w49-damageorder).
+            erosion_rounds, erosion_bonus = _pool_tick(
+                erosion_rounds, erosion_bonus,
+                _pool_boundary(team, alive, erosion_actor_src,
+                               next_acting, _running))
+            erosion_actor_src = jnp.where(erosion_rounds == 0.0, -1.0,
+                                          erosion_actor_src)
     if has_shield_expiry:
         # Shield expiry on the same acted boundary (fidelity1): the
         # tick zeroes the remaining pool when the timer spends out
         # (-1 permanent never moves, like every pool family).
         shield_rounds, shield = _pool_tick(shield_rounds, shield, acted)
-    if has_erosion:
-        # The 776 bonus ticks on its holder's acted boundary exactly
-        # like the buff pools above: one of the holder's turns spent.
-        erosion_rounds, erosion_bonus = _pool_tick(
-            erosion_rounds, erosion_bonus, acted)
     if has_parry:
         # Parry pool tick on the holder's acted boundary (see
         # PARRY_TABLES): one timer spent, both deltas + mask clear
@@ -6842,6 +7137,7 @@ def step(state: Dict[str, jax.Array],
         out["erosion_total"] = eroded
         out["erosion_bonus"] = erosion_bonus
         out["erosion_rounds"] = erosion_rounds
+        out["erosion_actor_src"] = erosion_actor_src
     if has_parry:
         out["parry_ap"] = parry_ap
         out["parry_mp"] = parry_mp
@@ -6873,6 +7169,10 @@ def step(state: Dict[str, jax.Array],
         out["power_source"] = power_source
         out["range_source"] = range_source
         out["range_spell_source"] = range_spell_source
+        out["resist_actor_src"] = resist_actor_src
+        out["power_actor_src"] = power_actor_src
+        out["range_actor_src"] = range_actor_src
+        out["range_spell_actor_src"] = range_spell_actor_src
     if has_mult:
         out["dealt_mult"] = dealt_mult
         out["received_mult"] = received_mult
@@ -7054,6 +7354,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         eroded = state.get("erosion_total", jnp.zeros((batch, n)))
         erosion_bonus = state.get("erosion_bonus", jnp.zeros((batch, n)))
         erosion_rounds = state.get("erosion_rounds", jnp.zeros((batch, n)))
+        erosion_actor_src = state.get(
+            "erosion_actor_src",
+            jnp.full((batch, n), -1.0, dtype=jnp.float32))
     has_parry = (any(key in tables for key in PARRY_TABLES)
                  or any(key in state for key in PARRY_STATE_KEYS))
     if has_parry:
@@ -7078,6 +7381,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             "contrat_hp_cut", jnp.zeros((batch, n)))
         contrat_hp_rounds = state.get(
             "contrat_hp_rounds", jnp.zeros((batch, n)))
+    flat_red = state.get("flat_reduction")
     has_teleport = ("spell_teleport_kind" in tables or "spell_swap" in tables
                     or "spell_carry" in tables or "spell_throw" in tables)
     has_zone = "spell_zone_kind" in tables
@@ -7107,6 +7411,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         range_source = state.get("range_source", jnp.zeros((batch, n)))
         range_spell_source = state.get(
             "range_spell_source", jnp.zeros((batch, n)))
+        _no_src = jnp.full((batch, n), -1.0, dtype=jnp.float32)
+        resist_actor_src = state.get("resist_actor_src", _no_src)
+        power_actor_src = state.get("power_actor_src", _no_src)
+        range_actor_src = state.get("range_actor_src", _no_src)
+        range_spell_actor_src = state.get("range_spell_actor_src", _no_src)
     has_mult = (any(key in tables for key in MULT_TABLES)
                 or any(key in state for key in MULT_STATE_KEYS))
     if has_mult:
@@ -7410,16 +7719,19 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             target_max = clamp_max_rounds[rows, tgt] > 0.0
             base_dmg = jnp.where(caster_min, dmin, base_dmg)
             base_dmg = jnp.where(target_max, dmax, base_dmg)
+        # Client damage order (w49-damageorder), seq twin of the team
+        # site: S1 floor, flat pre-resist, player cap, S6 truncation.
+        tgt_player = _gather_target(team, tgt) == 0
+        flat_vec = None if flat_red is None else _gather_target(flat_red, tgt)
+        flat_scalar = (0.0 if flat_red is None else _element_resist(
+            flat_red, tgt, f["element"]))
+        _epct = _spct = None
         if has_mult:
             _epct, _spct = _mult_factors(dealt_mult, received_mult, dist,
                                          rows, i, tgt)
-            scalar_damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
-                                      * _epct / 100.0
-                                      * (100.0 - resist) / 100.0)
-        else:
-            _epct = _spct = None
-            scalar_damage = jnp.floor(base_dmg * (100.0 + spell_power) / 100.0
-                                      * (100.0 - resist) / 100.0)
+        scalar_damage = _price_damage(base_dmg, spell_power, resist,
+                                      flat_scalar, tgt_player,
+                                      mult_pct=_epct)
         if getattr(cfg, "stochastic_damage", False) and key is not None \
                 and "spell_dmg_min" in tables and jax is not None:
             _idx = jnp.minimum(s, tables["spell_dmg_min"].shape[2] - 1)
@@ -7429,13 +7741,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             _roll = jnp.minimum(
                 jnp.floor(_dmin + jax.random.uniform(k_dmg, (batch,)) * (_dmax - _dmin + 1.0)),
                 _dmax)
-            if has_mult:
-                damage = jnp.floor(_roll * (100.0 + spell_power) / 100.0
-                                   * _epct / 100.0
-                                   * (100.0 - resist) / 100.0)
-            else:
-                damage = jnp.floor(_roll * (100.0 + spell_power) / 100.0
-                                   * (100.0 - resist) / 100.0)
+            damage = _price_damage(_roll, spell_power, resist, flat_scalar,
+                                   tgt_player, mult_pct=_epct)
         elif f["damage_elem"] is not None:
             # Same per-element pricing as the legacy body, including the
             # zero-vector scalar fallback. The stochastic branch above
@@ -7444,7 +7751,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             # unchanged from the dominant-only bounds.
             damage = _vec_or_scalar(
                 _elem_total(f["damage_elem"], _power_for_elems(power_eff, i),
-                            _gather_target(res_eff, tgt), _epct),
+                            _gather_target(res_eff, tgt), flat_vec, tgt_player,
+                            mult_pct=_epct),
                 scalar_damage, f["damage_elem"])
         else:
             damage = scalar_damage
@@ -7461,24 +7769,31 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         steal_comp = f.get("steal_damage", jnp.zeros_like(damage)) if has_timer_family else jnp.zeros_like(damage)
         steal_power = _power_for(power_eff, i, f["steal_element"])
         steal_resist = _element_resist(res_eff, tgt, f["steal_element"])
-        steal_heal = jnp.floor(steal_comp * (100.0 + steal_power) / 100.0
-                               * (100.0 - steal_resist) / 100.0 * 0.5)
+        steal_flat = (0.0 if flat_red is None else _element_resist(
+            flat_red, tgt, f["steal_element"]))
+        steal_heal = _price_steal(steal_comp, steal_power, steal_resist,
+                                  steal_flat, tgt_player)
         if has_self:
             # Same inverted-exec pricing as the team body: power from the
             # target (exec caster) row, resistance from the caster's own.
             tgt_power = _gather_target(power_eff, tgt)
+            self_player = team[:, i] == 0
             if f["self_damage_elem"] is not None:
-                self_damage = _elem_total(f["self_damage_elem"],
-                                          _power_row_elems(tgt_power),
-                                          res_eff[:, i])
+                self_damage = _elem_total(
+                    f["self_damage_elem"], _power_row_elems(tgt_power),
+                    res_eff[:, i],
+                    None if flat_red is None else flat_red[:, i], self_player)
             else:
                 self_resist = _element_resist(
                     res_eff, jnp.full((batch,), i, dtype=jnp.int32),
                     jnp.zeros((batch,), dtype=jnp.int32))
+                self_flat = (0.0 if flat_red is None else _element_resist(
+                    flat_red, jnp.full((batch,), i, dtype=jnp.int32),
+                    jnp.zeros((batch,), dtype=jnp.int32)))
                 tgt_elem0_power = _power_row_pick(
                     tgt_power, jnp.zeros((batch,), dtype=jnp.int32))
-                self_damage = jnp.floor(f["self_damage"] * (100.0 + tgt_elem0_power) / 100.0
-                                        * (100.0 - self_resist) / 100.0)
+                self_damage = _price_damage(f["self_damage"], tgt_elem0_power,
+                                            self_resist, self_flat, self_player)
             tgt_heal_power = _power_row_pick(
                 tgt_power, jnp.full((batch,), _HEAL_POWER_INDEX, dtype=jnp.int32))
             self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_heal_power) / 100.0)
@@ -7516,6 +7831,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                              eroded=eroded if has_erosion else None,
                              erosion_bonus=(erosion_bonus if has_erosion
                                             else None), contrat_mult=_cmult,
+                             flat_red=flat_red,
                              dealt_mult_pct=_epct,
                              received_mult_pct=_spct)
             hp = out["hp"]; rule_window = out["rule_window"]
@@ -7599,13 +7915,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             armed = landed & (f["triggered_start_of_turn"] > 0.0) & (f["duration"] > 0.0)
             dot_rounds = at(dot_rounds)[rows, tgt].set(
                 jnp.where(armed, f["duration"], dot_rounds[rows, tgt]))
-            scalar_tick = jnp.floor(f["triggered_start_of_turn"]
-                                    * (100.0 + spell_power) / 100.0
-                                    * (100.0 - resist) / 100.0)
+            scalar_tick = _price_damage(f["triggered_start_of_turn"],
+                                        spell_power, resist, flat_scalar,
+                                        tgt_player)
             if has_dot_elem and f["triggered_start_of_turn_elem"] is not None:
                 tick_vec = _elem_priced(f["triggered_start_of_turn_elem"],
                                         _power_for_elems(power_eff, i),
-                                        _gather_target(res_eff, tgt))
+                                        _gather_target(res_eff, tgt),
+                                        flat_vec, tgt_player)
                 tick = _vec_or_scalar(jnp.sum(tick_vec, axis=1), scalar_tick,
                                       f["triggered_start_of_turn_elem"])
                 dot_damage_elem = at(dot_damage_elem)[rows, tgt].set(
@@ -7622,13 +7939,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             armed_eot = landed & (f["triggered_end_of_turn"] > 0.0) & (f["duration"] > 0.0)
             dot_eot_rounds = at(dot_eot_rounds)[rows, tgt].set(
                 jnp.where(armed_eot, f["duration"], dot_eot_rounds[rows, tgt]))
-            scalar_tick_eot = jnp.floor(f["triggered_end_of_turn"]
-                                        * (100.0 + spell_power) / 100.0
-                                        * (100.0 - resist) / 100.0)
+            scalar_tick_eot = _price_damage(f["triggered_end_of_turn"],
+                                            spell_power, resist, flat_scalar,
+                                            tgt_player)
             if has_dot_eot_elem and f["triggered_end_of_turn_elem"] is not None:
                 tick_vec_eot = _elem_priced(
                     f["triggered_end_of_turn_elem"],
-                    _power_for_elems(power_eff, i), _gather_target(res_eff, tgt))
+                    _power_for_elems(power_eff, i), _gather_target(res_eff, tgt),
+                    flat_vec, tgt_player)
                 tick_eot = _vec_or_scalar(
                     jnp.sum(tick_vec_eot, axis=1), scalar_tick_eot,
                     f["triggered_end_of_turn_elem"])
@@ -7692,15 +8010,23 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.where(_earm, f["erosion_pct"], 0.0))
             erosion_rounds = at(erosion_rounds)[rows, tgt].set(
                 _pool_rounds_after(erosion_rounds[rows, tgt], _earm, _edur))
+            erosion_actor_src = at(erosion_actor_src)[rows, tgt].set(
+                jnp.where(_earm, float(i), erosion_actor_src[rows, tgt]))
         if has_eroded:
             # Seq twin of the team eroded-HP payment: pct% of the
             # post-direct-hit erosion_total through the row element's
             # resistance, pool/shield absorbed like the direct hit,
             # then eroded at the pre-shield booking point.
-            _epay_res = _element_resist(res_eff, tgt, f["eroded_elem"])
-            _epay_nom = jnp.floor(
-                _gather_target(eroded, tgt) * f["eroded_pct"] / 100.0
-                * (100.0 - _epay_res) / 100.0)
+            _epay_res = _cap_player_resist(
+                _element_resist(res_eff, tgt, f["eroded_elem"]),
+                _gather_target(team, tgt) == 0)
+            _epay_flat = (0.0 if flat_red is None else _element_resist(
+                flat_red, tgt, f["eroded_elem"]))
+            # w49-damageorder staging, seq twin of the team eroded block.
+            _epay_nom = _dmg_final(
+                _dmg_powered(_gather_target(eroded, tgt)
+                             * f["eroded_pct"] / 100.0, 0.0),
+                _epay_flat, _epay_res)
             _epay = jnp.where(landed & (f["eroded_pct"] > 0.0),
                               jnp.maximum(_epay_nom, 0.0), 0.0)
             _epool_abs = jnp.zeros_like(_epay)
@@ -7773,6 +8099,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     _pool_rounds_after(resist_rounds[rows, recip], _rarm, _bdur))
                 resist_source = at(resist_source)[rows, recip].set(
                     jnp.where(_rarm, cast_spell_id, resist_source[rows, recip]))
+                resist_actor_src = at(resist_actor_src)[rows, recip].set(
+                    jnp.where(_rarm, float(i), resist_actor_src[rows, recip]))
             _parm = legal & (f["buff_power"] > 0.0)
             power_mod = at(power_mod)[rows, recip].add(
                 jnp.where(_parm, f["buff_power"], 0.0))
@@ -7780,6 +8108,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _pool_rounds_after(power_rounds[rows, recip], _parm, _bdur))
             power_source = at(power_source)[rows, recip].set(
                 jnp.where(_parm, cast_spell_id, power_source[rows, recip]))
+            power_actor_src = at(power_actor_src)[rows, recip].set(
+                jnp.where(_parm, float(i), power_actor_src[rows, recip]))
             _rup = legal & (f["range_delta"] > 0.0)
             range_mod = at(range_mod)[rows, i].add(
                 jnp.where(_rup, f["range_delta"], 0.0))
@@ -7787,6 +8117,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _pool_rounds_after(range_rounds[rows, i], _rup, _bdur))
             range_source = at(range_source)[rows, i].set(
                 jnp.where(_rup, cast_spell_id, range_source[rows, i]))
+            range_actor_src = at(range_actor_src)[rows, i].set(
+                jnp.where(_rup, float(i), range_actor_src[rows, i]))
             _rdn = legal & (f["range_delta"] < 0.0)
             range_mod = at(range_mod)[rows, tgt].add(
                 jnp.where(_rdn, f["range_delta"], 0.0))
@@ -7794,6 +8126,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _pool_rounds_after(range_rounds[rows, tgt], _rdn, _bdur))
             range_source = at(range_source)[rows, tgt].set(
                 jnp.where(_rdn, cast_spell_id, range_source[rows, tgt]))
+            range_actor_src = at(range_actor_src)[rows, tgt].set(
+                jnp.where(_rdn, float(i), range_actor_src[rows, tgt]))
             _sarm = legal & (f["range_spell"] != 0.0)
             range_spell_mod = at(range_spell_mod)[rows, recip].set(
                 jnp.where(_sarm, f["range_spell_delta"], range_spell_mod[rows, recip]))
@@ -7803,6 +8137,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _pool_rounds_after(range_spell_rounds[rows, recip], _sarm, _bdur))
             range_spell_source = at(range_spell_source)[rows, recip].set(
                 jnp.where(_sarm, cast_spell_id, range_spell_source[rows, recip]))
+            range_spell_actor_src = at(range_spell_actor_src)[rows, recip].set(
+                jnp.where(_sarm, float(i), range_spell_actor_src[rows, recip]))
             _tarm = landed & (f["range_steal"] > 0.0)
             range_mod = at(range_mod)[rows, tgt].add(
                 jnp.where(_tarm, -f["range_steal"], 0.0))
@@ -7814,8 +8150,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _pool_rounds_after(range_rounds[rows, i], _tarm, _bdur))
             range_source = at(range_source)[rows, tgt].set(
                 jnp.where(_tarm, cast_spell_id, range_source[rows, tgt]))
+            range_actor_src = at(range_actor_src)[rows, tgt].set(
+                jnp.where(_tarm, float(i), range_actor_src[rows, tgt]))
             range_source = at(range_source)[rows, i].set(
                 jnp.where(_tarm, cast_spell_id, range_source[rows, i]))
+            range_actor_src = at(range_actor_src)[rows, i].set(
+                jnp.where(_tarm, float(i), range_actor_src[rows, i]))
             _larm = legal & (f["range_lock"] != 0.0)
             range_lock_ref = at(range_lock_ref)[rows, i].set(
                 jnp.where(_larm, f["range_lock_spell"], range_lock_ref[rows, i]))
@@ -7914,18 +8254,24 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     jnp.where((_nr == 0.0)[:, None], 0.0, resist_mod[rows, tgt]))
                 resist_source = at(resist_source)[rows, tgt].set(
                     jnp.where(_nr == 0.0, 0.0, resist_source[rows, tgt]))
+                resist_actor_src = at(resist_actor_src)[rows, tgt].set(
+                    jnp.where(_nr == 0.0, -1.0, resist_actor_src[rows, tgt]))
                 _nr = _cut(power_rounds[rows, tgt])
                 power_rounds = at(power_rounds)[rows, tgt].set(_nr)
                 power_mod = at(power_mod)[rows, tgt].set(
                     jnp.where(_nr == 0.0, 0.0, power_mod[rows, tgt]))
                 power_source = at(power_source)[rows, tgt].set(
                     jnp.where(_nr == 0.0, 0.0, power_source[rows, tgt]))
+                power_actor_src = at(power_actor_src)[rows, tgt].set(
+                    jnp.where(_nr == 0.0, -1.0, power_actor_src[rows, tgt]))
                 _nr = _cut(range_rounds[rows, tgt])
                 range_rounds = at(range_rounds)[rows, tgt].set(_nr)
                 range_mod = at(range_mod)[rows, tgt].set(
                     jnp.where(_nr == 0.0, 0.0, range_mod[rows, tgt]))
                 range_source = at(range_source)[rows, tgt].set(
                     jnp.where(_nr == 0.0, 0.0, range_source[rows, tgt]))
+                range_actor_src = at(range_actor_src)[rows, tgt].set(
+                    jnp.where(_nr == 0.0, -1.0, range_actor_src[rows, tgt]))
                 _nr = _cut(range_spell_rounds[rows, tgt])
                 range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_nr)
                 range_spell_mod = at(range_spell_mod)[rows, tgt].set(
@@ -7934,6 +8280,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     jnp.where(_nr == 0.0, 0.0, range_spell_ref[rows, tgt]))
                 range_spell_source = at(range_spell_source)[rows, tgt].set(
                     jnp.where(_nr == 0.0, 0.0, range_spell_source[rows, tgt]))
+                range_spell_actor_src = at(range_spell_actor_src)[rows, tgt].set(
+                    jnp.where(_nr == 0.0, -1.0, range_spell_actor_src[rows, tgt]))
 
             dispel_sid = jnp.where(landed, f.get("dispel_spell", jnp.zeros_like(heal)), 0.0)
             def _dispel_by_sid(rnds, src):
@@ -7958,15 +8306,19 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 # matched rounds value expires its pool at the same site.
                 _rv, _sv = _dispel_by_sid(resist_rounds[rows, tgt], resist_source[rows, tgt])
                 resist_rounds = at(resist_rounds)[rows, tgt].set(_rv); resist_source = at(resist_source)[rows, tgt].set(_sv)
+                resist_actor_src = at(resist_actor_src)[rows, tgt].set(jnp.where(_rv == 0.0, -1.0, resist_actor_src[rows, tgt]))
                 resist_mod = at(resist_mod)[rows, tgt].set(jnp.where((_rv == 0.0)[:, None], 0.0, resist_mod[rows, tgt]))
                 _rv, _sv = _dispel_by_sid(power_rounds[rows, tgt], power_source[rows, tgt])
                 power_rounds = at(power_rounds)[rows, tgt].set(_rv); power_source = at(power_source)[rows, tgt].set(_sv)
+                power_actor_src = at(power_actor_src)[rows, tgt].set(jnp.where(_rv == 0.0, -1.0, power_actor_src[rows, tgt]))
                 power_mod = at(power_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, power_mod[rows, tgt]))
                 _rv, _sv = _dispel_by_sid(range_rounds[rows, tgt], range_source[rows, tgt])
                 range_rounds = at(range_rounds)[rows, tgt].set(_rv); range_source = at(range_source)[rows, tgt].set(_sv)
+                range_actor_src = at(range_actor_src)[rows, tgt].set(jnp.where(_rv == 0.0, -1.0, range_actor_src[rows, tgt]))
                 range_mod = at(range_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_mod[rows, tgt]))
                 _rv, _sv = _dispel_by_sid(range_spell_rounds[rows, tgt], range_spell_source[rows, tgt])
                 range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_rv); range_spell_source = at(range_spell_source)[rows, tgt].set(_sv)
+                range_spell_actor_src = at(range_spell_actor_src)[rows, tgt].set(jnp.where(_rv == 0.0, -1.0, range_spell_actor_src[rows, tgt]))
                 range_spell_mod = at(range_spell_mod)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_spell_mod[rows, tgt]))
                 range_spell_ref = at(range_spell_ref)[rows, tgt].set(jnp.where(_rv == 0.0, 0.0, range_spell_ref[rows, tgt]))
 
@@ -7992,19 +8344,23 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 resist_rounds = at(resist_rounds)[rows, tgt].set(_nr)
                 resist_mod = at(resist_mod)[rows, tgt].set(jnp.where((_nr == 0.0)[:, None], 0.0, resist_mod[rows, tgt]))
                 resist_source = at(resist_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, resist_source[rows, tgt]))
+                resist_actor_src = at(resist_actor_src)[rows, tgt].set(jnp.where(_nr == 0.0, -1.0, resist_actor_src[rows, tgt]))
                 _nr = _dall(power_rounds[rows, tgt])
                 power_rounds = at(power_rounds)[rows, tgt].set(_nr)
                 power_mod = at(power_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, power_mod[rows, tgt]))
                 power_source = at(power_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, power_source[rows, tgt]))
+                power_actor_src = at(power_actor_src)[rows, tgt].set(jnp.where(_nr == 0.0, -1.0, power_actor_src[rows, tgt]))
                 _nr = _dall(range_rounds[rows, tgt])
                 range_rounds = at(range_rounds)[rows, tgt].set(_nr)
                 range_mod = at(range_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_mod[rows, tgt]))
                 range_source = at(range_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_source[rows, tgt]))
+                range_actor_src = at(range_actor_src)[rows, tgt].set(jnp.where(_nr == 0.0, -1.0, range_actor_src[rows, tgt]))
                 _nr = _dall(range_spell_rounds[rows, tgt])
                 range_spell_rounds = at(range_spell_rounds)[rows, tgt].set(_nr)
                 range_spell_mod = at(range_spell_mod)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_mod[rows, tgt]))
                 range_spell_ref = at(range_spell_ref)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_ref[rows, tgt]))
                 range_spell_source = at(range_spell_source)[rows, tgt].set(jnp.where(_nr == 0.0, 0.0, range_spell_source[rows, tgt]))
+                range_spell_actor_src = at(range_spell_actor_src)[rows, tgt].set(jnp.where(_nr == 0.0, -1.0, range_spell_actor_src[rows, tgt]))
 
             mod_sid = f.get("cooldown_mod_spell", jnp.zeros_like(heal))
             mod_amt = f.get("cooldown_mod", jnp.zeros_like(heal))
@@ -8143,7 +8499,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     _coll_shield = shield if has_shield else None
                 else:
                     hp, _coll_shield = _apply_grid_collision(
-                        hp, shield if has_shield else None, res_eff, rows, tgt, collided)
+                        hp, shield if has_shield else None, res_eff, rows, tgt, collided,
+                        team=team)
                 if has_erosion:
                     _nom_c = jnp.maximum(_hp_pre_e - hp, 0.0)
                     if has_shield:
@@ -8611,6 +8968,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # for the fight -- the eroded ceiling survives death/revive.
         erosion_bonus = jnp.where(alive, erosion_bonus, 0.0)
         erosion_rounds = jnp.where(alive, erosion_rounds, 0.0)
+        erosion_actor_src = jnp.where(alive, erosion_actor_src, -1.0)
     if has_parry:
         # Death clears the parry pool beside the 776 bonus (a revive
         # must not resurrect the readiness).
@@ -8651,6 +9009,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         power_source = jnp.where(_dead, 0.0, power_source)
         range_source = jnp.where(_dead, 0.0, range_source)
         range_spell_source = jnp.where(_dead, 0.0, range_spell_source)
+        resist_actor_src = jnp.where(_dead, -1.0, resist_actor_src)
+        power_actor_src = jnp.where(_dead, -1.0, power_actor_src)
+        range_actor_src = jnp.where(_dead, -1.0, range_actor_src)
+        range_spell_actor_src = jnp.where(_dead, -1.0, range_spell_actor_src)
     if has_mult:
         # Death clears the multiplier pools beside the buff pools.
         _dead_m = ~alive
@@ -8672,29 +9034,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     expired = _pb & (_old_mod_rounds >= 0.0) & (mod_rounds <= 0.0)
     ap_mod = jnp.where(expired, 0.0, ap_mod)
     mp_mod = jnp.where(expired, 0.0, mp_mod)
-    if has_pools:
-        # Buff/range pools tick at the flip and expire the flip their rounds
-        # reach 0 (post-decrement), the seq twin of the team acted tick.
-        resist_rounds, resist_mod = _pool_tick(resist_rounds, resist_mod, _pb)
-        resist_source = jnp.where(resist_rounds == 0.0, 0.0, resist_source)
-        power_rounds, power_mod = _pool_tick(power_rounds, power_mod, _pb)
-        power_source = jnp.where(power_rounds == 0.0, 0.0, power_source)
-        range_rounds, range_mod = _pool_tick(range_rounds, range_mod, _pb)
-        range_spell_rounds, range_spell_mod = _pool_tick(
-            range_spell_rounds, range_spell_mod, _pb)
-        range_spell_ref = jnp.where(range_spell_rounds == 0.0, 0.0, range_spell_ref)
-        range_source = jnp.where(range_rounds == 0.0, 0.0, range_source)
-        range_spell_source = jnp.where(
-            range_spell_rounds == 0.0, 0.0, range_spell_source)
     if has_shield_expiry:
         # Shield expiry at the flip that closes the holder's turn,
         # seq twin of the team acted tick (fidelity1).
         shield_rounds, shield = _pool_tick(shield_rounds, shield, _pb)
-    if has_erosion:
-        # Seq twin of the team acted-boundary bonus tick: once per
-        # holder turn, spent at the flip that closes it (`_pb`).
-        erosion_rounds, erosion_bonus = _pool_tick(
-            erosion_rounds, erosion_bonus, _pb)
     if has_parry:
         # Parry pool tick at the flip closing the holder's turn,
         # seq twin of the team acted tick.
@@ -8722,6 +9065,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
              contrat_hp_cut, contrat_hp_rounds, hp,
              _eff_max(max_hp, eroded) if has_erosion else max_hp,
              alive, _pb)
+    # Buff/range pool + 776 ticks are source-anchored and need this
+    # micro-step's turn-start destination (`new_turn_pos` below): they
+    # run there, after the destination is known (w49-damageorder).
     next_acting = jnp.where(flip, 1 - acting, acting)
     next_team_acts = (team == next_acting[:, None]) & alive
     ap = jnp.where(flip[:, None] & next_team_acts,
@@ -8752,6 +9098,50 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     first_of_next = jnp.argmax(cand_next.astype(jnp.int32), axis=1).astype(jnp.int32)
     new_turn_pos = jnp.where(flip, first_of_next,
                              jnp.where(advance, first_next, turn_pos))
+    if has_pools or has_erosion:
+        # Source-anchored ticking (w49-damageorder; client
+        # script.js:60086 turn-start decrement, L60753-64): this
+        # micro-step's turn-start event is the transition to
+        # `new_turn_pos` (`advance` covers both the within-team advance
+        # and the flip, whose dest is the incoming team's first actor).
+        # An entry spends a round at its SOURCE actor's turn start;
+        # dead/missing/unrecorded sources (-1) fall back to the HOLDER's
+        # turn start (L60764). Runs before the out dict only -- pools are
+        # folded at step entry, so expiry bites from the next micro-step,
+        # exactly as the old flip tick did. Permanent -1 never ticks.
+        _evt = advance | flip
+        if has_pools:
+            resist_rounds, resist_mod = _pool_tick(
+                resist_rounds, resist_mod,
+                _pool_boundary_seq(alive, resist_actor_src, new_turn_pos, _evt))
+            resist_source = jnp.where(resist_rounds == 0.0, 0.0, resist_source)
+            resist_actor_src = jnp.where(resist_rounds == 0.0, -1.0, resist_actor_src)
+            power_rounds, power_mod = _pool_tick(
+                power_rounds, power_mod,
+                _pool_boundary_seq(alive, power_actor_src, new_turn_pos, _evt))
+            power_source = jnp.where(power_rounds == 0.0, 0.0, power_source)
+            power_actor_src = jnp.where(power_rounds == 0.0, -1.0, power_actor_src)
+            range_rounds, range_mod = _pool_tick(
+                range_rounds, range_mod,
+                _pool_boundary_seq(alive, range_actor_src, new_turn_pos, _evt))
+            range_spell_rounds, range_spell_mod = _pool_tick(
+                range_spell_rounds, range_spell_mod,
+                _pool_boundary_seq(alive, range_spell_actor_src, new_turn_pos, _evt))
+            range_spell_ref = jnp.where(range_spell_rounds == 0.0, 0.0, range_spell_ref)
+            range_source = jnp.where(range_rounds == 0.0, 0.0, range_source)
+            range_actor_src = jnp.where(range_rounds == 0.0, -1.0, range_actor_src)
+            range_spell_source = jnp.where(
+                range_spell_rounds == 0.0, 0.0, range_spell_source)
+            range_spell_actor_src = jnp.where(
+                range_spell_rounds == 0.0, -1.0, range_spell_actor_src)
+        if has_erosion:
+            # 776 ticks at the ATTACKER's (source's) turn start, seq
+            # twin of the team boundary above.
+            erosion_rounds, erosion_bonus = _pool_tick(
+                erosion_rounds, erosion_bonus,
+                _pool_boundary_seq(alive, erosion_actor_src, new_turn_pos, _evt))
+            erosion_actor_src = jnp.where(erosion_rounds == 0.0, -1.0,
+                                          erosion_actor_src)
     next_round = state["round"] + (flip & (acting == 1)).astype(jnp.int32)
     team_alive = jnp.stack([
         jnp.any(alive & (team == t), axis=1) for t in range(2)], axis=1)
@@ -8799,6 +9189,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["erosion_total"] = eroded
         out["erosion_bonus"] = erosion_bonus
         out["erosion_rounds"] = erosion_rounds
+        out["erosion_actor_src"] = erosion_actor_src
     if has_parry:
         out["parry_ap"] = parry_ap
         out["parry_mp"] = parry_mp
@@ -8830,6 +9221,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["power_source"] = power_source
         out["range_source"] = range_source
         out["range_spell_source"] = range_spell_source
+        out["resist_actor_src"] = resist_actor_src
+        out["power_actor_src"] = power_actor_src
+        out["range_actor_src"] = range_actor_src
+        out["range_spell_actor_src"] = range_spell_actor_src
     if has_mult:
         out["dealt_mult"] = dealt_mult
         out["received_mult"] = received_mult
