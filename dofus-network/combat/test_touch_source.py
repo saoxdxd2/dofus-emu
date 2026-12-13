@@ -163,6 +163,156 @@ class ShieldCorpusRegistrationTests(unittest.TestCase):
         data = build_dataset.build(8, 11, touch=_StubTouch(0.0), stats={})
         self.assertEqual((8, 5, 4), data["spell_shield"].shape)
         self.assertEqual(0, int(np.count_nonzero(data["spell_shield"])))
+class MultSlotTests(unittest.TestCase):
+    """2800-family multiplier rows in `TouchData.slot` (w49-multbd).
+
+    `mechanic_columns` already priced the vectors and the `**columns`
+    spread already carried them; what dropped a pure-mult cast was the
+    retention predicate and the ally flip. Mirror of the erosion/shield
+    retention (priced amount > 0) and of live `_apply_mult_columns`
+    (pure + positive dealt -> ally; received-only / negative-dealt stay
+    hostile). Synthetic labelled levels, constructor-less pattern.
+    """
+
+    @staticmethod
+    def _data():
+        data = TouchData.__new__(TouchData)
+        data.monsters = {}
+        return data
+
+    @staticmethod
+    def _level(effect_id, dice_num, duration=-1):
+        return {"spellId": 1, "apCost": 3, "minRange": 0, "range": 3,
+                "effects": [{"effectId": effect_id, "diceNum": dice_num,
+                             "diceSide": 0, "duration": duration,
+                             "triggers": "I", "value": 0}]}
+
+    def test_pure_positive_dealt_retained_ally_and_priced(self):
+        # 2812 +10 spells, duration -1 (the 7117 Exaltation shape).
+        row = self._data().slot(self._level(2812, 10))
+        self.assertIsNotNone(row)
+        self.assertEqual((0.0, 0.0), (row["damage"], row["heal"]))
+        self.assertEqual([0.0, 0.0, 0.0, 10.0, 0.0], row["mult_dealt"])
+        self.assertEqual(-1.0, row["mult_dealt_duration"])
+        self.assertTrue(row["ally"])
+
+    def test_pure_received_retained_hostile(self):
+        row = self._data().slot(self._level(2814, 5))
+        self.assertIsNotNone(row)
+        self.assertEqual([0.0, 0.0, 0.0, -5.0, 0.0], row["mult_received"])
+        self.assertEqual(-1.0, row["mult_received_duration"])
+        self.assertFalse(row["ally"], "victim-side debuff keeps hostile flag")
+
+    def test_pure_negative_dealt_retained_hostile(self):
+        row = self._data().slot(self._level(2813, 5, duration=2))
+        self.assertIsNotNone(row)
+        self.assertEqual([0.0, 0.0, 0.0, -5.0, 0.0], row["mult_dealt"])
+        self.assertEqual(2.0, row["mult_dealt_duration"])
+        self.assertFalse(row["ally"])
+
+    def test_sentinel_and_zero_mult_rows_still_drop(self):
+        self.assertIsNone(self._data().slot(self._level(2812, 10000, duration=5)))
+        self.assertIsNone(self._data().slot(self._level(2812, 0, duration=2)))
+
+    def test_mixed_damage_and_mult_stays_hostile(self):
+        level = {"spellId": 1, "apCost": 3, "minRange": 0, "range": 3,
+                 "effects": [
+                     {"effectId": 99, "diceNum": 2, "diceSide": 6,
+                      "duration": 0, "triggers": "I", "value": 0},
+                     {"effectId": 2812, "diceNum": 10, "diceSide": 0,
+                      "duration": -1, "triggers": "I", "value": 0}]}
+        row = self._data().slot(level)
+        self.assertIsNotNone(row)
+        self.assertEqual(7.0, row["damage"])   # touch NdS: 2 * (6+1)/2
+        self.assertEqual([0.0, 0.0, 0.0, 10.0, 0.0], row["mult_dealt"])
+        self.assertFalse(row["ally"])
+
+
+class _MultStubTouch:
+    """One-species fake Touch source for `build_dataset.build(touch=...)`:
+    a damage row plus a pure-mult row whose `mult_*` keys the corpus
+    write loop must carry into the `spell_mult_*` tables at its slot."""
+
+    def monster_rows(self):
+        return [{"id": 7, "name_en": "Stub", "name_fr": "Stub",
+                 "is_boss": False, "spells": [1, 2], "grades": [
+                     {"grade": 1, "level": 10, "life_points": 100,
+                      "action_points": 6, "movement_points": 3,
+                      "neutral_res": 0, "earth_res": 0, "fire_res": 0,
+                      "water_res": 0, "air_res": 0, "fixed_res": 0}]}]
+
+    def kit(self, monster_id, slots, grade=1):
+        return [
+            {"ap": 3.0, "rmin": 1.0, "rmax": 3.0, "damage": 12.0,
+             "heal": 0.0, "element": 0, "ally": False, "summon_ids": []},
+            {"ap": 3.0, "rmin": 0.0, "rmax": 0.0, "damage": 0.0,
+             "heal": 0.0, "element": 0, "ally": True, "summon_ids": [],
+             "mult_dealt": [0.0, 0.0, 0.0, 10.0, 0.0],
+             "mult_received": [0.0, 0.0, 0.0, -5.0, 0.0],
+             "mult_dealt_duration": -1.0, "mult_received_duration": 2.0}]
+
+    def summon_line(self, ids, level):
+        return (0, 0.0, 0.0)
+
+    def boss_levels(self):
+        return {}
+
+
+class MultCorpusRegistrationTests(unittest.TestCase):
+    """BD registers the `spell_mult_*` tables (live shapes) and both
+    write loops carry row values into them; official-prose rows price
+    honest zeros (presence pin -- the 7117 +10 witness is builder-level
+    in `test_multipliers`, since `load_class_loadouts` drops pure-mult
+    prose rows and `encode_official` types no mult amounts)."""
+
+    def test_mult_tables_carry_touch_row_values_at_their_slot(self):
+        data = build_dataset.build(8, 11, touch=_MultStubTouch(), stats={})
+        self.assertEqual((8, 5, 4, 5), data["spell_mult_dealt"].shape)
+        self.assertEqual((8, 5, 4, 5), data["spell_mult_received"].shape)
+        self.assertEqual((8, 5, 4), data["spell_mult_dealt_duration"].shape)
+        self.assertEqual((8, 5, 4), data["spell_mult_received_duration"].shape)
+        hits = [(int(b), int(a), int(s))
+                for b, a, s in zip(*np.where(data["spell_mult_dealt"][:, :, :, 3] == 10.0))]
+        self.assertTrue(hits, "mult_dealt>0 never reached the corpus tables")
+        for b, a, s in hits:
+            self.assertEqual(1, s)          # the stub's mult row is slot 1
+            self.assertGreaterEqual(a, 1)   # enemy side, not the player slot
+            self.assertEqual(-5.0, float(data["spell_mult_received"][b, a, s, 3]))
+            self.assertEqual(-1.0, float(data["spell_mult_dealt_duration"][b, a, s]))
+            self.assertEqual(2.0, float(data["spell_mult_received_duration"][b, a, s]))
+
+    def test_legacy_pack_carries_mult_tables_all_zero(self):
+        data = build_dataset.build(4, 3)
+        self.assertEqual((4, 5, 4, 5), data["spell_mult_dealt"].shape)
+        self.assertEqual((4, 5, 4), data["spell_mult_dealt_duration"].shape)
+        for key in ("spell_mult_dealt", "spell_mult_received",
+                    "spell_mult_dealt_duration", "spell_mult_received_duration"):
+            self.assertEqual(0, int(np.count_nonzero(data[key])), key)
+
+    def test_fill_ally_writes_mult_columns_from_the_row(self):
+        src = build_dataset.build(2, 1)
+        tables = {k: v.copy() for k, v in src.items() if k.startswith("spell_")}
+        spec = {k: v.copy() for k, v in src.items()
+                if k in ("hp", "max_hp", "ap_max", "mp_max", "power", "res",
+                         "dist", "initiative", "alive", "level")}
+        row = {"id": 9999, "ap": 3.0, "rmin": 1.0, "rmax": 4.0,
+               "damage": 20.0, "heal": 0.0, "element": 0, "ally": False,
+               "mult_dealt": [0.0, 0.0, 0.0, 10.0, 0.0],
+               "mult_received": [0.0, 0.0, 0.0, -5.0, 0.0],
+               "mult_dealt_duration": -1.0, "mult_received_duration": 2.0}
+        build_dataset._fill_ally(
+            0, 0, 10, {10: [("FakeCls", [row])]}, 4,
+            np.random.default_rng(0), tables, spec, {}, [],
+            np.zeros((2, 1), dtype="<U24"), regime=None)
+        self.assertEqual([0.0, 0.0, 0.0, 10.0, 0.0],
+                         tables["spell_mult_dealt"][0, 0, 0].tolist())
+        self.assertEqual([0.0, 0.0, 0.0, -5.0, 0.0],
+                         tables["spell_mult_received"][0, 0, 0].tolist())
+        self.assertEqual(-1.0, float(tables["spell_mult_dealt_duration"][0, 0, 0]))
+        self.assertEqual(2.0, float(tables["spell_mult_received_duration"][0, 0, 0]))
+        self.assertEqual(0.0, float(tables["spell_mult_dealt"][0, 0, 1].sum()))
+
+
 class MultiElementSlotTests(unittest.TestCase):
     """w27: the Touch slot's `damage` already summed every damage row;
     `damage_elem` splits that same sum by element (env order) so a corpus

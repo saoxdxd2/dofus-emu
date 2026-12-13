@@ -49,7 +49,15 @@ GENERATOR = DN / "tools" / "generate_encounters.py"
 # A/B verified by stash this wave -- base main and this diff hash
 # bit-identical (93a11332...), i.e. the summon-retention diff leaves the
 # legacy (regime=None) build byte-identical while the pin was stale.
-LEGACY_SHA256 = "93a113328f543f929778ebe136eff98e96d982bdabd0b346c8c6e288402e2c6a"
+# w49-multbd re-baseline: pin was already stale at base e6be837 (base
+# legacy hash 3192cb69... != 93a11332...): f4532a6 (w49-gereg) added the
+# additive spell_buff_duration key after the 940b136 pin (88 -> 89 keys,
+# git-verified). MultBD A/B build(8,5) base-vs-diff: all 89 pre-existing
+# keys byte-identical (dtype/shape/bytes), only diff is the 4 purely
+# additive spell_mult_* keys (dealt/received [B,N,S,5] + durations
+# [B,N,S], all zero on the legacy official build), so the new hash below
+# absorbs the gereg key and the mult keys; no pre-existing array moves.
+LEGACY_SHA256 = "38e83b2a88b73acc5de0e7067a7b9c8a72f382775768d1a079de67cbfdec1121"
 
 EXPECTED_REGIME = {
     "ap_max": 12.0,

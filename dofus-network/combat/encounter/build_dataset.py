@@ -123,7 +123,8 @@ PHYSICS_KEYS = ("duration_cut", "dispel_spell", "dispel_all", "roll_clamp",
 PHYSICS_DEFAULTS = {"cooldown_set": -1.0}
 
 # w49 wave2 physics columns (buff / range / teleport-zone families +
-# grid-align + the range boostability gate): row keys as typed by
+# grid-align + the range boostability gate + the mult duration pair):
+# row keys as typed by
 # `mechanics` (`mechanic_columns` / `columns_from_record`; Touch rows
 # spread the mechanic columns, official rows read them off the typed
 # record). Registered like `PHYSICS_KEYS` above -- additive keys only,
@@ -133,6 +134,14 @@ PHYSICS_DEFAULTS = {"cooldown_set": -1.0}
 # `live_adapter._apply_range_columns`). `buff_resist` is the [B,N,S,5]
 # vector sibling and `buff_active` the all-zero [B,N,S,N] table, both
 # registered beside `spell_self_damage_elem` in `build`.
+# Damage multipliers (w49-multbd, the 2800-family follow-up BD missed):
+# the scalar `mult_{dealt,received}_duration` pair rides this list (the
+# existing registration/write loops carry them, -1 permanent verbatim);
+# the [B,N,S,5] `mult_{dealt,received}` vectors are the vector siblings
+# registered beside `spell_buff_resist` and written by the vec loops,
+# exactly the shapes `live_adapter` stages (`spell_mult_*`,
+# `env.MULT_TABLES`, physics-only, never observed -- presence in a pack
+# turns the env pools on, all-zero rows arm nothing).
 WAVE2_PHYSICS_KEYS = ("buff_ap", "buff_mp", "buff_power", "buff_range",
                       "buff_shield", "buff_duration", "range_delta",
                       "range_spell_delta", "range_spell", "range_steal",
@@ -142,7 +151,8 @@ WAVE2_PHYSICS_KEYS = ("buff_ap", "buff_mp", "buff_power", "buff_range",
                       "throw", "zone_kind", "zone_radius", "zone_damage",
                       "zone_spell", "zone_endturn", "zone_duration",
                       "zone_elem", "test_los", "cast_in_line",
-                      "cast_in_diagonal")
+                      "cast_in_diagonal",
+                      "mult_dealt_duration", "mult_received_duration")
 WAVE2_PHYSICS_DEFAULTS = {"range_can_boost": 1.0}
 
 
@@ -773,7 +783,8 @@ def _fill_ally(b: int, a: int, level: int,
                     stats.get("player_summon_bodies", 0) + _bodies)
 
         for key in ("damage_elem", "triggered_start_of_turn_elem",
-                    "triggered_end_of_turn_elem", "buff_resist"):
+                    "triggered_end_of_turn_elem", "buff_resist",
+                    "mult_dealt", "mult_received"):
             vec = row.get(key)
             if vec is not None:
                 tables["spell_" + key][b, a, s] = vec
@@ -1052,12 +1063,24 @@ def build(samples: int, seed: int, max_enemies: int = 4,
     # env defaults where untyped -- `range_can_boost` 1.0 = boostable).
     # `buff_resist` is the per-element vector sibling; `buff_active` is
     # all-zero by contract (no per-target already-buffed state at
-    # row-build, exactly as the live adapter emits it).
+    # row-build, exactly as the live adapter emits it). The mult vectors
+    # (`spell_mult_{dealt,received}` [B,N,S,5]) register beside
+    # `spell_buff_resist` below; their duration pair rides the scalar
+    # WAVE2 list above (live_adapter `MECH_TABLE_ROW_KEYS` shapes).
     for key in WAVE2_PHYSICS_KEYS:
         tables["spell_" + key] = np.full(
             (samples, n, slots), WAVE2_PHYSICS_DEFAULTS.get(key, 0.0),
             dtype=np.float32)
     tables["spell_buff_resist"] = np.zeros(
+        (samples, n, slots, 5), dtype=np.float32)
+    # Damage-multiplier vectors (2800s, w49-multbd): [B,N,S,5] per side in
+    # `mechanics.MULT_CHANNELS` order, the `spell_buff_resist` sibling
+    # shape `live_adapter` stages for `env.MULT_TABLES`. Zeros price
+    # nothing (official prose rows carry honest zeros from
+    # `columns_from_record`); Touch rows land their priced vectors here.
+    tables["spell_mult_dealt"] = np.zeros(
+        (samples, n, slots, 5), dtype=np.float32)
+    tables["spell_mult_received"] = np.zeros(
         (samples, n, slots, 5), dtype=np.float32)
     tables["spell_buff_active"] = np.zeros(
         (samples, n, slots, n), dtype=np.float32)
@@ -1266,7 +1289,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 tables["spell_erosion_duration"][b, slot, s] = float(
                     row.get("erosion_duration", 0.0))
                 for key in ("damage_elem", "triggered_start_of_turn_elem",
-                            "triggered_end_of_turn_elem", "buff_resist"):
+                            "triggered_end_of_turn_elem", "buff_resist",
+                            "mult_dealt", "mult_received"):
                     vec = row.get(key)
                     if vec is not None:
                         tables["spell_" + key][b, slot, s] = vec
