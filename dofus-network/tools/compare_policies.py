@@ -58,7 +58,10 @@ from combat.encounter.model import forward, greedy_actions
 
 SPEC_KEYS = ("hp", "max_hp", "ap_max", "mp_max", "power", "res", "dist", "initiative",
              "alive", "first_team", "level", "monster_id", "boss", "group",
-             "rule_kind", "rule_p1", "rule_p2", "rule_p3")
+             "rule_kind", "rule_p1", "rule_p2", "rule_p3",
+             # Tackle columns (w49-tackleadmit2): optional [B,N] keys env
+             # presence-gates on; legacy packs carry neither.
+             "tackle_block", "tackle_evade")
 
 
 def as_xp(tree):

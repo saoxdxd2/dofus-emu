@@ -34,7 +34,10 @@ ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 TABLE_KEYS = ("spell_ap", "spell_rmin", "spell_rmax", "spell_damage",
               "spell_heal", "spell_element", "spell_ally")
 SPEC_KEYS = ("hp", "max_hp", "ap_max", "mp_max", "power", "res", "dist",
-             "initiative", "alive", "first_team", "level", "monster_id", "boss")
+             "initiative", "alive", "first_team", "level", "monster_id", "boss",
+             # Tackle columns (w49-tackleadmit2): optional [B,N] keys env
+             # presence-gates on; legacy packs carry neither.
+             "tackle_block", "tackle_evade")
 
 
 def _load(path: Path, samples: int):
