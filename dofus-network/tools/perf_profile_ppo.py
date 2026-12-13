@@ -152,7 +152,11 @@ def static_survey():
 
 def run_mode(mode, args):
     token_model = mode == "token"
-    log(f"=== mode={mode} B={args.B} ===")
+    # Mirror train.py:3626 resolution; threaded explicitly below into
+    # make_rollout/prepare_batch (train.py:3827/:4023) and the replicated
+    # minibatch slice's pad_tail (train.py:4056-4058).
+    gather_active = bool(getattr(args, "gather_active", False))
+    log(f"=== mode={mode} B={args.B} gather_active={gather_active} ===")
     cfg = Config(allies=1, enemies=4, max_rounds=args.max_rounds, spells=4,
                  sequential_casts=True, stochastic_damage=True)
     length = 2 * cfg.max_rounds
@@ -176,7 +180,7 @@ def run_mode(mode, args):
                           token_model=token_model)
     rollout_fn, chunked_rollout, _ = T.make_rollout(
         cfg, length, opponent="heuristic", blind=blind,
-        token_model=token_model)
+        token_model=token_model, gather_active=gather_active)
     grad = jax.jit(jax.value_and_grad(loss_fn, has_aux=True))
     adam_step = jax.jit(T.adam_update)
     key = jax.random.PRNGKey(args.seed)
@@ -188,7 +192,8 @@ def run_mode(mode, args):
         traj, t_roll = timed(
             lambda: chunked_rollout(params_in, state0, tables, k_roll))
         res["rollout_collect_s"] = t_roll
-        batch, t_prep = timed(lambda: T.prepare_batch(traj, cfg))
+        batch, t_prep = timed(lambda: T.prepare_batch(
+            traj, cfg, gather_active=gather_active))
         res["prepare_batch_s"] = t_prep
         # --- learner: train.py minibatch branch (:2921-2931) or legacy ---
         t0 = time.perf_counter()
@@ -210,8 +215,8 @@ def run_mode(mode, args):
                 perm = jax.random.permutation(k_perm, n0)
                 shuffled = jax.tree_util.tree_map(lambda x: x[perm], batch)
                 for s in range(0, n0, eff_mb):
-                    mb = jax.tree_util.tree_map(
-                        lambda x: x[s:s + eff_mb], shuffled)
+                    mb = T._slice_single_minibatch(
+                        shuffled, s, eff_mb, pad_tail=gather_active)
                     t_s = time.perf_counter()
                     (loss, aux), grads = grad(params_cur, mb)
                     sync_tree(loss)
@@ -368,6 +373,7 @@ def run_mode(mode, args):
                 "n_actors": cfg.n_actors, "sequential": True,
                 "epochs": args.epochs, "minibatch": args.minibatch,
                 "minibatch_token": args.minibatch_token,
+                "gather_active": gather_active,
                 "ent_coef": args.ent_coef, "lr": args.lr,
                 "opponent": "heuristic", "pbrs": False},
         "warmup_wall_s": warm_wall, "warmup": warm_res,
@@ -406,6 +412,10 @@ def main():
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--micro-reps", type=int, default=8)
+    p.add_argument("--gather-active", action="store_true",
+                   help="thread gather_active=True into make_rollout + "
+                        "prepare_batch (explicit kwarg, mirrors train.py) "
+                        "and pad_tail in the replicated minibatch slice")
     p.add_argument("--no-eval", action="store_true")
     p.add_argument("--out", default="", help="JSON results path")
     args = p.parse_args()
