@@ -1663,22 +1663,163 @@ def _reset_where(state, tray, done):
     return out
 
 
-def _enemy_absorb_bound(cfg: Config) -> int:
-    """Worst-case micro-steps in one enemy team turn (COLLECTOR §(b)).
+def _enemy_absorb_bound(cfg: Config, tray, tables) -> int:
+    """True worst-case micro-steps in one enemy team turn (host int).
 
-    Per enemy actor: one move-only micro (walk, spell=pass while not yet
-    moved -- env.py pass_done requires `moved_before | ~want_move`), at
-    most `casts_per_turn` cast micros (one cast per sequential micro;
-    the per-turn cast cap of the modelled AP economy -- sequential
-    masks enforce it through AP spend/auto_done and, on limit-table
-    boards, `spell_max_cast_turn`), and one closing pass micro when the
-    last cast leaves AP for another (no auto_done). Move bundles into
-    the first cast micro on shorter turns, so `casts_per_turn + 2` per
-    enemy is the worst case under that cap -- the cap S2's max-length
-    fixture drives exactly (legacy enemy run == this bound); no
-    dead-slot micro is consumed (advance picks the first remaining
-    alive actor)."""
-    return int(cfg.enemies) * (int(cfg.casts_per_turn) + 2)
+    Derived at trace time from the reset tray + spec tables, NOT from
+    `cfg.casts_per_turn`: that cap is enforced only by the legacy
+    team-step cast loop (env.py:5945 `for _ in range(cfg.casts_per_turn)`
+    inside `step`, env.py:5151). Sequential mode (`_step_sequential`,
+    env.py:7785) has NO aggregate cast cap -- its masks enforce only
+    AP (`can_cast = act & (ap >= ap_cost)`, env.py:10486) and the
+    per-spell turn cap when limit tables are present
+    (`spell_max_cast_turn`, env.py:10491), and the actor ends via
+    `auto_done = ap < min_ap` (env.py:9427) or
+    `pass_done = moved_before | ~want_move` (env.py:9426). An AP-rich
+    board (`ap_max=12`, cost 1, `casts_per_turn=4`) therefore runs 12
+    casts per enemy -- the old `enemies*(casts_per_turn+2)` bound (6
+    per enemy) was false in sequential mode.
+
+    Derivation (every quantity sourced from tray/tables at trace time):
+      * AP budget per enemy actor: tray `ap_max` (env.py:3243) +
+        positive tray `ap_mod` (env.py:3247; turn refill reads
+        `max(ap_max + ap_mod, 0)`, env.py:9835), max over enemy actors
+        (`team == 1`; all actors if the tray carries no `team`).
+      * Minimum positive spell AP cost: min over enemy rows of
+        tables `spell_ap` (`ap_cost`, env.py:10449) with cost > 0.
+        AP casts per enemy <= ceil(budget / min_positive_cost)
+        (conservative ceil; each cast spends >= that minimum).
+      * Finite per-turn caps: tables `spell_max_cast_turn`
+        (env.py:10491; values <= 0 mean UNLIMITED, env.py:10492-10493)
+        -- the sum over slots counts as a bound only when EVERY slot
+        of that enemy is finite (> 0); used via the reviewer's
+        `max(ap_bound, finite_sum)`.
+      * Per enemy: `2 + max(ap_bound, finite_sum)` -- the `+2` covers
+        one move-only micro (pass_done needs `moved | ~want_move`)
+        and one closing pass micro when the last cast leaves AP for
+        another (no auto_done). Total: `enemies * (2 + casts)`.
+
+    Refuses unified absorption (ValueError) when neither bound exists:
+    no positive `spell_ap` cost among enemies (all free/absent, so AP
+    cannot cap casts) AND no finite `spell_max_cast_turn` cover.
+
+    Residual: AP-mod gains earned mid-turn (spell_ap_delta / contrat,
+    env.py ap_mod machinery) are not tray-visible at trace time, so
+    this derivation cannot see them; `_absorb_enemy`'s truncated flag
+    + the learned=False backstop in the unified body keep stamps
+    honest if the bound is ever exceeded despite this derivation.
+    """
+    enemies = int(cfg.enemies)
+    if enemies <= 0:
+        return 0
+    ap_max = np.asarray(tray["ap_max"], dtype=np.float64)
+    n = ap_max.shape[-1]
+    budget = ap_max.reshape(-1, n).copy()
+    if "ap_mod" in tray:
+        budget = budget + np.maximum(
+            np.asarray(tray["ap_mod"], dtype=np.float64).reshape(-1, n), 0.0)
+    if "team" in tray:
+        enemy = (np.asarray(tray["team"]).reshape(-1, n) == 1)
+    else:
+        enemy = np.ones_like(budget, dtype=bool)
+    budget_max = float(np.max(np.where(enemy, budget, -np.inf))) \
+        if np.any(enemy) else 0.0
+    budget_max = max(budget_max, 0.0)
+    candidates = []
+    if "spell_ap" in tables:
+        costs = np.asarray(tables["spell_ap"], dtype=np.float64)
+        costs = costs.reshape(-1, n, costs.shape[-1])
+        e_costs = costs[enemy] if np.any(enemy) else costs.reshape(-1, costs.shape[-1])
+        pos = e_costs[e_costs > 0]
+        if pos.size:
+            min_pos = float(np.min(pos))
+            candidates.append(int(np.ceil(budget_max / min_pos)))
+    if "spell_max_cast_turn" in tables:
+        caps = np.asarray(tables["spell_max_cast_turn"], dtype=np.float64)
+        caps = caps.reshape(-1, n, caps.shape[-1])
+        e_caps = caps[enemy] if np.any(enemy) else caps.reshape(-1, caps.shape[-1])
+        if e_caps.size and bool(np.all(e_caps > 0)):
+            candidates.append(int(np.max(np.sum(e_caps, axis=1))))
+    if not candidates:
+        raise ValueError(
+            "unified collector refused: no finite enemy-turn bound "
+            "derivable from tray/tables (min positive spell_ap cost "
+            "among enemies is absent/zero and no finite "
+            "spell_max_cast_turn caps cover every enemy spell); "
+            "absorb bound would be unbounded -- refusing to run "
+            "unified=True on this board")
+    return enemies * (2 + max(candidates))
+
+
+def _traced_enemy_absorb_bound(cfg: Config, tray, tables):
+    """Device twin of `_enemy_absorb_bound` for jit/pmap traces.
+
+    Same derivation from tray `ap_max`/`ap_mod`/`team` and tables
+    `spell_ap`/`spell_max_cast_turn`, as a traced int32 scalar (the
+    host helper concretizes and cannot run on tracers). When neither
+    component is finite the traced casts collapse to 0 and the bound
+    to `enemies*2`: the host refusal in `_refuse_unbounded_enemy_absorb`
+    fires pre-scan on every production driver (chunked/pmap_chunked,
+    and rollout when called eagerly); under a caller-side jit the
+    truncation backstop is the remaining guard."""
+    enemies = int(cfg.enemies)
+    if enemies <= 0:
+        return jnp.int32(0)
+    ap_max = jnp.asarray(tray["ap_max"], dtype=jnp.float32)
+    budget = ap_max
+    if "ap_mod" in tray:
+        budget = budget + jnp.maximum(
+            jnp.asarray(tray["ap_mod"], dtype=jnp.float32), 0.0)
+    if "team" in tray:
+        enemy = jnp.asarray(tray["team"]) == 1
+    else:
+        enemy = jnp.ones_like(ap_max, dtype=bool)
+    budget_max = jnp.maximum(
+        jnp.max(jnp.where(enemy, budget, jnp.float32(-1.0))), 0.0)
+    casts = jnp.zeros((), dtype=jnp.float32)
+    if "spell_ap" in tables:
+        costs = jnp.asarray(tables["spell_ap"], dtype=jnp.float32)
+        min_pos = jnp.min(jnp.where(
+            enemy[..., None] & (costs > 0), costs, jnp.inf))
+        ap_casts = jnp.where(
+            jnp.isfinite(min_pos),
+            jnp.ceil(budget_max / jnp.where(min_pos > 0, min_pos, 1.0)),
+            0.0)
+        casts = jnp.maximum(casts, ap_casts)
+    if "spell_max_cast_turn" in tables:
+        caps = jnp.asarray(tables["spell_max_cast_turn"], dtype=jnp.float32)
+        finite_actor = jnp.all(
+            jnp.where(enemy[..., None], caps > 0, True), axis=-1)
+        limit_sum = jnp.sum(jnp.where(caps > 0, caps, 0.0), axis=-1)
+        limit_bound = jnp.max(jnp.where(
+            finite_actor & enemy, limit_sum, 0.0))
+        casts = jnp.maximum(casts, limit_bound)
+    return (enemies * (2 + casts)).astype(jnp.int32)
+
+
+def _is_tracer(value) -> bool:
+    return bool(jax is not None and jax.core is not None
+                and isinstance(value, jax.core.Tracer))
+
+
+def _scan_enemy_bound(cfg: Config, tray, tables):
+    """Bound for `_scan_chunk_unified`: host int when tray/tables are
+    concrete (refusal fires here), traced scalar under jit/pmap."""
+    if _is_tracer(tray.get("ap_max")) or _is_tracer(tables.get("spell_ap")):
+        return _traced_enemy_absorb_bound(cfg, tray, tables)
+    return _enemy_absorb_bound(cfg, tray, tables)
+
+
+def _refuse_unbounded_enemy_absorb(cfg: Config, tray, tables, opponent) -> None:
+    """Host-side refusal gate for the chunked/pmap drivers: raises
+    ValueError (via `_enemy_absorb_bound`) when no finite bound is
+    derivable. No-op under a trace (tracer inputs) or for self-play
+    (no absorption, bound unused)."""
+    if opponent == "self":
+        return
+    if _is_tracer(tray.get("ap_max")) if tray is not None else False:
+        return
+    _enemy_absorb_bound(cfg, tray, tables)
 
 
 def _padback_length(sim_steps: int, length: int, chunk: int,
@@ -1852,32 +1993,38 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
     # finished boards auto-reset in place via `_reset_where`. Stamps
     # flag-on only: flips/seg_end/seg_term/seg_winner per row, plus
     # boot_* / episodes_done post-scan (prepare_batch S1 consumes them).
-    _ENEMY_BOUND = _enemy_absorb_bound(cfg)
-
-    def _absorb_enemy(state, key, tables, kits_mat_arg, precomputed):
+    def _absorb_enemy(state, key, tables, kits_mat_arg, precomputed,
+                      enemy_bound):
         """Absorb one enemy turn device-side; no enemy rows stamped.
 
-        Returns (state, flips[B] int32, absorbed_any[B], key_out).
-        Mirrors env.py `_step_sequential_absorb_forced_pass`'s batched
-        freeze: boards that are not absorbing (acting != 1, done, or
-        converged this call) ride a synthetic done=True state through
-        `step` (a no-op there) with done/winner restored from the
-        snapshot taken at their convergence. Per micro: masks recomputed,
-        `_opponent_actions` on a fresh key split, one `step`. Flips count
-        acting changes on absorbing boards that stay live (`~new.done`).
-        The loop bound `_ENEMY_BOUND` is the true worst-case enemy-turn
-        length (see `_enemy_absorb_bound`); exceeding it would stamp the
-        next row mid-enemy-turn and break the H-learned invariant, so
-        the bound must never be lowered below that derivation."""
+        Returns (state, flips[B] int32, absorbed_any[B], key_out,
+        truncated[B] bool). Mirrors env.py
+        `_step_sequential_absorb_forced_pass`'s batched freeze: boards
+        that are not absorbing (acting != 1, done, or converged this
+        call) ride a synthetic done=True state through `step` (a no-op
+        there) with done/winner restored from the snapshot taken at
+        their convergence. Per micro: masks recomputed,
+        `_opponent_actions` on a fresh key split, one `step`. Flips
+        count acting changes on absorbing boards that stay live
+        (`~new.done`). The loop bound `enemy_bound` is the true
+        worst-case enemy-turn length derived from tray+tables (see
+        `_enemy_absorb_bound` / `_traced_enemy_absorb_bound`, plumbed
+        by `_scan_chunk_unified`); exceeding it leaves the board at
+        acting==1 unconverged, reported per-board as `truncated` --
+        the unified body then refuses to policy-sample an enemy row
+        (learned=False backstop) and the row's flips stamp stays as
+        counted, so a still-exceeded bound can undercount flips by
+        the remainder the next prefix absorbs and discards."""
         if opponent == "self":
             return (state, jnp.zeros_like(state["done"], dtype=jnp.int32),
-                    jnp.zeros_like(state["done"]), key)
+                    jnp.zeros_like(state["done"]), key,
+                    jnp.zeros_like(state["done"]))
         absorbing0 = (state["acting_team"] == 1) & ~state["done"]
         conv0 = ~absorbing0
 
         def _cond(carry):
             _st, conv, _fl, _sd, _sw, _k, cnt = carry
-            return jnp.any(~conv) & (cnt < _ENEMY_BOUND)
+            return jnp.any(~conv) & (cnt < enemy_bound)
 
         def _absorb_body(carry):
             st, conv, fl, sd, sw, k, cnt = carry
@@ -1917,10 +2064,12 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         out_state = dict(out_state)
         out_state["done"] = jnp.where(conv, sd, out_state["done"])
         out_state["winner"] = jnp.where(conv, sw, out_state["winner"])
-        return out_state, flips, absorbing0, key_out
+        truncated = absorbing0 & ~conv & (out_state["acting_team"] == 1) \
+            & ~out_state["done"]
+        return out_state, flips, absorbing0, key_out, truncated
 
     def unified_body_fn(params, tables, tray, kits_mat_arg=None,
-                        precomputed=None):
+                        precomputed=None, enemy_bound=0):
         def body(carry, _):
             state, key = carry
             acting_start = state["acting_team"]
@@ -1931,8 +2080,9 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             # before acting) stamps a terminal-only row below.
             if opponent != "self":
                 k_pre, _k_main = jax.random.split(key)
-                state_pa, _pre_flips, _pre_any, k_pre_out = _absorb_enemy(
-                    state, k_pre, tables, kits_mat_arg, precomputed)
+                state_pa, _pre_flips, _pre_any, k_pre_out, _trunc_pre = \
+                    _absorb_enemy(state, k_pre, tables, kits_mat_arg,
+                                  precomputed, enemy_bound)
                 prefix_terminal = state_pa["done"] & (acting_start == 1) \
                     & ~done_start
                 k1, k2 = jax.random.split(k_pre_out)
@@ -1949,6 +2099,20 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             # those boards merges both branches into one forward. Their
             # seg_term still reads the pre-reset terminal snapshot.
             state_row = _reset_where(state_pa, tray, prefix_terminal)
+            # Backstop (w51-unifieds2fix): never policy-sample an enemy
+            # row. If the prefix absorb truncated with the board still
+            # acting==1 live (bound exhausted -- unreachable for casts
+            # under the tray+tables traced bound, whose +2 covers the
+            # move/pass micros), this row stamps learned=False: the
+            # post-row absorb retries the remainder under the heuristic
+            # and the stamps stay honest (flips as counted, possible
+            # gamma undercount documented in `_absorb_enemy`). A
+            # post-row truncation surfaces the same way: the NEXT row
+            # re-enters here still acting==1 (prefix retry truncated
+            # too) and is forced learned=False; the current row was
+            # sampled as ally and stays learned.
+            enemy_row = (opponent != "self") \
+                & (state_row["acting_team"] == 1)
             # (2) Stamp the learned row pre-step, exactly as legacy
             # (observe/masks/policy-or-token/sample, phi/phi_comp
             # pre-step). done_before is always False on learned rows by
@@ -1974,7 +2138,7 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
                 "phi_comp": _phi_components_from_state(state_row, cfg),
                 "done_before": jnp.where(prefix_terminal, True,
                                          state_row["done"]),
-                "learned": ~prefix_terminal,
+                "learned": ~prefix_terminal & ~(enemy_row),
                 "move_mask": masks["move"], "spell_mask": masks["spell"],
                 "target_mask": masks["target"], "actor_mask": masks["actor"],
             }
@@ -2013,8 +2177,9 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             # opponent == "self": no absorption -- both teams are learned
             # rows and flips are the learned micro's alone.
             if opponent != "self":
-                state_s2, flips_abs, _abs_any, key_out = _absorb_enemy(
-                    state_s1, k2, tables, kits_mat_arg, precomputed)
+                state_s2, flips_abs, _abs_any, key_out, _trunc_post = \
+                    _absorb_enemy(state_s1, k2, tables, kits_mat_arg,
+                                  precomputed, enemy_bound)
             else:
                 state_s2, flips_abs, key_out = state_s1, jnp.int32(0), k2
             flips_total = (flips_learned + flips_abs).astype(jnp.int32)
@@ -2127,10 +2292,16 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         # was supplied).
         if tray is None:
             tray = state
+        # Traced absorb bound from tray+tables (w51-unifieds2fix): host
+        # int + refusal when concrete, traced scalar under jit/pmap.
+        # Self-play absorbs nothing, so the derivation is skipped.
+        enemy_bound = _scan_enemy_bound(cfg, tray, tables) \
+            if opponent != "self" else 0
         pre = (_heuristic_precompute(tables)
                if opponent in ("heuristic", "empirical") else None)
         (state, key), out = jax.lax.scan(
-            unified_body_fn(params, tables, tray, kits_mat_arg, pre),
+            unified_body_fn(params, tables, tray, kits_mat_arg, pre,
+                            enemy_bound),
             (state, key), None, length=n)
         boot_value, boot_phi_comp, boot_team = _boot_stamps(
             state, params, tables)
@@ -2160,6 +2331,7 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             # pad-back (COLLECTOR §(b)). `chunk` is ignored flag-on.
             horizon = _horizon()
             tray = _tray_for(state0, reset_state)
+            _refuse_unbounded_enemy_absorb(cfg, tray, tables, opponent)
             state, _key, out, boot_value, boot_phi_comp, boot_team = \
                 scan_jit_unified(horizon, params, state0, tables, key,
                                  kits_mat, tray)
@@ -2220,6 +2392,7 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             # `_scan_chunk_unified`. No host loop, no pad-back.
             horizon = _horizon()
             tray = _tray_for(state0, reset_state)
+            _refuse_unbounded_enemy_absorb(cfg, tray, tables, opponent)
 
             def run_chunk_unified(params_, state_, tables_, key_, tray_):
                 fn = _pmap_unified_fns.get(horizon)
