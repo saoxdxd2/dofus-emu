@@ -1336,6 +1336,97 @@ def _effective_max_hp(max_hp, erosion_total=None,
     return jnp.maximum(base - jnp.asarray(erosion_total), 1.0)
 
 
+PBRS_LAMBDA_DEFAULT = 0.95
+PBRS_GAMMA_STEP = 0.99
+# Asymmetric potential weights (user spec, w49-pbrspatch update):
+# Phi_a(s) = 0.40*(1 - opp_frac) - 0.15*(1 - self_frac) - 0.10*self_eroded_frac
+# for acting team a, where self_eroded_frac is the CUMULATIVE eroded
+# fraction (state erosion_total / base max_hp, permanent -- never the
+# active 776 buff, so heal-cycling cannot farm it). Weight check:
+# w_enemy 0.40 > w_ally 0.15 + 0.10 * w_ero (0.10) = 0.16, so pure enemy
+# progress always dominates combined ally damage + erosion terms.
+# Each pooled fraction is clamped to [0, 1] at the collector, so Phi
+# in [-0.25, 0.40] and |Phi| <= 0.65 by construction (range width 0.65
+# bounds total shaping; a single large hit can still move Phi by more
+# than the classic 0.20 delta guidance -- the spec weights override
+# that guidance deliberately). Phi(s_term) = 0 exactly, by the
+# terminal-potential pin in `_pbrs_shaping_rewards`/`_pbrs_gae_returns`.
+_PHI_W_ENEMY = 0.40
+_PHI_W_ALLY = 0.15
+_PHI_W_ERODED = 0.10
+
+
+def _validate_pbrs_flags(gae_lambda):
+    """PBRS flag domain (w49-pbrspatch update): GAE is mandatory with
+    PBRS, so lambda is confined to [0.90, 0.95] -- lambda=1 would
+    telescope the shaping away Monte-Carlo style and is rejected.
+    Discount is not user-configurable: see `_pbrs_gamma`."""
+    lam = float(PBRS_LAMBDA_DEFAULT if gae_lambda is None else gae_lambda)
+    if not 0.90 <= lam <= 0.95:
+        raise ValueError(
+            f"PBRS requires gae_lambda in [0.90, 0.95], got {lam!r}")
+    return lam
+
+
+def _phi_components_from_state(state, cfg: Config):
+    """Pooled per-team fractions [B, 4] for the PBRS potential:
+    [frac_team0, frac_team1, eroded_team0, eroded_team1] where frac is
+    summed hp over summed EFFECTIVE max HP (the same denominators
+    `shaped_terminal_reward` pools) and eroded is summed CUMULATIVE
+    erosion_total (permanent state erosion, not any active buff)
+    over summed BASE max HP, each clamped to [0, 1]
+    (the clamp is what proves the |Phi| <= 0.65 bound above). No
+    erosion state (gate-off/legacy) reads eroded=0. Done rows stamp
+    all-zero components."""
+    hp = jnp.asarray(state["hp"])
+    max_hp = jnp.asarray(state["max_hp"])
+    erosion = (state.get("erosion_total")
+               if "erosion_total" in state else None)
+    eff_max = _effective_max_hp(max_hp, erosion, cfg)
+    if erosion is None or not getattr(cfg, "erosion", True):
+        erosion = jnp.zeros_like(max_hp)
+
+    def _pair(num, den):
+        def _frac(slc):
+            d = jnp.sum(den[..., slc], axis=-1)
+            return jnp.clip(jnp.sum(num[..., slc], axis=-1)
+                            / jnp.where(d > 0, d, 1.0), 0.0, 1.0)
+        return _frac(slice(None, cfg.allies)), _frac(slice(cfg.allies, None))
+
+    frac0, frac1 = _pair(hp, eff_max)
+    ero0, ero1 = _pair(jnp.asarray(erosion), max_hp)
+    comp = jnp.stack([frac0, frac1, ero0, ero1], axis=-1).astype(jnp.float32)
+    return jnp.where(state["done"][..., None], jnp.float32(0.0), comp)
+
+
+def _potentials_from_components(comp):
+    """(Phi_team0, Phi_team1) [.., ] from phi components [.., 4]:
+    Phi_a reads team a as self and the other team as opponent, so
+    Phi_team1 is the ally/enemy-swapped mirror, not a negation."""
+    comp = jnp.asarray(comp, dtype=jnp.float32)
+    frac0, frac1 = comp[..., 0], comp[..., 1]
+    ero0, ero1 = comp[..., 2], comp[..., 3]
+    phi0 = (_PHI_W_ENEMY * (1.0 - frac1) - _PHI_W_ALLY * (1.0 - frac0)
+            - _PHI_W_ERODED * ero0)
+    phi1 = (_PHI_W_ENEMY * (1.0 - frac0) - _PHI_W_ALLY * (1.0 - frac1)
+            - _PHI_W_ERODED * ero1)
+    return phi0.astype(jnp.float32), phi1.astype(jnp.float32)
+
+
+def _phi_from_state(state, cfg: Config):
+    """Team-0 scalar potential Phi_0(s_t) stamped by the collector
+    from the pre-step state's hp / max_hp / erosion_total (via the
+    components above). Done rows stamp exactly 0 -- the terminal
+    potential is 0 by construction, which is what makes the shaping
+    rewards telescope to -Phi(s_0) at gamma=1 (see
+    `_pbrs_shaping_rewards`). Collector-side only: env.py is
+    untouched. Storage at the sequential max shape (T=1200, B=512):
+    phi 2.5MB + phi_comp [T,B,4] 9.8MB = 12.3MB, <2% of the ~1GB obs
+    trajectory at that shape."""
+    phi0, _ = _potentials_from_components(_phi_components_from_state(state, cfg))
+    return jnp.where(state["done"], jnp.float32(0.0), phi0).astype(jnp.float32)
+
+
 def _stamp_final(out, state, cfg: Config):
     """Stamp the terminal snapshot every rollout producer returns.
 
@@ -1405,6 +1496,12 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
                 "move": acts["move"], "spell": acts["spell"],
                 "target": acts["target"], "logp": policy_logp,
                 "value": logits["value"], "team": state["acting_team"],
+                # PBRS collector stamp (w49-pbrspatch): Phi(s_t) pre-step,
+                # from hp/max_hp/erosion_total in this same state; 0 on
+                # done rows. `prepare_batch` consumes it only under the
+                # --pbrs flag and never flattens it into the loss batch.
+                "phi": _phi_from_state(state, cfg),
+                "phi_comp": _phi_components_from_state(state, cfg),
                 "done_before": state["done"], "learned": own,
                 "move_mask": masks["move"], "spell_mask": masks["spell"],
                 "target_mask": masks["target"], "actor_mask": masks["actor"],
@@ -1743,7 +1840,8 @@ def _compute_baseline_row(cfg: Config, length: int, state0, tables,
 
 
 def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Config] = None,
-                           final_max_hp=None, final_erosion_total=None):
+                           final_max_hp=None, final_erosion_total=None,
+                           pbrs_terminal: bool = False):
     """Training-only terminal return: cap-draw partial credit (w49-stubbornfix2).
 
     `env.terminal_reward` is untouched (eval/heuristic semantics keep
@@ -1787,6 +1885,41 @@ def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Con
     and the env return is returned unchanged (real rollouts always carry
     final_hp). No other shaping is added; GAE/returns are untouched
     beyond this terminal value.
+
+    PBRS terminal ordering (`pbrs_terminal=True`, only passed by
+    `prepare_batch` under `--pbrs`; default False keeps every legacy
+    pin above bit-identical -- existing test suites pass unchanged).
+    All training terminal returns are SHIFTED +1.0 so every outcome
+    is >= 0: with negative returns, boundary gamma<1 would discount
+    negatives toward 0 and pay a survival bonus (a 50%-progress loss
+    at round 10, -0.70*0.99**10 = -0.633, would lose to a zero-
+    progress stall draw at round 60, -0.90*0.99**60 = -0.492).
+    Shifted, discounting strictly rewards faster wins and earlier
+    damage (0.30*0.99**10 = +0.271 > 0.10*0.99**60 = +0.055). With
+    `enemy_eff_frac` the acting team's opposing pooled effective-HP
+    fraction (same effective denominators as the cap partial above)
+    and progress p = 1 - enemy_eff_frac:
+
+    * win: 2.0;
+    * cap draw (winner 2, both alive): `0.10 + 0.6*p` in [0.10,
+      0.70] -- a zero-progress stall draw pays exactly 0.10, so any
+      death with p > 1/6 (0.6p > 0.10) strictly beats stalling;
+    * elimination loss (winner is the opposing team, acting team
+      dead, enemy alive): `0.6*p` in [0, 0.60] -- zero progress
+      pays exactly 0.0, 70% progress pays 0.42;
+    * mutual death: 1.0 (env 0 shifted; sits between the draw band
+      max 0.70 and the win 2.0 -- a genuine trade outranks any
+      cap draw but not a win);
+    * unfinished (winner -1): 0.0 (env -1 shifted).
+
+    Without `final_max_hp` the fractions are unknowable and the
+    legacy values above stand even under the flag. Strict canonical
+    chain pinned in test_pbrs: win (2.0) > high-progress loss (0.57
+    at 95% progress) > zero-progress stall draw (0.10) >
+    zero-progress death (0.0). The loss and cap-draw bands still
+    overlap at high progress (a near-kill cap draw approaches
+    0.70, above any loss): the ordering is strict on the canonical
+    scenarios, by design of the stated bands.
     """
     base = terminal_reward(winner, acting_team)
     if final_hp is None or cfg is None:
@@ -1811,10 +1944,233 @@ def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Con
     enemy_partial = jnp.clip(enemy_frac - player_frac, -1.0, 0.0)
     partial = jnp.where(jnp.asarray(acting_team) == 0,
                         player_partial, enemy_partial)
-    return jnp.where(cap_draw, partial, base).astype(jnp.float32)
+    legacy = jnp.where(cap_draw, partial, base).astype(jnp.float32)
+    if not pbrs_terminal:
+        return legacy
+    # PBRS terminal ordering (see docstring): progress-scaled loss and
+    # cap-draw bands; wins, mutual death and unfinished horizons keep
+    # the env base exactly.
+    acting = jnp.asarray(acting_team)
+    winner_arr = jnp.asarray(winner)
+    acting_alive = jnp.where(acting == 0, player_alive, enemy_alive)
+    opp_alive = jnp.where(acting == 0, enemy_alive, player_alive)
+    opp_frac = jnp.where(acting == 0, enemy_frac, player_frac)
+    elim_loss = ((winner_arr == 0) | (winner_arr == 1)) & (winner_arr != acting) \
+        & opp_alive & ~acting_alive
+    progress = jnp.float32(1.0) - opp_frac
+    loss_value = jnp.float32(0.6) * progress
+    cap_value = jnp.float32(0.10) + jnp.float32(0.6) * progress
+    # +1 shift (see docstring): win 2.0, mutual death 1.0, unfinished
+    # 0.0 fall out of the env base; only cap/loss use the bands above.
+    shifted_base = base + jnp.float32(1.0)
+    return jnp.where(cap_draw, cap_value,
+                     jnp.where(elim_loss, loss_value,
+                               shifted_base)).astype(jnp.float32)
 
 
-def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Array]:
+def _pbrs_gamma(team, done_before, sequential: bool):
+    """Per-transition discount gamma_t [T,B] (boundary-only discount).
+
+    Legacy team mode: 0.99 on every step (0.99**120 ~ 0.30 over a
+    maximal 120-step team-mode episode). Sequential mode: 0.99 only
+    where the acting team flips between step t and t+1 (a team-turn
+    boundary, read straight off the traj `team` sequence), 1.0 on
+    intra-turn micro-steps -- a naive per-micro-step 0.99 would give
+    0.99**1200 ~ 5.7e-6 and crush the terminal signal. Both modes
+    therefore discount the terminal reward by the same ~0.30 over a
+    maximal episode (<=120 flips / <=120 steps)."""
+    team = jnp.asarray(team)
+    if not sequential:
+        return jnp.full(team.shape, jnp.float32(PBRS_GAMMA_STEP),
+                        dtype=jnp.float32)
+    is_team0 = team == 0
+    flip_next = jnp.concatenate(
+        [is_team0[1:] != is_team0[:-1],
+         jnp.zeros((1,) + team.shape[1:], dtype=bool)], axis=0) \
+        if team.shape[0] else jnp.zeros_like(is_team0)
+    return jnp.where(flip_next, jnp.float32(PBRS_GAMMA_STEP),
+                     jnp.float32(1.0)).astype(jnp.float32)
+
+
+def _pbrs_shaping_rewards(phi, team, done_before, learned=None, gamma=1.0,
+                          phi_comp=None):
+    """PBRS shaping rewards F_t [T,B], acting-team relative.
+
+    F_t = gamma_t * Phi_{a_t}(s_{t+1}) - Phi_{a_t}(s_t), where a_t is
+    step t's acting team and Phi_a is that team's asymmetric
+    potential. With `phi_comp` [T,B,4] both frames are rebuilt from
+    components (done rows read potential 0); without it, `phi` is the
+    team-0 scalar and the team-1 frame falls back to its negation
+    (hand-built fixtures only -- real collectors stamp components).
+    The next potential is pinned to 0 beyond an episode end: the row
+    after a done row, and the sentinel past the last row, both read 0
+    regardless of any padding stored there. Hence at gamma=1 for a
+    single-acting-team episode the rewards telescope exactly:
+    sum_t F_t = -Phi(s_0). At the boundary discount they telescope
+    only approximately, by design. Zero on done rows and on
+    non-learned (opponent) transitions -- shaping crosses no done or
+    opponent gap."""
+    phi = jnp.asarray(phi, dtype=jnp.float32)
+    team = jnp.asarray(team)
+    done_before = jnp.asarray(done_before, dtype=bool)
+    if phi.shape[0] == 0:
+        return jnp.zeros_like(phi)
+    if phi_comp is not None:
+        phi0, phi1 = _potentials_from_components(
+            jnp.asarray(phi_comp, dtype=jnp.float32))
+    else:
+        phi0 = phi
+        phi1 = -phi
+    phi0 = jnp.where(done_before, jnp.float32(0.0), phi0)
+    phi1 = jnp.where(done_before, jnp.float32(0.0), phi1)
+    is0 = team == 0
+    phi_t = jnp.where(is0, phi0, phi1)
+    tail = jnp.zeros((1,) + phi.shape[1:], dtype=phi.dtype)
+    phi0_next = jnp.concatenate([phi0[1:], tail], axis=0)
+    phi1_next = jnp.concatenate([phi1[1:], tail], axis=0)
+    next_done = jnp.concatenate(
+        [done_before[1:],
+         jnp.ones((1,) + done_before.shape[1:], dtype=bool)], axis=0)
+    phi0_next = jnp.where(next_done, jnp.float32(0.0), phi0_next)
+    phi1_next = jnp.where(next_done, jnp.float32(0.0), phi1_next)
+    phi_next = jnp.where(is0, phi0_next, phi1_next)
+    gamma_t = jnp.asarray(gamma, dtype=jnp.float32)
+    rewards = gamma_t * phi_next - phi_t
+    rewards = jnp.where(done_before, jnp.float32(0.0), rewards)
+    if learned is not None:
+        rewards = jnp.where(jnp.asarray(learned, dtype=bool),
+                            rewards, jnp.float32(0.0))
+    return rewards.astype(jnp.float32)
+
+
+def _pbrs_gae_returns(phi, value, team, done_before, learned, terminal_ret,
+                      lam: float = 0.95, sequential: bool = False,
+                      phi_comp=None):
+    """GAE returns ret_t = A_t + V_t [T,B] for the PBRS path (mandatory
+    lambda < 1: lambda=1 Monte-Carlo would telescope the shaping
+    rewards away into a constant -Phi(s_0) offset on every return).
+
+    The recursion runs over ACTIVE LEARNED steps only
+    (`learned & ~done_before`): intervening enemy micro-steps are
+    folded into the preceding learned transition s_t -> s_{next
+    learned} -- its shaping reads Phi at the next learned pre-state
+    (enemy damage during the gap included), its discount is the
+    product of the per-original-step boundary gammas over the gap,
+    and lambda decays once per learned step, never across padding
+    or enemy turns. The acting-relative shifted terminal reward is
+    injected once at the last learned step of each episode segment,
+    where F = -Phi(s_last) exactly (terminal potential Phi(s_term)
+    = 0 by construction, never gamma*Phi(s_term) with a nonzero raw
+    terminal potential). delta_t = r_t + gamma_fold * V(s_{next
+    learned}) - V(s_t) is formed in the fixed team-0 frame -- r, V
+    and A are sign-flipped by `team[t]`, so V bootstraps in step t's
+    frame across team flips (self-play) -- and the recursion is cut
+    at every episode end: done rows reset the carry, so no advantage
+    mass leaks across a `done_before` boundary. Non-learned and done
+    rows emit ret=0 (masked out of the loss regardless)."""
+    phi = jnp.asarray(phi, dtype=jnp.float32)
+    value = jnp.asarray(value, dtype=jnp.float32)
+    team = jnp.asarray(team)
+    done_before = jnp.asarray(done_before, dtype=bool)
+    learned = jnp.asarray(learned, dtype=bool)
+    terminal_ret = jnp.asarray(terminal_ret, dtype=jnp.float32)
+    if phi.shape[0] == 0:
+        return jnp.zeros_like(phi)
+    sign = jnp.where(team == 0, jnp.float32(1.0), jnp.float32(-1.0))
+    gamma_t = _pbrs_gamma(team, done_before, sequential)
+    if phi_comp is not None:
+        phi0, phi1 = _potentials_from_components(
+            jnp.asarray(phi_comp, dtype=jnp.float32))
+    else:
+        phi0, phi1 = phi, -phi
+    phi0 = jnp.where(done_before, jnp.float32(0.0), phi0)
+    phi1 = jnp.where(done_before, jnp.float32(0.0), phi1)
+    is0 = team == 0
+    phi_act = jnp.where(is0, phi0, phi1)  # Phi_{a_t}(s_t) per row
+    v0 = sign * value                     # value in team-0 frame
+    active = learned & (~done_before)
+    lam_f = jnp.float32(lam)
+    zero_b = jnp.zeros_like(v0[0])
+    one_b = jnp.ones_like(v0[0])
+
+    def _step(carry, xs):
+        adv_next, val_next, phi0_next, phi1_next, gam_prod, has_next = carry
+        (v_t0, phi0_t, phi1_t, phi_t_act, term_t, gam_t, sign_t,
+         is0_t, active_t, done_t) = xs
+        # Folded discount to the next active step: this row's own
+        # gamma times the product accumulated over enemy rows
+        # between here and that step (reverse-accumulated below).
+        gam_fold = gam_t * gam_prod
+        phi_next_act = jnp.where(is0_t, phi0_next, phi1_next)
+        shaping = jnp.where(has_next,
+                            gam_fold * phi_next_act - phi_t_act,
+                            -phi_t_act)  # terminal: F = -Phi(s_last)
+        reward_act = jnp.where(has_next, shaping, shaping + term_t)
+        delta = sign_t * reward_act \
+            + jnp.where(has_next, gam_fold * val_next,
+                        jnp.float32(0.0)) - v_t0
+        adv = delta + jnp.where(has_next,
+                                gam_fold * lam_f * adv_next,
+                                jnp.float32(0.0))
+        ret_out = jnp.where(active_t, sign_t * (adv + v_t0),
+                            jnp.float32(0.0))
+        new_adv = jnp.where(done_t, zero_b,
+                            jnp.where(active_t, adv, adv_next))
+        new_val = jnp.where(done_t, zero_b,
+                            jnp.where(active_t, v_t0, val_next))
+        new_phi0 = jnp.where(done_t, zero_b,
+                             jnp.where(active_t, phi0_t, phi0_next))
+        new_phi1 = jnp.where(done_t, zero_b,
+                             jnp.where(active_t, phi1_t, phi1_next))
+        new_gam = jnp.where(done_t, one_b,
+                            jnp.where(active_t, one_b, gam_prod * gam_t))
+        new_has = jnp.where(done_t, jnp.zeros_like(has_next),
+                            jnp.where(active_t,
+                                      jnp.ones_like(has_next), has_next))
+        return (new_adv, new_val, new_phi0, new_phi1, new_gam,
+                new_has), ret_out
+
+    xs = (v0[::-1], phi0[::-1], phi1[::-1], phi_act[::-1],
+          terminal_ret[::-1], gamma_t[::-1], sign[::-1], is0[::-1],
+          active[::-1], done_before[::-1])
+    init = (zero_b, zero_b, zero_b, zero_b, one_b,
+            jnp.zeros_like(v0[0], dtype=bool))
+    if jax is not None:
+        _, ret_rev = jax.lax.scan(_step, init, xs)
+    else:
+        carry = init
+        rows = []
+        for i in range(xs[0].shape[0]):
+            carry, row = _step(carry, tuple(x[i] for x in xs))
+            rows.append(row)
+        ret_rev = jnp.stack(rows, axis=0) if rows else v0
+    return ret_rev[::-1].astype(jnp.float32)
+
+
+def prepare_batch(traj: Dict[str, jax.Array], cfg: Config,
+                  pbrs=None, gae_lambda=None) -> Dict[str, jax.Array]:
+    """Flatten a rollout trajectory for `make_loss` (unchanged).
+
+    Flag OFF (default; `pbrs` resolves from `cfg.pbrs` when a caller
+    carries it there): returns are the legacy terminal broadcast from
+    `shaped_terminal_reward`, bit-identical to the pre-PBRS code for
+    every trajectory, phi or not -- existing pin suites pass
+    unchanged. Flag ON (`--pbrs`): returns are `_pbrs_gae_returns`
+    computed pre-flatten (mandatory GAE lambda in [0.90, 0.95],
+    default 0.95; boundary-only discount from `_pbrs_gamma` keyed on
+    `cfg.sequential_casts`) and emitted into the same flat["ret"],
+    with the shaped terminal reward carrying the PBRS terminal
+    ordering; `make_loss` (adv = ret - value, normalized) is
+    untouched. A PBRS trajectory without a stamped `phi` reads
+    Phi=0 (GAE over the terminal reward only); `phi_comp`, when
+    stamped, supersedes the scalar for the asymmetric potential."""
+    if pbrs is None:
+        pbrs = bool(getattr(cfg, "pbrs", False))
+    if pbrs:
+        gae_lambda = _validate_pbrs_flags(
+            gae_lambda if gae_lambda is not None
+            else getattr(cfg, "gae_lambda", PBRS_LAMBDA_DEFAULT))
+    sequential = bool(getattr(cfg, "sequential_casts", False))
     if traj["team"].ndim == 3:
         # pmap trajectory: [D,T,B,...]. Each device owns one D slice and its own
         # T*B transitions, so the loss and gradient run per device and are
@@ -1823,7 +2179,8 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
         flat = {}
         for key, value in traj.items():
             if key.startswith("final_") or key in (
-                    "winner", "team", "done_before", "learned", "sim_steps"):
+                    "winner", "team", "done_before", "learned", "sim_steps",
+                    "phi", "phi_comp"):
                 continue
             flat[key] = _merge_time_device(value)
         winner = jnp.broadcast_to(traj["winner"][:, None, :], (D, T, B))
@@ -1841,9 +2198,35 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
         final_erosion_total = traj.get("final_erosion_total")
         if final_erosion_total is not None:
             final_erosion_total = final_erosion_total[:, None, :, :]
-        ret = shaped_terminal_reward(
+        terminal_ret = shaped_terminal_reward(
             winner, team, final_hp, cfg, final_max_hp=final_max_hp,
-            final_erosion_total=final_erosion_total).reshape(D, T * B)
+            final_erosion_total=final_erosion_total,
+            pbrs_terminal=bool(pbrs))
+        if pbrs:
+            # Pre-flatten GAE over [D,T,B]: transpose to [T, D*B] columns
+            # (each (device, board) column is an independent episode),
+            # run the recursion, transpose back -- mirrors the pmap
+            # merge above without leaking phi into the flat batch.
+            phi_p = traj.get("phi")
+            if phi_p is None:
+                phi_p = jnp.zeros((D, T, B), dtype=jnp.float32)
+            comp_p = traj.get("phi_comp")
+
+            def _tb(x):
+                return jnp.transpose(x, (1, 0, 2)).reshape(T, D * B)
+
+            def _tb4(x):
+                return jnp.transpose(x, (1, 0, 2, 3)).reshape(T, D * B, 4)
+
+            ret_tb = _pbrs_gae_returns(
+                _tb(phi_p), _tb(traj["value"]), _tb(team),
+                _tb(traj["done_before"]), _tb(traj["learned"]),
+                _tb(terminal_ret), lam=gae_lambda, sequential=sequential,
+                phi_comp=None if comp_p is None else _tb4(comp_p))
+            ret = jnp.transpose(
+                ret_tb.reshape(T, D, B), (1, 0, 2)).reshape(D, T * B)
+        else:
+            ret = terminal_ret.reshape(D, T * B)
         learned = _merge_time_device(traj["learned"])
         valid = (~_merge_time_device(traj["done_before"])) & learned
         flat["ret"] = ret
@@ -1854,7 +2237,7 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
     T, B = traj["team"].shape
     flat = {}
     for key, value in traj.items():
-        if key.startswith("final_"):
+        if key.startswith("final_") or key in ("phi", "phi_comp"):
             continue
         if key in ("obs", "glob", "amask"):
             flat[key] = value.reshape((T * B,) + value.shape[2:])
@@ -1879,9 +2262,20 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config) -> Dict[str, jax.Arra
     final_erosion_total = traj.get("final_erosion_total")
     if final_erosion_total is not None:
         final_erosion_total = final_erosion_total[None, :, :]
-    ret = shaped_terminal_reward(
+    terminal_ret = shaped_terminal_reward(
         winner, team, final_hp, cfg, final_max_hp=final_max_hp,
-        final_erosion_total=final_erosion_total).reshape(T * B)
+        final_erosion_total=final_erosion_total, pbrs_terminal=bool(pbrs))
+    if pbrs:
+        phi_s = traj.get("phi")
+        if phi_s is None:
+            phi_s = jnp.zeros((T, B), dtype=jnp.float32)
+        ret = _pbrs_gae_returns(
+            phi_s, traj["value"], team, traj["done_before"],
+            traj["learned"], terminal_ret,
+            lam=gae_lambda, sequential=sequential,
+            phi_comp=traj.get("phi_comp")).reshape(T * B)
+    else:
+        ret = terminal_ret.reshape(T * B)
     learned = traj["learned"].reshape(T * B)
     valid = (~traj["done_before"]).reshape(T * B) & learned
     flat["ret"] = ret
@@ -1963,6 +2357,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                  sequential_casts=bool(getattr(args, "sequential", False)),
                  stochastic_damage=bool(getattr(args, "stochastic_damage", False)),
                  dest_cell=bool(getattr(args, "dest_cell", False)))
+    if bool(getattr(args, "pbrs", False)):
+        _validate_pbrs_flags(getattr(args, "gae_lambda", PBRS_LAMBDA_DEFAULT))
     eval_boards_mid = _resolve_eval_boards_mid(args)
     length = 2 * cfg.max_rounds
     if cfg.sequential_casts:
@@ -2298,7 +2694,9 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                            jax.random.split(k_roll, n_dev))
         else:
             traj = rollout(params, train_state0, train_tables, k_roll)
-        batch = prepare_batch(traj, cfg)
+        batch = prepare_batch(
+            traj, cfg, pbrs=bool(getattr(args, "pbrs", False)),
+            gae_lambda=getattr(args, "gae_lambda", PBRS_LAMBDA_DEFAULT))
         # Per-minibatch losses stay on device and are stacked below: one
         # host sync per iteration (the mean over the stacked array) instead
         # of a float() per minibatch step, which also blocked the async
@@ -2641,6 +3039,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dest-cell", action="store_true",
                    help="dest-cell head + decode (grid specs only; "
                         "inert on pairwise corpora)")
+    p.add_argument("--pbrs", action="store_true",
+                   help="PBRS + GAE training returns: per-step shaping "
+                        "from the collector phi stamps plus the PBRS "
+                        "terminal ordering injected once at episode "
+                        "end; off (default) reproduces the legacy "
+                        "terminal broadcast bit-identically")
+    p.add_argument("--gae-lambda", type=float, default=0.95,
+                   help="GAE lambda under --pbrs, must be in "
+                        "[0.90, 0.95] (GAE is mandatory: lambda=1 "
+                        "telescopes the shaping away). Discount is "
+                        "boundary-only and mode-derived, not a flag")
     p.add_argument("--stochastic-damage", action="store_true",
                    help="sample dice damage in step (needs spell_dmg_min/max tables)")
     p.add_argument("--max-rounds", type=int, default=60,
