@@ -485,5 +485,482 @@ class ResetWhereProbeTests(unittest.TestCase):
                                       np.asarray(extra))
 
 
+# --- S2 unified collector body (w51-unifieds2) ----------------------
+# Appended classes only; S0 pins above are untouched. Fixtures mirror
+# _golden_rollout's setup (TABLE_KEYS tables, sequential, hidden=8
+# layers=0 params PRNGKey(0)) with per-test table mutations; every
+# expected array below was probed at base f3d17797 on the stated seeds.
+
+
+def _uni_setup(batch=2, allies=1, enemies=1, spells=2, casts=4,
+               first_team=0, spec_hp=None, ap=1.0, dmg=10.0, rmax=9.0,
+               rmin=0.0, ap_max=3.0, dist_val=1.0, limit_cast_turn=None):
+    """Unified-collector fixture: (cfg, tables_j, state0, params) with the
+    golden setup shape. `limit_cast_turn` adds the LIMIT_TABLES bundle
+    (env.py) with spell_max_cast_turn pinned per spell."""
+    import jax
+    import jax.numpy as jnp
+    from combat.encounter import env, model, train
+
+    n = allies + enemies
+    tables = {k: np.zeros((batch, n, spells), dtype=np.float32)
+              for k in train.TABLE_KEYS}
+    tables["spell_ap"][:] = ap
+    tables["spell_damage"][:] = dmg
+    tables["spell_rmax"][:] = rmax
+    tables["spell_rmin"][:] = rmin
+    tables["spell_ally"] = np.zeros((batch, n, spells), dtype=bool)
+    tables["spell_element"] = np.zeros((batch, n, spells), dtype=np.int32)
+    if limit_cast_turn is not None:
+        from combat.encounter.env import LIMIT_TABLES
+        for k in LIMIT_TABLES:
+            tables[k] = np.zeros((batch, n, spells), dtype=np.float32)
+        tables["spell_max_cast_turn"][:] = float(limit_cast_turn)
+    cfg = Config(allies=allies, enemies=enemies, spells=spells,
+                 max_rounds=60, sequential_casts=True,
+                 casts_per_turn=casts)
+    hp_arr = (jnp.full((batch, n), 100.0) if spec_hp is None
+              else jnp.asarray(spec_hp, dtype=jnp.float32))
+    spec = {
+        "hp": hp_arr,
+        "max_hp": jnp.full((batch, n), 100.0),
+        "ap_max": jnp.full((batch, n), ap_max),
+        "mp_max": jnp.full((batch, n), 3.0),
+        "power": jnp.zeros((batch, n)),
+        "res": jnp.zeros((batch, n, 5)),
+        "dist": jnp.full((batch, n), dist_val),
+        "initiative": jnp.zeros((batch, n)),
+        "alive": jnp.ones((batch, n), dtype=bool),
+        "first_team": jnp.full((batch,), first_team, dtype=np.int32),
+    }
+    tables_j = {k: jnp.asarray(v) for k, v in tables.items()}
+    state0 = env.initial_state(spec, tables_j, cfg)
+    obs0, glob0, _ = env.observe(state0, tables_j, cfg)
+    params = model.init_params(jax.random.PRNGKey(0), obs0.shape[-1],
+                               glob0.shape[-1], cfg, hidden=8, layers=0)
+    return cfg, tables_j, state0, params
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedResetWhereTests(unittest.TestCase):
+    """Production `_reset_where`: done board takes tray dynamics, live
+    board is byte-identical carry on every key (S0 fixture reused)."""
+
+    def test_done_row_tray_live_row_untouched(self):
+        import jax.numpy as jnp
+        from combat.encounter import train
+
+        tray, stepped, _tables = _damaging_pairwise(steps=2)
+        got = train._reset_where(stepped, tray,
+                                 jnp.asarray([True, False]))
+        _assert_same_keys(self, stepped, got, "production reset_where")
+        for key in tray:
+            if key in _STATIC_EXCLUDE:
+                np.testing.assert_array_equal(
+                    np.asarray(got[key]), np.asarray(stepped[key]),
+                    err_msg=key)
+            else:
+                np.testing.assert_array_equal(
+                    np.asarray(got[key])[0], np.asarray(tray[key])[0],
+                    err_msg=f"done row {key!r}")
+                # Unfinished board: state untouched by the reset.
+                np.testing.assert_array_equal(
+                    np.asarray(got[key])[1], np.asarray(stepped[key])[1],
+                    err_msg=f"live row {key!r}")
+        self.assertEqual([100.0, 100.0, 100.0, 100.0],
+                         np.asarray(got["hp"])[0].tolist())
+        self.assertEqual([0.0, 0.0, 0.0, 2.0],
+                         np.asarray(got["erosion_total"])[1].tolist())
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedAutoResetTests(unittest.TestCase):
+    """Finished board resets in place (tray phi_comp / obs on the next
+    row, cum-eroded back to 0); the live board's episode runs on."""
+
+    def test_finished_board_resets_live_board_untouched(self):
+        import jax
+        import jax.numpy as jnp
+        from combat.encounter import env, train
+
+        cfg, tables, state0, params = _uni_setup(
+            casts=2, spec_hp=[[15.0, 100.0], [100.0, 100.0]])
+        # Ally pass-only (99 AP); the heuristic enemy (10 dmg, 2 casts)
+        # kills board 0's 15-hp ally inside the first enemy turn.
+        tables = dict(tables)
+        tables["spell_ap"] = tables["spell_ap"].at[:, 0, :].set(99.0)
+        _roll, chunked, _pmap = train.make_rollout(
+            cfg, 4, opponent="heuristic", unified=True, pbrs=True)
+        traj = chunked(params, state0, tables, jax.random.PRNGKey(1234))
+        self.assertEqual([[False, False], [True, False],
+                          [False, False], [True, False]],
+                         np.asarray(traj["seg_end"]).tolist())
+        self.assertEqual([[-1, -1], [1, -1], [-1, -1], [1, -1]],
+                         np.asarray(traj["seg_winner"]).tolist())
+        self.assertEqual([2, 0], np.asarray(traj["episodes_done"]).tolist())
+        # Zero-progress elimination loss under PBRS ordering is exactly
+        # 0.6 * (1 - enemy_frac) = 0.0 (enemy never took a hit).
+        self.assertEqual([[0.0, 0.0]] * 4,
+                         np.asarray(traj["seg_term"]).tolist())
+        tray_phi = train._phi_components_from_state(state0, cfg)
+        # Board 0, row 2 on: fresh tray episode -- phi_comp identical to
+        # the tray's, cum-eroded exactly 0, obs identical to tray obs
+        # (hp restored to tray), while board 1 carries its damage and
+        # erosion forward untouched by board 0's resets.
+        np.testing.assert_array_equal(np.asarray(traj["phi_comp"])[2, 0],
+                                      np.asarray(tray_phi)[0])
+        self.assertEqual(0.0, float(np.asarray(traj["phi_comp"])[2, 0, 2]))
+        self.assertEqual(0.0, float(np.asarray(traj["phi_comp"])[2, 0, 3]))
+        obs_tray, _g, _a = env.observe(state0, tables, cfg)
+        # (1e-6, not bitwise: in-scan jit vs eager observe reorder ulps.)
+        np.testing.assert_allclose(np.asarray(traj["obs"])[2, 0],
+                                   np.asarray(obs_tray)[0],
+                                   atol=1e-6, rtol=0)
+        np.testing.assert_allclose(
+            np.asarray(traj["phi_comp"])[3, 1],
+            np.array([0.721649, 1.0, 0.03, 0.0], dtype=np.float32),
+            atol=1e-6, rtol=0)
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedEnemyRowsTests(unittest.TestCase):
+    """No enemy rows stamped: every row learned/ally, and the ally pass
+    row spanning learn->enemy->learn stamps flips == 2 exactly.
+    Length=4 with horizon=6 also pins the horizon override."""
+
+    def test_enemy_turn_absorbed_flips_two(self):
+        import jax
+        from combat.encounter import train
+
+        cfg, tables, state0, params = _uni_setup()
+        tables = dict(tables)
+        tables["spell_ap"] = tables["spell_ap"].at[:, 0, :].set(99.0)
+        tables["spell_ap"] = tables["spell_ap"].at[:, 1, :].set(1.0)
+        tables["spell_damage"] = tables["spell_damage"].at[:, 1, :].set(5.0)
+        _roll, chunked, _pmap = train.make_rollout(
+            cfg, 4, opponent="heuristic", unified=True, horizon=6,
+            pbrs=True)
+        traj = chunked(params, state0, tables, jax.random.PRNGKey(1234))
+        self.assertEqual((6, 2), np.asarray(traj["team"]).shape)
+        self.assertEqual([[True, True]] * 6,
+                         np.asarray(traj["learned"]).tolist())
+        self.assertEqual([[0, 0]] * 6, np.asarray(traj["team"]).tolist())
+        self.assertEqual([[False, False]] * 6,
+                         np.asarray(traj["done_before"]).tolist())
+        self.assertEqual([[0, 0], [2, 2], [0, 0], [2, 2], [0, 0], [2, 2]],
+                         np.asarray(traj["flips"]).tolist())
+        self.assertEqual([[False, False]] * 6,
+                         np.asarray(traj["seg_end"]).tolist())
+        self.assertEqual([0, 0], np.asarray(traj["episodes_done"]).tolist())
+        self.assertEqual((2,), np.asarray(traj["boot_value"]).shape)
+        self.assertEqual((2, 4), np.asarray(traj["boot_phi_comp"]).shape)
+        self.assertEqual([0, 0], np.asarray(traj["boot_team"]).tolist())
+        self.assertTrue(np.all(np.isfinite(np.asarray(traj["boot_value"]))))
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedPrefixTerminalTests(unittest.TestCase):
+    """Enemy opens (first_team=1) and kills the sole ally before any
+    learned row: terminal-only rows (learned=False, seg_end, enemy-frame
+    win seg_term=2.0), finite dummies, GAE ret=0 end-to-end."""
+
+    def _traj(self, reset_state=None):
+        import jax
+        from combat.encounter import train
+
+        cfg, tables, state0, params = _uni_setup(
+            casts=2, first_team=1,
+            spec_hp=[[5.0, 100.0], [5.0, 100.0]])
+        factory_kw = ({} if reset_state is None
+                      else {"reset_state": reset_state})
+        _roll, chunked, _pmap = train.make_rollout(
+            cfg, 99, opponent="heuristic", unified=True, horizon=3,
+            pbrs=True, **factory_kw)
+        return cfg, chunked(params, state0, tables,
+                            jax.random.PRNGKey(5)), tables, state0
+
+    def test_terminal_only_rows_and_zero_returns(self):
+        from combat.encounter import train
+
+        cfg, traj, _tables, _state0 = self._traj()
+        self.assertEqual([[False, False]] * 3,
+                         np.asarray(traj["learned"]).tolist())
+        self.assertEqual([[True, True]] * 3,
+                         np.asarray(traj["seg_end"]).tolist())
+        self.assertEqual([[True, True]] * 3,
+                         np.asarray(traj["done_before"]).tolist())
+        self.assertEqual([[0, 0]] * 3, np.asarray(traj["flips"]).tolist())
+        self.assertEqual([[1, 1]] * 3,
+                         np.asarray(traj["seg_winner"]).tolist())
+        # PBRS win for the acting (enemy) frame: shifted base 2.0.
+        np.testing.assert_allclose(np.asarray(traj["seg_term"]),
+                                   np.full((3, 2), 2.0, dtype=np.float32),
+                                   atol=1e-6, rtol=0)
+        self.assertTrue(np.all(np.isfinite(np.asarray(traj["obs"]))))
+        self.assertTrue(np.all(np.isfinite(np.asarray(traj["value"]))))
+        self.assertTrue(np.all(np.isfinite(np.asarray(traj["logp"]))))
+        self.assertEqual([3, 3], np.asarray(traj["episodes_done"]).tolist())
+        self.assertEqual([1, 1], np.asarray(traj["boot_team"]).tolist())
+        # Post-scan carry is the reset tray: ally frac 5/100, ero 0.
+        np.testing.assert_allclose(
+            np.asarray(traj["boot_phi_comp"])[:, 0],
+            np.full((2,), 0.05, dtype=np.float32), atol=1e-6, rtol=0)
+        np.testing.assert_array_equal(
+            np.asarray(traj["boot_phi_comp"])[:, 2:],
+            np.zeros((2, 2), dtype=np.float32))
+        # S1 prepare path end-to-end: hand expectation is ret=0 on every
+        # row (terminal-only rows are inactive; GAE cuts carry there)
+        # and no valid rows at all.
+        flat = train.prepare_batch(traj, cfg, pbrs=True)
+        np.testing.assert_array_equal(np.asarray(flat["ret"]),
+                                      np.zeros((6,), dtype=np.float32))
+        self.assertEqual(0, int(np.asarray(flat["valid"]).sum()))
+
+    def test_explicit_reset_tray_is_threaded(self):
+        import jax.numpy as jnp
+        from combat.encounter import env
+
+        cfg, tables, state0, _params = _uni_setup(
+            casts=2, first_team=1,
+            spec_hp=[[5.0, 100.0], [5.0, 100.0]])
+        # Alt tray: same board with ally hp 20. The dummy row stamps and
+        # boot_phi_comp must read the threaded tray (0.20), not state0.
+        alt_spec_hp = jnp.asarray([[20.0, 100.0], [20.0, 100.0]])
+        alt_state0 = dict(state0)
+        alt_state0["hp"] = alt_spec_hp
+        alt_tray = env.initial_state(
+            {"hp": alt_spec_hp,
+             "max_hp": state0["max_hp"], "ap_max": state0["ap_max"],
+             "mp_max": state0["mp_max"], "power": state0["power"],
+             "res": state0["res"], "dist": state0["dist"],
+             "initiative": state0["initiative"],
+             "alive": state0["alive"],
+             "first_team": state0["acting_team"]},
+            tables, cfg)
+        _cfg, traj, _t, _s = self._traj(reset_state=alt_tray)
+        np.testing.assert_allclose(
+            np.asarray(traj["boot_phi_comp"])[:, 0],
+            np.full((2,), 0.20, dtype=np.float32), atol=1e-6, rtol=0)
+        np.testing.assert_allclose(
+            np.asarray(traj["phi_comp"])[:, :, 0],
+            np.full((3, 2), 0.20, dtype=np.float32), atol=1e-6, rtol=0)
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedBootstrapTests(unittest.TestCase):
+    """Unfinished horizon: boot stamps present, and prepare/GAE
+    bootstraps the last row from V(s_T) + Phi(s_T) (hand formula),
+    which differs from the no-boot terminal path."""
+
+    def test_unfinished_horizon_bootstraps(self):
+        import jax
+        from combat.encounter import train
+
+        cfg, tables, state0, params = _uni_setup()
+        tables = dict(tables)
+        tables["spell_ap"] = tables["spell_ap"].at[:, 0, :].set(99.0)
+        tables["spell_damage"] = tables["spell_damage"].at[:, 1, :].set(5.0)
+        _roll, chunked, _pmap = train.make_rollout(
+            cfg, 99, opponent="heuristic", unified=True, horizon=4,
+            pbrs=True)
+        traj = chunked(params, state0, tables, jax.random.PRNGKey(1234))
+        self.assertEqual([[False, False]] * 4,
+                         np.asarray(traj["seg_end"]).tolist())
+        self.assertEqual([0, 0], np.asarray(traj["boot_team"]).tolist())
+        self.assertTrue(np.all(np.isfinite(np.asarray(traj["boot_value"]))))
+        self.assertEqual([[0, 0], [2, 2], [0, 0], [2, 2]],
+                         np.asarray(traj["flips"]).tolist())
+        # Hand last-row GAE (team 0 throughout, sign +1): the transition
+        # spans flips[-1] team boundaries into s_T, so
+        #   delta = gamma*Phi0(s_T) - Phi0(s_last)   (shaping, seg_term 0)
+        #           + gamma*V(s_T) - V(s_last)
+        #   ret   = delta + V(s_last)
+        phi0_last, _phi1_last = train._potentials_from_components(
+            np.asarray(traj["phi_comp"])[-1])
+        phi0_boot, _phi1_boot = train._potentials_from_components(
+            np.asarray(traj["boot_phi_comp"]))
+        gamma = (np.float32(0.99)
+                 ** np.asarray(traj["flips"])[-1].astype(np.float32))
+        hand = ((gamma * phi0_boot - phi0_last)
+                + gamma * np.asarray(traj["boot_value"]))
+        flat = train.prepare_batch(traj, cfg, pbrs=True)
+        ret = np.asarray(flat["ret"]).reshape(4, 2)
+        np.testing.assert_allclose(ret[-1], hand, atol=1e-6, rtol=0)
+        # The no-boot (terminal) path on the identical trajectory must
+        # differ materially on the last row -- bootstrap, not terminal.
+        traj_nb = {k: v for k, v in traj.items()
+                   if k not in ("boot_value", "boot_team", "boot_phi_comp")}
+        flat_nb = train.prepare_batch(traj_nb, cfg, pbrs=True)
+        ret_nb = np.asarray(flat_nb["ret"]).reshape(4, 2)
+        self.assertGreater(float(np.max(np.abs(ret[-1] - ret_nb[-1]))), 0.1)
+        self.assertTrue(np.all(np.isfinite(ret_nb)))
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedSelfPlayTests(unittest.TestCase):
+    """opponent="self": no absorption -- enemy-team rows are learned
+    rows and flips come only from the learned micro (max 1)."""
+
+    def test_self_play_no_absorption(self):
+        import jax
+        import jax.numpy as jnp
+        from combat.encounter import train
+
+        cfg, tables, state0, params = _uni_setup()
+        tables = dict(tables)
+        tables["spell_ap"] = jnp.full_like(tables["spell_ap"], 99.0)
+        _roll, chunked, _pmap = train.make_rollout(
+            cfg, 6, opponent="self", unified=True, pbrs=True)
+        traj = chunked(params, state0, tables, jax.random.PRNGKey(1234))
+        self.assertEqual([[0, 0], [0, 0], [1, 1], [1, 1], [0, 0], [0, 0]],
+                         np.asarray(traj["team"]).tolist())
+        self.assertEqual([[True, True]] * 6,
+                         np.asarray(traj["learned"]).tolist())
+        self.assertEqual([[0, 0], [1, 1], [0, 0], [1, 1], [0, 0], [1, 1]],
+                         np.asarray(traj["flips"]).tolist())
+        self.assertLessEqual(int(np.asarray(traj["flips"]).max()), 1)
+        self.assertEqual([1, 1], np.asarray(traj["boot_team"]).tolist())
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedMaxEnemyTurnTests(unittest.TestCase):
+    """Max-length enemy turn: limit-table board (spell_max_cast_turn=2,
+    move + 2 casts + pass per enemy) drives a legacy enemy run of
+    exactly ENEMY_BOUND=8 micros; the unified absorb completes it
+    (flips==2, no truncation, acting back to ally for the next row)."""
+
+    def test_bound_length_enemy_turn_absorbed(self):
+        import jax
+        import jax.numpy as jnp
+        from combat.encounter import train
+
+        cfg, tables, state0, params = _uni_setup(
+            batch=1, enemies=2, casts=2, rmax=2.0, rmin=1.0,
+            ap_max=4.0, dmg=5.0, dist_val=5.0, limit_cast_turn=2)
+        tables = dict(tables)
+        tables["spell_ap"] = tables["spell_ap"].at[:, 0, :].set(99.0)
+        bound = train._enemy_absorb_bound(cfg)
+        self.assertEqual(2 * (2 + 2), bound)
+        # Legacy fixed rollout: longest consecutive enemy-team run.
+        legacy_roll, _c, _p = train.make_rollout(
+            cfg, 30, opponent="heuristic")
+        legacy = legacy_roll(params, state0, tables,
+                             jax.random.PRNGKey(1234))
+        run = worst = 0
+        for t in np.asarray(legacy["team"])[:, 0].tolist():
+            run = run + 1 if t == 1 else 0
+            worst = max(worst, run)
+        self.assertEqual(bound, worst)
+        # Unified: the same turns absorb whole (flips 2 on pass rows).
+        _roll, chunked, _pmap = train.make_rollout(
+            cfg, 4, opponent="heuristic", unified=True, pbrs=True)
+        traj = chunked(params, state0, tables, jax.random.PRNGKey(1234))
+        self.assertEqual([[0]] * 4, np.asarray(traj["team"]).tolist())
+        self.assertEqual([[True]] * 4,
+                         np.asarray(traj["learned"]).tolist())
+        self.assertEqual([[0], [2], [0], [2]],
+                         np.asarray(traj["flips"]).tolist())
+        self.assertEqual([[False]] * 4,
+                         np.asarray(traj["seg_end"]).tolist())
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedPmapTests(unittest.TestCase):
+    """pmap unified: tray sharded beside state in run_chunk in_axes,
+    boot stamps per shard, prepare pmap path agrees with single."""
+
+    def test_pmap_unified_matches_single(self):
+        import jax
+        from combat.encounter import train
+
+        cfg, tables, state0, params = _uni_setup()
+        tables = dict(tables)
+        tables["spell_ap"] = tables["spell_ap"].at[:, 0, :].set(99.0)
+        tables["spell_damage"] = tables["spell_damage"].at[:, 1, :].set(5.0)
+        _roll, chunked, pmap_chunked = train.make_rollout(
+            cfg, 99, opponent="heuristic", unified=True, horizon=4,
+            pbrs=True)
+        traj = chunked(params, state0, tables, jax.random.PRNGKey(1234))
+        single_ret = np.asarray(
+            train.prepare_batch(traj, cfg, pbrs=True)["ret"]).reshape(4, 2)
+        n_dev = int(jax.device_count())
+        shard = lambda x: np.broadcast_to(
+            np.asarray(x)[None, ...], (n_dev,) + np.asarray(x).shape)
+        state0_d = jax.tree_util.tree_map(shard, state0)
+        tables_d = jax.tree_util.tree_map(shard, tables)
+        key_d = jax.random.split(jax.random.PRNGKey(1234), n_dev)
+        trajp = pmap_chunked(params, state0_d, tables_d, key_d)
+        self.assertEqual((n_dev, 4, 2), np.asarray(trajp["team"]).shape)
+        self.assertEqual((n_dev, 4, 2), np.asarray(trajp["flips"]).shape)
+        self.assertEqual((n_dev, 2), np.asarray(trajp["boot_value"]).shape)
+        self.assertEqual((n_dev, 2, 4),
+                         np.asarray(trajp["boot_phi_comp"]).shape)
+        self.assertEqual((n_dev, 2),
+                         np.asarray(trajp["episodes_done"]).shape)
+        flatp = train.prepare_batch(trajp, cfg, pbrs=True)
+        retp = np.asarray(flatp["ret"]).reshape(n_dev, 4, 2)
+        # Device 0 shard runs the identical single-device trajectory
+        # (same key split[0] == PRNGKey(1234)'s first split child is NOT
+        # assumed; compare against a fresh chunked run on split[0]).
+        traj0 = chunked(params, state0, tables, key_d[0])
+        ret0 = np.asarray(
+            train.prepare_batch(traj0, cfg, pbrs=True)["ret"]).reshape(4, 2)
+        np.testing.assert_allclose(retp[0], ret0, atol=1e-6, rtol=0)
+        # And single-device prepare agrees on the shared seed path's
+        # last-row bootstrap magnitude (finite, seg-free).
+        self.assertTrue(np.all(np.isfinite(single_ret)))
+
+
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedTokenBootTests(unittest.TestCase):
+    """Token mode: tok_* rows stamp as legacy and boot_value comes from
+    the token forward on state_T (finite), flips stay micro-local."""
+
+    def test_token_unified_boot(self):
+        import jax
+        from combat.encounter import model2, train
+
+        cfg, tables, state0, _params = _uni_setup()
+        params = model2.init_params(jax.random.PRNGKey(0), cfg,
+                                    d_model=16, layers=0)
+        _roll, chunked, _pmap = train.make_rollout(
+            cfg, 3, opponent="self", token_model=True, unified=True,
+            pbrs=True)
+        traj = chunked(params, state0, tables, jax.random.PRNGKey(1))
+        self.assertEqual((3, 2, 2, 42), np.asarray(traj["tok_actor"]).shape)
+        self.assertEqual([[True, True]] * 3,
+                         np.asarray(traj["learned"]).tolist())
+        self.assertLessEqual(int(np.asarray(traj["flips"]).max()), 1)
+        self.assertEqual((2,), np.asarray(traj["boot_value"]).shape)
+        self.assertTrue(np.all(np.isfinite(np.asarray(traj["boot_value"]))))
+        self.assertEqual((2, 4), np.asarray(traj["boot_phi_comp"]).shape)
+        # prepare_batch consumes the token unified trajectory (tok_*
+        # flatten beside obs, unified stamps excluded) without error.
+        from combat.encounter import train as _train
+        flat = _train.prepare_batch(traj, cfg, pbrs=True)
+        self.assertEqual((6, 2, 42), np.asarray(flat["tok_actor"]).shape)
+
+
+class UnifiedFlagOffTests(unittest.TestCase):
+    """Flag-off identity surface: the S0 golden fixture carries no
+    unified stamps (legacy key set byte-identical)."""
+
+    def test_flag_off_no_unified_stamps(self):
+        traj = _golden_rollout()
+        for key in ("flips", "seg_end", "seg_term", "seg_winner",
+                    "boot_value", "boot_phi_comp", "boot_team",
+                    "episodes_done"):
+            self.assertNotIn(key, traj)
+
+
 if __name__ == "__main__":
     unittest.main()
