@@ -1125,5 +1125,47 @@ class UnifiedZeroCostBoundTests(unittest.TestCase):
         self.assertEqual(bound, traced)
 
 
+@unittest.skipUnless(enc_backend.HAS_JAX and not enc_backend.FORCE_NUMPY,
+                     "needs the jax backend (CPU jax is enough)")
+class UnifiedNoEnemyFallbackBoundTests(unittest.TestCase):
+    """No-enemy fallback (w51-unifieds2fix3 reviewer counterexample):
+    enemies=1, team=[[0,0]], costs=[[0,1],[0,1]],
+    caps=[[2,2],[2,2]], ap_max=12. The 0-cost slots carry finite
+    caps, so the host allows: budget_max=0 (no enemy rows) -> AP
+    term ceil(0/1)=0, finite-sum 4 -> bound 1*(2+4)=6. Pre-fix the
+    traced twin selected over enemy rows only (min_pos=inf,
+    limit_bound=0 -> bound 2), understating the host. Shapes add
+    the batch dim existing fixtures drive ((1,2,2) tables); values
+    are exact."""
+
+    def test_no_enemy_fallback_traced_matches_host(self):
+        import jax
+        import jax.numpy as jnp
+        from combat.encounter import train
+
+        cfg = Config(allies=1, enemies=1, spells=2)
+        tray = {
+            "ap_max": jnp.full((1, 2), 12.0),
+            "team": jnp.zeros((1, 2), dtype=jnp.int32),
+        }
+        tables = {
+            "spell_ap": jnp.asarray([[[0.0, 1.0], [0.0, 1.0]]],
+                                    dtype=jnp.float32),
+            "spell_max_cast_turn": jnp.asarray(
+                [[[2.0, 2.0], [2.0, 2.0]]], dtype=jnp.float32),
+        }
+        host = train._enemy_absorb_bound(cfg, tray, tables)
+        self.assertEqual(6, host)
+        traced = int(np.asarray(
+            train._traced_enemy_absorb_bound(cfg, tray, tables)))
+        self.assertEqual(6, traced)
+        scanned = int(np.asarray(jax.jit(
+            lambda tr, ta: train._scan_enemy_bound(cfg, tr, ta))(
+                tray, tables)))
+        self.assertEqual(6, scanned)
+        self.assertEqual(host, traced)
+        self.assertEqual(host, scanned)
+
+
 if __name__ == "__main__":
     unittest.main()

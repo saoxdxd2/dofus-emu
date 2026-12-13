@@ -1813,7 +1813,11 @@ def _traced_enemy_absorb_bound(cfg: Config, tray, tables):
     budget/min-positive derivation) and >= the finite-sum candidate
     when every enemy cap is finite, so traced bound >= host bound
     (pinned equal on the zero-cost-capped positive control). The
-    `max(ap_bound, finite_sum)` semantics are otherwise unchanged."""
+    no-enemy fallback mirrors the host (w51-unifieds2fix3): when
+    `jnp.any(enemy)` is false the min-positive / finite-cap
+    selections use an all-ones effective mask while the AP budget
+    stays 0. The `max(ap_bound, finite_sum)` semantics are otherwise
+    unchanged."""
     enemies = int(cfg.enemies)
     if enemies <= 0:
         return jnp.int32(0)
@@ -1826,13 +1830,21 @@ def _traced_enemy_absorb_bound(cfg: Config, tray, tables):
         enemy = jnp.asarray(tray["team"]) == 1
     else:
         enemy = jnp.ones_like(ap_max, dtype=bool)
-    budget_max = jnp.maximum(
-        jnp.max(jnp.where(enemy, budget, jnp.float32(-1.0))), 0.0)
+    any_enemy = jnp.any(enemy)
+    # Host no-enemy fallback (w51-unifieds2fix3): min-positive and
+    # finite-cap selections run over ALL rows when no enemy row is
+    # present, while the AP budget stays 0 in that case.
+    effective = jnp.where(any_enemy, enemy, jnp.ones_like(enemy))
+    budget_max = jnp.where(
+        any_enemy,
+        jnp.maximum(
+            jnp.max(jnp.where(enemy, budget, jnp.float32(-1.0))), 0.0),
+        jnp.float32(0.0))
     casts = jnp.zeros((), dtype=jnp.float32)
     if "spell_ap" in tables:
         costs = jnp.asarray(tables["spell_ap"], dtype=jnp.float32)
         min_pos = jnp.min(jnp.where(
-            enemy[..., None] & (costs > 0), costs, jnp.inf))
+            effective[..., None] & (costs > 0), costs, jnp.inf))
         ap_casts = jnp.where(
             jnp.isfinite(min_pos),
             jnp.ceil(budget_max / jnp.where(min_pos > 0, min_pos, 1.0)),
@@ -1841,10 +1853,10 @@ def _traced_enemy_absorb_bound(cfg: Config, tray, tables):
     if "spell_max_cast_turn" in tables:
         caps = jnp.asarray(tables["spell_max_cast_turn"], dtype=jnp.float32)
         finite_actor = jnp.all(
-            jnp.where(enemy[..., None], caps > 0, True), axis=-1)
+            jnp.where(effective[..., None], caps > 0, True), axis=-1)
         limit_sum = jnp.sum(jnp.where(caps > 0, caps, 0.0), axis=-1)
         limit_bound = jnp.max(jnp.where(
-            finite_actor & enemy, limit_sum, 0.0))
+            finite_actor & effective, limit_sum, 0.0))
         casts = jnp.maximum(casts, limit_bound)
     return (enemies * (2 + casts)).astype(jnp.int32)
 
