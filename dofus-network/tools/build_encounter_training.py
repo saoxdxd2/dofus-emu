@@ -622,7 +622,7 @@ def main() -> int:
                         # them, keeping loss memory flat);
                         # DOFUS_TRAIN_DEVICES kill-switch overrides/clamps.
                         "--devices", _train_devices(), "--max-rounds", "60",
-                        "--sequential", "--stochastic-damage"]
+                        "--sequential", "--stochastic-damage", "--gather-active"]
                 if current_init is not None:
                     argv += ["--init", str(current_init)]
                 # Oversampling (DESIGN §5): attempt>=2 on the same tier
@@ -791,7 +791,7 @@ def main() -> int:
                     "--patience-evals", "3",
                     "--max-minutes", os.environ.get("DOFUS_BOSS_MINUTES", "25"),
                     "--devices", _train_devices(), "--max-rounds", "60",
-                    "--sequential", "--stochastic-damage"]
+                    "--sequential", "--stochastic-damage", "--gather-active"]
             if boss_init is not None:
                 argv += ["--init", str(boss_init)]
             _kits = _find_kits()
