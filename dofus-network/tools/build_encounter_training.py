@@ -60,6 +60,14 @@ MODULES = [
     ("combat.encounter.grid_arenas", ROOT / "combat" / "encounter" / "grid_arenas.py"),
     ("combat.encounter.env", ROOT / "combat" / "encounter" / "env.py"),
     ("combat.encounter.model", ROOT / "combat" / "encounter" / "model.py"),
+    # Token model behind train.py --token-model (default off): mechanics
+    # before tokens (kill-gate derivation imports it lazily), tokens
+    # before model2 (feature widths), both before train (top-level
+    # imports). Entry argv/template unchanged: default renders train
+    # the legacy net exactly as before.
+    ("combat.encounter.mechanics", ROOT / "combat" / "encounter" / "mechanics.py"),
+    ("combat.encounter.tokens", ROOT / "combat" / "encounter" / "tokens.py"),
+    ("combat.encounter.model2", ROOT / "combat" / "encounter" / "model2.py"),
     ("combat.encounter.heuristic", ROOT / "combat" / "encounter" / "heuristic.py"),
     ("combat.encounter.opponent_empirical", ROOT / "combat" / "encounter" / "opponent_empirical.py"),
     # checkpoint before train: train.py imports dest_cell_from_payload at

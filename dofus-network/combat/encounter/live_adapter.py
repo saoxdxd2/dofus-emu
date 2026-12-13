@@ -57,7 +57,8 @@ from combat.encounter.mechanics import (BUFF_EFFECT_IDS,  # noqa: E402
                                         resolve_executed_effects_framed,
                                         shield_points_for_effects,
                                         splash_columns_for_effects,
-                                        telezone_columns_for_effects)  # noqa: E402
+                                        telezone_columns_for_effects,
+                                        zone_radius_of)  # noqa: E402
 
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 # effect_id -> element index, per combat/duel.py EFFECT_BY_ELEMENT order
@@ -1538,6 +1539,160 @@ def _roll_mean(effect: dict) -> float:
     return float(effect.get("value") or 0.0) + (lo + hi) / 2.0
 
 
+# Living Aura family (effects 3055-3079; env AURA_* block): one scalar
+# kind slot per cast plus the spawn's priced ring payload. Kind codes
+# are env's `_AK_*` values (1 spawn ... 9 dispel); 3059 is the area
+# spec riding a spawn (never a kind op of its own) and 3077 ("Changes
+# an Aura's effects") has no env kind and no shipped row. One-slot
+# precedent (teleport/zone/state): the LAST kind-op row wins for
+# kind/duration, the last 3059 row wins for radius/stride/blocks and
+# the last 3061 row for delta -- multi-op rows (13573 carries 3069
+# then 3065) lump to their last op, the telezone residual shape.
+AURA_KIND_BY_EFFECT = {3055: 1.0, 3057: 1.0, 3061: 2.0, 3063: 3.0,
+                       3065: 4.0, 3067: 5.0, 3069: 6.0, 3073: 7.0,
+                       3075: 8.0, 3079: 9.0}
+AURA_SPAWN_EFFECTS = frozenset({3055, 3057})
+# Element badges carried as 950 states on spawn rows, mapped to env
+# element indices (ELEMENTS order): verified over spells.jsonl --
+# every 1334 row's damage lines are 98 (air, idx 4), every 1335 row's
+# are 96 (water, idx 3), every 1336 row's are 97 (earth, idx 1).
+AURA_STATE_ELEM = {1334: 4.0, 1335: 3.0, 1336: 1.0}
+# Heal payload ids beyond `HEAL_EFFECTS`: the elemental/best-element
+# "HP restored" variants from class_Effects (3005 air / 3007 water /
+# 3009 earth / 3011 neutral / 3013 best) plus 407 (same "(HP restored)"
+# wording as 81/143). Only ever priced at an aura ring position --
+# the row's own `heal` column keeps the `HEAL_EFFECTS` reading.
+AURA_HEAL_EFFECTS = HEAL_EFFECTS | {407, 3005, 3007, 3009, 3011, 3013}
+
+
+def _aura_roll_ev(effect: dict) -> float:
+    """forceMinMax EV of one aura payload effect (jsonl snake_case).
+
+    Mirrors `mechanics._shield_base_roll` exactly: `value + (lo+hi)/2`
+    with `hi == lo` when the side is 0 (a fixed roll), sentinel rows
+    (`lo >= 10000 or hi >= 100000`) pricing 0 like `_price_effects`.
+    """
+    lo = float(effect.get("dice_num") or 0.0)
+    hi = float(effect.get("dice_side") or 0.0)
+    if lo >= 10000 or hi >= 100000:
+        return 0.0
+    return float(effect.get("value") or 0.0) + (lo + (hi if hi > 0 else lo)) / 2.0
+
+
+def _aura_columns_for_effects(effects, caster_level=None,
+                              caster_max_hp=None) -> Dict[str, object]:
+    """Living Aura scalars + priced ring vectors for one level's effects.
+
+    Scalars (env `spell_aura_*`, kind/radius/... columns): kind from
+    `AURA_KIND_BY_EFFECT` (last op wins), radius = the 3059 zone size
+    verbatim (`zone_radius_of`, `C4` -> 4.0), stride = 3059 `dice_num`,
+    blocks = 3059 `value`, delta = 3061 signed `dice_num`, duration =
+    the winning kind-op row's own `duration` verbatim (shipped spawns
+    carry 0 = permanent as spawned), spell = 0.0 (no aura effect
+    carries a payload spell ref; env reads the cast spell itself).
+    Elem (env index 0..4, aura rows only -- ordinary rows read the
+    neutral 0.0 the env never consults at kind 0), first sourced
+    hit wins: 3063 `dice_num`
+    when in 0..4 (shipped 1 earth / 3 water / 4 air, agreeing with
+    each row's own damage lines), else the 950 element badge
+    (`AURA_STATE_ELEM`), else the dominant damage line's element
+    (`EFFECT_ELEMENT`, e.g. the 3055 fire rows carry no badge), else
+    neutral 0.0 -- never a guessed element.
+
+    Ring vectors (length = this list's length, zero-based at payload
+    effect positions): priced only on a spawn row carrying a 3059
+    spec, at the client positions `p = 1 + zoneSize + stride*b` for
+    `b < blocks` (script.js:87699-702; env `_aura_fire` re-indexes
+    the same way). Damage-family effects (`EFFECT_ELEMENT`, the
+    `_damage_effects_from` set -- 1200 best-element stays 0 per the
+    row-build rule, no caster-stat channel) price `_aura_roll_ev`
+    into `aura_ring_dmg[p]`; shield effects price through
+    `shield_points_for_effects` (flat `_shield_base_roll`, %HP/%level
+    at the caller's caster ctx else 0) and heal-family effects
+    (`AURA_HEAL_EFFECTS`) price `_aura_roll_ev` into
+    `aura_ring_heal[p]`; everything else prices 0. Crit lines are
+    not blended (shield/heal precedent; every shipped spawn level
+    carries crit probability 0 and no crit list). The list priced is
+    the caller's (exec-expanded in `mechanic_columns_jsonl`): shipped
+    spawns carry no 792/1160 riders, so expanded == shipped order.
+    """
+    effs = [e for e in (effects or []) if isinstance(e, dict)]
+    out: Dict[str, object] = {
+        "aura_kind": 0.0, "aura_radius": 0.0, "aura_delta": 0.0,
+        "aura_elem": 0.0, "aura_spell": 0.0, "aura_duration": 0.0,
+        "aura_stride": 0.0, "aura_blocks": 0.0,
+        "aura_ring_dmg": [0.0] * len(effs),
+        "aura_ring_heal": [0.0] * len(effs)}
+    area = None
+    spawn_seen = False
+    aura_seen = False
+    elem_3063 = None
+    elem_state = None
+    for effect in effs:
+        eid = int(effect.get("effect_id") or -1)
+        if eid in AURA_KIND_BY_EFFECT:
+            aura_seen = True
+            out["aura_kind"] = AURA_KIND_BY_EFFECT[eid]
+            out["aura_duration"] = float(effect.get("duration") or 0.0)
+            if eid in AURA_SPAWN_EFFECTS:
+                spawn_seen = True
+        if eid == 3059:
+            aura_seen = True
+            area = effect
+        elif eid == 3061:
+            out["aura_delta"] = float(effect.get("dice_num") or 0.0)
+        elif eid == 3063:
+            dn = int(effect.get("dice_num") or 0)
+            elem_3063 = float(dn) if 0 <= dn <= 4 else None
+        elif eid == 950:
+            badge = AURA_STATE_ELEM.get(int(effect.get("value") or 0))
+            if badge is not None:
+                elem_state = badge
+    if area is not None:
+        out["aura_radius"] = float(zone_radius_of(area))
+        out["aura_stride"] = float(area.get("dice_num") or 0.0)
+        out["aura_blocks"] = float(area.get("value") or 0.0)
+    if not aura_seen:
+        pass  # elem is aura-row carriage only (zone_elem precedent)
+    elif elem_3063 is not None:
+        out["aura_elem"] = elem_3063
+    elif elem_state is not None:
+        out["aura_elem"] = elem_state
+    else:
+        best_ev, best_elem = -1.0, 0.0
+        for effect in effs:
+            eid = int(effect.get("effect_id") or -1)
+            if eid not in EFFECT_ELEMENT:
+                continue
+            if not ((effect.get("dice_num") or 0)
+                    or (effect.get("dice_side") or 0)):
+                continue
+            ev = _aura_roll_ev(effect)
+            if ev > best_ev:
+                best_ev, best_elem = ev, float(EFFECT_ELEMENT[eid])
+        out["aura_elem"] = best_elem
+    if spawn_seen and area is not None:
+        ring_dmg = out["aura_ring_dmg"]
+        ring_heal = out["aura_ring_heal"]
+        zone_size = int(out["aura_radius"])
+        stride = int(out["aura_stride"])
+        for b in range(max(int(out["aura_blocks"]), 0)):
+            p = 1 + zone_size + stride * b
+            if not 0 <= p < len(effs):
+                continue
+            effect = effs[p]
+            eid = int(effect.get("effect_id") or -1)
+            if eid in EFFECT_ELEMENT:
+                if (effect.get("dice_num") or 0) or (effect.get("dice_side") or 0):
+                    ring_dmg[p] += _aura_roll_ev(effect)
+            elif eid in SHIELD_EFFECTS:
+                ring_heal[p] += shield_points_for_effects(
+                    [effect], caster_level, caster_max_hp)
+            elif eid in AURA_HEAL_EFFECTS:
+                ring_heal[p] += _aura_roll_ev(effect)
+    return out
+
+
 def _mechanic_vocab():
     """`MechanicVocabulary` from the repo's synced `class_Effects` table."""
     import json as _json
@@ -1581,7 +1736,13 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
     (the row builders pass the levels-table resolver there, separate
     from `level_resolver` because their rows arrive exec-expanded and
     re-expanding them here would double-count every rider), else
-    through `level_resolver`, else payload damage prices 0.
+    through `level_resolver`, else payload damage prices 0. The
+    Living Aura family rides it too (`aura_kind`/`aura_radius`/
+    `aura_delta`/`aura_elem`/`aura_spell`/`aura_duration`/
+    `aura_stride`/`aura_blocks` scalars plus the priced
+    `aura_ring_dmg`/`aura_ring_heal` vectors -- see
+    `_aura_columns_for_effects`; the row-only `aura` flag above is
+    telezone carriage and stays).
     With `level_resolver`, 792/1160 riders inline first, so an executed
     level's kill/push/ap/mp/state columns price on the parent row. State
     attribution is lumped (see `_expanded_level_row`): a 792 exec-caster
@@ -1611,7 +1772,12 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "zone_shape": 0.0,
            "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
            "zone_endturn": 0.0, "zone_duration": 0.0, "zone_elem": 0.0,
-           "aura": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
+           "aura": 0.0,
+           "aura_kind": 0.0, "aura_radius": 0.0, "aura_delta": 0.0,
+           "aura_elem": 0.0, "aura_spell": 0.0, "aura_duration": 0.0,
+           "aura_stride": 0.0, "aura_blocks": 0.0,
+           "aura_ring_dmg": [], "aura_ring_heal": [],
+           "test_los": 0.0, "cast_in_line": 0.0,
            "cast_in_diagonal": 0.0,
            "buff_duration": 0.0,
            "erosion_pct": 0.0, "erosion_duration": 0.0,
@@ -1667,6 +1833,12 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
     # Damage multipliers (2800s/1171-72) off the same expanded list (see
     # `mechanics.multiplier_columns_for_effects`); same lump residual.
     out.update(multiplier_columns_for_effects(expanded))
+    # Living Aura family off the same expanded list (see
+    # `_aura_columns_for_effects`); ring positions index the expanded
+    # list, which equals the shipped order on every shipped spawn
+    # (no exec riders there -- the telezone lump residual above).
+    out.update(_aura_columns_for_effects(expanded, caster_level,
+                                         caster_max_hp))
     # Cast-geometry carriage (grid-align): the graph level's own
     # need_los/cast_in_line/cast_in_diagonal fields, never effect-priced
     # (see `mechanics.grid_align_columns_for_level`).
@@ -2007,9 +2179,9 @@ def _apply_telezone_columns(row: dict, mech: dict) -> dict:
     `mechanics.telezone_columns_for_effects` in
     `mechanic_columns_jsonl`, trap/glyph payload damage resolved there
     through the levels resolver). `bomb_count` (signed 1190/1191 count)
-    and `aura` (1.0 aura rider present) are row carriage only -- no
-    emission table this wave (see the tables block): the env bomb/aura
-    entities that would consume them are follow-up work. No ally flip:
+    stays row carriage only (no emission table); `aura` (1.0 aura
+    rider present) likewise rides the row beside the aura tables
+    `_apply_aura_columns` stages below. No ally flip:
     teleport/swap/zone masks land on both sides (`a,A` shipped for the
     teleport variants and 400), so the row keeps `spell_row_from_level`'s
     hostile flag exactly as the pre-wave positional rows did.
@@ -2031,6 +2203,33 @@ def _apply_telezone_columns(row: dict, mech: dict) -> dict:
     row["zone_elem"] = float(mech.get("zone_elem", 0.0) or 0.0)
     row["bomb_count"] = float(mech.get("bomb_count", 0.0) or 0.0)
     row["aura"] = float(mech.get("aura", 0.0) or 0.0)
+    return row
+
+
+def _apply_aura_columns(row: dict, mech: dict) -> dict:
+    """Copy the Living Aura scalars + ring vectors onto a build row.
+
+    Callers gate this on `mech_tables=True` only, exactly like the
+    telezone keys above: off, rows carry no aura keys and stay
+    bit-identical. Amounts ride `mech` (priced by
+    `_aura_columns_for_effects` in `mechanic_columns_jsonl`), the ring
+    vectors as plain lists over the level's effect positions (staging
+    pads them to the adapter's widest shipped spawn list). The
+    telezone `aura` flag above stays row carriage beside these.
+    Build_dataset carries no `spell_aura_*` registration on this base
+    (its Touch rows type only the telezone flag) and the serving
+    staging in `plan_value` allocates no aura tables -- both are
+    stated follow-ups outside this wave's write-set, so packs built
+    here consume the tables and those two paths stay aura-inert.
+    """
+    for key in ("aura_kind", "aura_radius", "aura_delta", "aura_elem",
+                "aura_spell", "aura_duration", "aura_stride",
+                "aura_blocks"):
+        row[key] = float(mech.get(key, 0.0) or 0.0)
+    row["aura_ring_dmg"] = [float(v) for v in (mech.get("aura_ring_dmg")
+                                               or [])]
+    row["aura_ring_heal"] = [float(v) for v in (mech.get("aura_ring_heal")
+                                                or [])]
     return row
 
 
@@ -2245,6 +2444,14 @@ MECH_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_test_los", "test_los"),
     ("spell_cast_in_line", "cast_in_line"),
     ("spell_cast_in_diagonal", "cast_in_diagonal"),
+    ("spell_aura_kind", "aura_kind"),
+    ("spell_aura_radius", "aura_radius"),
+    ("spell_aura_delta", "aura_delta"),
+    ("spell_aura_elem", "aura_elem"),
+    ("spell_aura_spell", "aura_spell"),
+    ("spell_aura_duration", "aura_duration"),
+    ("spell_aura_stride", "aura_stride"),
+    ("spell_aura_blocks", "aura_blocks"),
 )
 
 #: Per-element `[B, N, S, 5]` twin of `MECH_TABLE_ROW_KEYS`, same contract.
@@ -2255,6 +2462,15 @@ MECH_ELEM_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
     ("spell_damage_elem", "damage_elem"),
     ("spell_triggered_start_of_turn_elem", "triggered_start_of_turn_elem"),
     ("spell_triggered_end_of_turn_elem", "triggered_end_of_turn_elem"),
+)
+
+#: Aura ring `[B, N, S, R]` twin (R = adapter widest shipped spawn
+#: payload list, see `FightAdapter._aura_ring_r`): same row-key
+#: contract, staged by `build` itself (the vector width is dynamic,
+#: so the scalar/elem serving maps in `plan_value` cannot carry it).
+MECH_RING_TABLE_ROW_KEYS: Tuple[Tuple[str, str], ...] = (
+    ("spell_aura_ring_dmg", "aura_ring_dmg"),
+    ("spell_aura_ring_heal", "aura_ring_heal"),
 )
 
 #: Scalar default for a mech table whose row carries no value. Every column
@@ -2985,6 +3201,19 @@ class FightAdapter:
         global _DAMAGE_GRAPH_CACHE
         if _DAMAGE_GRAPH_CACHE is None:
             _DAMAGE_GRAPH_CACHE = (self.levels, self.monsters)
+        # Aura ring width: the widest shipped spawn payload list
+        # (13 effects over spells.jsonl 3055/3057 levels, verified at
+        # emission time), constant per adapter so every mech pack
+        # stacks at one R. Floor 1 keeps the env ring gather safe on
+        # an aura-free graph; staging truncates longer lists to it.
+        _spawn_lens = [
+            len(lv.get("effects") or [])
+            for lv in self.levels.values()
+            if any(isinstance(e, dict)
+                   and int(e.get("effect_id") or e.get("effectId") or -1)
+                   in AURA_SPAWN_EFFECTS
+                   for e in (lv.get("effects") or []))]
+        self._aura_ring_r = max([1] + _spawn_lens)
 
     def reset_spawn_hp_tracking(self) -> None:
         """Clear this adapter's first-seen-hp dict (new fight)."""
@@ -3052,6 +3281,7 @@ class FightAdapter:
                 _apply_buff_columns(row, mech)
                 _apply_range_columns(row, lv, mech)
                 _apply_telezone_columns(row, mech)
+                _apply_aura_columns(row, mech)
                 _apply_grid_align(row, lv, mech)
                 _apply_limit_columns(row, lv)
                 _apply_family_columns(row, lv, mech, caster_ctx)
@@ -3274,6 +3504,7 @@ class FightAdapter:
                             _apply_buff_columns(row, mech)
                             _apply_range_columns(row, lv, mech)
                             _apply_telezone_columns(row, mech)
+                            _apply_aura_columns(row, mech)
                             _apply_grid_align(row, lv, mech)
                             _apply_limit_columns(row, lv)
                             _apply_family_columns(row, lv, mech, crit_ctx)
@@ -3646,9 +3877,9 @@ class FightAdapter:
             # effect 402), `spell_zone_duration` (that row's own
             # duration verbatim, -1 permanent preserved), and
             # `spell_zone_elem` (payload dominant element index,
-            # ELEMENTS order). `bomb_count`/`aura` carriage stays on
-            # the row only -- no tables this wave (aura emission was
-            # assessed and deferred: see `mechanics` TELEZONE block).
+            # ELEMENTS order). `bomb_count` carriage stays on the
+            # row only (no table); the `aura` flag likewise rides the
+            # row beside the spell_aura_* tables staged below.
             tables["spell_teleport_kind"] = table(
                 "teleport_kind", lambda r: r.get("teleport_kind", 0.0))
             tables["spell_teleport_ref"] = table(
@@ -3691,6 +3922,49 @@ class FightAdapter:
                 "cast_in_line", lambda r: r.get("cast_in_line", 0.0))
             tables["spell_cast_in_diagonal"] = table(
                 "cast_in_diagonal", lambda r: r.get("cast_in_diagonal", 0.0))
+            # Living Aura family (physics-only, `env.AURA_TABLES`:
+            # env consumes them on grid boards, `observe` never emits
+            # them, so width is unchanged). Presence-gated on this
+            # same flag: with `mech_tables=False` none of the ten
+            # keys exist, the env creates no aura state, and the
+            # board is bit-identical to before. Shapes follow env's
+            # gathers: eight scalars `[B, N, S]`, ring vectors
+            # `[B, N, S, R]` padded/truncated to the adapter ring
+            # width (widest shipped spawn payload list, constant per
+            # adapter so generated packs stack across encounters;
+            # longer exec-expanded lists truncate -- shipped spawns
+            # are all within the width).
+            tables["spell_aura_kind"] = table(
+                "aura_kind", lambda r: r.get("aura_kind", 0.0))
+            tables["spell_aura_radius"] = table(
+                "aura_radius", lambda r: r.get("aura_radius", 0.0))
+            tables["spell_aura_delta"] = table(
+                "aura_delta", lambda r: r.get("aura_delta", 0.0))
+            tables["spell_aura_elem"] = table(
+                "aura_elem", lambda r: r.get("aura_elem", 0.0))
+            tables["spell_aura_spell"] = table(
+                "aura_spell", lambda r: r.get("aura_spell", 0.0))
+            tables["spell_aura_duration"] = table(
+                "aura_duration", lambda r: r.get("aura_duration", 0.0))
+            tables["spell_aura_stride"] = table(
+                "aura_stride", lambda r: r.get("aura_stride", 0.0))
+            tables["spell_aura_blocks"] = table(
+                "aura_blocks", lambda r: r.get("aura_blocks", 0.0))
+            _ring_r = int(getattr(self, "_aura_ring_r", 1) or 1)
+
+            def _ring_table(row_key):
+                arr = np.zeros((1, n, cfg.spells, _ring_r),
+                               dtype=np.float32)
+                for ai, rows in slots.items():
+                    for si, r in enumerate(rows):
+                        vec = r.get(row_key) or []
+                        if vec:
+                            arr[0, ai, si, :min(len(vec), _ring_r)] = \
+                                vec[:_ring_r]
+                return arr
+
+            tables["spell_aura_ring_dmg"] = _ring_table("aura_ring_dmg")
+            tables["spell_aura_ring_heal"] = _ring_table("aura_ring_heal")
         _ids = np.full((1, n, cfg.spells), -1, dtype=np.int32)
         for _ai, _rows in slots.items():
             for _si, _r in enumerate(_rows):
