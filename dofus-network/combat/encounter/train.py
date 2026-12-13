@@ -2233,7 +2233,7 @@ def shaped_terminal_reward(winner, acting_team, final_hp=None, cfg: Optional[Con
                                shifted_base)).astype(jnp.float32)
 
 
-def _pbrs_gamma(team, done_before, sequential: bool):
+def _pbrs_gamma(team, done_before, sequential: bool, flips=None):
     """Per-transition discount gamma_t [T,B] (boundary-only discount).
 
     Legacy team mode: 0.99 on every step (0.99**120 ~ 0.30 over a
@@ -2243,11 +2243,24 @@ def _pbrs_gamma(team, done_before, sequential: bool):
     intra-turn micro-steps -- a naive per-micro-step 0.99 would give
     0.99**1200 ~ 5.7e-6 and crush the terminal signal. Both modes
     therefore discount the terminal reward by the same ~0.30 over a
-    maximal episode (<=120 flips / <=120 steps)."""
+    maximal episode (<=120 flips / <=120 steps).
+
+    `flips` (exact per-row acting-team flip stamps from the unified
+    collector, S2): sequential mode ONLY -- gamma = 0.99**flips --
+    so a collected transition spanning a whole absorbed enemy turn
+    (learned micro + enemy micros = 2 flips) discounts exactly
+    0.99**2 instead of relying on the <=1-flip inference above.
+    Chosen semantics: in team mode a stamp is IGNORED and the legacy
+    per-step inference is returned byte-identical (team steps are
+    whole turns, flips are defined only for sequential collected
+    transitions, and train() refuses unified+team in S3 anyway)."""
     team = jnp.asarray(team)
     if not sequential:
         return jnp.full(team.shape, jnp.float32(PBRS_GAMMA_STEP),
                         dtype=jnp.float32)
+    if flips is not None:
+        return (jnp.float32(PBRS_GAMMA_STEP)
+                ** jnp.asarray(flips, dtype=jnp.int32)).astype(jnp.float32)
     is_team0 = team == 0
     flip_next = jnp.concatenate(
         [is_team0[1:] != is_team0[:-1],
@@ -2310,7 +2323,8 @@ def _pbrs_shaping_rewards(phi, team, done_before, learned=None, gamma=1.0,
 
 def _pbrs_gae_returns(phi, value, team, done_before, learned, terminal_ret,
                       lam: float = 0.95, sequential: bool = False,
-                      phi_comp=None):
+                      phi_comp=None, flips=None, seg_end=None,
+                      boot_value=None, boot_team=None, boot_phi_comp=None):
     """GAE returns ret_t = A_t + V_t [T,B] for the PBRS path (mandatory
     lambda < 1: lambda=1 Monte-Carlo would telescope the shaping
     rewards away into a constant -Phi(s_0) offset on every return).
@@ -2332,7 +2346,26 @@ def _pbrs_gae_returns(phi, value, team, done_before, learned, terminal_ret,
     frame across team flips (self-play) -- and the recursion is cut
     at every episode end: done rows reset the carry, so no advantage
     mass leaks across a `done_before` boundary. Non-learned and done
-    rows emit ret=0 (masked out of the loss regardless)."""
+    rows emit ret=0 (masked out of the loss regardless).
+
+    Unified-collector plumbing (all optional, every default None =
+    legacy behavior bit-identical): `flips` feeds `_pbrs_gamma`;
+    `seg_end` [T,B] stamps the LAST row of each segment (on the row,
+    unlike `done_before` which stamps the first row after), so the
+    cut applies to the INBOUND carry at a seg_end row
+    (`has_next &= ~seg_end_t` -- terminal injection via the caller's
+    `terminal_ret` (= seg_term) and no value/advantage look-ahead
+    across the boundary), while the outbound carry to the previous
+    (same-segment) row is preserved; an INACTIVE seg_end row
+    (terminal-only empty segment) additionally resets the outbound
+    carry, exactly like a legacy done row. Bootstrap: when seg_end
+    AND boot_value/boot_team are given, the reverse-scan init per
+    column is `has_next = active[-1] & ~seg_end[-1]`,
+    `val_next = boot_sign*boot_value` (team-0 frame, as `v0` below)
+    and `phi*_next` from `_potentials_from_components(boot_phi_comp)`
+    (zeros when `boot_phi_comp` is None); any boot param absent (or
+    seg_end absent) leaves the init exactly the legacy zeros. Carry
+    shapes stay [B], so the scan stays shape-stable."""
     phi = jnp.asarray(phi, dtype=jnp.float32)
     value = jnp.asarray(value, dtype=jnp.float32)
     team = jnp.asarray(team)
@@ -2342,7 +2375,7 @@ def _pbrs_gae_returns(phi, value, team, done_before, learned, terminal_ret,
     if phi.shape[0] == 0:
         return jnp.zeros_like(phi)
     sign = jnp.where(team == 0, jnp.float32(1.0), jnp.float32(-1.0))
-    gamma_t = _pbrs_gamma(team, done_before, sequential)
+    gamma_t = _pbrs_gamma(team, done_before, sequential, flips=flips)
     if phi_comp is not None:
         phi0, phi1 = _potentials_from_components(
             jnp.asarray(phi_comp, dtype=jnp.float32))
@@ -2357,24 +2390,35 @@ def _pbrs_gae_returns(phi, value, team, done_before, learned, terminal_ret,
     lam_f = jnp.float32(lam)
     zero_b = jnp.zeros_like(v0[0])
     one_b = jnp.ones_like(v0[0])
+    if seg_end is not None:
+        seg_end_b = jnp.asarray(seg_end, dtype=bool)
+        cut_t_all = seg_end_b  # inbound cut at the stamped row itself
+        done_t_all = seg_end_b & (~active)  # outbound reset: inactive only
+    else:
+        cut_t_all = jnp.zeros_like(done_before)
+        done_t_all = done_before
 
     def _step(carry, xs):
         adv_next, val_next, phi0_next, phi1_next, gam_prod, has_next = carry
         (v_t0, phi0_t, phi1_t, phi_t_act, term_t, gam_t, sign_t,
-         is0_t, active_t, done_t) = xs
+         is0_t, active_t, done_t, cut_t) = xs
         # Folded discount to the next active step: this row's own
         # gamma times the product accumulated over enemy rows
         # between here and that step (reverse-accumulated below).
         gam_fold = gam_t * gam_prod
+        # seg_end stamps THIS (segment-last) row: cut the inbound
+        # carry here; legacy cut_t is all-False, so has_eff is
+        # bit-identical to has_next off the unified path.
+        has_eff = has_next & (~cut_t)
         phi_next_act = jnp.where(is0_t, phi0_next, phi1_next)
-        shaping = jnp.where(has_next,
+        shaping = jnp.where(has_eff,
                             gam_fold * phi_next_act - phi_t_act,
                             -phi_t_act)  # terminal: F = -Phi(s_last)
-        reward_act = jnp.where(has_next, shaping, shaping + term_t)
+        reward_act = jnp.where(has_eff, shaping, shaping + term_t)
         delta = sign_t * reward_act \
-            + jnp.where(has_next, gam_fold * val_next,
+            + jnp.where(has_eff, gam_fold * val_next,
                         jnp.float32(0.0)) - v_t0
-        adv = delta + jnp.where(has_next,
+        adv = delta + jnp.where(has_eff,
                                 gam_fold * lam_f * adv_next,
                                 jnp.float32(0.0))
         ret_out = jnp.where(active_t, sign_t * (adv + v_t0),
@@ -2397,9 +2441,22 @@ def _pbrs_gae_returns(phi, value, team, done_before, learned, terminal_ret,
 
     xs = (v0[::-1], phi0[::-1], phi1[::-1], phi_act[::-1],
           terminal_ret[::-1], gamma_t[::-1], sign[::-1], is0[::-1],
-          active[::-1], done_before[::-1])
-    init = (zero_b, zero_b, zero_b, zero_b, one_b,
-            jnp.zeros_like(v0[0], dtype=bool))
+          active[::-1], done_t_all[::-1], cut_t_all[::-1])
+    if (seg_end is not None and boot_value is not None
+            and boot_team is not None):
+        boot_sign = jnp.where(jnp.asarray(boot_team) == 0,
+                              jnp.float32(1.0), jnp.float32(-1.0))
+        val_init = boot_sign * jnp.asarray(boot_value, dtype=jnp.float32)
+        has_init = active[-1] & (~seg_end_b[-1])
+        if boot_phi_comp is not None:
+            phi0_init, phi1_init = _potentials_from_components(
+                jnp.asarray(boot_phi_comp, dtype=jnp.float32))
+        else:
+            phi0_init, phi1_init = zero_b, zero_b
+        init = (zero_b, val_init, phi0_init, phi1_init, one_b, has_init)
+    else:
+        init = (zero_b, zero_b, zero_b, zero_b, one_b,
+                jnp.zeros_like(v0[0], dtype=bool))
     if jax is not None:
         _, ret_rev = jax.lax.scan(_step, init, xs)
     else:
@@ -2510,7 +2567,15 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config,
     the flattened dict untouched, byte-identical to the pre-flag code.
     Flag ON is semantics-identical, not bit-identical: the masked
     reductions in `make_loss` sum over `N_valid` rows instead of
-    `T*B` (float32 reassociation only)."""
+    `T*B` (float32 reassociation only).
+
+    Unified-collector stamps (S1 plumbing; keys absent on every
+    legacy trajectory, so the paths above are untouched): when
+    `seg_term` is present it replaces the shaped winner broadcast
+    as `terminal_ret`, stamp keys (`flips/seg_end/seg_term/
+    seg_winner/boot_*/episodes_done`) are excluded from the flat
+    batch in both paths, and the PBRS call consumes flips/seg_end/
+    boot stamps (pmap via `_tb` transposes / boot reshapes)."""
     if gather_active is None:
         gather_active = bool(getattr(cfg, "gather_active", False))
     if pbrs is None:
@@ -2529,7 +2594,9 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config,
         for key, value in traj.items():
             if key.startswith("final_") or key in (
                     "winner", "team", "done_before", "learned", "sim_steps",
-                    "phi", "phi_comp"):
+                    "phi", "phi_comp", "flips", "seg_end", "seg_term",
+                    "seg_winner", "boot_value", "boot_phi_comp", "boot_team",
+                    "episodes_done"):
                 continue
             flat[key] = _merge_time_device(value)
         winner = jnp.broadcast_to(traj["winner"][:, None, :], (D, T, B))
@@ -2547,10 +2614,15 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config,
         final_erosion_total = traj.get("final_erosion_total")
         if final_erosion_total is not None:
             final_erosion_total = final_erosion_total[:, None, :, :]
-        terminal_ret = shaped_terminal_reward(
-            winner, team, final_hp, cfg, final_max_hp=final_max_hp,
-            final_erosion_total=final_erosion_total,
-            pbrs_terminal=bool(pbrs))
+        if "seg_term" in traj:
+            # Unified stamps: per-segment terminal, already acting-
+            # frame shaped; the legacy winner broadcast is unused.
+            terminal_ret = jnp.asarray(traj["seg_term"], dtype=jnp.float32)
+        else:
+            terminal_ret = shaped_terminal_reward(
+                winner, team, final_hp, cfg, final_max_hp=final_max_hp,
+                final_erosion_total=final_erosion_total,
+                pbrs_terminal=bool(pbrs))
         if pbrs:
             # Pre-flatten GAE over [D,T,B]: transpose to [T, D*B] columns
             # (each (device, board) column is an independent episode),
@@ -2567,11 +2639,28 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config,
             def _tb4(x):
                 return jnp.transpose(x, (1, 0, 2, 3)).reshape(T, D * B, 4)
 
+            def _tb_boot(x):
+                # [D,B] boot stamps -> [D*B] columns, same (d, b)
+                # column order _tb produces ([T, D*B]).
+                return jnp.asarray(x).reshape(D * B)
+
+            def _stamp(x):
+                return None if x is None else _tb(x)
+
+            boot_phi_p = traj.get("boot_phi_comp")
             ret_tb = _pbrs_gae_returns(
                 _tb(phi_p), _tb(traj["value"]), _tb(team),
                 _tb(traj["done_before"]), _tb(traj["learned"]),
                 _tb(terminal_ret), lam=gae_lambda, sequential=sequential,
-                phi_comp=None if comp_p is None else _tb4(comp_p))
+                phi_comp=None if comp_p is None else _tb4(comp_p),
+                flips=_stamp(traj.get("flips")),
+                seg_end=_stamp(traj.get("seg_end")),
+                boot_value=(None if traj.get("boot_value") is None
+                            else _tb_boot(traj["boot_value"])),
+                boot_team=(None if traj.get("boot_team") is None
+                           else _tb_boot(traj["boot_team"])),
+                boot_phi_comp=(None if boot_phi_p is None
+                               else jnp.asarray(boot_phi_p).reshape(D * B, 4)))
             ret = jnp.transpose(
                 ret_tb.reshape(T, D, B), (1, 0, 2)).reshape(D, T * B)
         else:
@@ -2586,7 +2675,10 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config,
     T, B = traj["team"].shape
     flat = {}
     for key, value in traj.items():
-        if key.startswith("final_") or key in ("phi", "phi_comp"):
+        if key.startswith("final_") or key in (
+                "phi", "phi_comp", "flips", "seg_end", "seg_term",
+                "seg_winner", "boot_value", "boot_phi_comp", "boot_team",
+                "episodes_done"):
             continue
         if key in ("obs", "glob", "amask") or key.startswith("tok_"):
             # `tok_*` (token-model trajectories): same leading
@@ -2615,9 +2707,12 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config,
     final_erosion_total = traj.get("final_erosion_total")
     if final_erosion_total is not None:
         final_erosion_total = final_erosion_total[None, :, :]
-    terminal_ret = shaped_terminal_reward(
-        winner, team, final_hp, cfg, final_max_hp=final_max_hp,
-        final_erosion_total=final_erosion_total, pbrs_terminal=bool(pbrs))
+    if "seg_term" in traj:
+        terminal_ret = jnp.asarray(traj["seg_term"], dtype=jnp.float32)
+    else:
+        terminal_ret = shaped_terminal_reward(
+            winner, team, final_hp, cfg, final_max_hp=final_max_hp,
+            final_erosion_total=final_erosion_total, pbrs_terminal=bool(pbrs))
     if pbrs:
         phi_s = traj.get("phi")
         if phi_s is None:
@@ -2626,7 +2721,11 @@ def prepare_batch(traj: Dict[str, jax.Array], cfg: Config,
             phi_s, traj["value"], team, traj["done_before"],
             traj["learned"], terminal_ret,
             lam=gae_lambda, sequential=sequential,
-            phi_comp=traj.get("phi_comp")).reshape(T * B)
+            phi_comp=traj.get("phi_comp"), flips=traj.get("flips"),
+            seg_end=traj.get("seg_end"),
+            boot_value=traj.get("boot_value"),
+            boot_team=traj.get("boot_team"),
+            boot_phi_comp=traj.get("boot_phi_comp")).reshape(T * B)
     else:
         ret = terminal_ret.reshape(T * B)
     learned = traj["learned"].reshape(T * B)

@@ -565,5 +565,241 @@ class CollectorRolloutPhiTest(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(np.asarray(batch["ret"]))))
 
 
+class FlipsGammaPlumbingTest(unittest.TestCase):
+    """S1: exact flip stamps feed gamma = 0.99**flips (sequential)."""
+
+    def test_flips_gamma_pow_and_team_mode_ignored(self):
+        team = np.array([[0], [1], [0]], dtype=np.int32)
+        done = np.zeros((3, 1), dtype=bool)
+        flips = np.array([[2], [0], [1]], dtype=np.int32)
+        gamma = np.asarray(train._pbrs_gamma(team, done, True, flips=flips))
+        np.testing.assert_allclose(gamma.reshape(-1), [0.9801, 1.0, 0.99],
+                                   atol=1e-7)
+        self.assertEqual(np.float32, gamma.dtype)
+        # Chosen semantics: team mode ignores stamps, legacy inference
+        # (0.99/step) returned byte-identical.
+        gamma_team = np.asarray(
+            train._pbrs_gamma(team, done, False, flips=flips))
+        np.testing.assert_array_equal(
+            gamma_team, np.full((3, 1), np.float32(0.99), dtype=np.float32))
+        # flips=None stays the legacy inferred sequence.
+        gamma_leg = np.asarray(train._pbrs_gamma(team, done, True))
+        np.testing.assert_allclose(gamma_leg.reshape(-1),
+                                   [0.99, 0.99, 1.0], atol=1e-7)
+
+    def test_flips_gae_exactly_matches_legacy_folding(self):
+        # Legacy folding fixture (LearnedFoldingTest): enemy row t=1
+        # folds into learned row 0. The collected-only twin (rows
+        # 0,2,3) spans flips=[2,0,0]: gamma_fold(0->next)=0.99**2 is
+        # the f32 product 0.99*0.99 the legacy path accumulates, so
+        # the returns must match EXACTLY (array_equal, no tolerance).
+        phi = LearnedFoldingTest.PHI
+        team = LearnedFoldingTest.TEAM
+        done = LearnedFoldingTest.DONE
+        learned = LearnedFoldingTest.LEARNED
+        zeros5 = np.zeros((5, 1), dtype=np.float32)
+        term5 = np.full((5, 1), 0.42, dtype=np.float32)
+        legacy = np.asarray(train._pbrs_gae_returns(
+            phi, zeros5, team, done, learned, term5,
+            lam=0.95, sequential=True)).reshape(-1)
+        inferred = np.asarray(train._pbrs_gae_returns(
+            phi, zeros5, team, done, learned, term5, lam=0.95,
+            sequential=True,
+            flips=np.array([[1], [1], [0], [0], [0]], dtype=np.int32),
+        )).reshape(-1)
+        np.testing.assert_array_equal(legacy, inferred)
+        collected = np.asarray(train._pbrs_gae_returns(
+            phi[[0, 2, 3]], np.zeros((3, 1), dtype=np.float32),
+            team[[0, 2, 3]], np.zeros((3, 1), dtype=bool),
+            np.ones((3, 1), dtype=bool),
+            np.full((3, 1), 0.42, dtype=np.float32), lam=0.95,
+            sequential=True,
+            flips=np.array([[2], [0], [0]], dtype=np.int32),
+        )).reshape(-1)
+        np.testing.assert_array_equal(legacy[[0, 2, 3]], collected)
+        self.assertAlmostEqual(0.40017, float(collected[0]), places=4)
+
+
+class SegEndBootstrapPlumbingTest(unittest.TestCase):
+    """S1: seg_end cuts inbound carry at the stamped (segment-last)
+    row; boot stamps seed the reverse-scan init on unfinished tails."""
+
+    def _seg_run(self, phi, value, term):
+        return np.asarray(train._pbrs_gae_returns(
+            phi, value, np.zeros((4, 1), dtype=np.int32),
+            np.zeros((4, 1), dtype=bool), np.ones((4, 1), dtype=bool), term,
+            lam=0.95, sequential=True,
+            flips=np.zeros((4, 1), dtype=np.int32),
+            seg_end=np.array([[False], [True], [False], [False]]),
+        )).reshape(-1)
+
+    def test_seg_end_cut_two_segments_hand_computed(self):
+        # Hand-derived (flips=0 -> gamma 1, lambda .95):
+        # seg1 last t1: F=-0.2, R=F+0.42=0.22, A1=0.22 (V=0)
+        # seg1 t0: F=0.2-0=0.2, A0=0.2+0.95*0.22=0.409
+        # seg2 values are junk (5,7) and must not leak into seg1.
+        ret = self._seg_run(
+            np.array([[0.0], [0.2], [0.5], [0.9]], dtype=np.float32),
+            np.array([[0.0], [0.0], [5.0], [7.0]], dtype=np.float32),
+            np.array([[0.0], [0.42], [0.0], [0.10]], dtype=np.float32))
+        self.assertAlmostEqual(0.409, float(ret[0]), places=5)
+        self.assertAlmostEqual(0.22, float(ret[1]), places=5)
+        # Invariance: arbitrary segment-2 phi/value/terminal junk
+        # leaves segment-1 rows bit-identical.
+        junk = self._seg_run(
+            np.array([[0.0], [0.2], [9.0], [9.0]], dtype=np.float32),
+            np.array([[0.0], [0.0], [99.0], [99.0]], dtype=np.float32),
+            np.array([[0.0], [0.42], [0.0], [9.0]], dtype=np.float32))
+        np.testing.assert_array_equal(ret[:2], junk[:2])
+
+    def test_segment_internal_propagation_survives_cut(self):
+        # The cut is inbound at t1; A1 must still fold into A0
+        # (asserted 0.409 above, which includes 0.95*0.22). If the
+        # outbound carry were zeroed at seg_end, A0 would be 0.2.
+        ret = self._seg_run(
+            np.array([[0.0], [0.2], [0.5], [0.9]], dtype=np.float32),
+            np.zeros((4, 1), dtype=np.float32),
+            np.array([[0.0], [0.42], [0.0], [0.10]], dtype=np.float32))
+        self.assertGreater(float(ret[0]), 0.40)
+
+    def _boot_run(self, seg_end, term_last, boot=True, team0=True):
+        kw = {}
+        if boot:
+            kw = dict(boot_value=np.array([2.0], dtype=np.float32),
+                      boot_team=np.array([0 if team0 else 1],
+                                         dtype=np.int32),
+                      boot_phi_comp=np.array([[1.0, 0.5, 0.0, 0.0]],
+                                             dtype=np.float32))
+        return np.asarray(train._pbrs_gae_returns(
+            np.array([[0.1], [0.2], [0.3]], dtype=np.float32),
+            np.array([[0.0], [0.0], [0.4]], dtype=np.float32),
+            np.zeros((3, 1), dtype=np.int32), np.zeros((3, 1), dtype=bool),
+            np.ones((3, 1), dtype=bool),
+            np.array([[0.0], [0.0], [term_last]], dtype=np.float32),
+            lam=0.95, sequential=True,
+            flips=np.array([[0], [0], [1]], dtype=np.int32),
+            seg_end=seg_end, **kw)).reshape(-1)
+
+    def test_bootstrap_unfinished_last_row_hand_computed(self):
+        # Phi0_boot = 0.4*(1-0.5)-0.15*0-0 = 0.2, gamma_fold=0.99.
+        # delta_last = 0.99*(boot 2.0 + 0.2) - 0.3 - v=0.4 -> 1.478;
+        # ret_last = delta + v = 0.99*2.2 - 0.3 = 1.878.
+        ret = self._boot_run(np.zeros((3, 1), dtype=bool), 0.0)
+        self.assertAlmostEqual(1.878, float(ret[2]), places=5)
+        # No boot stamps: legacy zero init, terminal-form last row.
+        plain = self._boot_run(np.zeros((3, 1), dtype=bool), 0.0,
+                               boot=False)
+        self.assertAlmostEqual(-0.3, float(plain[2]), places=5)
+
+    def test_bootstrap_ignored_when_finished_exactly(self):
+        seg = np.array([[False], [False], [True]])
+        with_boot = self._boot_run(seg, 0.42, boot=True)
+        no_boot = self._boot_run(seg, 0.42, boot=False)
+        np.testing.assert_array_equal(with_boot, no_boot)
+        # F_last + term = -0.3 + 0.42.
+        self.assertAlmostEqual(0.12, float(with_boot[2]), places=5)
+
+    def test_bootstrap_team1_frame_sign(self):
+        # Single team-1 row: phi_act=-0.3 (negation fallback),
+        # Phi1_boot = -0.15*0.5 = -0.075, boot_sign=-1 (team-0 frame
+        # val_next=-2). Acting-frame ret = 0.99*(2.0-0.075)+0.3.
+        ret = np.asarray(train._pbrs_gae_returns(
+            np.array([[0.3]], dtype=np.float32),
+            np.array([[0.4]], dtype=np.float32),
+            np.array([[1]], dtype=np.int32), np.zeros((1, 1), dtype=bool),
+            np.ones((1, 1), dtype=bool), np.zeros((1, 1), dtype=np.float32),
+            lam=0.95, sequential=True,
+            flips=np.array([[1]], dtype=np.int32),
+            seg_end=np.zeros((1, 1), dtype=bool),
+            boot_value=np.array([2.0], dtype=np.float32),
+            boot_team=np.array([1], dtype=np.int32),
+            boot_phi_comp=np.array([[1.0, 0.5, 0.0, 0.0]],
+                                  dtype=np.float32))).reshape(-1)
+        self.assertAlmostEqual(2.20575, float(ret[0]), places=5)
+
+
+_STAMP_KEYS = ("flips", "seg_end", "seg_term", "seg_winner", "boot_value",
+               "boot_phi_comp", "boot_team", "episodes_done")
+
+
+def _stamped(traj, pmap=False):
+    if not pmap:
+        seg_end = np.zeros((3, 2), dtype=bool)
+        seg_end[-1] = True  # finished: boot stamps must be ignored
+        seg_term = np.array([[0, 0], [0, 0], [0.42, 0.10]],
+                            dtype=np.float32)
+        traj.update({
+            "flips": np.zeros((3, 2), dtype=np.int32), "seg_end": seg_end,
+            "seg_term": seg_term,
+            "seg_winner": np.full((3, 2), -1, dtype=np.int32),
+            "boot_value": np.zeros(2, dtype=np.float32),
+            "boot_team": np.zeros(2, dtype=np.int32),
+            "boot_phi_comp": np.zeros((2, 4), dtype=np.float32),
+            "episodes_done": np.zeros(2, dtype=np.int32)})
+        return traj
+    seg_end = np.zeros((2, 3, 2), dtype=bool)
+    seg_end[:, -1] = True
+    traj.update({
+        "flips": np.zeros((2, 3, 2), dtype=np.int32), "seg_end": seg_end,
+        "seg_term": np.array(
+            [[[0, 0], [0, 0], [0.42, 0.10]], [[0, 0], [0, 0], [0.10, 0.42]]],
+            dtype=np.float32),
+        "seg_winner": np.full((2, 3, 2), -1, dtype=np.int32),
+        "boot_value": np.zeros((2, 2), dtype=np.float32),
+        "boot_team": np.zeros((2, 2), dtype=np.int32),
+        "boot_phi_comp": np.zeros((2, 2, 4), dtype=np.float32),
+        "episodes_done": np.zeros((2, 2), dtype=np.int32)})
+    return traj
+
+
+class PrepareBatchStampsTest(unittest.TestCase):
+    """S1: stamp keys never leak into the flat batch; seg_term is the
+    terminal source; absent stamps pin the legacy dict byte-for-byte."""
+
+    SEQ = Config(allies=1, enemies=4, sequential_casts=True)
+
+    def test_without_stamps_keys_and_shapes_pin(self):
+        single = train.prepare_batch(_traj(), CFG, pbrs=True)
+        self.assertEqual(set(single), {
+            "actor_mask", "amask", "done_before", "glob", "learned",
+            "logp", "move", "move_mask", "obs", "ret", "spell",
+            "spell_mask", "target", "target_mask", "team", "valid",
+            "value"})
+        self.assertEqual((6, 4), np.asarray(single["obs"]).shape)
+        self.assertEqual((6,), np.asarray(single["ret"]).shape)
+        pmap = train.prepare_batch(_traj(pmap=True), CFG, pbrs=True)
+        self.assertEqual(set(pmap), {
+            "actor_mask", "amask", "glob", "logp", "move", "move_mask",
+            "obs", "ret", "spell", "spell_mask", "target", "target_mask",
+            "valid", "value"})
+        self.assertEqual((2, 6), np.asarray(pmap["ret"]).shape)
+        for key in _STAMP_KEYS:
+            self.assertNotIn(key, single)
+            self.assertNotIn(key, pmap)
+
+    def test_single_stamps_excluded_and_seg_term_source(self):
+        traj = _stamped(_traj())
+        # Win broadcast would inject 2.0; seg_term must win instead.
+        traj["winner"] = np.array([0, 0], dtype=np.int32)
+        batch = train.prepare_batch(traj, self.SEQ, pbrs=True)
+        for key in _STAMP_KEYS:
+            self.assertNotIn(key, batch)
+        ret = np.asarray(batch["ret"]).reshape(3, 2)
+        # Last row (seg_end, boot ignored): -Phi + seg_term with
+        # Phi0(s_last)=0.28 -> [0.14, -0.18].
+        self.assertAlmostEqual(0.14, float(ret[2, 0]), places=4)
+        self.assertAlmostEqual(-0.18, float(ret[2, 1]), places=4)
+
+    def test_pmap_stamps_excluded_and_transposed(self):
+        traj = _stamped(_traj(pmap=True), pmap=True)
+        batch = train.prepare_batch(traj, self.SEQ, pbrs=True)
+        for key in _STAMP_KEYS:
+            self.assertNotIn(key, batch)
+        ret = np.asarray(batch["ret"]).reshape(2, 3, 2)
+        np.testing.assert_allclose(ret[:, -1, :],
+                                   [[0.14, -0.18], [-0.18, 0.14]],
+                                   atol=1e-4)
+
+
 if __name__ == "__main__":
     unittest.main()
