@@ -467,7 +467,8 @@ def resolve_monster_id(name, hp, name_to_id, names_to_ids, monsters) -> Optional
 # `criticalFailureProbability` is 0 on all 21,656 shipped levels
 # (`crit_failure_probability` max is 0 over spells.jsonl), so there is no
 # failure term to blend; a test sweeps the shipped graph to keep that true.
-_CRIT_HIT_KEYS = ("critical_hit", "criticalHit", "critical_hit_bonus", "crit_bonus")
+_CRIT_HIT_KEYS = ("critical_hit", "criticalHit", "critical_hit_bonus", "crit_bonus",
+                  "crit_chance")
 _CRIT_DMG_KEYS = ("damage_critical", "critical_damage", "damage_critical_bonus",
                   "crit_damage")
 # Push-damage stats for the collision formula (client effects 414/416/417
@@ -1413,8 +1414,6 @@ _WEAPON_HIT_IDS = {100}
 # unpriced for the same reason; consistency wins over inventing a force.
 _PUSH_IDS = {5, 1041, 1103}
 _PULL_IDS = {6, 1042, 3029}
-_PUSH_IDS = {5, 1041}
-_PULL_IDS = {6, 1042}
 # Timer/dispel/clamp families compete for kit slots on retention alone, like
 # the positional kinds: 1075 cuts effect durations, 406 removes the effects of
 # the spell in its `value`, 132 dispels broadly, 781/782 clamp the holder's
