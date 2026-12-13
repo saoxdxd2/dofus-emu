@@ -15,6 +15,16 @@ Pinned decisions (each named in the test that witnesses it):
     fighter); shield-absorbed damage DOES erode -- booking is the
     client's post-resist pre-shield nominal (w49-fidelity1; the old
     post-shield HP-bound pin flipped deliberately);
+  * Touch rule (w49-erosiontouch): the cast-site booking reprices the
+    hit against BASE (equipment) resist only (raw `res` state) --
+    spell-granted `resist_mod` buffs and shield absorption do not
+    shrink the eroded-max-HP loss (client script.js:87163 instead
+    books the effective-resist Q, buffs included: Touch user rule is
+    authority over the PC preview here);
+  * Touch floor (w49-erosiontouch): erosion NEVER kills -- eff-max
+    floors at 1 and a living fighter's cur HP never drops below 1
+    from erosion (even under a 100%-absorbing shield); only a lethal
+    damage hit finishes the target;
   * a killing blow erodes by its full nominal presented loss;
   * death clears the 776 bonus but never `erosion_total`;
   * the cast that arms 776 erodes its own hit at the pre-arm rate.
@@ -29,7 +39,8 @@ import numpy as np
 
 from combat.encounter import train
 from combat.encounter.backend import XP
-from combat.encounter.env import Config, erosion_rate, initial_state, observe, step
+from combat.encounter.env import (Config, _eff_max, erosion_rate,
+                                  initial_state, observe, step)
 
 CFG = Config(allies=1, enemies=1, spells=2, max_rounds=16, max_dist=12,
              casts_per_turn=1)
@@ -92,6 +103,23 @@ def with_bonus(state, bonus, rounds, actor=1):
     return {**state,
             "erosion_bonus": XP.asarray(b),
             "erosion_rounds": XP.asarray(r)}
+
+
+def with_resist_mod(state, actor=1, elem=0, val=30.0):
+    """Carry a spell-granted resist buff (`resist_mod`, permanent) the
+    way a resumed state would; `res` (base/equipment) stays untouched."""
+    rm = np.zeros((1, 2, 5), dtype=np.float32)
+    rr = np.full((1, 2), -1.0, dtype=np.float32)
+    rm[0, actor, elem] = val
+    return {**state,
+            "resist_mod": XP.asarray(rm),
+            "resist_rounds": XP.asarray(rr)}
+
+
+def with_base_res(state, actor=1, elem=0, val=20.0):
+    res = np.asarray(state["res"]).copy()
+    res[0, actor, elem] = val
+    return {**state, "res": XP.asarray(res)}
 
 
 class RateTests(unittest.TestCase):
@@ -187,6 +215,199 @@ class Bonus776Tests(unittest.TestCase):
         state = step(state, acts(CFG.spells, 0), tables, CFG)
         state = step(state, acts(0, 1), tables, CFG)
         self.assertEqual(row(state, "erosion_total"), [0.0, 35.0])
+
+
+class TouchErosionTests(unittest.TestCase):
+    """Touch rule (w49-erosiontouch): cast-site erosion books
+    rate x damage-vs-BASE-resist, ignoring shields and spell-granted
+    resist buffs, while the payout itself keeps the effective resist
+    and the shield pool. Both twins (team step / sequential step)."""
+
+    def _one_hit(self, cfg=CFG, base_res=0.0, buff=0.0, shield=0.0,
+                 bonus=0.0, dmg=100.0, extra=None, seed_erosion=0.0):
+        extra = dict(extra or {})
+        if shield:
+            extra.setdefault("spell_shield", [[[0.0, 0.0], [0.0, 0.0]]])
+        spec, tables = board(cfg=cfg, dmg=dmg, extra=extra)
+        state = initial_state(spec, tables, cfg)
+        if base_res:
+            state = with_base_res(state, val=base_res)
+        if buff:
+            state = with_resist_mod(state, val=buff)
+        if shield:
+            state = {**state,
+                     "shield": XP.asarray([[0.0, shield]], dtype="float32")}
+        if bonus:
+            state = with_bonus(state, bonus, 5.0)
+        if seed_erosion:
+            er = np.asarray(state["erosion_total"]).copy()
+            er[0, 1] = seed_erosion
+            state = {**state, "erosion_total": XP.asarray(er)}
+        return step(state, acts(0, 1), tables, cfg)
+
+    def test_shield_absorbing_all_still_erodes_full_touch_amount(self):
+        for sequential in (False, True):
+            with self.subTest(sequential=sequential):
+                cfg = replace(CFG, sequential_casts=sequential)
+                state = self._one_hit(cfg=cfg, shield=200.0)
+                # 100 hit wholly soaked by the shield: no HP damage,
+                # pool spent by 100, full Touch 10% erodes (cur then
+                # clamps to the lowered 990 ceiling).
+                self.assertEqual(row(state, "hp"), [1000.0, 990.0])
+                self.assertEqual(row(state, "shield"), [0.0, 100.0])
+                self.assertEqual(row(state, "erosion_total"), [0.0, 10.0])
+
+    def test_resist_buff_leaves_erosion_unchanged(self):
+        for sequential in (False, True):
+            with self.subTest(sequential=sequential):
+                cfg = replace(CFG, sequential_casts=sequential)
+                # Base (equipment) resist 20 alone: payout 80, erosion
+                # 10% of the base-priced 80 = 8. Legacy pin.
+                plain = self._one_hit(cfg=cfg, base_res=20.0)
+                self.assertEqual(row(plain, "hp"), [1000.0, 920.0])
+                self.assertEqual(row(plain, "erosion_total"), [0.0, 8.0])
+                # +30 spell-granted resist buff (effective 50): payout
+                # drops to 50, Touch erosion stays at the base 8.
+                buffed = self._one_hit(cfg=cfg, base_res=20.0, buff=30.0)
+                self.assertEqual(row(buffed, "hp"), [1000.0, 950.0])
+                self.assertEqual(row(buffed, "erosion_total"), [0.0, 8.0])
+                # Unbuffed/unshielded baseline unchanged: 100 -> 10.
+                base = self._one_hit(cfg=cfg)
+                self.assertEqual(row(base, "hp"), [1000.0, 900.0])
+                self.assertEqual(row(base, "erosion_total"), [0.0, 10.0])
+
+    def test_buffed_and_shielded_erodes_base_amount(self):
+        # Effective payout 50 (base 20 + buff 30) soaked by a 200
+        # shield: HP untouched, erosion still 10% of base-priced 80.
+        state = self._one_hit(base_res=20.0, buff=30.0, shield=200.0)
+        self.assertEqual(row(state, "hp"), [1000.0, 992.0])
+        self.assertEqual(row(state, "shield"), [0.0, 150.0])
+        self.assertEqual(row(state, "erosion_total"), [0.0, 8.0])
+
+    def test_total_cap_fifty_percent_applies_to_base_amount(self):
+        # +70 bonus caps the rate at 50%; a +50 resist buff cuts the
+        # payout to 50 but Touch erosion is 50% of the base-priced 100.
+        for sequential in (False, True):
+            with self.subTest(sequential=sequential):
+                cfg = replace(CFG, sequential_casts=sequential)
+                state = self._one_hit(cfg=cfg, buff=50.0, bonus=70.0)
+                self.assertEqual(row(state, "hp"), [1000.0, 950.0])
+                self.assertEqual(row(state, "erosion_total"), [0.0, 50.0])
+
+    def test_eroded_payout_booking_uses_base_resist_payout_unchanged(self):
+        # 1092-style payout: 50% of the seeded 200 eroded pool. Payout
+        # keeps effective resist (buff 50 -> pays 50); its own erosion
+        # booking is Touch: 10% of the BASE-priced 100 = +10 (not +5).
+        extra = {
+            "spell_eroded_pct": [[[50.0, 0.0], [50.0, 0.0]]],
+            "spell_eroded_elem": [[[0.0, 0.0], [0.0, 0.0]]],
+        }
+        for sequential in (False, True):
+            with self.subTest(sequential=sequential):
+                cfg = replace(CFG, sequential_casts=sequential)
+                state = self._one_hit(cfg=cfg, buff=50.0, dmg=0.0,
+                                      extra=extra, seed_erosion=200.0)
+                self.assertEqual(row(state, "erosion_total"), [0.0, 210.0])
+                # HP: seeded eff-ceiling 800 caps cur at the direct
+                # booking, then the 50 payout lands -> 750.
+                self.assertEqual(row(state, "hp"), [1000.0, 750.0])
+
+    def test_rule_cast_books_base_resist_pre_shield(self):
+        # _rule_cast twin of the direct pins: a kind-0 rule board still
+        # routes through the rule helper. Buff +50 cuts the payout to
+        # 50; a 200 shield absorbs it whole; Touch erosion books 10%
+        # of the base-priced 100.
+        for sequential in (False, True):
+            with self.subTest(sequential=sequential):
+                cfg = replace(CFG, sequential_casts=sequential)
+                extra = {"spell_shield": [[[0.0, 0.0], [0.0, 0.0]]]}
+                spec, tables = board(cfg=cfg, extra=extra)
+                spec = {**spec,
+                        "rule_kind": XP.zeros((1, 2), dtype=np.int32)}
+                state = initial_state(spec, tables, cfg)
+                state = {**state,
+                         "shield": XP.asarray([[0.0, 200.0]],
+                                              dtype="float32")}
+                state = with_resist_mod(state, val=50.0)
+                state = step(state, acts(0, 1), tables, cfg)
+                self.assertEqual(row(state, "hp"), [1000.0, 990.0])
+                self.assertEqual(row(state, "shield"), [0.0, 150.0])
+                self.assertEqual(row(state, "erosion_total"), [0.0, 10.0])
+
+
+class ErosionFloorTests(unittest.TestCase):
+    """Touch floor (w49-erosiontouch): erosion NEVER kills. It can cut
+    the effective max (and clamp current HP) even when a shield
+    absorbs 100% of the hit, but eff-max floors at 1 and a living
+    fighter's cur HP never drops below 1 from erosion -- a lethal
+    damage hit is required to finish the target."""
+
+    def _seeded(self, cfg, seed_erosion=990.0, hp1=5.0):
+        extra = {"spell_shield": [[[0.0, 0.0], [0.0, 0.0]]]}
+        # ap == cost so the sequential actor is done after one cast
+        # (seq steps are per-cast while AP affords another).
+        spec, tables = board(cfg=cfg, hp=(1000.0, hp1), ap=(3.0, 3.0),
+                             ap_cost=3.0, dmg=100.0, extra=extra)
+        state = initial_state(spec, tables, cfg)
+        erosion = np.asarray(state["erosion_total"]).copy()
+        erosion[0, 1] = seed_erosion
+        state = {**state,
+                 "erosion_total": XP.asarray(erosion),
+                 "shield": XP.asarray([[0.0, 100.0]], dtype="float32")}
+        return state, tables
+
+    def test_full_shield_absorb_erodes_max_to_floor_one_alive(self):
+        for sequential in (False, True):
+            with self.subTest(sequential=sequential):
+                cfg = replace(CFG, sequential_casts=sequential)
+                state, tables = self._seeded(cfg)
+                # 100 hit wholly shield-absorbed (0 displayed damage):
+                # erosion still books the base-priced 10% (+10 -> 1000
+                # total), cutting eff-max 10 -> 1 and clamping cur
+                # 5 -> 1. Target stands alive at 1/1, not dead.
+                state = step(state, acts(0, 1), tables, cfg)
+                self.assertEqual(row(state, "hp"), [1000.0, 1.0])
+                self.assertEqual(row(state, "shield"), [0.0, 0.0])
+                self.assertEqual(row(state, "erosion_total"),
+                                 [0.0, 1000.0])
+                self.assertTrue(bool(np.asarray(state["alive"])[0][1]))
+                eff = float(np.asarray(_eff_max(
+                    XP.asarray([[1000.0, 1000.0]], dtype="float32"),
+                    XP.asarray(state["erosion_total"])))[0, 1])
+                self.assertEqual(eff, 1.0)
+
+    def test_one_damage_hit_after_floor_kills(self):
+        for sequential in (False, True):
+            with self.subTest(sequential=sequential):
+                cfg = replace(CFG, sequential_casts=sequential)
+                state, tables = self._seeded(cfg)
+                state = step(state, acts(0, 1), tables, cfg)
+                self.assertEqual(row(state, "hp"), [1000.0, 1.0])
+                # Enemy passes; player lands a 1-damage hit (dmg=1
+                # tables on the same state). That lethal hit -- not
+                # erosion -- finishes the target at 1/1.
+                state = step(state, acts(CFG.spells, 0), tables, cfg)
+                kill_tables = dict(tables)
+                dmg_arr = np.asarray(tables["spell_damage"]).copy()
+                dmg_arr[0, :, 0] = 1.0
+                kill_tables["spell_damage"] = XP.asarray(dmg_arr)
+                state = step(state, acts(0, 1), kill_tables, cfg)
+                self.assertEqual(row(state, "hp"), [1000.0, 0.0])
+                self.assertFalse(bool(np.asarray(state["alive"])[0][1]))
+                # Killing blow erodes by its full nominal 1 (10%).
+                self.assertAlmostEqual(row(state, "erosion_total")[1],
+                                       1000.1, places=3)
+
+    def test_erosion_total_past_base_still_floors_at_one(self):
+        # Seeded already past the base max: eff-max stays floored at
+        # 1 (never 0), a shield-absorbed hit books on top without
+        # killing, and cur stays clamped at the floored 1.
+        cfg = CFG
+        state, tables = self._seeded(cfg, seed_erosion=1500.0, hp1=3.0)
+        state = step(state, acts(0, 1), tables, cfg)
+        self.assertEqual(row(state, "hp"), [1000.0, 1.0])
+        self.assertTrue(bool(np.asarray(state["alive"])[0][1]))
+        self.assertEqual(row(state, "erosion_total"), [0.0, 1510.0])
 
 
 class AbsorbTests(unittest.TestCase):
