@@ -132,6 +132,15 @@ class LegacyBitIdenticalTests(unittest.TestCase):
             self.assertNotIn(key, self.data)
         self.assertNotIn("element", self.data)
 
+    def test_legacy_carries_no_bestelem_heal_tables(self):
+        # w49-bestelembd: the four best/routed-heal tables register
+        # only under `build(..., mech_tables=True)`; the legacy build
+        # carries none of them (absence pin -- additive-only A/B proof
+        # lives in test_bestelemheal.BdEmissionTests).
+        for key in ("spell_best_damage", "spell_heal_elem",
+                    "spell_heal_pct", "spell_heal_bonus"):
+            self.assertNotIn(key, self.data)
+
 
 class RegimeUnitTests(unittest.TestCase):
     def test_default_regime_exact(self):

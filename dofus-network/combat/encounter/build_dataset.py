@@ -25,7 +25,8 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 import numpy as np
 
 from combat.encounter.mechanics import (  # noqa: E402
-    ELEMENT_DAMAGE, STEAL_ELEMENTS, columns_from_record, encode_official)
+    ELEMENT_DAMAGE, STEAL_ELEMENTS, columns_from_record, crit_probability,
+    encode_official)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SPELLS_PATH = REPO_ROOT / "data" / "cache" / "official_class_spells.json"
@@ -144,6 +145,31 @@ WAVE2_PHYSICS_KEYS = ("buff_ap", "buff_mp", "buff_power", "buff_range",
                       "zone_elem", "test_los", "cast_in_line",
                       "cast_in_diagonal")
 WAVE2_PHYSICS_DEFAULTS = {"range_can_boost": 1.0}
+
+# w49 bestelem-BD columns (best-element 1200 + damage-type heal routing):
+# row keys as priced by the BD mirror of `live_adapter`'s
+# `_best_component` / `_heal_routing_component` (`_bd_bestelem_heal_components`
+# below, over the same game-graph rows those components read) and by
+# `touch_source.slot` on the Touch enemy path. Unlike PHYSICS/WAVE2 above
+# these register in `build` ONLY under `mech_tables=True` (the
+# live_adapter gate): a legacy build carries none of the four keys and
+# stays bit-identical (LEGACY_SHA256 pin). `heal_elem` is a scalar env
+# element code (neutral0 earth1 fire2 water3 air4, sentinels 5=best /
+# 6=without-boost), NOT a trailing-5 vector -- the `[B, N, S]` scalar
+# shape `live_adapter` stages and `env.BEST_ELEM_TABLES` /
+# `env.HEAL_ROUTE_TABLES` gather.
+BESTELEM_HEAL_KEYS = ("best_damage", "heal_elem", "heal_pct", "heal_bonus")
+# Mirrored literals from `live_adapter` (BD must not import live_adapter,
+# see the summon join note): effect id 1200 "(best element)" and the
+# routed-heal family -> env element codes (81/108/407 fire slot 2 -- 108
+# is worded "(Fire)", 81/407 carry no element word and the client heal
+# switch defaults to intelligence; 3011 Neutral also defaults to the
+# intelligence slot in env; 143 without-boost sentinel 6; 3013 best
+# sentinel 5; 3009 earth 1, 3007 water 3, 3005 air 4).
+_BD_BEST_DAMAGE_EFFECT = 1200
+_BD_HEAL_ROUTED_ELEMENT = {81: 2, 108: 2, 143: 6, 407: 2, 3005: 4, 3007: 3,
+                           3009: 1, 3011: 0, 3013: 5}
+_BD_HEAL_PCT_EFFECTS = frozenset({1109})
 
 
 def _avg(roll: Dict[str, Any]) -> float:
@@ -431,6 +457,129 @@ def _bd_summon_line(ids: List[int], level: int):
     return len(real), float(nearest.get("life_points") or 0.0), float(damage)
 
 
+# Graph best/heal join for the official rows (w49-bestelembd): the
+# encyclopedia prose types no effect ids (a "(best element)" line carries
+# no damage dict, a heal line no element), so the 1200 / routed-heal
+# components price off the same game-graph level the limits and summon
+# joins above read -- the exact snake-row dicts `live_adapter`'s
+# `_best_component` / `_heal_routing_component` consume. Indexed once as
+# `{spell_id: [(min_player_level, level_row)]}` with `level_row` carrying
+# only `effects` / `critical_effects` / `crit_probability` verbatim.
+_GRAPH_BESTELEM_INDEX: Optional[Dict[int, list]] = None
+
+
+def _graph_bestelem_index() -> Dict[int, list]:
+    global _GRAPH_BESTELEM_INDEX
+    if _GRAPH_BESTELEM_INDEX is None:
+        by_spell: Dict[int, list] = {}
+        graph_path = GG_PATH / "spells.jsonl"
+        if graph_path.is_file():
+            for line in graph_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                sp = json.loads(line)
+                entries = []
+                for lv in sp.get("levels") or []:
+                    entries.append((
+                        int(lv.get("min_player_level") or 0),
+                        {"effects": lv.get("effects") or [],
+                         "critical_effects": lv.get("critical_effects") or [],
+                         "crit_probability": lv.get("crit_probability") or 0}))
+                if entries:
+                    by_spell[int(sp["spell_id"])] = entries
+        _GRAPH_BESTELEM_INDEX = by_spell
+    return _GRAPH_BESTELEM_INDEX
+
+
+def _bd_strongest_tier(effects):
+    """Strongest `(avg, lo, hi)` dice tier -- BD mirror of
+    `live_adapter._strongest_dice_tier` (sentinel-guarded, first
+    strongest wins ties)."""
+    best = None
+    for eff in effects or []:
+        lo = eff.get("dice_num") or 0
+        hi = eff.get("dice_side") or lo
+        if lo >= 10000 or hi >= 100000:
+            continue
+        avg = (lo + hi) / 2.0 if (lo or hi) else float(eff.get("value") or 0)
+        if best is None or avg > best[0]:
+            best = (avg, float(lo), float(hi))
+    return best
+
+
+def _bd_bestelem_heal_components(spell_id: Any, required_level: int):
+    """`(best_damage, heal_elem, heal_pct, heal_bonus)` for one official
+    row -- the BD mirror of `live_adapter._best_component` (1200 amount,
+    element never chosen at row-build) and `_heal_routing_component`
+    (routed-heal element code + 1109 percent), ctx-free exactly as the
+    live components price a ctx-less caster (crit bonus and heal bonus
+    both 0.0; no BD row carries a caster ctx at load time). The graph
+    level joins by the `_official_level_limits` rule (highest
+    `min_player_level` not above `required_level`, else the first
+    level); unknown spell / missing graph -> `(0.0, 2.0, 0.0, 0.0)`, the
+    live defaults (fire-slot heal code 2).
+
+    Residuals vs the full live path, by construction of this input:
+    graph rows carry no `triggers` and this join carries no
+    execute-spell resolver, so the live components' partition (I-only)
+    and exec-expansion legs never fire here -- on this same dict the
+    live components return these same values (cross-pinned in
+    test_bestelemheal). Pure best-element rows stay dropped by the
+    loadout filter above (official damage 0 / heal 0, the pre-existing
+    BD prose blindness); mixed rows carry the components.
+    """
+    try:
+        sid = int(spell_id)
+    except (TypeError, ValueError):
+        return 0.0, 2.0, 0.0, 0.0
+    entries = _graph_bestelem_index().get(sid) or []
+    if not entries:
+        return 0.0, 2.0, 0.0, 0.0
+    eligible = [e for e in entries if e[0] <= int(required_level or 0)]
+    level_row = (max(eligible, key=lambda e: e[0]) if eligible
+                 else entries[0])[1]
+    effects = level_row.get("effects") or []
+
+    best_damage = 0.0
+    priced = _bd_strongest_tier([e for e in effects
+                   if e.get("effect_id") == _BD_BEST_DAMAGE_EFFECT
+                   and (e.get("dice_num") or e.get("dice_side"))])
+    if priced is not None:
+        best_damage = priced[0]
+        p = crit_probability(level_row)
+        if p > 0:
+            crit = _bd_strongest_tier(
+                [e for e in (level_row.get("critical_effects") or [])
+                         if e.get("effect_id") == _BD_BEST_DAMAGE_EFFECT
+                         and (e.get("dice_num") or e.get("dice_side"))])
+            if crit is not None:
+                best_damage = (1.0 - p) * priced[0] + p * crit[0]
+    flat = [e for e in effects
+            if e.get("effect_id") in _BD_HEAL_ROUTED_ELEMENT
+            and (e.get("dice_num") or e.get("dice_side"))]
+    heal_elem = 2
+    routed = _bd_strongest_tier(flat)
+    if routed is not None:
+        for eff in flat:
+            lo = eff.get("dice_num") or 0
+            hi = eff.get("dice_side") or lo
+            if lo >= 10000 or hi >= 100000:
+                continue
+            avg = (lo + hi) / 2.0 if (lo or hi) else float(eff.get("value") or 0)
+            if avg == routed[0]:
+                heal_elem = _BD_HEAL_ROUTED_ELEMENT[int(eff["effect_id"])]
+                break
+    heal_pct = 0.0
+    for eff in effects:
+        if eff.get("effect_id") not in _BD_HEAL_PCT_EFFECTS:
+            continue
+        lo = eff.get("dice_num") or 0
+        if lo >= 10000:
+            continue
+        heal_pct = max(heal_pct, float(lo))
+    return float(best_damage), float(heal_elem), float(heal_pct), 0.0
+
+
 def load_class_loadouts(level: int,
                         payload: Optional[Dict[str, Any]] = None
                         ) -> List[Tuple[str, List[Dict[str, Any]]]]:
@@ -470,6 +619,18 @@ def load_class_loadouts(level: int,
                 # registered 0 = unlimited and generated kits recast spells
                 # the client forbids.
                 row.update(_official_level_limits(spell.get("id"), lv))
+                # Best-element / routed-heal components off the joined
+                # graph level (see `_bd_bestelem_heal_components`): row
+                # keys only here -- `build` registers the tables solely
+                # under `mech_tables=True`, so legacy packs never read
+                # them and stay bit-identical.
+                (_bd_best, _bd_helem, _bd_hpct, _bd_hbonus) = \
+                    _bd_bestelem_heal_components(
+                        spell.get("id"), int(lv.get("required_level") or 0))
+                row["best_damage"] = _bd_best
+                row["heal_elem"] = _bd_helem
+                row["heal_pct"] = _bd_hpct
+                row["heal_bonus"] = _bd_hbonus
                 row["summon_ids"] = summon_ids
                 row["creates_double"] = bool(creates_double)
                 rows.append(row)
@@ -715,7 +876,8 @@ def _fill_ally(b: int, a: int, level: int,
                slots: int, rng: np.random.Generator,
                tables: Dict[str, np.ndarray], spec: Dict[str, np.ndarray],
                stats: Dict[str, Any], meta_classes: List[str],
-               party_classes: np.ndarray, regime: Any = None) -> None:
+               party_classes: np.ndarray, regime: Any = None,
+               mech_tables: bool = False) -> None:
     classes = by_level[level]
     cls_name, rows = classes[int(rng.integers(len(classes)))]
     if a == 0:
@@ -797,6 +959,13 @@ def _fill_ally(b: int, a: int, level: int,
         for key in WAVE2_PHYSICS_KEYS:
             tables["spell_" + key][b, a, s] = float(
                 row.get(key, WAVE2_PHYSICS_DEFAULTS.get(key, 0.0)))
+        # Best-element / routed-heal components (mech-gated, like the
+        # live staging): official rows carry them from the graph join in
+        # `load_class_loadouts`; a row from any other builder reads the
+        # live staging defaults (0.0).
+        if mech_tables:
+            for key in BESTELEM_HEAL_KEYS:
+                tables["spell_" + key][b, a, s] = float(row.get(key, 0.0))
         vec = _self_damage_elem_vec(row)
         if vec is not None:
             tables["spell_self_damage_elem"][b, a, s] = vec
@@ -923,7 +1092,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
           stats: Optional[Dict[str, Any]] = None,
           grid: bool = False, regime: Any = None,
           boss_shuffle: bool = False,
-          spawn_mask: Any = None) -> Dict[str, np.ndarray]:
+          spawn_mask: Any = None,
+          mech_tables: bool = False) -> Dict[str, np.ndarray]:
     """Build one pack. ``spawn_mask`` (grid mode only, default None) is the
     deployment-zone seam: per-arena fight-start placement zones (see
     ``_resolve_spawn_zones`` for the accepted shapes). ``None`` -- and any
@@ -932,6 +1102,11 @@ def build(samples: int, seed: int, max_enemies: int = 4,
     No shipped placement-zone table exists yet (``spawn_pools.jsonl`` is
     per-subarea monster pools; ``class_MapPositions.json`` carries no
     placement cells), so this wires the seam only and invents no zones.
+
+    ``mech_tables`` (default False) is the live_adapter gate for the
+    four best-element/routed-heal tables: off, none of them registers
+    and the pack is bit-identical to legacy; on, both write loops carry
+    the row components at `[B, N, S]`.
     """
     resolved_regime = _resolve_regime(regime)
     rng = np.random.default_rng(seed)
@@ -944,6 +1119,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
         stats["player_regime"] = "default"
     if boss_shuffle:
         stats["boss_shuffle"] = True
+    if mech_tables:
+        stats["mech_tables"] = True
     monsters = touch.monster_rows() if touch is not None else json.loads(
         MONSTERS_PATH.read_text(encoding="utf-8"))
     monsters = [m for m in monsters if m.get("grades")]
@@ -1063,6 +1240,15 @@ def build(samples: int, seed: int, max_enemies: int = 4,
         (samples, n, slots, n), dtype=np.float32)
     tables["spell_self_damage_elem"] = np.zeros(
         (samples, n, slots, 5), dtype=np.float32)
+    # Best-element / routed-heal tables (w49-bestelembd): registered
+    # ONLY under `mech_tables=True` -- the live_adapter gate -- so the
+    # legacy build carries none of the four keys and its hash is
+    # untouched. Scalar `[B, N, S]` float32 like every other spell
+    # table here; `heal_elem` is the scalar env element code.
+    if mech_tables:
+        for key in BESTELEM_HEAL_KEYS:
+            tables["spell_" + key] = np.zeros(
+                (samples, n, slots), dtype=np.float32)
 
     spec = {
         "hp": np.zeros((samples, n), dtype=np.float32),
@@ -1109,7 +1295,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
             # bit-for-bit reproducible. That is the parity gate, not a nicety: a generator that
             # quietly re-rolls the solo boards invalidates every paired delta measured on them.
             _fill_ally(b, a, level, by_level, slots, rng, tables, spec, stats,
-                       meta_classes, party_classes, regime=resolved_regime)
+                       meta_classes, party_classes, regime=resolved_regime,
+                       mech_tables=mech_tables)
 
         # Most live encounters are the tutorial's one leader or a small group.
         # The old 50/30/15/5 mix made half the data a 1v1 the trained policy
@@ -1292,6 +1479,13 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 for key in WAVE2_PHYSICS_KEYS:
                     tables["spell_" + key][b, slot, s] = float(
                         row.get(key, WAVE2_PHYSICS_DEFAULTS.get(key, 0.0)))
+                # Best-element / routed-heal components off the Touch
+                # row (`touch_source.slot` carriage); invented enemy
+                # lines type none and read the live staging defaults.
+                if mech_tables:
+                    for key in BESTELEM_HEAL_KEYS:
+                        tables["spell_" + key][b, slot, s] = float(
+                            row.get(key, 0.0))
                 vec = _self_damage_elem_vec(row)
                 if vec is not None:
                     tables["spell_self_damage_elem"][b, slot, s] = vec
@@ -1322,7 +1516,8 @@ def build(samples: int, seed: int, max_enemies: int = 4,
             # decide the opening turn by fiat, and a party corpus whose initiative is synthetic
             # would make every coordination gain an artifact of who acts first.
             _fill_ally(b, a, level, by_level, slots, rng, tables, spec, stats,
-                       meta_classes, party_classes, regime=resolved_regime)
+                       meta_classes, party_classes, regime=resolved_regime,
+                       mech_tables=mech_tables)
 
         fastest = max(enemy_inits) if enemy_inits else -1.0
         # The client gives initiative to the *side*, so with a party the opening turn is the best
@@ -1447,6 +1642,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                              " it the enemy attack lines stay invented")
     parser.add_argument("--grid", action="store_true",
                         help="emit grid-mode cells+arena_id (real map arenas); default off")
+    parser.add_argument("--mech-tables", action="store_true",
+                        help="emit best-element/routed-heal tables "
+                             "(spell_best_damage/spell_heal_elem/"
+                             "spell_heal_pct/spell_heal_bonus); default off, "
+                             "legacy packs stay bit-identical")
     parser.add_argument("--boss-shuffle", action=argparse.BooleanOptionalAction,
                         default=True,
                         help="place a boss in a uniformly random enemy slot "
@@ -1476,6 +1676,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                  allies=args.allies,
                  touch=touch, stats=stats, grid=args.grid,
                  regime=args.regime or None,
+                 mech_tables=bool(args.mech_tables),
                  boss_shuffle=bool(args.boss_shuffle))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(args.out, **data)
@@ -1513,6 +1714,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "player_build": "one focused element 70%, two 25%, three 5%; elemental"
                         " stat folded into the spell damage",
         "grid": bool(args.grid),
+        "mech_tables": bool(args.mech_tables),
         "regime": args.regime or "legacy",
     }
     args.out.with_suffix(".json").write_text(

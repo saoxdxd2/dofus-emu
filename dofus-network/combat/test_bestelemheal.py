@@ -17,6 +17,7 @@ Presence-gated: no `spell_best_damage` / heal-route tables, no routing
 
 from __future__ import annotations
 
+import hashlib
 import unittest
 from dataclasses import replace
 
@@ -25,6 +26,7 @@ import numpy as np
 from combat.encounter.backend import XP
 from combat.encounter.env import (Config, _best_element, _heal_routed_power,
                                   initial_state, observe, step)
+from combat.encounter import build_dataset
 from combat.encounter.live_adapter import (BEST_DAMAGE_EFFECT_ID,
                                            EFFECT_ELEMENT, HEAL_EFFECTS,
                                            _apply_family_columns,
@@ -402,6 +404,141 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(3.0, row["heal_elem"])
         self.assertEqual(3.0, row["heal_bonus"])
         self.assertEqual(15.0, row["best_damage"])
+
+
+# ---------------------------------------------------------------------------
+# w49-bestelembd: BD build() emission. Player rows price off the joined
+# game-graph level through the BD mirror of the live components above
+# (BD cannot import live_adapter); enemy rows ride `touch_source.slot`
+# carriage (pinned in test_touch_source.BestelemSlotTests). Tables
+# register only under `mech_tables=True`.
+BESTELEM_HEAL_TABLES = ("spell_best_damage", "spell_heal_elem",
+                       "spell_heal_pct", "spell_heal_bonus")
+
+# Branch-base legacy pin: `build(8, 5)` at agent/w49-bestelemfix1
+# (d496483) hashes to this value BEFORE the BD diff (stash-verified);
+# the main-lineage LEGACY_SHA256 in test_stats_defaults42 differs on
+# this stacked base pre-existing. Mech pack minus the 4 keys must
+# reproduce it bit-for-bit (A/B additive-only proof).
+BD_BASE_LEGACY_SHA256 = (
+    "3192cb698cb0f075b689ba598d842b162aeb6e49eb96401027d1e6c86af05ad7")
+
+
+def _pack_hash(data) -> str:
+    h = hashlib.sha256()
+    for k in sorted(data):
+        a = data[k]
+        h.update(k.encode())
+        h.update(str(a.dtype).encode())
+        h.update(str(a.shape).encode())
+        h.update(a.tobytes())
+    return h.hexdigest()
+
+
+class _BdStubTouch:
+    """One-species fake Touch source whose kit rows carry priced
+    best/heal components, so the BD enemy write loop's carriage is
+    pinned without the fetched client tables."""
+
+    def monster_rows(self):
+        return [{"id": 7, "name_en": "Stub", "is_boss": False,
+                 "spells": [1], "grades": [
+                     {"grade": 1, "level": 10, "life_points": 100,
+                      "action_points": 6, "movement_points": 3,
+                      "neutral_res": 0, "earth_res": 0, "fire_res": 0,
+                      "water_res": 0, "air_res": 0, "fixed_res": 0}]}]
+
+    def kit(self, monster_id, slots, grade=1):
+        return [{"ap": 3.0, "rmin": 1.0, "rmax": 1.0, "damage": 10.0,
+                 "heal": 0.0, "element": 0, "ally": False,
+                 "best_damage": 12.5, "heal_elem": 3.0, "heal_pct": 10.0,
+                 "heal_bonus": 0.0}
+                for _ in range(slots)]
+
+    def summon_line(self, ids, level):
+        return (0, 0.0, 0.0)
+
+    def boss_levels(self):
+        return {}
+
+
+class BdEmissionTests(unittest.TestCase):
+    def test_bd_mirror_matches_live_components_on_graph_rows(self):
+        # (spell_id, official required_level): Sacrier 5901 is the fix
+        # wave's witness (28.175 = crit-blended 26-29/30-34 at 15%);
+        # 6871 water-routed heal, 7467 pct heal, 3218 mixed best+elem,
+        # 5813 Cra earth-routed heal.
+        for sid, req in ((5901, 100), (6871, 19), (7467, 51),
+                         (3218, 73), (5813, 51)):
+            with self.subTest(spell_id=sid):
+                bd_vals = build_dataset._bd_bestelem_heal_components(sid, req)
+                entries = build_dataset._graph_bestelem_index()[sid]
+                elig = [e for e in entries if e[0] <= req]
+                lv = (max(elig, key=lambda e: e[0]) if elig
+                      else entries[0])[1]
+                elem, _instant, pct, bonus = _heal_routing_component(lv)
+                self.assertEqual(
+                    (_best_component(lv), float(elem), pct, bonus), bd_vals)
+        # The 5901 witness value, exact.
+        self.assertEqual(28.175,
+                         build_dataset._bd_bestelem_heal_components(5901, 100)[0])
+
+    def test_mech_pack_carries_four_scalar_tables_with_witnesses(self):
+        d = build_dataset.build(64, 7, level_min=60, level_max=60,
+                                mech_tables=True)
+        for key in BESTELEM_HEAL_TABLES:
+            self.assertIn(key, d, key)
+            self.assertEqual((64, 5, 4), d[key].shape, key)  # scalar [B,N,S]
+            self.assertEqual(np.float32, d[key].dtype, key)
+        player = slice(None), 0, slice(None)
+        # best_damage > 0 on a caster (player) row: Foggernaut 3218's
+        # graph 1200 component (mixed damage+best row, retained by BD).
+        self.assertGreater(int(np.count_nonzero(d["spell_best_damage"][player])), 0)
+        # heal_elem / heal_pct nonzero mirroring the fix witnesses:
+        # Cra 5813's earth-routed heal (elem 1, not the fire default 2)
+        # lands on a heal slot every Cra board; Ecaflip 7467's 1109
+        # percent (5.0) lands on player rows.
+        heal_mask = (d["spell_heal"][player] > 0) & d["spell_ally"][player]
+        self.assertGreater(int(heal_mask.sum()), 0)
+        self.assertGreater(
+            int(np.count_nonzero(d["spell_heal_elem"][player][heal_mask])), 0)
+        self.assertTrue(bool((d["spell_heal_elem"][player][heal_mask] == 1.0).any()))
+        self.assertGreater(int(np.count_nonzero(d["spell_heal_pct"][player])), 0)
+        # Explicit-zero witness: no BD caster ctx carries a heals stat,
+        # so heal_bonus is present-but-zero (the fix wave's generated
+        # witness shape), never absent.
+        self.assertTrue(bool((d["spell_heal_bonus"] == 0.0).all()))
+
+    def test_legacy_pack_absent_and_mech_additive_only(self):
+        legacy = build_dataset.build(8, 5)
+        for key in BESTELEM_HEAL_TABLES:
+            self.assertNotIn(key, legacy, key)
+        self.assertEqual(BD_BASE_LEGACY_SHA256, _pack_hash(legacy))
+        mech = build_dataset.build(8, 5, mech_tables=True)
+        for key in BESTELEM_HEAL_TABLES:
+            self.assertIn(key, mech, key)
+            self.assertEqual((8, 5, 4), mech[key].shape, key)
+        minus = {k: v for k, v in mech.items()
+                 if k not in BESTELEM_HEAL_TABLES}
+        self.assertEqual(BD_BASE_LEGACY_SHA256, _pack_hash(minus))
+
+    def test_mech_pack_enemy_touch_rows_carry_components(self):
+        d = build_dataset.build(4, 3, level_min=10, level_max=10,
+                                touch=_BdStubTouch(), mech_tables=True)
+        # Slot 1 is an enemy on every board (group >= 1).
+        np.testing.assert_array_equal(
+            d["spell_best_damage"][:, 1, :],
+            np.full((4, 4), 12.5, dtype=np.float32))
+        np.testing.assert_array_equal(
+            d["spell_heal_elem"][:, 1, :],
+            np.full((4, 4), 3.0, dtype=np.float32))
+        np.testing.assert_array_equal(
+            d["spell_heal_pct"][:, 1, :],
+            np.full((4, 4), 10.0, dtype=np.float32))
+        legacy = build_dataset.build(4, 3, level_min=10, level_max=10,
+                                     touch=_BdStubTouch())
+        for key in BESTELEM_HEAL_TABLES:
+            self.assertNotIn(key, legacy, key)
 
 
 if __name__ == "__main__":
