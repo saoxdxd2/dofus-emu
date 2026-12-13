@@ -1366,6 +1366,73 @@ def _slice_pmap_minibatch(batch: Dict[str, Any], start: int,
     return {k: v[:, start:start + per_device] for k, v in batch.items()}
 
 
+def _slice_single_minibatch(batch: Dict[str, Any], start: int, width: int,
+                            pad_tail: bool = False) -> Dict[str, Any]:
+    """Rows `[start:start+width]` of a single-device batch, tail-padded on request.
+
+    `pad_tail=False` (default, flag-off legacy) is exactly the old
+    `tree_map(lambda x: x[start:start+width], batch)` slice: the final
+    partial slice keeps its short width. `pad_tail=True` (the caller
+    passes it only under `--gather-active`) zero-pads a short slice to
+    the full `width` -- every per-row leaf the slice carries is padded
+    (`obs/glob/amask`, every `tok_*`, `move/spell/target[/dest]`,
+    `*_mask`, `logp/value/ret/valid`, `actor_mask` and, when present,
+    `team/done_before/learned`), pad rows carry `valid=False`, and no
+    real row is dropped. Scalars (0-d leaves) and leaves whose leading
+    axis is not the per-row axis are passed through untouched.
+
+    Why: under `--gather-active` the row count is `N_valid`, which
+    varies per iteration, so an unpadded final slice has a new width
+    each iteration and the jitted grad (`jax.jit` in `train`) retraces
+    ~once per iteration with unbounded shape-cache growth. Padding the
+    tail to `args.minibatch` makes every grad-step shape `== width`
+    (the pmap path already has fixed width via `_minibatch_plan` +
+    `_slice_pmap_minibatch`, and drops its tail instead -- single
+    device must pad, not drop, to keep epoch coverage). This also
+    covers `N_valid < width` in this branch: the loop makes a single
+    slice, padded to `width`. Pad rows contribute exactly zero
+    loss/gradient through the masked reductions in `make_loss`
+    (`valid=False` + zero fields), the same mechanism as the pmap
+    max-pad in `_gather_active_batch`.
+    """
+    start, width = int(start), int(width)
+    if width < 1:
+        raise ValueError(f"minibatch width must be positive, got {width}")
+    if start < 0:
+        raise ValueError(f"minibatch start must be nonnegative, got {start}")
+    row_count = None
+    for key in ("valid", "obs"):
+        if key in batch and jnp.asarray(batch[key]).ndim >= 1:
+            row_count = int(jnp.asarray(batch[key]).shape[0])
+            break
+    out: Dict[str, Any] = {}
+    row_keys = []
+    sliced_width = None
+    for key, value in batch.items():
+        arr = jnp.asarray(value)
+        if arr.ndim == 0 or (row_count is not None
+                             and int(arr.shape[0]) != row_count):
+            out[key] = arr
+            continue
+        sliced = arr[start:start + width]
+        out[key] = sliced
+        row_keys.append(key)
+        if sliced_width is None:
+            sliced_width = int(sliced.shape[0])
+    if pad_tail and sliced_width is not None and sliced_width < width:
+        missing = width - sliced_width
+        for key in row_keys:
+            arr = out[key]
+            out[key] = jnp.concatenate(
+                [arr, jnp.zeros((missing,) + arr.shape[1:], dtype=arr.dtype)],
+                axis=0)
+        if "valid" in row_keys and int(out["valid"].shape[0]) == width:
+            # Zero padding already writes False for a bool `valid`;
+            # set it explicitly so the invariant does not depend on dtype.
+            out["valid"] = out["valid"].at[sliced_width:].set(False)
+    return out
+
+
 def _opponent_actions(state, tables, cfg, opponent: str,
                       key: jax.Array, masks=None,
                       precomputed=None, kits_mat=None) -> Tuple[Dict[str, jax.Array], jax.Array]:
@@ -3008,14 +3075,21 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             # loss memory-bound (OOM at batch 4063). Shuffled minibatches
             # give epochs * (B*T/minibatch) updates per collection at flat
             # memory. The multi-device equivalent is the `elif` below.
+            # Under --gather-active the tail slice is zero-padded
+            # (`valid=False`) to full `args.minibatch` width instead of
+            # being taken short: `N_valid` varies per iteration, so a
+            # short tail would retrace the jitted grad (above) ~once per
+            # iteration. Flag-off keeps the legacy short tail; rows are
+            # never dropped here (the pmap `elif` drops its tail).
             n0 = int(batch["obs"].shape[0])
             for _ep in range(args.epochs):
                 key, k_perm = jax.random.split(key)
                 perm = jax.random.permutation(k_perm, n0)
                 shuffled = jax.tree_util.tree_map(lambda x: x[perm], batch)
                 for _mb_start in range(0, n0, args.minibatch):
-                    _mb = jax.tree_util.tree_map(
-                        lambda x: x[_mb_start:_mb_start + args.minibatch], shuffled)
+                    _mb = _slice_single_minibatch(
+                        shuffled, _mb_start, args.minibatch,
+                        pad_tail=gather_active)
                     (loss, aux), grads = grad(params, _mb)
                     params, opt = adam_step(params, grads, opt, lr=args.lr)
                     _record_loss(loss, aux)
