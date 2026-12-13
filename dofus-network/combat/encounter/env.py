@@ -215,6 +215,16 @@ class Config:
     # flag), so `aura=False` and every shipped/legacy board create no
     # arrays and play bit for bit as before.
     aura: bool = True
+    # Forced-pass absorption (w50-forcedpass; sequential only): when
+    # True, `step` applies the caller's micro-step then internally
+    # applies synthetic hold+pass micro-steps while the next actor's
+    # `action_masks` spell mask is pass-only, returning at the next
+    # real decision, a terminal, the one-flip cap, or the per-call
+    # micro bound (see `_step_sequential_absorb_forced_pass`). Default
+    # False: the sequential body runs exactly one micro-step per call,
+    # bit-identical to before. Flag-on redefines the absorbed actors'
+    # move head away (synthetic hold+pass, never sampled).
+    absorb_forced_pass: bool = False
 
     @property
     def n_actors(self) -> int:
@@ -5144,6 +5154,9 @@ def step(state: Dict[str, jax.Array],
          cfg: Config, key=None) -> Dict[str, jax.Array]:
     """Apply one team's turn. ``actions`` has move [B,N], spell [B,N], target [B,N]."""
     if getattr(cfg, "sequential_casts", False):
+        if getattr(cfg, "absorb_forced_pass", False):
+            return _step_sequential_absorb_forced_pass(
+                state, actions, tables, cfg, key=key)
         return _step_sequential(state, actions, tables, cfg, key=key)
     hp = state["hp"]
     max_hp = state["max_hp"]
@@ -10038,6 +10051,95 @@ def _step_sequential(state, actions, tables, cfg, key=None):
              out["aura_spell_slot"], out["aura_spell_id"],
              out["aura_stride"], out["aura_blocks"], out["aura_rounds"],
              out["aura_triggered"]) = aura
+    return out
+
+
+def _seq_next_pass_only(state, tables, cfg):
+    """[B] True where the `turn_pos` actor's `action_masks` spell mask
+    offers no real spell (pass slot only). Reuses `action_masks`
+    itself -- the one legality source -- instead of re-deriving
+    range/AP/limit legality here."""
+    masks = action_masks(state, tables, cfg)
+    any_real = jnp.any(masks["spell"][:, :, :cfg.spells], axis=2)
+    cur_real = _gather_target(any_real, state["turn_pos"])
+    cur_act = _gather_target(masks["actor"], state["turn_pos"])
+    return cur_act & ~cur_real
+
+
+def _step_sequential_absorb_forced_pass(state, actions, tables, cfg, key=None):
+    """One caller micro-step plus absorbed forced-pass micros.
+
+    Applies `actions` through `_step_sequential` exactly once, then
+    loops synthetic hold+pass micros (move=1, spell=pass, target=0)
+    while a board's next actor is pass-only per `_seq_next_pass_only`.
+    Absorbed micros are full `_step_sequential` calls, so every flip,
+    expiry, refill and round tick inside them fires exactly as the
+    flag-off manual loop would. Stops per board at the first of: done,
+    a real (non-pass-only) next actor, the SECOND team flip in this
+    call, or `_ABSORB bound` absorbed micros. The one-flip cap (the
+    caller's own micro included) is a collector contract, not an env
+    one: train.py's PBRS gamma infers flips from the collected
+    acting-team sequence (`_pbrs_gamma`), which is exact iff each
+    collected transition spans at most one flip; a state key stamping
+    the true flip count would lift the cap (follow-up slice).
+
+    Boards converge at different micros inside one batched loop:
+    converged boards are frozen by handing `_step_sequential` a
+    synthetic `done=True` state (its `still_running` gate makes the
+    step a no-op; the only fields it rewrites are `done`/`winner`,
+    restored from the snapshot taken at convergence). Bound: at most
+    `2 * cfg.n_actors` absorbed micros per call -- one full round of
+    passes (each actor once per team-turn, both teams; cf. the
+    worst-case accounting at train.py's sequential `length`). There
+    is no pre-existing micro guard in `_step_sequential` to reuse
+    (`_GRID_MAX_STEPS` caps grid descent only), so the bound is
+    stated here on `Config.n_actors`."""
+    pass_index = cfg.spells
+    bound = 2 * int(cfg.n_actors)
+    first = _step_sequential(state, actions, tables, cfg, key=key)
+    flips = (first["acting_team"] != state["acting_team"]) & ~first["done"]
+    converged = first["done"] | flips | ~_seq_next_pass_only(first, tables, cfg)
+    saved_done = first["done"]
+    saved_winner = first["winner"]
+    batch = first["hp"].shape[0]
+    synth = {
+        "move": jnp.ones((batch, cfg.n_actors), dtype=jnp.int32),
+        "spell": jnp.full((batch, cfg.n_actors), pass_index, dtype=jnp.int32),
+        "target": jnp.zeros((batch, cfg.n_actors), dtype=jnp.int32),
+    }
+    if "dest" in actions:
+        # Hold+pass never walks or lands a cast, so the dest head is
+        # inert; hand back the own-cell raw anyway so dest boards
+        # trace the same action keys as the manual loop.
+        synth["dest"] = jnp.full(
+            (batch, cfg.n_actors), _DEST_CENTER_CELL, dtype=jnp.int32)
+
+    def _cond(carry):
+        _st, conv, _fl, _sd, _sw, cnt = carry
+        return jnp.any(~conv) & (cnt < bound)
+
+    def _body(carry):
+        st, conv, fl, sd, sw, cnt = carry
+        absorb = ~conv
+        frozen = dict(st)
+        frozen["done"] = jnp.where(conv, True, st["done"])
+        frozen["winner"] = jnp.where(conv, sw, st["winner"])
+        nxt = _step_sequential(frozen, synth, tables, cfg, key=key)
+        fl_now = absorb & (nxt["acting_team"] != st["acting_team"])
+        fl = fl + fl_now.astype(fl.dtype)
+        newly = absorb & (nxt["done"] | (fl >= 1)
+                          | ~_seq_next_pass_only(nxt, tables, cfg))
+        conv = conv | newly
+        sd = jnp.where(newly, nxt["done"], sd)
+        sw = jnp.where(newly, nxt["winner"], sw)
+        return nxt, conv, fl, sd, sw, cnt + 1
+
+    init = (first, converged, flips.astype(jnp.int32), saved_done,
+            saved_winner, jnp.zeros((), dtype=jnp.int32))
+    (out, conv, _fl, sd, sw, _cnt) = jax.lax.while_loop(_cond, _body, init)
+    out = dict(out)
+    out["done"] = jnp.where(conv, sd, out["done"])
+    out["winner"] = jnp.where(conv, sw, out["winner"])
     return out
 
 
