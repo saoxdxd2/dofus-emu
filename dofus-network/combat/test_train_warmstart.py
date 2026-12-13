@@ -698,6 +698,10 @@ class LoadEncountersTest(unittest.TestCase):
         "rule_p3": np.zeros((2, 3), dtype=np.float32),
         "cell": np.array([[10, 11, 12], [10, 13, 14]], dtype=np.int32),
         "arena_id": np.array([[7, 7, 7], [9, 9, 9]], dtype=np.int32),
+        "tackle_block": np.array([[48.0, 0.0, 24.0], [33.0, 0.0, 0.0]],
+                                 dtype=np.float32),
+        "tackle_evade": np.array([[50.0, 12.0, 0.0], [50.0, 0.0, 7.0]],
+                                 dtype=np.float32),
     }
 
     def _write(self, arrays):
@@ -724,15 +728,33 @@ class LoadEncountersTest(unittest.TestCase):
             self.assertIn(key, spec)
             np.testing.assert_array_equal(np.asarray(spec[key]), self.spec[key])
 
+    def test_tackle_columns_pass_through(self):
+        # Regime packs (w49-tackleemit) emit [B, N] float32 tackle keys;
+        # SPEC_KEYS must keep them (values/shape intact) so env tackle
+        # activates in training instead of dropping at the loader.
+        path = self._write({**self.tables, **self.spec})
+        _, spec = train.load_encounters(path)
+        for key in ("tackle_block", "tackle_evade"):
+            self.assertIn(key, spec)
+            self.assertEqual((2, 3), np.asarray(spec[key]).shape)
+            np.testing.assert_array_equal(np.asarray(spec[key]),
+                                          self.spec[key])
+
     def test_absent_columns_stay_absent(self):
         arrays = {**self.tables, **{k: v for k, v in self.spec.items()
                                     if not k.startswith("rule_")
-                                    and k not in ("cell", "arena_id")}}
+                                    and k not in ("cell", "arena_id",
+                                                  "tackle_block",
+                                                  "tackle_evade")}}
         path = self._write(arrays)
         _, spec = train.load_encounters(path)
         self.assertFalse([k for k in spec if k.startswith("rule_")])
         self.assertNotIn("cell", spec)
         self.assertNotIn("arena_id", spec)
+        # Legacy packs carry no tackle keys: loader invents none, so
+        # env's presence gate stays OFF exactly as before.
+        self.assertNotIn("tackle_block", spec)
+        self.assertNotIn("tackle_evade", spec)
         self.assertIn("monster_id", spec)
 
 

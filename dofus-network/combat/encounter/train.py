@@ -418,7 +418,14 @@ SPEC_KEYS = ("hp", "max_hp", "ap_max", "mp_max", "power", "res", "dist",
              # rule columns: a pack that carries actor cell/arena threads them
              # into spec for later grid threading; packs without them load
              # exactly as before.
-             "cell", "arena_id")
+             "cell", "arena_id",
+             # Tackle columns (w49-tackleadmit; emitted by BD/GE regime
+             # packs, w49-tackleemit). Optional like the rule/grid columns:
+             # `initial_state` presence-gates env tackle on BOTH keys, so a
+             # pack carrying them activates tackle in training/eval while a
+             # pack without them (legacy, FightAdapter live boards) loads
+             # exactly as before -- gate stays OFF, no invented zeros.
+             "tackle_block", "tackle_evade")
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_OUT = REPO_ROOT / "models" / "encounter_selfplay.pkl"
 DEFAULT_EMPIRICAL_KITS = (REPO_ROOT / "data" / "game_graph"

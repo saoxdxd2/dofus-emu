@@ -185,6 +185,53 @@ class TackleGridTests(unittest.TestCase):
                        self._acts([2, 1], [3, 3], [1, 0]), tables_l, cfg_l)
         self.assertEqual(self._pt(-3, 0), self._cell(state_l, 0))
 
+    def _loaded_pair(self, mid, *, block=None, evade=None):
+        # Round-trip a scripted board through a pack file and the train
+        # loader, so the spec that reaches env is exactly what training
+        # consumption sees (w49-tackleadmit admission path).
+        import tempfile
+        from pathlib import Path
+
+        from combat.encounter import train as _train
+        _, spec, tables, cfg, cells = self._pair(
+            mid, block=block, evade=evade)
+        arrays = {k: np.asarray(v) for k, v in {**tables, **spec}.items()}
+        tmp = tempfile.NamedTemporaryFile(suffix=".npz", delete=False)
+        tmp.close()
+        self.addCleanup(Path(tmp.name).unlink)
+        np.savez(tmp.name, **arrays)
+        ltables, lspec = _train.load_encounters(Path(tmp.name))
+        return lspec, ltables, cfg, cells
+
+    def test_train_loaded_tackle_spec_charges_retreat(self):
+        # The emitted-regime rows above, stepped from a spec loaded via
+        # train.load_encounters: monster evade0 vs player block50 charges
+        # round(3*(1-2/52/2)) = 3 MP -- no departure affordable, mover
+        # stays. Values/shapes arrive [B, N] intact through the loader.
+        spec, tables, cfg, cells = self._loaded_pair(
+            999933, block=[0.0, 50.0], evade=[0.0, 50.0])
+        np.testing.assert_array_equal(np.asarray(spec["tackle_block"]),
+                                      [[0.0, 50.0]])
+        np.testing.assert_array_equal(np.asarray(spec["tackle_evade"]),
+                                      [[0.0, 50.0]])
+        state0 = initial_state(spec, tables, cfg)
+        self.assertIn("tackle_block", state0)
+        state = step(state0, self._acts([2, 1], [3, 3], [1, 0]),
+                     tables, cfg)
+        self.assertEqual(cells[0], self._cell(state, 0))
+
+        # Legacy twin pack (no tackle keys): loader invents none, the
+        # env presence gate stays OFF, the full MP3 retreat lands.
+        spec_l, tables_l, cfg_l, _ = self._loaded_pair(999934)
+        self.assertNotIn("tackle_block", spec_l)
+        self.assertNotIn("tackle_evade", spec_l)
+        state_l0 = initial_state(spec_l, tables_l, cfg_l)
+        self.assertNotIn("tackle_block", state_l0)
+        self.assertNotIn("tackle_evade", state_l0)
+        state_l = step(state_l0, self._acts([2, 1], [3, 3], [1, 0]),
+                       tables_l, cfg_l)
+        self.assertEqual(self._pt(-3, 0), self._cell(state_l, 0))
+
     def test_emitted_player_row_evades_monster_block(self):
         # Reverse emitted rows: player mover evade50 vs monster block0
         # hits the p>=1 gate -- expected loss 0, full MP3 retreat despite
