@@ -213,8 +213,13 @@ class RegimeUnitTests(unittest.TestCase):
         picked = build_dataset.pick_loadout(
             rows, slots=2, rng=np.random.default_rng(0), level=10,
             regime="default")
-        # element1500 -> damage * (100 + 1500) / 100 on the primary.
-        self.assertEqual([r["damage"] for r in picked], [1600.0, 800.0])
+        # w49-foldfix contract unification: regime damage stays RAW dice
+        # and the element1500 fold rides the per-element power channel
+        # (tagged `_elem_stat` here; `_fill_ally` folds it via
+        # `folded_power_row`) -- the pre-unification x16 scalar bake
+        # composed a second x2.5 in env (x40 double-composition).
+        self.assertEqual([r["damage"] for r in picked], [100.0, 50.0])
+        self.assertEqual([r["_elem_stat"] for r in picked], [1500.0, 1500.0])
 
 
 class RegimeBuildTests(unittest.TestCase):
@@ -229,7 +234,17 @@ class RegimeBuildTests(unittest.TestCase):
         np.testing.assert_array_equal(d["max_hp"][:, 0], [4500.0, 4500.0])
         np.testing.assert_array_equal(d["ap_max"][:, 0], [12.0, 12.0])
         np.testing.assert_array_equal(d["mp_max"][:, 0], [6.0, 6.0])
-        np.testing.assert_array_equal(d["power"][:, 0], [150.0, 150.0])
+        # w49-foldfix: regime power is the per-element folded row [B,N,5]
+        # (scalar 150 anchor at slot 0, 1650 on sampled slots, 150 else);
+        # enemy slots broadcast their scalar 10 (0 on padding).
+        self.assertEqual((2, 5, 5), d["power"].shape)
+        rows = d["power"][:, 0, :]
+        self.assertTrue(bool(np.isin(rows, [150.0, 1650.0]).all()))
+        self.assertTrue(bool((rows[:, 0] == 150.0).all()))
+        self.assertTrue(bool((rows[:, 1:] == 1650.0).any(axis=1).all()))
+        alive = d["alive"][:, 1:]
+        np.testing.assert_allclose(d["power"][:, 1:, :][alive], 10.0)
+        np.testing.assert_allclose(d["power"][:, 1:, :][~alive], 0.0)
         np.testing.assert_array_equal(
             d["res"][:, 0], np.full((2, 5), 35.0, dtype=np.float32))
 

@@ -460,7 +460,17 @@ class BossShufflePackTests(unittest.TestCase):
         # Staged boss CLI: the max tier sheet on the player slot
         # (slow-descent x0.90 of the default sheet: power 150 -> 135,
         # res 35 -> 32; stale 150/30 expectation predates that tier).
-        np.testing.assert_array_equal(pack["power"][:, 0], 135.0)
+        # w49-foldfix regime fold: per-board sampled subset over Feca's
+        # trio (earth/fire/water) -- scalar tier power 135 everywhere,
+        # tier element folded additively (135+1350=1485) on sampled
+        # slots only; air (outside the trio) never folds.
+        self.assertEqual(3, pack["power"].ndim)
+        rows = pack["power"][:, 0, :]
+        np.testing.assert_array_equal(rows[:, 0], 135.0)
+        np.testing.assert_array_equal(rows[:, 4], 135.0)
+        self.assertTrue(bool(np.isin(rows[:, 1:4], [135.0, 1485.0]).all()))
+        self.assertTrue(bool((rows[:, 1:4] == 1485.0).any(axis=1).all()))
+        self.assertNotIn("power_fold_element", pack)
         np.testing.assert_array_equal(
             pack["res"][:, 0, :], np.full((b, 5), 32.0, dtype=np.float32))
 
@@ -577,10 +587,17 @@ class KitPinTests(unittest.TestCase):
         # INVERTED (w49-killgate Design Z): every eniripsa 141 is the
         # summon-replace type (`a,P,F4230` 5471 &c -- no enemy-permitting
         # mask in the book, killsus section 3), so the player kill
-        # column is all-zero; 5471 still survives in the kit via its
-        # summon carrier.
-        self.assertTrue(bool((ids == 5471).any(axis=1).all()),
-                        f"summon-kill 5471 crowded out: {ids.tolist()}")
+        # column is all-zero. INVERTED AGAIN (w49-foldfix pin gate): a
+        # creature/summoner-restricted kill (`kill_enemy=0`) pins neither
+        # as kill nor as summon, so 5471 no longer occupies a slot --
+        # the kit keeps the heal + weapon pins and both top damage
+        # spells (5797 + next-ranked 5465/5663 by board level).
+        self.assertFalse(bool((ids == 5471).any()),
+                         f"restricted-kill 5471 still kitted: {ids.tolist()}")
+        self.assertTrue(bool((ids == 5797).any(axis=1).all()),
+                        f"top damage 5797 crowded out: {ids.tolist()}")
+        self.assertTrue(bool((pack["spell_damage"][:, 0, :] > 0).sum(axis=1).min() >= 3),
+                        f"expected weapon + two damage spells: {ids.tolist()}")
         self.assertTrue(bool((pack["spell_kill"][:, 0, :].max(axis=1) == 0.0).all()))
 
     def test_weapon_and_power_buff_retained_iop_default(self):
@@ -632,9 +649,12 @@ class DefaultSummonRetentionTests(unittest.TestCase):
     lose it again, at the shipped default preset (`--stats-preset
     default`, player level 20), classifier-verified:
 
-    * Osamodas/Foggernaut/Rogue: a priced summon row survives in every
-      board (`spell_summon_hp > 0` on the player slot -- the adapter's
-      own `_SUMMON_IDS` pricing, not a hand-picked spell id);
+    * Rogue: a priced summon row survives in every board
+      (`spell_summon_hp > 0` on the player slot -- the adapter's own
+      `_SUMMON_IDS` pricing, not a hand-picked spell id). Osamodas /
+      Foggernaut summon carriers are all creature/summoner-restricted
+      kills at this level, so the w49-foldfix pin gate refuses their
+      summon pins (see the test body);
     * Sram: spell 74 (effect 180, "Creates a double of the caster") is
       in every kit -- retention-only (no species priced, so
       `spell_summon_hp` stays 0 by design; see
@@ -681,9 +701,29 @@ class DefaultSummonRetentionTests(unittest.TestCase):
             pack = self.packs[class_name]
             ids = self._player_ids(pack)
             self.assertEqual(4, ids.shape[1], class_name)
-            self.assertTrue(
-                bool((pack["spell_summon_hp"][:, 0, :] > 0).any(axis=1).all()),
-                f"{class_name} default kit lost its priced summon: {ids.tolist()}")
+            if class_name == "Rogue":
+                # Rogue's summon carriers are unrestricted (no 141), so
+                # the summon pin stands.
+                self.assertTrue(
+                    bool((pack["spell_summon_hp"][:, 0, :] > 0).any(axis=1).all()),
+                    f"{class_name} default kit lost its priced summon: {ids.tolist()}")
+            else:
+                # w49-foldfix pin gate: at level 20 EVERY Osamodas /
+                # Foggernaut summon carrier also carries a direct
+                # creature/summoner-restricted 141 (`a,P,F<own>` /
+                # `a,F<own>`, priced `kill_enemy=0`), so none of them
+                # pins as a summon and none ranks into the kit -- the
+                # slot goes to the next damage spell instead. (This
+                # reverses the summonretain expectation for these two
+                # classes; the restricted carriers are asserted absent
+                # and no priced summon body survives.)
+                restricted = {9643} if class_name == "Osamodas" else {3212}
+                self.assertFalse(
+                    bool((ids == sorted(restricted)[0]).any()),
+                    f"{class_name} restricted summon still kitted: {ids.tolist()}")
+                self.assertTrue(
+                    bool((pack["spell_summon_hp"][:, 0, :] == 0.0).all()),
+                    f"{class_name} kit prices a gated summon body: {ids.tolist()}")
 
     def test_sram_double_retained_in_default_kit(self):
         # 180 is in the retention classifier; 74 must survive the

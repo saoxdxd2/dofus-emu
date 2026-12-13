@@ -45,11 +45,13 @@ ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 # (verified: no push-damage table/stat in the repo); push-vs-wall damage
 # rides the carried `collision` number below.
 #
-# Mapping onto the existing channels: vitality4500 -> hp, element1500 ->
-# the primary-element fold in `pick_loadout` (fixed value, no uniform
-# draw), power150 -> spec `power`, resists35% -> spec `res` 35 on every
-# element (fixed, not the legacy per-board rng draw), AP12/MP6 -> the
-# `ap_max`/`mp_max` caps. Everything else is CARRIED ONLY: written into
+# Mapping onto the existing channels: vitality4500 -> hp, element1500
+# + power150 -> the per-element power row (`folded_power_row`, sampled
+# subset from `pick_loadout`, fixed values, no uniform draw; damage
+# stays raw -- emitted x17.5 composed once in env), resists35% -> spec
+# `res` 35 on every element (fixed, not the legacy per-board rng draw),
+# AP12/MP6 -> the `ap_max`/`mp_max` caps. Everything else is CARRIED
+# ONLY (fixed_damage/heals are consumed by env on vec boards): written into
 # the spec arrays so the fields survive spec writes, with no consumer in
 # this module (downstream live_adapter/env consumption is other workers'
 # scope). `dodge50` is carried both as the generic `dodge` and as the
@@ -108,6 +110,56 @@ def _resolve_regime(regime: Any) -> Optional[Dict[str, float]]:
     for key, value in dict(regime).items():
         out[str(key)] = float(value)
     return out
+
+
+def folded_power_row(regime: Any, elements: Any) -> np.ndarray:
+    """Per-element power row [5] (env element order) for a regime player.
+
+    The declared sheet carries two percentages that the env formula reads
+    additively: scalar `power` on every element, and the regime `element`
+    stat on each sampled element of this board's subset -- so a sampled
+    slot is power+element (1650 on the default sheet: x17.5 in env
+    pricing) and every unsampled slot is the scalar power (150: x2.5).
+    This is the ONE fold application for a generated pack: the row rides
+    spec `power` [B, N, 5] into the env, whose pickers price
+    damage/heals/ticks/steals from it; spell damage columns stay raw dice
+    EV (no `_boosted`-style damage fold on this path, or the fold would
+    apply twice).
+
+    `elements` is the board's sampled subset (env indices; a lone int is
+    a mono subset). Sampling shape mirrors BD `pick_loadout` (focus
+    count 70/25/5 mono/hybrid/tri over the class trio); magnitudes are
+    the user's declared sheet (full element stat on every sampled
+    element, not BD's secondary-fraction draw).
+
+    Neutral (slot 0) is written as the scalar power: pricing never reads
+    slot 0 (env `_power_row_pick`/`_power_row_elems` redirect neutral to
+    the earth/STR slot -- client `_computeDamage` likewise prices
+    neutral on strength), so neutral/weapon damage folds x17.5 exactly
+    when earth is in the sampled subset and stays x2.5 otherwise. A
+    neutral entry (0) in the subset folds the earth slot for the same
+    reason: slot 0 itself is never read. No separate STR constant exists
+    anywhere in BD/GE code to invent (BD `pick_loadout` draws its subset
+    from the damage elements present, `stats` keyed by element).
+
+    `regime` is a resolved regime mapping (or `"default"`); a legacy
+    `None` regime has no declared element stat to fold and refuses.
+    """
+    resolved = _resolve_regime(regime)
+    if resolved is None:
+        raise ValueError("folded_power_row needs a regime (legacy has no "
+                         "declared element stat to fold)")
+    if isinstance(elements, (int, np.integer)):
+        subset = [int(elements)]
+    else:
+        subset = [int(e) for e in elements]
+    row = np.full((5,), float(resolved["power"]), dtype=np.float32)
+    for elem in subset:
+        if not 0 <= elem < 5:
+            raise ValueError(f"element must be in 0..4, got {elem}")
+        row[1 if elem == 0 else elem] = (
+            float(resolved["power"]) + float(resolved["element"]))
+    return row
 
 # w35/w36 physics columns (env table families DURATION_CUT / DISPEL /
 # ROLL_CLAMP / STEAL / IMMUNITY / COOLDOWN_MOD / SELF): row keys as typed
@@ -631,9 +683,30 @@ def _boosted(row: Dict[str, Any], stat: float) -> Dict[str, Any]:
     damage makes the focused spell stronger in the observation, which is the
     tradeoff the policy has to learn: a focused element can beat a weaker
     off-element spell even when the target resists it.
+
+    Legacy (`regime=None`) packs price through this scalar bake only.
+    Regime packs (:func:`pick_loadout` regime mode) use `_raw_tagged`
+    instead: damage stays raw dice and the stat rides the per-element
+    power channel (`folded_power_row`), so the fold composes exactly
+    once (w49-foldfix contract unification -- the pre-unification regime
+    path baked x16 into scalar damage and paid env power x2.5 again,
+    x40 total, an accidental double-composition).
     """
     out = dict(row)
     out["damage"] = float(row["damage"]) * (100.0 + stat) / 100.0
+    out["_elem_stat"] = float(stat)
+    return out
+
+
+def _raw_tagged(row: Dict[str, Any], stat: float) -> Dict[str, Any]:
+    """A copy of a spell row with raw damage untouched, stat tagged.
+
+    The regime-mode twin of `_boosted`: `_fill_ally` reads `_elem_stat`
+    off the picked rows to build the board's folded power row; the tag
+    itself is never written into a pack array.
+    """
+    out = dict(row)
+    out["_elem_stat"] = float(stat)
     return out
 
 
@@ -693,15 +766,21 @@ def pick_loadout(rows: List[Dict[str, Any]], slots: int = 4,
                            replace=False)
         focus.extend(int(e) for e in np.atleast_1d(extra))
 
-    # Regime: the primary fold is the declared fixed element1500 (no
-    # uniform draw); secondary elements keep the legacy proportional
-    # draws off that fixed primary. Legacy: the level-scaled draw.
+    # Regime: the fold is the declared fixed element1500 on every sampled
+    # element (no uniform draw for the magnitude; the legacy secondary
+    # fraction draw below is still consumed so the regime RNG stream
+    # keeps BD's draw order). Legacy: the level-scaled draw.
     resolved = _resolve_regime(regime)
     primary_stat = (float(resolved["element"]) if resolved is not None
                     else 30.0 + float(rng.uniform(2.5, 4.5)) * level)
     stats = {primary: primary_stat}
     for element in focus[1:]:
-        stats[element] = primary_stat * float(rng.uniform(0.25, 0.50))
+        _frac = float(rng.uniform(0.25, 0.50))
+        stats[element] = (primary_stat if resolved is not None
+                          else primary_stat * _frac)
+    # Regime mode: raw damage + stat tags (fold rides the power channel,
+    # composing once); legacy mode: the scalar bake, bit-identical.
+    _apply_stat = _raw_tagged if resolved is not None else _boosted
 
     damage_slots = slots - (1 if heals else 0)
     picked: List[Dict[str, Any]] = []
@@ -715,7 +794,7 @@ def pick_loadout(rows: List[Dict[str, Any]], slots: int = 4,
             if key in picked_ids:
                 continue
             picked_ids.add(key)
-            picked.append(_boosted(row, stats[element]))
+            picked.append(_apply_stat(row, stats[element]))
 
     # A class with only one spell in its focused element still needs a full
     # bar. Fill from the same element first, then from the other elements at
@@ -729,7 +808,7 @@ def pick_loadout(rows: List[Dict[str, Any]], slots: int = 4,
             if key in picked_ids:
                 continue
             picked_ids.add(key)
-            picked.append(_boosted(row, stats.get(element, 0.0)))
+            picked.append(_apply_stat(row, stats.get(element, 0.0)))
         if len(picked) >= damage_slots:
             break
 
@@ -765,7 +844,7 @@ def pick_loadout(rows: List[Dict[str, Any]], slots: int = 4,
                     victim = min(
                         pool,
                         key=lambda i: (float(picked[i].get("damage") or 0.0), i))
-                    picked[victim] = _boosted(
+                    picked[victim] = _apply_stat(
                         rep, stats.get(int(rep.get("element") or 0), 0.0))
     while len(picked) < slots:
         picked.append({"ap": 6.0, "rmin": 0.0, "rmax": 0.0, "damage": 0.0,
@@ -983,12 +1062,24 @@ def _fill_ally(b: int, a: int, level: int,
     spec["max_hp"][b, a] = player_hp
     spec["ap_max"][b, a] = pstats["ap_max"]
     spec["mp_max"][b, a] = pstats["mp_max"]
-    # Scalar on purpose, including on the Touch path: `pick_loadout` already
-    # folded the build's per-element stats into spell damage (`_boosted`), so
-    # a per-element spec vector here would scale the focused spells twice.
-    # The env's scalar picker applies this one number to every element, heal
-    # and tick slot alike, which is exactly the pre-vector arithmetic.
-    spec["power"][b, a] = pstats["power"]
+    if regime is not None:
+        # Regime (w49-foldfix contract unification): damage stays raw and
+        # the fold rides the per-element power channel exactly once --
+        # sampled subset = elements whose picked rows carry a positive
+        # `_elem_stat` tag from `pick_loadout`. The pre-unification path
+        # baked x16 into scalar damage here AND paid env power x2.5
+        # (x40 double-composition); legacy packs below keep that bake.
+        _subset = {int(row.get("element") or 0) for row in loadout
+                   if float(row.get("_elem_stat") or 0.0) > 0.0}
+        spec["power"][b, a] = folded_power_row(regime, _subset)
+    else:
+        # Scalar on purpose, including on the Touch path: `pick_loadout`
+        # already folded the build's per-element stats into spell damage
+        # (`_boosted`), so a per-element spec vector here would scale the
+        # focused spells twice. The env's scalar picker applies this one
+        # number to every element, heal and tick slot alike, which is
+        # exactly the pre-vector arithmetic.
+        spec["power"][b, a] = pstats["power"]
     if regime is not None:
         # Declared resists35%: fixed on every element, no rng draw (the
         # draw's absence shifts later draws in regime corpora only --
@@ -1255,7 +1346,12 @@ def build(samples: int, seed: int, max_enemies: int = 4,
         "max_hp": np.zeros((samples, n), dtype=np.float32),
         "ap_max": np.zeros((samples, n), dtype=np.float32),
         "mp_max": np.zeros((samples, n), dtype=np.float32),
-        "power": np.zeros((samples, n), dtype=np.float32),
+        # Regime packs carry per-element power [B, N, 5] (w49-foldfix);
+        # legacy packs keep the scalar [B, N] allocation bit for bit.
+        # Enemy scalar writes below broadcast across the vec rows.
+        "power": (np.zeros((samples, n, 5), dtype=np.float32)
+                  if resolved_regime is not None
+                  else np.zeros((samples, n), dtype=np.float32)),
         "res": np.zeros((samples, n, 5), dtype=np.float32),
         # Scalar scratch during the draw loop below (the enemy draw reads the
         # player's slot): converted to the pairwise [B, N, N] matrix the env
