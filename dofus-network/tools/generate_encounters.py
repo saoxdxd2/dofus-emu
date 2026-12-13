@@ -34,13 +34,18 @@ from combat.encounter.build_dataset import (  # noqa: E402
 GG = ROOT / "data/game_graph"
 OUT = GG / "encounters_gen.npz"
 
-# Per-class element sets (env element order indices: earth 1, fire 2, water 3,
-# air 4; neutral 0 is never a build element -- neutral damage scales with the
-# strength stat, so in `%power` terms it reads the earth slot). Every breed
-# carries exactly three of {earth, fire, water, air} plus neutral. Keyed by
-# the distinctive breed-name token (breeds.jsonl names are codename forms,
-# e.g. "Bellaphone Aura"), matched longest-first so e.g. "sacrier" wins over
-# the "cra" substring inside it.
+# Per-class element sets for the `--build` budget-split archetypes ONLY
+# (`build_shares`): env element order indices earth 1, fire 2, water 3,
+# air 4; neutral 0 is never a budget-split element -- neutral damage
+# scales with the strength stat, so in `%power` terms it reads the
+# earth slot. Every breed carries exactly three of {earth, fire, water,
+# air} plus neutral. Keyed by the distinctive breed-name token
+# (breeds.jsonl names are codename forms, e.g. "Bellaphone Aura"),
+# matched longest-first so e.g. "sacrier" wins over the "cra" substring
+# inside it. The regime fold does NOT sample from this table: its pool
+# is the kit's damage elements present per board (`_kit_damage_elements`,
+# BD `pick_loadout` semantics, neutral included) -- w49-foldfix2 no
+# longer folds over this hand table.
 ELEMENT_INDEX = {"neutral": 0, "earth": 1, "fire": 2, "water": 3, "air": 4}
 CLASS_ELEMENTS = {
     "feca": ("earth", "fire", "water"),
@@ -370,24 +375,27 @@ def _apply_regime_fold(spec, regime, subset) -> None:
 
 
 def _kit_damage_elements(tables):
-    """Env indices (1..4) the player kit actually damages with.
+    """Env indices (0..4) the player kit actually damages with.
 
-    The no-class-name sampling pool, mirroring BD `pick_loadout`'s
-    elements-present draw: summed `spell_damage_elem` over the player
-    row when the vector is priced, else `spell_damage` grouped by
-    `spell_element`. Neutral (0) is excluded -- it is never a build
-    element; it folds through the earth slot when earth is sampled.
+    The regime-fold sampling pool, mirroring BD `pick_loadout`'s
+    elements-present draw (`build_dataset.pick_loadout`:
+    `elements = sorted(by_element)` over damage rows, neutral
+    included): summed `spell_damage_elem` over the player row when
+    the vector is priced, else `spell_damage` grouped by
+    `spell_element`. Neutral (0) is a sampled candidate element --
+    a neutral subset folds the earth slot in `folded_power_row`
+    (neutral prices on STR), BD's subset-conditional neutral fold.
     """
     vec = tables.get("spell_damage_elem")
     if vec is not None:
         summed = np.asarray(vec, dtype=np.float64)[0, 0].sum(axis=0)
         if float(summed.sum()) > 0.0:
-            return [e for e in range(1, 5) if summed[e] > 0.0]
+            return [e for e in range(5) if summed[e] > 0.0]
     elem = np.asarray(tables["spell_element"])[0, 0].astype(np.int64)
     dmg = np.asarray(tables["spell_damage"], dtype=np.float64)[0, 0]
     present = [int(np.clip(elem[s], 0, 4)) for s in range(dmg.shape[0])
                if dmg[s] > 0.0]
-    return sorted({e for e in present if 1 <= e <= 4})
+    return sorted(set(present))
 
 
 def _pack_row_source(k, spec, tables, cfg):
@@ -495,7 +503,8 @@ def main() -> int:
                          "order, hybrid = first two. Must be in the class element set. "
                          "Without --build on a regime --stats-preset tier, fixes the "
                          "fold subset to that one element on every board (default: "
-                         "per-board mono/hybrid/tri sample over the class trio).")
+                         "per-board mono/hybrid/tri sample over the kit's damage "
+                         "elements present, neutral included -- BD pool).")
     ap.add_argument("--grid", action="store_true",
                     help="emit grid-mode encounters (arena_id + per-actor cell, "
                          "real-map arenas from grid_arenas.pool); default off = "
@@ -770,21 +779,21 @@ def main() -> int:
         # `_pack_row_source` reads them off the spec like hp/power.
         for _ck in DEFAULT_REGIME_SPEC_KEYS:
             rows[_ck] = []
-    # Regime fold sampling pool (w49-foldfix): resolved once, before any
+    # Regime fold sampling pool (w49-foldfix2): resolved once, before any
     # sampling -- no RNG is consumed here. The fold subset is sampled PER
     # BOARD at the write site (BD pick_loadout shape: focus count
-    # mono 70% / hybrid 25% / tri 5% over the class trio, primary uniform
+    # mono 70% / hybrid 25% / tri 5% over the BD pool, primary uniform
     # then extras uniform without replacement; full element stat on every
     # sampled element per the declared sheet). Pool: `--build-element`
-    # names a mono subset used on every board; else the class trio
-    # (`_class_elements`, the CLASS_ELEMENTS table above); else (no
-    # class) the kit's damage elements per board (`_kit_damage_elements`,
-    # BD's elements-present pool). The fold itself applies only on regime
-    # tiers without --build shares (the budget-split archetypes keep
-    # their pinned semantics); legacy and `real` packs keep scalar power
-    # bit for bit and consume no draws here.
+    # names a mono subset used on every board; else the kit's damage
+    # elements present per board (`_kit_damage_elements`, BD
+    # pick_loadout's elements-present pool, neutral included -- aligned
+    # w49-foldfix2; the hand CLASS_ELEMENTS trio no longer feeds the
+    # fold, only the --build budget shares). The fold itself applies
+    # only on regime tiers without --build shares (the budget-split
+    # archetypes keep their pinned semantics); legacy and `real` packs
+    # keep scalar power bit for bit and consume no draws here.
     fold_named_idx = None
-    fold_trio = None
     if _preset_regime is not None and build_shares_arr is None:
         _want_el = str(args.build_element or "").strip().lower()
         if _want_el:
@@ -794,19 +803,15 @@ def main() -> int:
                     f"name (known: {', '.join(ELEMENT_INDEX)})")
             fold_named_idx = ELEMENT_INDEX[_want_el]
             print(f"regime fold: mono subset {{{_want_el}}} on every board")
-        elif args.class_name:
-            fold_trio = _class_elements(args.class_name)
-            print(f"regime fold: per-board mono/hybrid/tri sample over "
-                  f"{', '.join(fold_trio)}")
+        else:
+            print("regime fold: per-board mono/hybrid/tri sample over "
+                  "the kit's damage elements present (BD pool)")
 
     def _fold_subset(tables):
         """This board's sampled element subset (env indices), BD shape."""
         if fold_named_idx is not None:
             return {fold_named_idx}
-        if fold_trio is not None:
-            pool = [ELEMENT_INDEX[n] for n in fold_trio]
-        else:
-            pool = _kit_damage_elements(tables)
+        pool = _kit_damage_elements(tables)
         if not pool:
             return set()
         draw = rng.random()

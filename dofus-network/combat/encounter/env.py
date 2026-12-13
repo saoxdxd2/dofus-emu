@@ -2785,7 +2785,7 @@ def _aura_inside(grid, cell, aura, team, hp):
 
 def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
                res_eff, eff_max, tables, eroded=None, erosion_bonus=None,
-               contrat_source=None, contrat_rounds=None):
+               contrat_source=None, contrat_rounds=None, heals_flat=None):
     """Pay every not-yet-triggered (source, victim) pair whose victim
     is a candidate and stands effectively inside the source's aura.
 
@@ -2796,9 +2796,12 @@ def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
     Enemy-of-source victims take the damage vector priced
     source-power vs victim-resist for the aura element (floor,
     shield-absorbed once, Contrat x1.05 where gated); allied victims
-    take the heal vector priced on the fire/heal power slot, as
-    shield points when a shield pool exists (the 1040 shield block)
-    else HP, capped at the effective max. Marks the once-set.
+    take the heal vector priced on the source's INT-only heal stat
+    (the `_heal_stat_row` derivation: fire slot minus slot 0, scalar
+    rows read themselves) plus the regime flat heal bonus once per
+    positive pair on vec boards (`heals_flat`, the direct-heal rule),
+    as shield points when a shield pool exists (the 1040 shield
+    block) else HP, capped at the effective max. Marks the once-set.
     `candidates` [B, N] is the caller's victim gate (landing sweep /
     turn-start sweep / explicit 3069 cast)."""
     (active, radius, base_radius, anchor, detached, elem, spell_slot,
@@ -2834,8 +2837,15 @@ def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
     src_idx = jnp.broadcast_to(jnp.arange(n)[None, :], (batch, n))
     elem_c = jnp.clip(elem, 0, 4)
     pwr_d = _zone_power(power_eff, src_idx, elem_c)
-    pwr_h = _zone_power(power_eff, src_idx,
-                        jnp.full_like(elem_c, _HEAL_POWER_INDEX))
+    if power_eff.ndim == 3:
+        # Per-source `_heal_stat_row` (w49-foldfix2): heals scale on the
+        # INT element stat alone (fire slot minus the slot-0 power
+        # anchor), never on the folded fire slot incl. %power.
+        pwr_h = jnp.maximum(power_eff[:, :, _HEAL_POWER_INDEX]
+                            - power_eff[:, :, 0], 0.0)
+    else:
+        pwr_h = _zone_power(power_eff, src_idx,
+                            jnp.full_like(elem_c, _HEAL_POWER_INDEX))
     if res_eff.ndim == 3:
         res_expand = jnp.broadcast_to(res_eff[:, None, :, :],
                                       (batch, n, n, 5))
@@ -2863,6 +2873,12 @@ def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
     heal_sv = jnp.where(fire & ~is_enemy, jnp.maximum(
         jnp.floor(raw_heal * (100.0 + pwr_h[:, :, None]) / 100.0), 0.0),
         0.0)
+    if heals_flat is not None:
+        # Flat heal bonus once per positive (source, victim) pair,
+        # mirroring the direct-heal `heals` rule on vec boards.
+        heal_sv = heal_sv + jnp.where(
+            fire & ~is_enemy & (raw_heal > 0.0),
+            heals_flat[:, :, None], 0.0)
     gain_v = jnp.sum(heal_sv, axis=1)
     hp_pre = hp
     if shield is not None:
@@ -2920,7 +2936,7 @@ def _aura_cast_apply(grid, cell, hp, shield, aura, tables, team,
                      power_eff, res_eff, eff_max, rows, i, tgt, f, legal,
                      spell_idx, carried_by, eroded=None,
                      erosion_bonus=None, contrat_source=None,
-                     contrat_rounds=None):
+                     contrat_rounds=None, heals_flat=None):
     """One landed (legal) cast's aura arms at caster slot `i`: spawn
     (kind 1, anchored at the caster's cell), resize (2), element
     (3), detach/recall toggle (4), reset (5), explicit 3069 trigger
@@ -3001,7 +3017,8 @@ def _aura_cast_apply(grid, cell, hp, shield, aura, tables, team,
     hp, shield, aura, eroded = _aura_fire(
         hp, shield, aura, grid, cell, team, cand, power_eff, res_eff,
         eff_max, tables, eroded=eroded, erosion_bonus=erosion_bonus,
-        contrat_source=contrat_source, contrat_rounds=contrat_rounds)
+        contrat_source=contrat_source, contrat_rounds=contrat_rounds,
+        heals_flat=heals_flat)
     # Push-out (7) / pull-in (8) of an inside target.
     (active, radius, base_radius, anchor, detached, elem, spell_slot,
      spell_id, stride, blocks, rounds, triggered) = aura
@@ -3027,7 +3044,8 @@ def _aura_cast_apply(grid, cell, hp, shield, aura, tables, team,
         row_valid[:, None] & (hp > 0.0) & legal[:, None], power_eff,
         res_eff, eff_max,
         tables, eroded=eroded, erosion_bonus=erosion_bonus,
-        contrat_source=contrat_source, contrat_rounds=contrat_rounds)
+        contrat_source=contrat_source, contrat_rounds=contrat_rounds,
+        heals_flat=heals_flat)
     return hp, shield, aura, cell, eroded
 
 
@@ -5274,7 +5292,8 @@ def step(state: Dict[str, jax.Array],
                     tables, eroded=eroded if has_erosion else None,
                     erosion_bonus=(erosion_bonus if has_erosion else None),
                     contrat_source=(contrat_source if has_contrat else None),
-                    contrat_rounds=(contrat_rounds if has_contrat else None))
+                    contrat_rounds=(contrat_rounds if has_contrat else None),
+                    heals_flat=(heals_flat_state if has_heals_flat else None))
                 if has_erosion:
                     eroded = _aer
                 if has_shield:
@@ -6223,7 +6242,8 @@ def step(state: Dict[str, jax.Array],
                             contrat_source=(contrat_source if has_contrat
                                             else None),
                             contrat_rounds=(contrat_rounds if has_contrat
-                                            else None))
+                                            else None),
+                            heals_flat=(heals_flat_state if has_heals_flat else None))
                         if has_erosion:
                             eroded = _aer
                         if has_shield:
@@ -6349,7 +6369,8 @@ def step(state: Dict[str, jax.Array],
                         contrat_source=(contrat_source if has_contrat
                                         else None),
                         contrat_rounds=(contrat_rounds if has_contrat
-                                        else None))
+                                        else None),
+                        heals_flat=(heals_flat_state if has_heals_flat else None))
                     if has_erosion:
                         eroded = _aer
                     if has_shield:
@@ -6386,7 +6407,8 @@ def step(state: Dict[str, jax.Array],
                     carried_by, eroded=eroded if has_erosion else None,
                     erosion_bonus=(erosion_bonus if has_erosion else None),
                     contrat_source=(contrat_source if has_contrat else None),
-                    contrat_rounds=(contrat_rounds if has_contrat else None))
+                    contrat_rounds=(contrat_rounds if has_contrat else None),
+                    heals_flat=(heals_flat_state if has_heals_flat else None))
                 if has_erosion:
                     eroded = _aer
                 if has_shield:
@@ -6680,7 +6702,8 @@ def step(state: Dict[str, jax.Array],
             eroded=eroded if has_erosion else None,
             erosion_bonus=(erosion_bonus if has_erosion else None),
             contrat_source=(contrat_source if has_contrat else None),
-            contrat_rounds=(contrat_rounds if has_contrat else None))
+            contrat_rounds=(contrat_rounds if has_contrat else None),
+            heals_flat=(heals_flat_state if has_heals_flat else None))
         if has_erosion:
             eroded = _aer
         if has_shield:
@@ -7462,7 +7485,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     tables, eroded=eroded if has_erosion else None,
                     erosion_bonus=(erosion_bonus if has_erosion else None),
                     contrat_source=(contrat_source if has_contrat else None),
-                    contrat_rounds=(contrat_rounds if has_contrat else None))
+                    contrat_rounds=(contrat_rounds if has_contrat else None),
+                    heals_flat=(heals_flat_state if has_heals_flat else None))
                 if has_erosion:
                     eroded = _aer
                 if has_shield:
@@ -8257,7 +8281,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                         contrat_source=(contrat_source if has_contrat
                                         else None),
                         contrat_rounds=(contrat_rounds if has_contrat
-                                        else None))
+                                        else None),
+                        heals_flat=(heals_flat_state if has_heals_flat else None))
                     if has_erosion:
                         eroded = _aer
                     if has_shield:
@@ -8368,7 +8393,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     contrat_source=(contrat_source if has_contrat
                                     else None),
                     contrat_rounds=(contrat_rounds if has_contrat
-                                    else None))
+                                    else None),
+                    heals_flat=(heals_flat_state if has_heals_flat else None))
                 if has_erosion:
                     eroded = _aer
                 if has_shield:
@@ -8400,7 +8426,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 carried_by, eroded=eroded if has_erosion else None,
                 erosion_bonus=(erosion_bonus if has_erosion else None),
                 contrat_source=(contrat_source if has_contrat else None),
-                contrat_rounds=(contrat_rounds if has_contrat else None))
+                contrat_rounds=(contrat_rounds if has_contrat else None),
+                heals_flat=(heals_flat_state if has_heals_flat else None))
             if has_erosion:
                 eroded = _aer
             if has_shield:
@@ -8685,7 +8712,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             eroded=eroded if has_erosion else None,
             erosion_bonus=(erosion_bonus if has_erosion else None),
             contrat_source=(contrat_source if has_contrat else None),
-            contrat_rounds=(contrat_rounds if has_contrat else None))
+            contrat_rounds=(contrat_rounds if has_contrat else None),
+            heals_flat=(heals_flat_state if has_heals_flat else None))
         if has_erosion:
             eroded = _aer
         if has_shield:

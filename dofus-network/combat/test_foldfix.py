@@ -11,7 +11,11 @@ channel. Legacy scalar packs are untouched.
 Heal verdict pinned here: BD folds heals nowhere (`_boosted` scales
 damage only; `heals50` is carried-only with no consumer), so the only
 heal movement is env's shipped rule -- heals read the fire slot, which
-a fire-primary row folds. No heal fold is invented.
+a fire-primary row folds. No heal fold is invented. w49-foldfix2 aligns
+the remaining consumers to that rule: aura heals price per-source on
+the INT-only stat (fire minus slot 0) plus the flat bonus, and serving
+fills the powervec power row from published character stats (internal
+rows re-priced raw so the fold composes once).
 
 Pin gate: a direct creature/summoner-restricted 141 (`kill_enemy=0`
 priced equivalent) pins neither as kill (already mask-gated) nor as
@@ -429,6 +433,263 @@ class ShippedEniKitPinTests(unittest.TestCase):
             self.assertEqual(want, sid in pins, f"spell {sid} pins={pins}")
 
 
+@unittest.skipUnless(find_spec("jax"), "env stepping requires JAX")
+class AuraHealStatTests(unittest.TestCase):
+    """Aura ally heals price INT-only + flat (w49-foldfix2, step fixture
+    from test_aura: actor0 spawns, ally at (0,3) inside radius 4 is paid
+    the block-1 heal payload on the spawn step). Raw ring heal 12 (the
+    4951 dice) replaces the fixture's 70."""
+
+    def _spawned_ally_hp(self, power, heals=50.0):
+        from combat.encounter.env import initial_state, step
+        from combat.test_aura import PASS, acts, main_board
+        _base, _cells, spec, tables, cfg = main_board(999961)
+        ring = np.asarray(tables["spell_aura_ring_heal"]).copy()
+        ring[0, 0, 0, 10] = 12.0
+        tables["spell_aura_ring_heal"] = XP.asarray(ring)
+        spec["power"] = XP.asarray(power, dtype=np.float32)
+        if heals is not None:
+            spec["heals"] = XP.asarray(
+                [[heals, 0.0, 0.0, 0.0]], dtype=np.float32)
+        st = initial_state(spec, tables, cfg)
+        st = step(st, acts([0, PASS, PASS, PASS], [1, 0, 0, 0]), tables, cfg)
+        return float(np.asarray(st["hp"])[0, 1])
+
+    def test_aura_heal_int1500_vs_int0(self):
+        n = 4
+        fire = np.zeros((1, n, 5), dtype=np.float32)
+        fire[0, 0] = build_dataset.folded_power_row("default", {2})
+        # INT1500: floor(12*16)+50 = 242 over the ally's 50 hp start.
+        self.assertEqual(292.0, self._spawned_ally_hp(fire))
+        water = np.zeros((1, n, 5), dtype=np.float32)
+        water[0, 0] = build_dataset.folded_power_row("default", {3})
+        # INT0: floor(12*1)+50 = 62.
+        self.assertEqual(112.0, self._spawned_ally_hp(water))
+
+    def test_aura_heal_scalar_board_unchanged(self):
+        # Legacy scalar 150, no heals key: floor(12*2.5) = 30, no flat.
+        scalar = np.zeros((1, 4), dtype=np.float32)
+        scalar[0, 0] = 150.0
+        self.assertEqual(80.0, self._spawned_ally_hp(scalar, heals=None))
+
+
+class NeutralPoolTests(unittest.TestCase):
+    """BD-pool semantics (w49-foldfix2): neutral is a sampled candidate
+    on both builders; GE no longer samples the hand trio table."""
+
+    def test_ge_kit_damage_elements_include_neutral(self):
+        gen = _load_generator()
+        vec = np.zeros((1, 1, 2, 5), dtype=np.float32)
+        vec[0, 0, 0, 0] = 10.0   # neutral line
+        vec[0, 0, 1, 2] = 5.0    # fire line
+        self.assertEqual([0, 2], gen._kit_damage_elements(
+            {"spell_damage_elem": vec}))
+        scalar = {
+            "spell_element": np.array([[[0, 2]]], dtype=np.int32),
+            "spell_damage": np.array([[[10.0, 5.0]]], dtype=np.float32),
+        }
+        self.assertEqual([0, 2], gen._kit_damage_elements(scalar))
+
+    def test_bd_pick_loadout_samples_neutral(self):
+        rows = [
+            {"id": 1, "ap": 3.0, "damage": 10.0, "heal": 0.0,
+             "element": 0, "ally": False},
+            {"id": 2, "ap": 3.0, "damage": 10.0, "heal": 0.0,
+             "element": 2, "ally": False},
+        ]
+        found = False
+        for seed in range(64):
+            picked = build_dataset.pick_loadout(
+                rows, slots=2, rng=np.random.default_rng(seed),
+                regime="default")
+            if any(int(r["element"]) == 0
+                   and float(r.get("_elem_stat") or 0.0) > 0.0
+                   for r in picked):
+                found = True
+                break
+        self.assertTrue(found, "neutral never sampled as BD focus in 64 seeds")
+
+
+class ServingFoldTests(unittest.TestCase):
+    """Serving powervec fold from published character stats
+    (w49-foldfix2): internal rows re-priced raw, adapter rows pass
+    through, absent stats keep the legacy scalar broadcast."""
+
+    def _board(self, stats, spells, **kw):
+        from combat.test_battle_solver import board_with, cell
+        return board_with(cell(20, 20), cell(22, 20), spells=spells,
+                          stats=stats, **kw)
+
+    def _plan(self, board):
+        from combat.battle_solver import TurnPlan
+        return TurnPlan(actions=[], final_cell=board.my_cell,
+                        remaining_ap=int(board.my_ap),
+                        remaining_mp=float(board.my_mp),
+                        expected_damage=0.0, expected_healing=0.0,
+                        kills=[], score=0.0,
+                        final_hp={f.id: int(f.hp) for f in board.fighters})
+
+    def test_internal_rows_fold_once_end_to_end(self):
+        from combat import plan_value
+        from combat.battle_solver import LiveEffect
+        from combat.encounter.env import initial_state, step
+        from combat.test_battle_solver import live_spell
+        spell = live_spell(id=2001, effects=(LiveEffect(99, 100, 100),))
+        board = self._board(
+            {"intelligence": 1500, "power": 150, "damage": 150,
+             "heals": 50},
+            [spell], foe_hp=100000, foe_max_hp=100000, my_ap=3)
+        cfg = Config()
+        tables, spec = plan_value.board_encounter(
+            board, self._plan(board), cfg, as_jax=False, first_team=0,
+            obs_width="powervec")
+        # Folded power row (slot0 anchor = scalar power), flat keys.
+        np.testing.assert_array_equal(
+            spec["power"][0, 0], [150.0, 150.0, 1650.0, 150.0, 150.0])
+        self.assertEqual(50.0, float(spec["heals"][0, 0]))
+        self.assertEqual(150.0, float(spec["fixed_damage"][0, 0]))
+        np.testing.assert_array_equal(spec["power"][0, 1], [10.0] * 5)
+        # Internal row re-priced raw (not the stat-folded ~1782).
+        self.assertEqual(100.0, float(tables["spell_damage"][0, 0, 0]))
+        np.testing.assert_array_equal(
+            tables["spell_damage_elem"][0, 0, 0], [0, 0, 100.0, 0, 0])
+        # One 3-AP cast: floor(100*17.5 + 150) = 1900 enemy hp lost.
+        n = cfg.n_actors
+        st = initial_state(spec, tables, cfg)
+        act = {"move": XP.asarray([[1] * n], dtype="int32"),
+               "spell": XP.asarray([[0] + [cfg.spells] * (n - 1)],
+                                   dtype="int32"),
+               "target": XP.asarray([[1] + [0] * (n - 1)], dtype="int32")}
+        st = step(st, act, tables, cfg)
+        self.assertAlmostEqual(
+            1900.0, 100000.0 - float(np.asarray(st["hp"])[0, 1]))
+
+    def test_absent_stats_keep_scalar_broadcast(self):
+        from combat import plan_value
+        from combat.battle_solver import LiveEffect
+        from combat.test_battle_solver import live_spell
+        spell = live_spell(id=2001, effects=(LiveEffect(99, 100, 100),))
+        board = self._board(None, [spell])
+        cfg = Config()
+        _tables, spec = plan_value.board_encounter(
+            board, self._plan(board), cfg, as_jax=False,
+            obs_width="powervec")
+        # Fighter level 100: legacy 10+level on every slot, no flat keys.
+        np.testing.assert_array_equal(spec["power"][0, 0], [110.0] * 5)
+        self.assertNotIn("heals", spec)
+        self.assertNotIn("fixed_damage", spec)
+
+    def test_adapter_rows_pass_through_raw(self):
+        from combat import plan_value
+        board = self._board(
+            {"intelligence": 1500, "power": 150, "damage": 150,
+             "heals": 50}, [])
+        row = {"spell_id": 66, "ap": 3.0, "rmin": 1.0, "rmax": 4.0,
+               "damage": 100.0, "heal": 0.0, "element": 2, "ally": False}
+        tables, spec = plan_value.board_encounter(
+            board, self._plan(board), Config(), as_jax=False,
+            obs_width="powervec", player_rows=[row])
+        np.testing.assert_array_equal(
+            spec["power"][0, 0], [150.0, 150.0, 1650.0, 150.0, 150.0])
+        self.assertEqual(100.0, float(tables["spell_damage"][0, 0, 0]))
+
+
+class All16PinInvariantTests(unittest.TestCase):
+    """Pin-gate invariant over every breed in roster data (w49-foldfix2):
+    the builder-path final kit (GE `kit_for_level` rows at boss level
+    150 + `FightAdapter.build` apply_pins) carries >= 2 non-weapon
+    damage spells with >= 1 repeatable (min_cast_interval == 0 or
+    max_cast_per_turn >= 2, off the picked level rows).
+
+    Census at introduction (level 150, shipped graph): all 16 satisfy
+    the invariant, so EXPECTED_FAILURES is empty; any future failure
+    must be added there with its census (class + spell counts) and
+    will then be asserted failing -- an unexpected pass goes red.
+    """
+
+    EXPECTED_FAILURES = {}
+
+    @classmethod
+    def setUpClass(cls):
+        if not (GG / "spells.jsonl").is_file():
+            raise unittest.SkipTest("game graph not present")
+        from combat.encounter.live_adapter import FightAdapter
+        cls.adapter = FightAdapter(
+            Config(allies=1, enemies=1, spells=4), mech_tables=True)
+        cls.breeds = [json.loads(l) for l in
+                      (GG / "breeds.jsonl").read_text().splitlines()
+                      if l.strip()]
+        cls.by_spell = {}
+        for line in (GG / "spells.jsonl").read_text().splitlines():
+            if not line.strip():
+                continue
+            sp = json.loads(line)
+            cls.by_spell[sp["spell_id"]] = sp
+        first = json.loads(sorted((GG / "live_fights").glob("fight_*.json"))[0].read_text())
+        cls.weapon = next((dict(s) for s in first.get("spells") or []
+                           if s.get("is_weapon") or s.get("id") == 0), None)
+
+    def _kit_rows(self, breed, level=150):
+        rows = []
+        for sid in breed.get("spells") or []:
+            sp = self.by_spell.get(sid)
+            if not sp or not sp.get("levels"):
+                continue
+            elig = [lv for lv in sp["levels"]
+                    if (lv.get("min_player_level") or 0) <= level]
+            lv = (max(elig, key=lambda x: x.get("min_player_level") or 0)
+                  if elig else sp["levels"][0])
+            rows.append({"id": sid, "level": 1,
+                         "spell_level_id": lv["level_id"],
+                         "ap_cost": lv.get("ap_cost"),
+                         "min_range": lv.get("min_range"),
+                         "range": lv.get("range")})
+        if self.weapon is not None and all(r["id"] != 0 for r in rows):
+            rows.append(dict(self.weapon))
+        return rows
+
+    def test_all16_pin_gate_invariant(self):
+        from combat.encounter.class_registry import BREED_SLUGS
+        self.assertEqual(16, len(self.breeds))
+        for breed in self.breeds:
+            slug = BREED_SLUGS.get(int(breed.get("id") or 0),
+                                   str(breed.get("name")))
+            rows = self._kit_rows(breed)
+            pins = self.adapter.player_kit_pins(rows)
+            fighters = [
+                {"id": 1, "name": "me", "hp": 1000, "cell": 100,
+                 "is_me": True, "level": 150},
+                {"id": 2, "name": "Nope", "hp": 100, "cell": 101,
+                 "is_me": False, "level": 150},
+            ]
+            _spec, tables, slots, _grades = self.adapter.build(
+                fighters, rows, pins={0: pins})
+            kit = list(slots[0])
+            dmg = np.asarray(tables["spell_damage"])[0, 0]
+            level_by_id = {
+                int(r["id"]): self.adapter.levels.get(r.get("spell_level_id"))
+                for r in rows if r.get("id") is not None}
+            nonweapon_dmg = [sid for i, sid in enumerate(kit)
+                             if sid != 0 and float(dmg[i]) > 0.0]
+            repeatable = []
+            for sid in nonweapon_dmg:
+                lv = level_by_id.get(int(sid)) or {}
+                if (float(lv.get("min_cast_interval") or 0) == 0.0
+                        or float(lv.get("max_cast_per_turn") or 0) >= 2.0):
+                    repeatable.append(sid)
+            ok = len(nonweapon_dmg) >= 2 and len(repeatable) >= 1
+            census = (f"{slug}: kit={kit} pins={pins} "
+                      f"nonweapon_damage={nonweapon_dmg} "
+                      f"repeatable={repeatable} book_rows={len(rows)}")
+            with self.subTest(breed=slug):
+                if slug in self.EXPECTED_FAILURES:
+                    self.assertFalse(
+                        ok, f"{census} expected-fail: "
+                            f"{self.EXPECTED_FAILURES[slug]}")
+                else:
+                    self.assertTrue(ok, census)
+
+
 def _load_generator():
     spec = importlib.util.spec_from_file_location("w49_foldfix_gen", GENERATOR)
     mod = importlib.util.module_from_spec(spec)
@@ -462,16 +723,33 @@ class GeneratorFoldPackTests(unittest.TestCase):
 
     def test_regime_pack_carries_folded_vec_power(self):
         pack = self.folded
-        # Sadida trio = earth/fire/water: per-board sampled subset folds
-        # 1650 on sampled slots, 150 elsewhere; air (outside the trio)
-        # never folds. No provenance key on sampled packs.
+        # BD pool (w49-foldfix2): per-board sampled subset over the kit's
+        # damage elements present (neutral included, folding the earth
+        # slot) -- 1650 on sampled slots, 150 elsewhere; no provenance
+        # key on sampled packs.
         self.assertEqual(3, pack["power"].ndim)
         rows = pack["power"][:, 0, :]
         self.assertTrue(bool(np.isin(rows, [150.0, 1650.0]).all()))
-        self.assertTrue(bool((rows[:, 4] == 150.0).all()))
-        self.assertTrue(bool((rows[:, 1:4] == 1650.0).any(axis=1).all()))
+        self.assertTrue(bool((rows[:, 1:] == 1650.0).any(axis=1).all()))
         # Neutral slot0 anchors the scalar (pricing reads earth slot).
         self.assertTrue(bool((rows[:, 0] == 150.0).all()))
+        # Folded slots stay within the packed kit's damage elements
+        # (earth also reachable via a neutral subset).
+        present = set()
+        dmg_elem = pack.get("spell_damage_elem")
+        if dmg_elem is not None and float(np.asarray(dmg_elem).sum()) > 0:
+            summed = np.asarray(dmg_elem)[:, 0].sum(axis=(0, 1))
+            present = {e for e in range(5) if summed[e] > 0}
+        else:
+            pdmg = np.asarray(pack["spell_damage"])[:, 0]
+            pelem = np.asarray(pack["spell_element"])[:, 0]
+            present = {int(pelem[b, s]) for b in range(pdmg.shape[0])
+                       for s in range(pdmg.shape[1]) if pdmg[b, s] > 0}
+        folded_slots = {s for s in range(1, 5)
+                        if bool((rows[:, s] == 1650.0).any())}
+        allowed = present | ({1} if 0 in present else set())
+        self.assertTrue(folded_slots <= allowed,
+                        f"folded {folded_slots} outside kit pool {present}")
         self.assertNotIn("power_fold_element", pack)
         # Carried sheet evidence unchanged alongside the fold.
         np.testing.assert_array_equal(pack["element"][:, 0], 1500.0)
