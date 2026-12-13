@@ -3341,9 +3341,9 @@ class FightAdapter:
             id). Summon-only kills (`a`/`P`/`F`-own, e.g. Harpooners
             3212 `a,F3287`) price `spell_kill=0` (w49-killgate Design Z:
             the client category gate rejects opposing actors for them,
-            pools aside) and no longer pin AS KILLS; such a spell still
-            pins via the summon category when it carries a summon
-            effect;
+            pools aside) and no longer pin AS KILLS; a DIRECT
+            restricted 141 additionally gates the summon pin below
+            (w49-foldfix -- execute-rider 141s exempt);
           * heal: a spell whose RAW heal (`expected_damage`'s heal,
             before `spell_row_from_level` zeroes it on any spell that
             also deals damage) is > 0. Mixed heal+damage spells count

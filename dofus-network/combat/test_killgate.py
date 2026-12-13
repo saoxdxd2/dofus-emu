@@ -29,9 +29,13 @@ targets before `F`/`P` tokens are read):
 
 Builder side (w49-killgate addendum, Design Z): summon-replace kills
 price `spell_kill=0` -- kill pricing AND kill-pin/retention eligibility
-both ride `effect_prices_kill(..., require_enemy=True)`; such spells
-may still pin/retain via their sibling summon effect. The heuristic
-kill credit is gated on the same columns when present.
+both ride `effect_prices_kill(..., require_enemy=True)`. Enemy-kit
+condition retention (`_spell_conditions`) may still retain via a sibling
+summon effect; the player-kit pin additionally refuses the SUMMON pin
+for a spell carrying a direct restricted 141 (w49-foldfix gate: every
+shipped eni/fog/osa summon carrier is restricted, and pinning one would
+evict a damage spell from the 4-slot kit). The heuristic kill credit is
+gated on the same columns when present.
 
 Acceptance anchor (w49-killablation, 256b seed7 cap60 regen packs2):
 zero-`spell_kill` boss standings are fogg 0% / eni 0% / osa 0% / masq
@@ -383,17 +387,32 @@ class BuilderKillGateTests(unittest.TestCase):
         self.assertEqual([], pins([_eff(141, "a,F3287", dice_num=1)], 9903))
         # Direct enemy kill still pins.
         self.assertEqual([9904], pins([_eff(141, "A", dice_num=1)], 9904))
-        # Summon-replace WITH its summon row pins via summon, not kill:
-        # the pin list carries it once either way, so pin the summon-only
-        # variant next to a direct enemy kill and check order/priority
-        # (kill first) survives.
+        # Summon-replace WITH its summon row (9906 = shipped foggernaut
+        # 3212's exact shape, `181 a,A` + `141 a,F3287`; 9905/9906 are
+        # synthetic ids, absent from spells.jsonl): pins NEITHER as kill
+        # (mask permits no enemy) NOR as summon -- w49-foldfix gates the
+        # summon pin of a direct restricted-141 carrier
+        # (live_adapter.player_kit_pins; test_foldfix PinGateUnitTests /
+        # fog3212 likewise). The pre-foldfix expectation [9905, 9906]
+        # here was stale, not the code leaking the kill pin: 9906 never
+        # entered kill_c, and the foldfix gate refuses its summon pin.
+        self.assertEqual([], pins([_eff(141, "a,F3287", dice_num=1),
+                                   _eff(181, "a,A", dice_num=3287)], 9906))
+        # Controls: a pure summon still pins via summon, and an
+        # enemy-permit kill+summon pins once (deduped across categories).
+        self.assertEqual([9907], pins([_eff(181, "a,A", dice_num=3287)],
+                                      9907))
+        self.assertEqual([9908], pins([_eff(141, "A", dice_num=1),
+                                       _eff(181, "a,A", dice_num=3287)],
+                                      9908))
+        # Next to a direct enemy kill, only the legit kill pins.
         lv_kill = dict(base, spell_id=9905, level_id=995005,
                        effects=[_eff(141, "A", dice_num=1)])
         lv_sum = dict(base, spell_id=9906, level_id=995006,
-                      effects=[_eff(141, "a,F3287", dice_num=1),
-                               _eff(181, "a,A", dice_num=3287)])
+                       effects=[_eff(141, "a,F3287", dice_num=1),
+                                _eff(181, "a,A", dice_num=3287)])
         adapter.levels = {995005: lv_kill, 995006: lv_sum}
-        self.assertEqual([9905, 9906], adapter.player_kit_pins(
+        self.assertEqual([9905], adapter.player_kit_pins(
             [{"id": 9906, "spell_level_id": 995006},
              {"id": 9905, "spell_level_id": 995005}]))
 
