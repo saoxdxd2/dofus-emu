@@ -160,6 +160,10 @@ class MechanicColumnsJsonlTests(unittest.TestCase):
                           "zone_damage": 0.0, "zone_spell": 0.0,
                           "zone_endturn": 0.0, "zone_duration": 0.0,
                           "zone_elem": 0.0, "bomb_count": 0.0, "aura": 0.0,
+                          "aura_kind": 0.0, "aura_radius": 0.0, "aura_delta": 0.0,
+                          "aura_elem": 0.0, "aura_spell": 0.0, "aura_duration": 0.0,
+                          "aura_stride": 0.0, "aura_blocks": 0.0,
+                          "aura_ring_dmg": [0.0] * 1, "aura_ring_heal": [0.0] * 1,
                           "test_los": 0.0, "cast_in_line": 0.0,
                           "cast_in_diagonal": 0.0,
                           "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0, "buff_duration": 0.0,
@@ -998,6 +1002,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "zone_radius": 0.0, "zone_shape": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
               "zone_endturn": 0.0, "zone_duration": 0.0,
               "zone_elem": 0.0, "bomb_count": 0.0, "aura": 0.0,
+              "aura_kind": 0.0, "aura_radius": 0.0, "aura_delta": 0.0,
+              "aura_elem": 0.0, "aura_spell": 0.0, "aura_duration": 0.0,
+              "aura_stride": 0.0, "aura_blocks": 0.0,
+              "aura_ring_dmg": [0.0] * 1, "aura_ring_heal": [0.0] * 1,
               "test_los": 0.0, "cast_in_line": 1.0,
               "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
@@ -1047,6 +1055,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "zone_radius": 0.0, "zone_shape": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
               "zone_endturn": 0.0, "zone_duration": 0.0,
               "zone_elem": 0.0, "bomb_count": 0.0, "aura": 0.0,
+              "aura_kind": 0.0, "aura_radius": 0.0, "aura_delta": 0.0,
+              "aura_elem": 0.0, "aura_spell": 0.0, "aura_duration": 0.0,
+              "aura_stride": 0.0, "aura_blocks": 0.0,
+              "aura_ring_dmg": [0.0] * 3, "aura_ring_heal": [0.0] * 3,
               "test_los": 1.0, "cast_in_line": 0.0,
               "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
@@ -1097,6 +1109,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "zone_radius": 0.0, "zone_shape": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
               "zone_endturn": 0.0, "zone_duration": 0.0,
               "zone_elem": 0.0, "bomb_count": 0.0, "aura": 0.0,
+              "aura_kind": 0.0, "aura_radius": 0.0, "aura_delta": 0.0,
+              "aura_elem": 0.0, "aura_spell": 0.0, "aura_duration": 0.0,
+              "aura_stride": 0.0, "aura_blocks": 0.0,
+              "aura_ring_dmg": [0.0] * 1, "aura_ring_heal": [0.0] * 1,
               "test_los": 0.0, "cast_in_line": 0.0,
               "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
@@ -1148,6 +1164,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "zone_radius": 0.0, "zone_shape": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
               "zone_endturn": 0.0, "zone_duration": 0.0,
               "zone_elem": 0.0, "bomb_count": 0.0, "aura": 0.0,
+              "aura_kind": 0.0, "aura_radius": 0.0, "aura_delta": 0.0,
+              "aura_elem": 0.0, "aura_spell": 0.0, "aura_duration": 0.0,
+              "aura_stride": 0.0, "aura_blocks": 0.0,
+              "aura_ring_dmg": [0.0] * 2, "aura_ring_heal": [0.0] * 2,
               "test_los": 1.0, "cast_in_line": 0.0,
               "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
@@ -1198,6 +1218,10 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "zone_radius": 0.0, "zone_shape": 0.0, "zone_damage": 0.0, "zone_spell": 0.0,
               "zone_endturn": 0.0, "zone_duration": 0.0,
               "zone_elem": 0.0, "bomb_count": 0.0, "aura": 0.0,
+              "aura_kind": 0.0, "aura_radius": 0.0, "aura_delta": 0.0,
+              "aura_elem": 0.0, "aura_spell": 0.0, "aura_duration": 0.0,
+              "aura_stride": 0.0, "aura_blocks": 0.0,
+              "aura_ring_dmg": [0.0] * 2, "aura_ring_heal": [0.0] * 2,
               "test_los": 0.0, "cast_in_line": 0.0,
               "cast_in_diagonal": 0.0,
               "self_damage": 0.0, "self_damage_elem": 0,
@@ -2028,6 +2052,10 @@ class PositionalConditionRetentionTests(unittest.TestCase):
                  "zone_damage",
                  "zone_spell", "zone_endturn", "zone_duration",
                  "zone_elem", "bomb_count", "aura",
+                 "aura_kind", "aura_radius", "aura_delta",
+                 "aura_elem", "aura_spell", "aura_duration",
+                 "aura_stride", "aura_blocks", "aura_ring_dmg",
+                 "aura_ring_heal",
                  "test_los", "cast_in_line", "cast_in_diagonal",
                  "self_damage", "self_damage_elem", "self_heal",
                  "state_add_self_id", "state_add_self_duration",
@@ -2269,6 +2297,10 @@ class SummonEmissionTests(unittest.TestCase):
                  "zone_damage",
                  "zone_spell", "zone_endturn", "zone_duration",
                  "zone_elem", "bomb_count", "aura",
+                 "aura_kind", "aura_radius", "aura_delta",
+                 "aura_elem", "aura_spell", "aura_duration",
+                 "aura_stride", "aura_blocks", "aura_ring_dmg",
+                 "aura_ring_heal",
                  "test_los", "cast_in_line", "cast_in_diagonal",
                          "self_damage", "self_damage_elem", "self_heal",
                          "state_add_self_id", "state_add_self_duration",
@@ -4395,18 +4427,21 @@ class TelezoneTests(unittest.TestCase):
                                "zone": "P"}])
         self.assertEqual(5.0, got["zone_kind"])
 
-    # -- aura: settled + retained, emission deferred -------------------------
+    # -- aura: settled + retained, tables emit under mech_tables ----------
     def test_aura_flag_row_only_no_table(self):
         _lv, got = self.cols(13579, 44383)
         self.assertEqual(1.0, got["aura"])
         self.assertEqual(0.0, got["zone_kind"])
         _adapter, tables, _lv = self.single_tables(13579)
-        self.assertNotIn("spell_aura", tables)
+        # w49-auraemission: the aura family now emits tables (see
+        # AuraEmissionTests below); the telezone flag stays carriage.
+        self.assertIn("spell_aura_kind", tables)
+        self.assertIn("spell_aura_ring_dmg", tables)
         self.assertNotIn("spell_bomb_count", tables)
         for key in TELEZONE_TABLES:
             self.assertIn(key, tables)
             self.assertEqual(0.0, float(tables[key][0, 0, 0]), key)
-        # Row carriage survives on the priced row (no table this wave).
+        # Row carriage survives on the priced row beside the tables.
         on = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
         rows = {r["spell_id"]: r for r in
                 on._rows_for_spell_ids([13579, 4403], 1)}
@@ -4482,8 +4517,165 @@ class TelezoneTests(unittest.TestCase):
         for key in ("teleport_kind", "teleport_ref", "swap", "carry",
                     "throw", "zone_kind", "zone_radius", "zone_damage",
                     "zone_spell", "zone_endturn", "zone_duration",
-                 "zone_elem", "bomb_count", "aura"):
+                 "zone_elem", "bomb_count", "aura",
+                    "aura_kind", "aura_radius", "aura_delta", "aura_elem",
+                    "aura_spell", "aura_duration", "aura_stride",
+                    "aura_blocks", "aura_ring_dmg", "aura_ring_heal"):
             self.assertNotIn(key, row)
+
+
+AURA_TABLES_EMIT = ("spell_aura_kind", "spell_aura_radius",
+                    "spell_aura_delta", "spell_aura_elem",
+                    "spell_aura_spell", "spell_aura_duration",
+                    "spell_aura_stride", "spell_aura_blocks",
+                    "spell_aura_ring_dmg", "spell_aura_ring_heal")
+
+
+class AuraEmissionTests(unittest.TestCase):
+    """w49-auraemission: Living Aura emission from shipped spell rows.
+
+    Witnesses read off spells.jsonl (3057 spawn 13579 level 44383:
+    3059 zone C4 / dice 5 / value 2, so p = 1+4+5*b -- s[5] is effect
+    98 dice 8, s[10] is effect 1040 dice 55; 13583 carries effect 96
+    dice 8 and heal 3013 dice 8 at the same positions). The
+    Bellaphone breed book (breeds.jsonl id 21) carries no 3055/3057
+    spawn at any level -- verified below against the loaded graph --
+    only resize/element/detach/reset/trigger/push/pull ops, so the
+    nonzero ring witness is a shipped spawn (13579, the env AURA
+    block's own example) and the breed rows pin their op scalars.
+    """
+
+    # breeds.jsonl id 21 "Bellaphone Aura" spell book.
+    BELLA_SPELLS = [13871, 13873, 13877, 13875, 13553, 13561, 13379,
+                    13575, 13551, 13559, 13371, 13555, 13563, 13547,
+                    13573, 13841, 13769, 13571, 13771, 13767, 13569,
+                    13335]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adapter = FightAdapter(Config(spells=4, enemies=1),
+                                   mech_tables=True)
+        cls.vocab = _mechanic_vocab()
+
+    def cols(self, spell_id, level_id=None, **kw):
+        lv = self.adapter.levels[level_id] if level_id else \
+            level_for(self.adapter, spell_id)
+        self.assertIsNotNone(lv, f"spell {spell_id} not in shipped table")
+        return lv, mechanic_columns_jsonl(lv, self.vocab, **kw)
+
+    def single_player_tables(self, spell_id, mech_tables=True):
+        adapter = FightAdapter(Config(spells=1, enemies=0),
+                               mech_tables=mech_tables)
+        lv = level_for(adapter, spell_id)
+        self.assertIsNotNone(lv, f"spell {spell_id} not in shipped table")
+        sp = {"id": spell_id, "spell_level_id": lv["level_id"],
+              "ap_cost": lv.get("ap_cost"), "min_range": lv.get("min_range"),
+              "range": lv.get("range")}
+        fighters = [{"id": 1, "is_me": True, "name": "me", "hp": 200,
+                     "ap": 6, "mp": 3, "cell": 0}]
+        _spec, tables, slots, _grades = adapter.build(
+            fighters, [sp], pins={0: [spell_id]})
+        self.assertEqual([spell_id], slots[0])
+        return tables
+
+    def test_spawn_13579_scalars_and_ring_witness(self):
+        _lv, got = self.cols(13579, 44383)
+        self.assertEqual(1.0, got["aura"])
+        self.assertEqual((1.0, 4.0, 5.0, 2.0, 0.0, 4.0, 0.0, 0.0),
+                         (got["aura_kind"], got["aura_radius"],
+                          got["aura_stride"], got["aura_blocks"],
+                          got["aura_delta"], got["aura_elem"],
+                          got["aura_spell"], got["aura_duration"]))
+        # p=5 damage EV 8 (98 fixed 8), p=10 shield EV 55 -- nonzero
+        # witnesses, every other position zero.
+        self.assertEqual([0.0] * 5 + [8.0] + [0.0] * 7,
+                         got["aura_ring_dmg"])
+        self.assertEqual([0.0] * 10 + [55.0] + [0.0] * 2,
+                         got["aura_ring_heal"])
+
+    def test_spawn_13583_heal_payload_witness(self):
+        _lv, got = self.cols(13583)
+        self.assertEqual(3.0, got["aura_elem"])  # water badge 1335
+        self.assertEqual(8.0, got["aura_ring_dmg"][5])
+        # Heal payload 3013 (best element) at p=10 prices its dice EV.
+        self.assertEqual(8.0, got["aura_ring_heal"][10])
+        self.assertEqual(13, len(got["aura_ring_dmg"]))
+
+    def test_spawn_3055_fire_elem_from_payload_blocks_zero(self):
+        # 13683 carries no element badge; its damage lines are 99
+        # (fire, idx 2). blocks (3059 value) is 0, so the ring stays
+        # zero even though a p for b=0 would exist.
+        _lv, got = self.cols(13683)
+        self.assertEqual((1.0, 5.0, 5.0, 0.0, 2.0),
+                         (got["aura_kind"], got["aura_radius"],
+                          got["aura_stride"], got["aura_blocks"],
+                          got["aura_elem"]))
+        self.assertTrue(all(v == 0.0 for v in got["aura_ring_dmg"]
+                            + got["aura_ring_heal"]))
+
+    def test_bellaphone_breed_ops_and_no_spawn_in_book(self):
+        bella = set(self.BELLA_SPELLS)
+        for lv in self.adapter.levels.values():
+            if lv.get("spell_id") in bella:
+                ids = {int(e.get("effect_id") or -1)
+                       for e in (lv.get("effects") or [])}
+                self.assertFalse(ids & {3055, 3057, 3059}, lv["spell_id"])
+        _lv, got = self.cols(13877)   # Aura Expansion: 3061 resize +1
+        self.assertEqual((2.0, 1.0), (got["aura_kind"], got["aura_delta"]))
+        _lv, got = self.cols(13841)   # Vocal Exercises: 3067 reset
+        self.assertEqual(5.0, got["aura_kind"])
+        _lv, got = self.cols(13767)   # Wrath: 3073 push-out
+        self.assertEqual(7.0, got["aura_kind"])
+        # 13573 carries 3069 then 3065: last kind-op wins (4 detach),
+        # duration rides the winning row verbatim (2).
+        _lv, got = self.cols(13573)
+        self.assertEqual((4.0, 2.0),
+                         (got["aura_kind"], got["aura_duration"]))
+
+    def test_element_change_3063(self):
+        _lv, got = self.cols(13643)   # 3063 dice 1 -> earth (idx 1)
+        self.assertEqual((3.0, 1.0),
+                         (got["aura_kind"], got["aura_elem"]))
+
+    def test_shield_pct_ring_needs_caster_ctx(self):
+        # 13861: p=10 is 2849 (% of caster level shield, dice 12).
+        _lv, got = self.cols(13861)
+        self.assertEqual(0.0, got["aura_ring_heal"][10])
+        _lv, got = self.cols(13861, caster_level=200)
+        self.assertEqual(24.0, got["aura_ring_heal"][10])
+
+    def test_mech_tables_carry_aura_and_legacy_absence(self):
+        on = self.single_player_tables(13579, mech_tables=True)
+        off = self.single_player_tables(13579, mech_tables=False)
+        for key in AURA_TABLES_EMIT:
+            self.assertIn(key, on, key)
+            self.assertNotIn(key, off, key)
+        for key in AURA_TABLES_EMIT[:8]:
+            self.assertEqual((1, 1, 1), on[key].shape, key)
+            self.assertEqual(np.float32, on[key].dtype, key)
+        self.assertEqual((1, 1, 1, 13), on["spell_aura_ring_dmg"].shape)
+        self.assertEqual((1, 1, 1, 13), on["spell_aura_ring_heal"].shape)
+        self.assertEqual(1.0, float(on["spell_aura_kind"][0, 0, 0]))
+        self.assertEqual(4.0, float(on["spell_aura_radius"][0, 0, 0]))
+        self.assertEqual(4.0, float(on["spell_aura_elem"][0, 0, 0]))
+        self.assertEqual(8.0, float(on["spell_aura_ring_dmg"][0, 0, 0, 5]))
+        self.assertEqual(55.0,
+                         float(on["spell_aura_ring_heal"][0, 0, 0, 10]))
+        # Legacy bit-identical: every mech-off key is unchanged on.
+        for key, value in off.items():
+            self.assertEqual(value.tolist(), on[key].tolist(), key)
+
+    def test_rows_carry_no_aura_keys_when_mech_off(self):
+        off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
+        row = off._rows_for_spell_ids([13579], 1)[0]
+        for key in ("aura_kind", "aura_radius", "aura_delta", "aura_elem",
+                    "aura_spell", "aura_duration", "aura_stride",
+                    "aura_blocks", "aura_ring_dmg", "aura_ring_heal"):
+            self.assertNotIn(key, row)
+        on_row = self.adapter._rows_for_spell_ids([13579], 1)[0]
+        self.assertEqual(13, len(on_row["aura_ring_dmg"]))
+        self.assertEqual(8.0, on_row["aura_ring_dmg"][5])
+        self.assertEqual(55.0, on_row["aura_ring_heal"][10])
 
 
 GRID_ALIGN_TABLES_NEW = ("spell_test_los", "spell_cast_in_line",
