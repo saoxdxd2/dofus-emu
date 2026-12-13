@@ -204,6 +204,14 @@ class Config:
     # hand-carried contrat state): `contrat=False` reproduces the
     # pre-Contrat fight bit for bit, creating no arrays at all.
     contrat: bool = True
+    # Living Aura marks (Bellaphone breed 21; see the AURA_* block
+    # below). Default True like contrat, but the state arrays only
+    # exist on grid boards carrying the planned `spell_aura_*` tables
+    # (or a hand-carried aura state): no shipped pack emits those
+    # tables yet (mechanics carries the deferred row-only `aura=1.0`
+    # flag), so `aura=False` and every shipped/legacy board create no
+    # arrays and play bit for bit as before.
+    aura: bool = True
 
     @property
     def n_actors(self) -> int:
@@ -565,6 +573,44 @@ BUFF_POOL_STATE_KEYS = ("resist_mod", "power_mod", "range_mod",
                         "range_rounds", "range_spell_rounds",
                         "resist_actor_src", "power_actor_src",
                         "range_actor_src", "range_spell_actor_src")
+# Damage dealt/received percent multipliers (effect ids 2800-2815,
+# 3031/3033/3035/3037, generic 1171/1172; mechanics.MULT_*_SIGNS prices the
+# signed stat deltas). Client (`beautified/script.js`): stat map :49410
+# routes each id to dealt/receivedDamageMultiplier{Melee,Distance,Weapon,
+# Spells,Indirect}; accumulation :87072 sums E (caster dealt stats) and S
+# (target received stats) as (dist<=1 ? Melee : Distance) + (isWeapon ?
+# Weapon : Spells) [+ Indirect]; application :86726 multiplies the
+# power-scaled damage by (1+E/100) BEFORE resistance and :87160 multiplies
+# the post-resist Q by ((100-S)/100) with S flipped at :87093 (S = 100-S,
+# so a received-stat delta of -5 pays x1.05 -- the Contrat case above).
+# Env state: one [B,N,5] pool per side in MULT_CHANNELS order (melee,
+# distance, weapon, spells, indirect) storing accumulated STAT DELTAS in
+# percent points, ADD-stacking like the buff pools (Exaltation re-casts
+# pile +10 permanent per cast), one rounds timer per side ticking on the
+# holder's acted boundary via `_pool_tick` -- duration -1 (every shipped
+# Exaltation) is permanent and never decrements. Selection at the instant
+# cast: melee-vs-distance by the pairwise dist<=1 test, plus the Spells
+# channel (env casts are spells -- there is no weapon flag on spell rows,
+# the CONTRAT_* residual, so the Weapon channel is carried in the pools
+# but never selected here, and Indirect awaits tick/zone application).
+# Duration per side comes from `spell_mult_{dealt,received}_duration` when
+# carried (last priced row wins, mechanics side), else the row's
+# `spell_duration` floored at 1 by `_pool_rounds_after`.
+# One ownership carve-out: spell 8731 Contract carries its own shipped
+# 2814 row, but that instance is owned by the CONTRAT_* state above (the
+# x1.05 is armed from the spell id, permanent). The cast arm below
+# suppresses the generic RECEIVED arm on a 8731 cast so the two never
+# double-pay; every other 2814 carrier (8763 sub-spell rows never cast
+# directly, Telefrag, ...) arms the generic pool normally.
+# Physics-only like SHIELD/EROSION tables: NOT in MECH_TABLES, observe
+# never emits them, widths unchanged. Presence-gated: no `spell_mult_*`
+# table (and no pool state carried in), no pool arrays, no factor, and
+# the fight plays bit-for-bit as before.
+MULT_TABLES = ("spell_mult_dealt", "spell_mult_received",
+               "spell_mult_dealt_duration", "spell_mult_received_duration")
+MULT_STATE_KEYS = ("dealt_mult", "received_mult", "dealt_mult_rounds",
+                   "received_mult_rounds")
+_MULT_MELEE, _MULT_DISTANCE, _MULT_SPELLS = 0, 1, 3
 HOT_TABLES = ("spell_triggered_start_of_turn_heal",
               "spell_triggered_end_of_turn_heal")
 IMMUNITY_TABLES = ("spell_immunity_spell", "spell_immunity_duration")
@@ -665,6 +711,61 @@ def tackle_agility_bonus(delta):
     builders fold this into the emitted spec stats themselves."""
     return jnp.trunc(jnp.asarray(delta, dtype=jnp.float32) / 10.0)
 
+# Living Aura (3055/3057 spawn, 3059 boundary, 3061 resize, 3063
+# element, 3065 detach, 3067 reset, 3069 trigger, 3073 push-out,
+# 3075 pull-in, 3079 dispel; client script.js:87856-91 mark intake,
+# 149341-74 same-team overlap subtraction, 87679-704 ring payload,
+# 85986-99 once-set, 88367-92 push-out displacement). A living aura
+# is a server MarkCells mark of type LIVING_AURA anchored to its
+# source actor (not cast-zone geometry): membership is the diamond
+# of arena distance <= the mark's zoneSize from the anchor, which
+# follows the source cell (refreshAuraFromMark, 149329-34) unless
+# detached (3065 freezes the anchor). Same-team overlap: a cell in
+# another same-team aura's parsedCells is subtracted from this
+# aura's cells (149341-74), pairwise -- a cell covered by two allied
+# auras is in NEITHER. Trigger payload is ring-indexed from the
+# mark spell's effect list: for block b in 0..value(3059)-1 the
+# effect s[1+zoneSize+stride*b] (stride=3059 diceNum, 87699-702),
+# enemy blocks priced as damage and ally blocks as shield/heal
+# (dragon 13579: s[5]=98 dmg, s[10]=1040 shield at zoneSize 4).
+# Once per victim per source-turn: the (source, victim) triggered
+# set clears at the source team's turn start (85986, 87683-84).
+# This is NOT the boss rule `damage_aura` (rule_kind 15, flat
+# proximity tick at turn close): separate system, untouched here.
+#
+# Builder follow-up (no shipped pack emits these yet -- mechanics
+# carries only the deferred row-only `aura=1.0` flag, mech:1039-47,
+# and live_adapter emits no spell_aura table, so shipped boards are
+# presence-gated OFF bit-identical): spell_aura_kind (0 none,
+# 1 spawn, 2 resize, 3 element, 4 detach, 5 reset, 6 trigger,
+# 7 push-out, 8 pull-in, 9 dispel), spell_aura_radius (3059 zone
+# size verbatim), spell_aura_delta (3061 signed diceNum),
+# spell_aura_elem (env element index 0..4 for pricing; builder maps
+# states 1334/1335/1336 and 3063), spell_aura_spell (payload spell
+# id ref; 0 = the cast spell itself), spell_aura_duration (rounds
+# on the source-acted boundary; -1 or 0 permanent as spawned,
+# >0 finite), spell_aura_stride / spell_aura_blocks (3059
+# diceNum/value), and the priced ring vectors
+# spell_aura_ring_dmg / spell_aura_ring_heal [B, N, S, R] indexed by
+# payload effect position p = 1+zoneSize+stride*b (builder prices
+# s[p] into the damage vector for enemy-mask blocks and the heal
+# vector for ally-mask shield/heal blocks, zero elsewhere, R =
+# widest payload effect list). Physics-only like zones/shield:
+# NOT in MECH_TABLES, observe width unchanged.
+AURA_TABLES = ("spell_aura_kind", "spell_aura_radius", "spell_aura_delta",
+               "spell_aura_elem", "spell_aura_spell",
+               "spell_aura_duration", "spell_aura_stride",
+               "spell_aura_blocks", "spell_aura_ring_dmg",
+               "spell_aura_ring_heal")
+AURA_STATE_KEYS = ("aura_active", "aura_radius", "aura_base_radius",
+                   "aura_anchor", "aura_detached", "aura_elem",
+                   "aura_spell_slot", "aura_spell_id", "aura_stride",
+                   "aura_blocks", "aura_rounds", "aura_triggered")
+(_AK_NONE, _AK_SPAWN, _AK_RESIZE, _AK_ELEM, _AK_DETACH, _AK_RESET,
+ _AK_TRIGGER, _AK_PUSHOUT, _AK_PULLIN, _AK_DISPEL) = range(10)
+# Static loop bound for the 3059 block count (shipped value is 2;
+# blocks beyond the cap price 0 -- builder follow-up if wider).
+_AURA_MAX_BLOCKS = 8
 
 # Boss-rule vocabulary, append-only, index == the `rule_kind` column value. `notes/boss_rules_contract.md`
 # is the source of truth; these tuples are the only copy of the codes in code so the corpus compiler
@@ -2649,6 +2750,306 @@ def _zones_to_out(out, zones):
     return out
 
 
+# Living Aura state, threaded as one tuple in exactly this order
+# (per source slot, [B, N] unless noted):
+#   active      the source carries a LIVING_AURA mark
+#   radius      current zoneSize (3059 verbatim at spawn, 3061 deltas
+#               applied, clamped >= 0)
+#   base_radius spawn radius (3067 reset target)
+#   anchor      frozen anchor cell (3065 detach); the live anchor is
+#               the source's current cell unless detached
+#   detached    anchor frozen at the detach cell
+#   elem        payload element index 0..4 (3063 mutates)
+#   spell_slot  spell-table slot of the spawn cast (ring gather key)
+#   spell_id    payload spell id ref (spell_aura_spell, else cast id)
+#   stride      3059 diceNum (block stride in the payload list)
+#   blocks      3059 value (payload block count)
+#   rounds      finite rounds left on the source-acted boundary;
+#               -1 or 0 permanent as spawned, >0 ticks down
+#   triggered   [B, N, N] once-set: [source, victim] already paid
+#               this source-turn (cleared at the source team's
+#               turn start, script.js:85986/87683-84)
+def _aura_inside(grid, cell, aura, team, hp):
+    """Effective aura membership [B, source, victim] + anchor
+    distances: raw diamond cover (arena BFS from the live/frozen
+    anchor <= radius) minus, per same-team overlap subtraction
+    (script.js:149341-74), every cell covered by another aura whose
+    source shares this aura's team."""
+    (active, radius, _base, anchor, detached, _elem, _slot, _sid,
+     _stride, _blocks, _rounds, _trig) = aura
+    batch, n = cell.shape
+    alive_h = hp > 0.0
+    anchor_s = jnp.where(detached, anchor, cell)
+    arena3 = jnp.broadcast_to(grid["arena"][:, None, None],
+                              (batch, n, n))
+    dist = _grid_pair(grid, arena3,
+                      jnp.broadcast_to(anchor_s[:, :, None], (batch, n, n)),
+                      jnp.broadcast_to(cell[:, None, :], (batch, n, n))
+                      ).astype(jnp.float32)
+    idx = jnp.arange(n)
+    raw = (active[:, :, None] & alive_h[:, :, None] & alive_h[:, None, :]
+           & (idx[None, :, None] != idx[None, None, :])
+           & (anchor_s[:, :, None] >= 0) & (cell[:, None, :] >= 0)
+           & (dist <= radius[:, :, None]) & (dist < 999))
+    same_other = ((team[:, :, None] == team[:, None, :])
+                  & (idx[None, :, None] != idx[None, None, :]))
+    covered = jnp.any(same_other[:, :, :, None] & raw[:, None, :, :],
+                      axis=2)
+    return raw & ~covered, dist, anchor_s
+
+
+def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
+               res_eff, eff_max, tables, eroded=None, erosion_bonus=None,
+               contrat_source=None, contrat_rounds=None):
+    """Pay every not-yet-triggered (source, victim) pair whose victim
+    is a candidate and stands effectively inside the source's aura.
+
+    Payload per pair (script.js:87699-702): block b pays the mark
+    spell's effect s[1+zoneSize+stride*b], read here from the priced
+    ring vectors the builder emits (damage vector for enemy blocks,
+    heal/shield vector for ally blocks, summed over blocks).
+    Enemy-of-source victims take the damage vector priced
+    source-power vs victim-resist for the aura element (floor,
+    shield-absorbed once, Contrat x1.05 where gated); allied victims
+    take the heal vector priced on the fire/heal power slot, as
+    shield points when a shield pool exists (the 1040 shield block)
+    else HP, capped at the effective max. Marks the once-set.
+    `candidates` [B, N] is the caller's victim gate (landing sweep /
+    turn-start sweep / explicit 3069 cast)."""
+    (active, radius, base_radius, anchor, detached, elem, spell_slot,
+     spell_id, stride, blocks, rounds, triggered) = aura
+    batch, n = cell.shape
+    inside, _dist, _anchor_s = _aura_inside(grid, cell, aura, team, hp)
+    fire = inside & candidates[:, None, :] & ~triggered
+    ring_dmg_t = tables["spell_aura_ring_dmg"]
+    ring_r = ring_dmg_t.shape[-1]
+    slot_c = jnp.clip(spell_slot, 0, ring_dmg_t.shape[2] - 1)
+    slot_idx = jnp.broadcast_to(slot_c[:, :, None, None],
+                                (batch, n, 1, ring_r))
+    ring_dmg_s = jnp.take_along_axis(ring_dmg_t, slot_idx, axis=2)[:, :, 0]
+    if "spell_aura_ring_heal" in tables:
+        ring_heal_s = jnp.take_along_axis(
+            tables["spell_aura_ring_heal"], slot_idx, axis=2)[:, :, 0]
+    else:
+        ring_heal_s = jnp.zeros((batch, n, ring_r), dtype=jnp.float32)
+    h_int = radius.astype(jnp.int32)
+    stride_int = stride.astype(jnp.int32)
+    raw_dmg = jnp.zeros((batch, n, n), dtype=jnp.float32)
+    raw_heal = jnp.zeros((batch, n, n), dtype=jnp.float32)
+    for b in range(_AURA_MAX_BLOCKS):
+        p_raw = 1 + h_int + stride_int * b
+        valid = (b < blocks) & (p_raw >= 0) & (p_raw < ring_r)
+        p_clip = jnp.clip(p_raw, 0, max(ring_r - 1, 0))[:, :, None]
+        got_d = jnp.take_along_axis(ring_dmg_s, p_clip, axis=2)[:, :, 0]
+        got_h = jnp.take_along_axis(ring_heal_s, p_clip, axis=2)[:, :, 0]
+        raw_dmg = raw_dmg + jnp.where(valid[:, :, None],
+                                      got_d[:, :, None], 0.0)
+        raw_heal = raw_heal + jnp.where(valid[:, :, None],
+                                        got_h[:, :, None], 0.0)
+    src_idx = jnp.broadcast_to(jnp.arange(n)[None, :], (batch, n))
+    elem_c = jnp.clip(elem, 0, 4)
+    pwr_d = _zone_power(power_eff, src_idx, elem_c)
+    pwr_h = _zone_power(power_eff, src_idx,
+                        jnp.full_like(elem_c, _HEAL_POWER_INDEX))
+    if res_eff.ndim == 3:
+        res_expand = jnp.broadcast_to(res_eff[:, None, :, :],
+                                      (batch, n, n, 5))
+        res_sv = jnp.take_along_axis(
+            res_expand,
+            jnp.broadcast_to(elem_c[:, :, None, None], (batch, n, n, 1)),
+            axis=3)[..., 0]
+    else:
+        res_sv = jnp.broadcast_to(res_eff[:, None, :], (batch, n, n))
+    is_enemy = team[:, :, None] != team[:, None, :]
+    # Client stages (w49-damageorder), trap/glyph twin: S1 floor after
+    # owner power, Touch player cap on the victim's resist, S6 trunc.
+    # No flat characteristic at aura sites (documented zone residual).
+    pay_sv = jnp.where(fire & is_enemy, jnp.maximum(
+        _dmg_final(_dmg_powered(raw_dmg, pwr_d[:, :, None]), 0.0,
+                   _cap_player_resist(res_sv, team[:, None, :] == 0)),
+        0.0), 0.0)
+    if contrat_source is not None:
+        # Contrat x1.05, glyph/trap precedent: gated when the
+        # victim's Contract source sits on the aura source's team.
+        cs_v = contrat_source[:, None, :]
+        cs_team = jnp.take_along_axis(
+            team, jnp.clip(contrat_source, 0, n - 1), axis=1)[:, None, :]
+        gated = ((cs_v >= 0) & (contrat_rounds[:, None, :] != 0.0)
+                 & (cs_team == team[:, :, None]))
+        pay_sv = jnp.where(fire & is_enemy & gated, jnp.floor(
+            pay_sv * (100.0 + CONTRAT_SPELL_RESIST_PCT) / 100.0), pay_sv)
+    pay_v = jnp.sum(pay_sv, axis=1)
+    heal_sv = jnp.where(fire & ~is_enemy, jnp.maximum(
+        jnp.floor(raw_heal * (100.0 + pwr_h[:, :, None]) / 100.0), 0.0),
+        0.0)
+    gain_v = jnp.sum(heal_sv, axis=1)
+    hp_pre = hp
+    if shield is not None:
+        s_abs = jnp.minimum(pay_v, shield)
+        shield = shield - s_abs
+        pay_v = pay_v - s_abs
+        shield = shield + gain_v
+        hp = hp - pay_v
+    else:
+        hp = hp - pay_v + gain_v
+        hp = jnp.where(gain_v > 0.0, jnp.minimum(hp, eff_max), hp)
+    if eroded is not None:
+        eroded = _erode_vec(eroded, erosion_bonus,
+                            jnp.maximum(hp_pre - hp, 0.0))
+    triggered = triggered | fire
+    aura = (active, radius, base_radius, anchor, detached, elem,
+            spell_slot, spell_id, stride, blocks, rounds, triggered)
+    return hp, shield, aura, eroded
+
+
+def _aura_boundary(aura, hp, acted):
+    """Source-acted boundary tick: finite rounds spent on the source's
+    own acted boundary expire the mark (pool precedent); a dead
+    source's mark clears (the aura is source-anchored, unlike
+    cell-anchored zones which persist). Triggered rows/cols of
+    expired or dead sources clear with them."""
+    (active, radius, base_radius, anchor, detached, elem, spell_slot,
+     spell_id, stride, blocks, rounds, triggered) = aura
+    dec = acted & active & (rounds > 0.0)
+    new_rounds = jnp.where(dec, rounds - 1.0, rounds)
+    expired = dec & (new_rounds <= 0.0)
+    dead = active & (hp <= 0.0)
+    gone = expired | dead
+    active = active & ~gone
+    rounds = jnp.where(gone, 0.0, new_rounds)
+    triggered = jnp.where(gone[:, :, None], False, triggered)
+    triggered = jnp.where(gone[:, None, :], False, triggered)
+    return (active, radius, base_radius, anchor, detached, elem,
+            spell_slot, spell_id, stride, blocks, rounds, triggered)
+
+
+def _aura_turn_start(aura, source_mask):
+    """Clear the once-set rows of sources whose team turn is starting
+    (script.js:85986 resetAura at the source-controller's turn
+    start; both env twins clear at the team flip into the source's
+    team -- the sequential per-actor refinement is a v1 residual)."""
+    (active, radius, base_radius, anchor, detached, elem, spell_slot,
+     spell_id, stride, blocks, rounds, triggered) = aura
+    triggered = jnp.where(source_mask[:, :, None], False, triggered)
+    return (active, radius, base_radius, anchor, detached, elem,
+            spell_slot, spell_id, stride, blocks, rounds, triggered)
+
+
+def _aura_cast_apply(grid, cell, hp, shield, aura, tables, team,
+                     power_eff, res_eff, eff_max, rows, i, tgt, f, legal,
+                     spell_idx, carried_by, eroded=None,
+                     erosion_bonus=None, contrat_source=None,
+                     contrat_rounds=None):
+    """One landed (legal) cast's aura arms at caster slot `i`: spawn
+    (kind 1, anchored at the caster's cell), resize (2), element
+    (3), detach/recall toggle (4), reset (5), explicit 3069 trigger
+    on the cast target (6), push-out (7) / pull-in (8) displacement
+    of an inside target, dispel (9). Gated on `legal`, not the
+    hostile-only `landed` zones use: the mark anchors to the caster
+    and self/ally casts carry spawns (the ap-delta ally-arm
+    precedent). Spawn never fires on occupants (glyph precedent):
+    a victim already inside is paid at the next turn-start sweep.
+    Push-out distance is the client formula (88382, 88389-91):
+    slide = radius - dist(anchor, target cell) + 1, landing one
+    cell past the edge, doesDamage=False (no collision/trap pay on
+    the aura slide in v1); pull-in is the symmetric slide to
+    adjacency (landing rule server-only, unverified in the report).
+    Returns (hp, shield, aura, cell, eroded)."""
+    (active, radius, base_radius, anchor, detached, elem, spell_slot,
+     spell_id, stride, blocks, rounds, triggered) = aura
+    kind = f["aura_kind"]
+    row_valid = grid["row_valid"]
+    i_cell = cell[rows, i]
+    act_i = active[rows, i]
+
+    def set_row(arr, mask, val):
+        return at(arr)[rows, i].set(jnp.where(mask, val, arr[rows, i]))
+
+    def kind_is(k):
+        return legal & row_valid & (kind == float(k))
+
+    spawn = kind_is(_AK_SPAWN)
+    radius_val = jnp.maximum(f["aura_radius"], 0.0)
+    active = set_row(active, spawn, jnp.full_like(active[rows, i], True))
+    radius = set_row(radius, spawn, radius_val)
+    base_radius = set_row(base_radius, spawn, radius_val)
+    anchor = set_row(anchor, spawn, i_cell.astype(jnp.int32))
+    detached = set_row(detached, spawn,
+                       jnp.full_like(detached[rows, i], False))
+    elem = set_row(elem, spawn,
+                   jnp.clip(f["aura_elem"].astype(jnp.int32), 0, 4))
+    spell_slot = set_row(spell_slot, spawn, spell_idx.astype(jnp.int32))
+    spell_id = set_row(spell_id, spawn, jnp.where(
+        f["aura_spell"] > 0.0, f["aura_spell"], f["spell_id"]))
+    stride = set_row(stride, spawn, f["aura_stride"])
+    blocks = set_row(blocks, spawn, f["aura_blocks"])
+    rounds = set_row(rounds, spawn, f["aura_duration"])
+    # Mutations on a pre-existing mark (a spawn row never doubles).
+    resize = kind_is(_AK_RESIZE) & act_i
+    radius = set_row(radius, resize, jnp.maximum(
+        radius[rows, i] + f["aura_delta"], 0.0))
+    elem = set_row(elem, kind_is(_AK_ELEM) & act_i,
+                   jnp.clip(f["aura_elem"].astype(jnp.int32), 0, 4))
+    detach = kind_is(_AK_DETACH) & act_i
+    new_detached = ~detached[rows, i]
+    anchor = set_row(anchor, detach & new_detached,
+                     i_cell.astype(jnp.int32))
+    detached = set_row(detached, detach, new_detached)
+    reset = kind_is(_AK_RESET) & act_i
+    radius = set_row(radius, reset, base_radius[rows, i])
+    dispel = kind_is(_AK_DISPEL) & act_i
+    active = set_row(active, dispel,
+                     jnp.full_like(active[rows, i], False))
+    # Once-set clears: spawn/dispel wipe the source row and column,
+    # reset wipes the row (a fresh radius re-pay window).
+    n = cell.shape[1]
+    idx = jnp.arange(n)
+    clear_rc = (spawn | dispel)[:, None]
+    triggered = jnp.where(clear_rc & (idx[None, :, None] == i), False,
+                          triggered)
+    triggered = jnp.where(clear_rc & (idx[None, None, :] == i), False,
+                          triggered)
+    triggered = jnp.where(reset[:, None] & (idx[None, :, None] == i),
+                          False, triggered)
+    aura = (active, radius, base_radius, anchor, detached, elem,
+            spell_slot, spell_id, stride, blocks, rounds, triggered)
+    # Explicit 3069 trigger on the cast target (kind 6 only; other
+    # kinds never pre-fire their target here).
+    cand = ((idx[None, :] == tgt[:, None]) & legal[:, None]
+            & (kind == float(_AK_TRIGGER))[:, None])
+    hp, shield, aura, eroded = _aura_fire(
+        hp, shield, aura, grid, cell, team, cand, power_eff, res_eff,
+        eff_max, tables, eroded=eroded, erosion_bonus=erosion_bonus,
+        contrat_source=contrat_source, contrat_rounds=contrat_rounds)
+    # Push-out (7) / pull-in (8) of an inside target.
+    (active, radius, base_radius, anchor, detached, elem, spell_slot,
+     spell_id, stride, blocks, rounds, triggered) = aura
+    inside, dist_m, _anchor_s = _aura_inside(grid, cell, aura, team, hp)
+    in_it = inside[rows, i, tgt]
+    dist_it = dist_m[rows, i, tgt]
+    rad_i = radius[rows, i]
+    steps_out = jnp.maximum(rad_i - dist_it + 1.0, 0.0)
+    steps_in = jnp.maximum(dist_it - 1.0, 0.0)
+    signed = jnp.where(kind == float(_AK_PUSHOUT), steps_out, -steps_in)
+    do_slide = (legal & row_valid & in_it
+                & ((kind == float(_AK_PUSHOUT))
+                   | (kind == float(_AK_PULLIN)))
+                & (jnp.abs(signed) > 0.0))
+    cell2, _coll, _cforce, _cslots, _cfill, _cforces = _grid_slide(
+        grid, cell, i, tgt, signed, do_slide, hp > 0.0)
+    cell2 = _grid_sync_carried(cell2, carried_by)
+    cell = jnp.where(row_valid[:, None], cell2, cell)
+    # A displaced victim (or its rider) may land inside another aura:
+    # sweep every candidate, the once-set still gates re-pays.
+    hp, shield, aura, eroded = _aura_fire(
+        hp, shield, aura, grid, cell, team,
+        row_valid[:, None] & (hp > 0.0) & legal[:, None], power_eff,
+        res_eff, eff_max,
+        tables, eroded=eroded, erosion_bonus=erosion_bonus,
+        contrat_source=contrat_source, contrat_rounds=contrat_rounds)
+    return hp, shield, aura, cell, eroded
+
+
 def _apply_push(pair, caster, tgt, push, landed, legacy, cfg):
     """Push/pull [B]: vector mode moves only the caster-victim pair (both
     entries, symmetrically); legacy mode moves the victim's whole row, which
@@ -2884,6 +3285,14 @@ def initial_state(spec: Dict[str, jax.Array],
                    "range_spell_actor_src"):
             state[_k] = jnp.full((batch, cfg.n_actors), -1.0,
                                  dtype=jnp.float32)
+    if any(key in tables for key in MULT_TABLES):
+        # Multiplier pools beside the buff pools (see MULT_TABLES): signed
+        # stat deltas per channel [B, N, 5] per side, one rounds timer per
+        # side. Presence-gated exactly like the buff pools.
+        state["dealt_mult"] = jnp.zeros((batch, cfg.n_actors, 5))
+        state["received_mult"] = jnp.zeros((batch, cfg.n_actors, 5))
+        state["dealt_mult_rounds"] = jnp.zeros((batch, cfg.n_actors))
+        state["received_mult_rounds"] = jnp.zeros((batch, cfg.n_actors))
     if any(key in tables for key in LIMIT_TABLES):
         # Presence-gated like the dot/state timers: a corpus without the
         # columns has no counter arrays and plays bit-for-bit as before.
@@ -2982,6 +3391,34 @@ def initial_state(spec: Dict[str, jax.Array],
                                                     dtype=jnp.int32)
             state["zone_stack_rounds"] = jnp.zeros(_zstack, dtype=jnp.int32)
             state["zone_stack_combo"] = jnp.zeros(_zstack, dtype=jnp.int32)
+        if (getattr(cfg, "aura", True) and "spell_aura_kind" in tables
+                and "spell_aura_ring_dmg" in tables):
+            # Living Aura marks (see the AURA_* block): per-source
+            # state beside the zone cells, created iff the spec
+            # carries `cell` AND the planned aura tables are present
+            # (no shipped pack emits them yet -- the builder carries
+            # only the deferred row `aura` flag); `aura=False` or a
+            # pairwise board creates no arrays and plays bit-for-bit
+            # as before. A resumed hand-built state carrying the
+            # keys re-arms the gate in step (AURA_STATE_KEYS).
+            state["aura_active"] = jnp.zeros((batch, cfg.n_actors),
+                                             dtype=bool)
+            state["aura_radius"] = jnp.zeros((batch, cfg.n_actors))
+            state["aura_base_radius"] = jnp.zeros((batch, cfg.n_actors))
+            state["aura_anchor"] = jnp.full(
+                (batch, cfg.n_actors), -1, dtype=jnp.int32)
+            state["aura_detached"] = jnp.zeros((batch, cfg.n_actors),
+                                               dtype=bool)
+            state["aura_elem"] = jnp.zeros((batch, cfg.n_actors),
+                                           dtype=jnp.int32)
+            state["aura_spell_slot"] = jnp.full(
+                (batch, cfg.n_actors), -1, dtype=jnp.int32)
+            state["aura_spell_id"] = jnp.zeros((batch, cfg.n_actors))
+            state["aura_stride"] = jnp.zeros((batch, cfg.n_actors))
+            state["aura_blocks"] = jnp.zeros((batch, cfg.n_actors))
+            state["aura_rounds"] = jnp.zeros((batch, cfg.n_actors))
+            state["aura_triggered"] = jnp.zeros(
+                (batch, cfg.n_actors, cfg.n_actors), dtype=bool)
         state["arena_id"] = jnp.asarray(arena_local)
         state["arena_dist_stack"] = jnp.asarray(dstack)
         state["arena_los_stack"] = jnp.asarray(lstack)
@@ -3184,7 +3621,15 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("zone_spell", "spell_zone_spell", 0.0),
             ("zone_endturn", "spell_zone_endturn", 0.0),
             ("zone_duration", "spell_zone_duration", 0.0),
-            ("zone_elem", "spell_zone_elem", 0.0)):
+            ("zone_elem", "spell_zone_elem", 0.0),
+            ("aura_kind", "spell_aura_kind", 0.0),
+            ("aura_radius", "spell_aura_radius", 0.0),
+            ("aura_delta", "spell_aura_delta", 0.0),
+            ("aura_elem", "spell_aura_elem", 0.0),
+            ("aura_spell", "spell_aura_spell", 0.0),
+            ("aura_duration", "spell_aura_duration", 0.0),
+            ("aura_stride", "spell_aura_stride", 0.0),
+            ("aura_blocks", "spell_aura_blocks", 0.0)):
         if table_key in tables:
             out[out_key] = tables[table_key][b, i, idx]
         else:
@@ -3198,6 +3643,8 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("triggered_start_of_turn_elem", "spell_triggered_start_of_turn_elem"),
             ("triggered_end_of_turn_elem", "spell_triggered_end_of_turn_elem"),
             ("self_damage_elem", "spell_self_damage_elem"),
+            ("mult_dealt", "spell_mult_dealt"),
+            ("mult_received", "spell_mult_received"),
             ("buff_resist", "spell_buff_resist")):
         out[out_key] = tables[table_key][b, i, idx] if table_key in tables else None
     # Buff duration is None when the table is absent (arm sites fall back to
@@ -3215,6 +3662,14 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
     # column at all (fall back to the effect-150 state_add route).
     out["invis_duration"] = (tables["spell_invis_duration"][b, i, idx]
                              if "spell_invis_duration" in tables else None)
+    # Multiplier durations likewise None when absent (arm sites fall back
+    # to `duration`, then to the buff-duration fallback chain).
+    out["mult_dealt_duration"] = (
+        tables["spell_mult_dealt_duration"][b, i, idx]
+        if "spell_mult_dealt_duration" in tables else None)
+    out["mult_received_duration"] = (
+        tables["spell_mult_received_duration"][b, i, idx]
+        if "spell_mult_received_duration" in tables else None)
     if ("spell_self_damage_elem" in tables
             and tables["spell_self_damage_elem"].ndim == 3):
         # Legacy live_adapter emission: a scalar dominant-element index per
@@ -3384,6 +3839,25 @@ def _contrat_mult(contrat_source, contrat_rounds, team, rows, tgt, i):
     # 1.05 itself floors 100 -> 104.99999 -> 104, the integer-scaled
     # form is exact.
     return jnp.where(gated, 100.0 + CONTRAT_SPELL_RESIST_PCT, 100.0)
+
+
+def _mult_factors(dealt_mult, received_mult, dist, rows, i, tgt):
+    """(dealt_pct, received_pct) percent-point factors [B] for actor `i`
+    casting on `tgt` (see MULT_TABLES): E = caster dealt[Melee|Distance]
+    + dealt[Spells], S = target received[Melee|Distance] + received[Spells]
+    (client :87072, melee iff pairwise dist<=1); dealt pays
+    max(100+E, 0) pre-resist (:86726, floored at zero like the client's
+    unsigned-number clamp), received pays max(100-S, 0) post-resist
+    (:87160 with the :87093 flip). Percent-points form (not a 1.05 float)
+    keeps integer percents exact under the sites' floors, the
+    `_contrat_mult` precedent. `i` is a python slot int; `tgt`/`rows` are
+    [B] index arrays."""
+    chan = jnp.where(dist[rows, i, tgt] <= 1.0, _MULT_MELEE, _MULT_DISTANCE)
+    e_dealt = (dealt_mult[rows, i, chan] + dealt_mult[rows, i, _MULT_SPELLS])
+    e_recv = (received_mult[rows, tgt, chan]
+              + received_mult[rows, tgt, _MULT_SPELLS])
+    return (jnp.maximum(100.0 + e_dealt, 0.0),
+            jnp.maximum(100.0 - e_recv, 0.0))
 
 
 def _contrat_on_death(hp, ap_mod, mod_rounds, contrat_source,
@@ -3894,12 +4368,19 @@ def _dmg_final(powered: jax.Array, flat, res: jax.Array) -> jax.Array:
 
 
 def _price_damage(base: jax.Array, power: jax.Array, res: jax.Array,
-                  flat=0.0, player=None) -> jax.Array:
+                  flat=0.0, player=None, mult_pct=None) -> jax.Array:
     """One scalar-element hit through the client stages S1/S5/S6
-    (S2-S4 are identities on env boards: no efficiency, combo or
-    dealt-multiplier columns; crit is inside the EV base). `flat` is the
-    target's element flat reduction (0 on boards carrying none)."""
-    return _dmg_final(_dmg_powered(base, power), flat,
+    (S2/S3 are identities on env boards: no efficiency or combo columns;
+    crit is inside the EV base). `mult_pct` [B] (percent factor,
+    100 = identity) is the dealt multiplier at S4 (:86726): applied to
+    the S1-floored amount BEFORE the flat reduction and resist %, with
+    no truncation of its own (the S6 trunc in `_dmg_final` is the one
+    final truncation). `flat` is the target's element flat reduction
+    (0 on boards carrying none)."""
+    powered = _dmg_powered(base, power)
+    if mult_pct is not None:
+        powered = powered * mult_pct / 100.0
+    return _dmg_final(powered, flat,
                       _cap_player_resist(res, player))
 
 
@@ -3914,23 +4395,28 @@ def _price_steal(base: jax.Array, power: jax.Array, res: jax.Array,
 
 
 def _elem_priced(dmg_vec: jax.Array, power_vec: jax.Array,
-                 res_vec: jax.Array, flat_vec=None,
-                 player=None) -> jax.Array:
-    """Per-element priced damage [B, 5] through the client stages, element
-    by element: S1 floor per element, then that element's flat reduction
-    (floor 0), the (player-capped) resist %, and the S6 truncation. A
+                res_vec: jax.Array, flat_vec=None,
+                player=None, mult_pct=None) -> jax.Array:
+    """Per-element priced damage [B, 5] through the client stages:
+    S1 floor per element, dealt multiplier at S4 (pre-resist/pre-flat,
+    client :86726) when `mult_pct` [B] (percent factor, 100 = identity)
+    is given, then that element's flat reduction (floor 0), the
+    (player Touch-capped) resist %, and the S6 truncation. A
     mono-element vector takes exactly the scalar line's arithmetic."""
     flat = 0.0 if flat_vec is None else flat_vec
-    return _dmg_final(_dmg_powered(dmg_vec, power_vec), flat,
+    powered = _dmg_powered(dmg_vec, power_vec)
+    if mult_pct is not None:
+        powered = powered * mult_pct[:, None] / 100.0
+    return _dmg_final(powered, flat,
                       _cap_player_resist(res_vec, player))
 
 
 def _elem_total(dmg_vec: jax.Array, power_vec: jax.Array,
                 res_vec: jax.Array, flat_vec=None,
-                player=None) -> jax.Array:
+                player=None, mult_pct=None) -> jax.Array:
     """Summed per-element damage [B] (staged pricing per element, then sum)."""
     return jnp.sum(_elem_priced(dmg_vec, power_vec, res_vec, flat_vec,
-                                player), axis=1)
+                                player, mult_pct), axis=1)
 
 
 def _vec_or_scalar(vec_total: jax.Array, scalar_total: jax.Array,
@@ -3947,7 +4433,9 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
                strip_rounds, boss_dmg_taken, elem_mask, pool_hp, pool_dmg,
                pool_bodies, pool_cap, caster, tgt, f, legal, has_summons,
                shield=None, eroded=None, erosion_bonus=None,
-               contrat_mult=None, flat_red=None):
+               contrat_mult=None, flat_red=None,
+               dealt_mult_pct=None,
+               received_mult_pct=None):
     """One landed cast's boss-rule physics, applied at the point of the event.
 
     Only called when the state carries `rule_kind`; the no-rule path keeps the
@@ -4006,6 +4494,10 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         res_vec = _gather_target(res, tgt) - strip_row
         res_vec = jnp.where(vulnerable[:, None], 0.0, res_vec)
         raw_vec = _dmg_powered(f["damage_elem"], _power_row_elems(power_i))
+        if dealt_mult_pct is not None:
+            # Dealt multiplier at S4 (client :86726): after the S1
+            # floor above, before flat/resist; no truncation here.
+            raw_vec = raw_vec * dealt_mult_pct[:, None] / 100.0
         total_raw = jnp.sum(raw_vec, axis=1)
         share = raw_vec / jnp.where(total_raw > 0.0, total_raw, 1.0)[:, None]
         raw_vec = jnp.where(
@@ -4019,6 +4511,8 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         char_flat = (0.0 if flat_red is None else _element_resist(
             flat_red, tgt, f["element"]))
         raw = _dmg_powered(f["damage"], dmg_power)
+        if dealt_mult_pct is not None:
+            raw = raw * dealt_mult_pct / 100.0
         raw = jnp.where(kind_t == _R_FLAT, jnp.maximum(raw - p1t, 0.0), raw)
         damage = _dmg_final(raw, char_flat,
                             _cap_player_resist(resist, tgt_player))
@@ -4028,6 +4522,10 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
     ratio_c = hp[rows, caster] / jnp.maximum(max_hp[rows, caster], 1.0)
     phase = (kind_c == _R_PHASE) & (ratio_c < rule_p1[:, caster])
     damage = jnp.where(phase, damage * rule_p2[:, caster], damage)
+    if received_mult_pct is not None:
+        # Received multiplier post-resist (client :87160), floored once
+        # like the scalar path's generic factor below.
+        damage = jnp.floor(damage * received_mult_pct / 100.0)
     if contrat_mult is not None:
         # Contrat x1.05 post-resist on the priced rule damage (floored
         # once at the hit below, like the scalar path).
@@ -4503,6 +5001,13 @@ def step(state: Dict[str, jax.Array],
     has_teleport = ("spell_teleport_kind" in tables or "spell_swap" in tables
                     or "spell_carry" in tables or "spell_throw" in tables)
     has_zone = "spell_zone_kind" in tables
+    # Living Aura gate (see the AURA_* block): grid boards carrying
+    # the planned aura tables (or a hand-carried aura state), and
+    # `cfg.aura` on. Shipped packs emit no spell_aura table today,
+    # so this is False there and no aura array is ever touched.
+    has_aura = bool(getattr(cfg, "aura", True)) and (
+        ("spell_aura_kind" in tables and "spell_aura_ring_dmg" in tables)
+        or any(key in state for key in AURA_STATE_KEYS))
     has_pools = (any(key in tables for key in BUFF_POOL_TABLES)
                  or any(key in state for key in BUFF_POOL_STATE_KEYS))
     if has_pools:
@@ -4527,6 +5032,19 @@ def step(state: Dict[str, jax.Array],
         power_actor_src = state.get("power_actor_src", _no_src)
         range_actor_src = state.get("range_actor_src", _no_src)
         range_spell_actor_src = state.get("range_spell_actor_src", _no_src)
+    has_mult = (any(key in tables for key in MULT_TABLES)
+                or any(key in state for key in MULT_STATE_KEYS))
+    if has_mult:
+        # Multiplier pools (see MULT_TABLES): default-filled on a resumed
+        # pre-multiplier state, emitted on the way out below.
+        dealt_mult = state.get(
+            "dealt_mult", jnp.zeros((batch, cfg.n_actors, 5)))
+        received_mult = state.get(
+            "received_mult", jnp.zeros((batch, cfg.n_actors, 5)))
+        dealt_mult_rounds = state.get(
+            "dealt_mult_rounds", jnp.zeros((batch, cfg.n_actors)))
+        received_mult_rounds = state.get(
+            "received_mult_rounds", jnp.zeros((batch, cfg.n_actors)))
     # Step-entry fold (SPEC s1.4): effective power/resist are snapshotted once
     # per step from the pools as they stand at entry; pools armed during this
     # step bite from the next. No pools -> the raw arrays, bit-identical.
@@ -4638,6 +5156,30 @@ def step(state: Dict[str, jax.Array],
             # `cell` AND zone tables present); a resumed grid state
             # without them default-fills empty here.
             zones = _zones_from_state(state, batch)
+        if has_aura:
+            # Aura marks (see _aura_cast_apply for the tuple order);
+            # a resumed state without them default-fills inactive.
+            aura = (
+                state.get("aura_active",
+                          jnp.zeros((batch, cfg.n_actors), dtype=bool)),
+                state.get("aura_radius", jnp.zeros((batch, cfg.n_actors))),
+                state.get("aura_base_radius",
+                          jnp.zeros((batch, cfg.n_actors))),
+                state.get("aura_anchor", jnp.full(
+                    (batch, cfg.n_actors), -1, dtype=jnp.int32)),
+                state.get("aura_detached",
+                          jnp.zeros((batch, cfg.n_actors), dtype=bool)),
+                state.get("aura_elem", jnp.zeros(
+                    (batch, cfg.n_actors), dtype=jnp.int32)),
+                state.get("aura_spell_slot", jnp.full(
+                    (batch, cfg.n_actors), -1, dtype=jnp.int32)),
+                state.get("aura_spell_id",
+                          jnp.zeros((batch, cfg.n_actors))),
+                state.get("aura_stride", jnp.zeros((batch, cfg.n_actors))),
+                state.get("aura_blocks", jnp.zeros((batch, cfg.n_actors))),
+                state.get("aura_rounds", jnp.zeros((batch, cfg.n_actors))),
+                state.get("aura_triggered", jnp.zeros(
+                    (batch, cfg.n_actors, cfg.n_actors), dtype=bool)))
 
     move = actions["move"].astype(jnp.int32)
     spell = actions["spell"].astype(jnp.int32)
@@ -4834,6 +5376,38 @@ def step(state: Dict[str, jax.Array],
                     shield = _zone_shield
                 alive = hp > 0.0
                 act = act & (hp[:, i] > 0.0)
+            if has_aura:
+                # Aura landing sweep (walk landing, both twins): the
+                # mover entering an aura, or a source carrying its
+                # aura onto a victim, pays here; the once-set gates
+                # re-pays within the source-turn. Candidates are the
+                # actors this walk actually moved (the mover, riders
+                # the sync carried) -- plus every victim when the
+                # mover is an aura source that walked (its aura was
+                # carried onto them). Hold/no-change walks sweep
+                # nobody.
+                _aura_cand = grid["row_valid"][:, None] & (hp > 0.0)
+                _moved = jnp.zeros_like(_aura_cand)
+                _moved = at(_moved)[rows, i].set(_walked)
+                _moved = _moved | ((cell != _pre_sync)
+                                   & grid["row_valid"][:, None])
+                _aura_cand = _aura_cand & (_moved | (
+                    aura[0][:, i][:, None] & _walked[:, None]))
+                hp, _aura_shield, aura, _aer = _aura_fire(
+                    hp, shield if has_shield else None, aura, grid, cell,
+                    team, _aura_cand,
+                    power_eff, res_eff,
+                    _eff_max(max_hp, eroded) if has_erosion else max_hp,
+                    tables, eroded=eroded if has_erosion else None,
+                    erosion_bonus=(erosion_bonus if has_erosion else None),
+                    contrat_source=(contrat_source if has_contrat else None),
+                    contrat_rounds=(contrat_rounds if has_contrat else None))
+                if has_erosion:
+                    eroded = _aer
+                if has_shield:
+                    shield = _aura_shield
+                alive = hp > 0.0
+                act = act & (hp[:, i] > 0.0)
             dist = jnp.where(grid["row_valid"][:, None, None],
                              _grid_recompute_dist(grid, cell, dist, cfg), dist)
             dist = _apply_move_delta(dist, i, jnp.where(grid["row_valid"], 0.0, delta),
@@ -4891,8 +5465,17 @@ def step(state: Dict[str, jax.Array],
         flat_vec = None if flat_red is None else _gather_target(flat_red, tgt)
         flat_scalar = (0.0 if flat_red is None else _element_resist(
             flat_red, tgt, f["element"]))
+        _epct = _spct = None
+        if has_mult:
+            # Dealt/received factors snapped at step entry like the
+            # power pools (SPEC s1.4): dealt pays pre-resist at S4
+            # (:86726, inside `_price_damage`), received post-resist
+            # (:87160, applied below) -- see MULT_TABLES.
+            _epct, _spct = _mult_factors(dealt_mult, received_mult, dist,
+                                         rows, i, tgt)
         scalar_damage = _price_damage(base_dmg, spell_power, resist,
-                                      flat_scalar, tgt_player)
+                                      flat_scalar, tgt_player,
+                                      mult_pct=_epct)
         if f["damage_elem"] is not None:
             # Per-element pricing (see DAMAGE_ELEM_TABLES): each nonzero
             # element prices through the same stages against its own
@@ -4902,10 +5485,13 @@ def step(state: Dict[str, jax.Array],
             # `scalar_damage` instead (per-row fallback).
             damage = _vec_or_scalar(
                 _elem_total(f["damage_elem"], _power_for_elems(power_eff, i),
-                            _gather_target(res_eff, tgt), flat_vec, tgt_player),
+                            _gather_target(res_eff, tgt), flat_vec, tgt_player,
+                            mult_pct=_epct),
                 scalar_damage, f["damage_elem"])
         else:
             damage = scalar_damage
+        if _spct is not None:
+            damage = jnp.floor(damage * _spct / 100.0)
         if _cmult is not None:
             # Contrat x1.05, post-resist (effect 2814; see CONTRAT_*):
             # floored once after the per-element floors, the client's
@@ -5013,7 +5599,10 @@ def step(state: Dict[str, jax.Array],
                                  shield if has_shield else None,
                                  eroded=eroded if has_erosion else None,
                                  erosion_bonus=(erosion_bonus if has_erosion
-                                                else None), contrat_mult=_cmult, flat_red=flat_red)
+                                                else None), contrat_mult=_cmult,
+                                 flat_red=flat_red,
+                                 dealt_mult_pct=_epct,
+                                 received_mult_pct=_spct)
                 hp = out["hp"]
                 if has_erosion:
                     eroded = out["eroded"]
@@ -5446,7 +6035,53 @@ def step(state: Dict[str, jax.Array],
                     jnp.where(_larm, f["range_lock_spell"], range_lock_ref[rows, i]))
                 range_lock_val = at(range_lock_val)[rows, i].set(
                     jnp.where(_larm, f["range_lock"], range_lock_val[rows, i]))
-
+            if has_mult:
+                # Multiplier pools arm beside the buff pools, after this
+                # cast's own hit (the damage above read the entry
+                # snapshot): dealt grants land like the buff pools --
+                # positive on the shield recipient (ally -> target,
+                # hostile -> caster), negative on the cast target (the
+                # range-delta sign split: a Bribery-style dealt cut is a
+                # victim-side debuff); received grants arm the cast
+                # target like 776 (victim-side stat). Durations ride
+                # `spell_mult_*_duration`, falling back to the row's
+                # `spell_duration` (0 included, the buff-duration chain).
+                # The RECEIVED arm is suppressed on a 8731 cast: that
+                # spell's shipped 2814 row is the CONTRAT_*-owned instance
+                # (see MULT_TABLES) and must not double-pay x1.05.
+                _mrecip = jnp.where(f["ally"], tgt, jnp.full_like(tgt, i))
+                _mdur_d = (f["mult_dealt_duration"]
+                           if f["mult_dealt_duration"] is not None
+                           else f["duration"])
+                _mdur_d = jnp.where(_mdur_d == 0.0, f["duration"], _mdur_d)
+                _mdur_r = (f["mult_received_duration"]
+                           if f["mult_received_duration"] is not None
+                           else f["duration"])
+                _mdur_r = jnp.where(_mdur_r == 0.0, f["duration"], _mdur_r)
+                if f["mult_dealt"] is not None:
+                    _dpos = legal & jnp.any(f["mult_dealt"] > 0.0, axis=1)
+                    dealt_mult = at(dealt_mult)[rows, _mrecip].add(
+                        jnp.where(_dpos[:, None],
+                                  jnp.maximum(f["mult_dealt"], 0.0), 0.0))
+                    dealt_mult_rounds = at(dealt_mult_rounds)[rows, _mrecip].set(
+                        _pool_rounds_after(dealt_mult_rounds[rows, _mrecip],
+                                           _dpos, _mdur_d))
+                    _dneg = legal & jnp.any(f["mult_dealt"] < 0.0, axis=1)
+                    dealt_mult = at(dealt_mult)[rows, tgt].add(
+                        jnp.where(_dneg[:, None],
+                                  jnp.minimum(f["mult_dealt"], 0.0), 0.0))
+                    dealt_mult_rounds = at(dealt_mult_rounds)[rows, tgt].set(
+                        _pool_rounds_after(dealt_mult_rounds[rows, tgt],
+                                           _dneg, _mdur_d))
+                if f["mult_received"] is not None:
+                    _rarm_m = (legal
+                               & jnp.any(f["mult_received"] != 0.0, axis=1)
+                               & (cast_spell_id != CONTRAT_SPELL_ID))
+                    received_mult = at(received_mult)[rows, tgt].add(
+                        jnp.where(_rarm_m[:, None], f["mult_received"], 0.0))
+                    received_mult_rounds = at(received_mult_rounds)[rows, tgt].set(
+                        _pool_rounds_after(received_mult_rounds[rows, tgt],
+                                           _rarm_m, _mdur_r))
 
             if has_timer_family:
                 # HoT (108/143 TB, 81 TE): arm timer on target, tick at holder
@@ -5726,6 +6361,34 @@ def step(state: Dict[str, jax.Array],
                             eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                         if has_shield:
                             shield = _zone_shield
+                    if has_aura:
+                        # Aura landing sweep (slide landing, before
+                        # collision like the trap above): a victim
+                        # slid into an aura pays its ring payload.
+                        # Candidates are the slid victim + sync riders.
+                        _aura_cand = grid["row_valid"][:, None] & (hp > 0.0)
+                        _moved = jnp.zeros_like(_aura_cand)
+                        _moved = at(_moved)[rows, tgt].set(_slid)
+                        _moved = _moved | ((cell != _pre_sync)
+                                           & grid["row_valid"][:, None]
+                                           & (carried_by >= 0))
+                        hp, _aura_shield, aura, _aer = _aura_fire(
+                            hp, shield if has_shield else None, aura, grid,
+                            cell, team, _aura_cand & _moved,
+                            power_eff, res_eff,
+                            _eff_max(max_hp, eroded) if has_erosion
+                            else max_hp, tables,
+                            eroded=eroded if has_erosion else None,
+                            erosion_bonus=(erosion_bonus if has_erosion
+                                           else None),
+                            contrat_source=(contrat_source if has_contrat
+                                            else None),
+                            contrat_rounds=(contrat_rounds if has_contrat
+                                            else None))
+                        if has_erosion:
+                            eroded = _aer
+                        if has_shield:
+                            shield = _aura_shield
                     _hp_pre_e = hp  # collision erosion: HP loss + shield spent (pre-shield nominal)
                     _sh_pre_e = shield if has_shield else None
                     if has_level:
@@ -5824,6 +6487,35 @@ def step(state: Dict[str, jax.Array],
                         eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                     if has_shield:
                         shield = _zone_shield
+                if has_aura:
+                    # Aura landing sweep (teleport/swap/carry/throw
+                    # landings, like the traps above): candidates are
+                    # the actors the positional block moved, plus
+                    # every victim when the teleported mover carries
+                    # an aura onto them.
+                    _landed_pos_a = ((cell != _cell_pre_pos)
+                                     & grid["row_valid"][:, None])
+                    _aura_cand = (grid["row_valid"][:, None] & (hp > 0.0)
+                                  & (_landed_pos_a | (
+                                      aura[0][:, i][:, None]
+                                      & _landed_pos_a[:, i][:, None])))
+                    hp, _aura_shield, aura, _aer = _aura_fire(
+                        hp, shield if has_shield else None, aura, grid,
+                        cell, team, _aura_cand,
+                        power_eff, res_eff,
+                        _eff_max(max_hp, eroded) if has_erosion
+                        else max_hp, tables,
+                        eroded=eroded if has_erosion else None,
+                        erosion_bonus=(erosion_bonus if has_erosion
+                                       else None),
+                        contrat_source=(contrat_source if has_contrat
+                                        else None),
+                        contrat_rounds=(contrat_rounds if has_contrat
+                                        else None))
+                    if has_erosion:
+                        eroded = _aer
+                    if has_shield:
+                        shield = _aura_shield
             if has_zone and grid is not None:
                 # Zone spawn / dissipate on a landed cast (after the
                 # positional blocks, so the center reads the target's
@@ -5843,6 +6535,25 @@ def step(state: Dict[str, jax.Array],
                     eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                 if has_shield:
                     shield = _zone_shield
+            if has_aura and grid is not None:
+                # Aura arms on a legal cast (after the positional
+                # blocks, so spawn anchors at the post-move cell and
+                # push-out reads post-teleport cells).
+                hp, _aura_shield, aura, cell, _aer = _aura_cast_apply(
+                    grid, cell, hp, shield if has_shield else None, aura,
+                    tables, team, power_eff, res_eff,
+                    _eff_max(max_hp, eroded) if has_erosion else max_hp,
+                    rows, i, tgt, f, legal,
+                    jnp.minimum(s, tables["spell_ap"].shape[2] - 1),
+                    carried_by, eroded=eroded if has_erosion else None,
+                    erosion_bonus=(erosion_bonus if has_erosion else None),
+                    contrat_source=(contrat_source if has_contrat else None),
+                    contrat_rounds=(contrat_rounds if has_contrat else None))
+                if has_erosion:
+                    eroded = _aer
+                if has_shield:
+                    shield = _aura_shield
+                dist = _grid_recompute_dist(grid, cell, dist, cfg)
             if ("spell_ap_delta" in tables or "spell_mp_delta" in tables
                     or "spell_buff_ap" in tables or "spell_buff_mp" in tables):
                 # A reduction in AP or MP is a timed modifier in these tables -- the client writes
@@ -6059,6 +6770,10 @@ def step(state: Dict[str, jax.Array],
             eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
         if has_shield:
             shield = _zone_shield
+    if has_aura and grid is not None:
+        # Aura duration/death tick on the ending (source-acted)
+        # boundary, beside the glyph tick above.
+        aura = _aura_boundary(aura, hp, (team == acting[:, None]))
 
     if has_dot:
         # The incoming team's turn start: a poisoned actor takes its tick exactly
@@ -6113,6 +6828,25 @@ def step(state: Dict[str, jax.Array],
             eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
         if has_shield:
             shield = _zone_shield
+    if has_aura and grid is not None:
+        # Source turn-start: clear the incoming sources' once-set,
+        # then pay incoming actors standing inside an aura (after
+        # the glyph tick above, liveness re-read from hp).
+        _incoming_aura = ((team == (1 - acting)[:, None]) & (hp > 0.0)
+                          & still_running[:, None])
+        aura = _aura_turn_start(aura, team == (1 - acting)[:, None])
+        hp, _aura_shield, aura, _aer = _aura_fire(
+            hp, shield if has_shield else None, aura, grid, cell, team,
+            _incoming_aura, power_eff, res_eff,
+            _eff_max(max_hp, eroded) if has_erosion else max_hp, tables,
+            eroded=eroded if has_erosion else None,
+            erosion_bonus=(erosion_bonus if has_erosion else None),
+            contrat_source=(contrat_source if has_contrat else None),
+            contrat_rounds=(contrat_rounds if has_contrat else None))
+        if has_erosion:
+            eroded = _aer
+        if has_shield:
+            shield = _aura_shield
     if has_timer_family:
         incoming = (team == (1 - acting)[:, None]) & alive & still_running[:, None]
         # HoT TB ticks at holder start (mirror of dot), capped at max_hp.
@@ -6220,6 +6954,13 @@ def step(state: Dict[str, jax.Array],
         power_actor_src = jnp.where(_dead, -1.0, power_actor_src)
         range_actor_src = jnp.where(_dead, -1.0, range_actor_src)
         range_spell_actor_src = jnp.where(_dead, -1.0, range_spell_actor_src)
+    if has_mult:
+        # Death clears the multiplier pools beside the buff pools.
+        _dead_m = ~alive
+        dealt_mult = jnp.where(_dead_m[:, :, None], 0.0, dealt_mult)
+        received_mult = jnp.where(_dead_m[:, :, None], 0.0, received_mult)
+        dealt_mult_rounds = jnp.where(_dead_m, 0.0, dealt_mult_rounds)
+        received_mult_rounds = jnp.where(_dead_m, 0.0, received_mult_rounds)
 
     team_alive = jnp.stack([
         jnp.any(alive & (team == t), axis=1) for t in range(2)
@@ -6321,6 +7062,13 @@ def step(state: Dict[str, jax.Array],
         # The recorded level is the pool `_pool_tick` zeroes at expiry;
         # a -1 permanent grant never decrements and never expires.
         invis_rounds, invis_level = _pool_tick(invis_rounds, invis_level, acted)
+    if has_mult:
+        # Multiplier pools tick on the holder's acted boundary beside
+        # the buff pools; -1 permanent never decrements (_pool_tick).
+        dealt_mult_rounds, dealt_mult = _pool_tick(
+            dealt_mult_rounds, dealt_mult, acted)
+        received_mult_rounds, received_mult = _pool_tick(
+            received_mult_rounds, received_mult, acted)
     if has_contrat:
         # Contrat rounds + recast HP cut tick on the holder's acted
         # boundary beside the erosion bonus; death clears inside.
@@ -6425,6 +7173,11 @@ def step(state: Dict[str, jax.Array],
         out["power_actor_src"] = power_actor_src
         out["range_actor_src"] = range_actor_src
         out["range_spell_actor_src"] = range_spell_actor_src
+    if has_mult:
+        out["dealt_mult"] = dealt_mult
+        out["received_mult"] = received_mult
+        out["dealt_mult_rounds"] = dealt_mult_rounds
+        out["received_mult_rounds"] = received_mult_rounds
     if has_limits:
         out["cast_turn_counts"] = cast_turn_counts
         out["cast_target_counts"] = cast_target_counts
@@ -6466,6 +7219,12 @@ def step(state: Dict[str, jax.Array],
         out["carried_by"] = carried_by
         if has_zone:
             _zones_to_out(out, zones)
+        if has_aura:
+            (out["aura_active"], out["aura_radius"], out["aura_base_radius"],
+             out["aura_anchor"], out["aura_detached"], out["aura_elem"],
+             out["aura_spell_slot"], out["aura_spell_id"],
+             out["aura_stride"], out["aura_blocks"], out["aura_rounds"],
+             out["aura_triggered"]) = aura
     return out
 
 
@@ -6626,6 +7385,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     has_teleport = ("spell_teleport_kind" in tables or "spell_swap" in tables
                     or "spell_carry" in tables or "spell_throw" in tables)
     has_zone = "spell_zone_kind" in tables
+    # Living Aura gate (see the AURA_* block): grid boards carrying
+    # the planned aura tables (or a hand-carried aura state), and
+    # `cfg.aura` on. Shipped packs emit no spell_aura table today,
+    # so this is False there and no aura array is ever touched.
+    has_aura = bool(getattr(cfg, "aura", True)) and (
+        ("spell_aura_kind" in tables and "spell_aura_ring_dmg" in tables)
+        or any(key in state for key in AURA_STATE_KEYS))
     has_pools = (any(key in tables for key in BUFF_POOL_TABLES)
                  or any(key in state for key in BUFF_POOL_STATE_KEYS))
     if has_pools:
@@ -6650,6 +7416,18 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         power_actor_src = state.get("power_actor_src", _no_src)
         range_actor_src = state.get("range_actor_src", _no_src)
         range_spell_actor_src = state.get("range_spell_actor_src", _no_src)
+    has_mult = (any(key in tables for key in MULT_TABLES)
+                or any(key in state for key in MULT_STATE_KEYS))
+    if has_mult:
+        # Multiplier pools, seq twin of the team entry block.
+        dealt_mult = state.get(
+            "dealt_mult", jnp.zeros((batch, n, 5)))
+        received_mult = state.get(
+            "received_mult", jnp.zeros((batch, n, 5)))
+        dealt_mult_rounds = state.get(
+            "dealt_mult_rounds", jnp.zeros((batch, n)))
+        received_mult_rounds = state.get(
+            "received_mult_rounds", jnp.zeros((batch, n)))
     # Step-entry fold (SPEC s1.4): effective power/resist are snapshotted once
     # per step from the pools as they stand at entry; pools armed during this
     # step bite from the next. No pools -> the raw arrays, bit-identical.
@@ -6693,6 +7471,30 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             # Zone cells (seq twin of the team default-fill above):
             # created in initial_state iff spec `cell` + zone tables.
             zones = _zones_from_state(state, batch)
+        if has_aura:
+            # Aura marks (see _aura_cast_apply for the tuple order);
+            # a resumed state without them default-fills inactive.
+            aura = (
+                state.get("aura_active",
+                          jnp.zeros((batch, cfg.n_actors), dtype=bool)),
+                state.get("aura_radius", jnp.zeros((batch, cfg.n_actors))),
+                state.get("aura_base_radius",
+                          jnp.zeros((batch, cfg.n_actors))),
+                state.get("aura_anchor", jnp.full(
+                    (batch, cfg.n_actors), -1, dtype=jnp.int32)),
+                state.get("aura_detached",
+                          jnp.zeros((batch, cfg.n_actors), dtype=bool)),
+                state.get("aura_elem", jnp.zeros(
+                    (batch, cfg.n_actors), dtype=jnp.int32)),
+                state.get("aura_spell_slot", jnp.full(
+                    (batch, cfg.n_actors), -1, dtype=jnp.int32)),
+                state.get("aura_spell_id",
+                          jnp.zeros((batch, cfg.n_actors))),
+                state.get("aura_stride", jnp.zeros((batch, cfg.n_actors))),
+                state.get("aura_blocks", jnp.zeros((batch, cfg.n_actors))),
+                state.get("aura_rounds", jnp.zeros((batch, cfg.n_actors))),
+                state.get("aura_triggered", jnp.zeros(
+                    (batch, cfg.n_actors, cfg.n_actors), dtype=bool)))
     has_self = any(key in tables for key in SELF_TABLES)
     # Tackle presence gate, seq twin of the team entry block.
     has_tackle = all(key in state for key in TACKLE_STATE_KEYS)
@@ -6841,6 +7643,38 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     shield = _zone_shield
                 alive = hp > 0.0
                 act = act & (hp[:, i] > 0.0)
+            if has_aura:
+                # Aura landing sweep (walk landing, both twins): the
+                # mover entering an aura, or a source carrying its
+                # aura onto a victim, pays here; the once-set gates
+                # re-pays within the source-turn. Candidates are the
+                # actors this walk actually moved (the mover, riders
+                # the sync carried) -- plus every victim when the
+                # mover is an aura source that walked (its aura was
+                # carried onto them). Hold/no-change walks sweep
+                # nobody.
+                _aura_cand = grid["row_valid"][:, None] & (hp > 0.0)
+                _moved = jnp.zeros_like(_aura_cand)
+                _moved = at(_moved)[rows, i].set(_walked)
+                _moved = _moved | ((cell != _pre_sync)
+                                   & grid["row_valid"][:, None])
+                _aura_cand = _aura_cand & (_moved | (
+                    aura[0][:, i][:, None] & _walked[:, None]))
+                hp, _aura_shield, aura, _aer = _aura_fire(
+                    hp, shield if has_shield else None, aura, grid, cell,
+                    team, _aura_cand,
+                    power_eff, res_eff,
+                    _eff_max(max_hp, eroded) if has_erosion else max_hp,
+                    tables, eroded=eroded if has_erosion else None,
+                    erosion_bonus=(erosion_bonus if has_erosion else None),
+                    contrat_source=(contrat_source if has_contrat else None),
+                    contrat_rounds=(contrat_rounds if has_contrat else None))
+                if has_erosion:
+                    eroded = _aer
+                if has_shield:
+                    shield = _aura_shield
+                alive = hp > 0.0
+                act = act & (hp[:, i] > 0.0)
             dist = jnp.where(grid["row_valid"][:, None, None],
                              _grid_recompute_dist(grid, cell, dist, cfg), dist)
             dist = _apply_move_delta(
@@ -6891,8 +7725,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         flat_vec = None if flat_red is None else _gather_target(flat_red, tgt)
         flat_scalar = (0.0 if flat_red is None else _element_resist(
             flat_red, tgt, f["element"]))
+        _epct = _spct = None
+        if has_mult:
+            _epct, _spct = _mult_factors(dealt_mult, received_mult, dist,
+                                         rows, i, tgt)
         scalar_damage = _price_damage(base_dmg, spell_power, resist,
-                                      flat_scalar, tgt_player)
+                                      flat_scalar, tgt_player,
+                                      mult_pct=_epct)
         if getattr(cfg, "stochastic_damage", False) and key is not None \
                 and "spell_dmg_min" in tables and jax is not None:
             _idx = jnp.minimum(s, tables["spell_dmg_min"].shape[2] - 1)
@@ -6903,7 +7742,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.floor(_dmin + jax.random.uniform(k_dmg, (batch,)) * (_dmax - _dmin + 1.0)),
                 _dmax)
             damage = _price_damage(_roll, spell_power, resist, flat_scalar,
-                                   tgt_player)
+                                   tgt_player, mult_pct=_epct)
         elif f["damage_elem"] is not None:
             # Same per-element pricing as the legacy body, including the
             # zero-vector scalar fallback. The stochastic branch above
@@ -6912,10 +7751,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             # unchanged from the dominant-only bounds.
             damage = _vec_or_scalar(
                 _elem_total(f["damage_elem"], _power_for_elems(power_eff, i),
-                            _gather_target(res_eff, tgt), flat_vec, tgt_player),
+                            _gather_target(res_eff, tgt), flat_vec, tgt_player,
+                            mult_pct=_epct),
                 scalar_damage, f["damage_elem"])
         else:
             damage = scalar_damage
+        if _spct is not None:
+            damage = jnp.floor(damage * _spct / 100.0)
         if _cmult is not None:
             # Contrat x1.05, post-resist (effect 2814; see CONTRAT_*):
             # floored once after the per-element floors, the client's
@@ -6988,7 +7830,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                              shield if has_shield else None,
                              eroded=eroded if has_erosion else None,
                              erosion_bonus=(erosion_bonus if has_erosion
-                                            else None), contrat_mult=_cmult, flat_red=flat_red)
+                                            else None), contrat_mult=_cmult,
+                             flat_red=flat_red,
+                             dealt_mult_pct=_epct,
+                             received_mult_pct=_spct)
             hp = out["hp"]; rule_window = out["rule_window"]
             if has_erosion:
                 eroded = out["eroded"]
@@ -7316,6 +8161,44 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.where(_larm, f["range_lock_spell"], range_lock_ref[rows, i]))
             range_lock_val = at(range_lock_val)[rows, i].set(
                 jnp.where(_larm, f["range_lock"], range_lock_val[rows, i]))
+        if has_mult:
+            # Multiplier pools arm beside the buff pools, seq twin of the
+            # team arm: dealt positive on the shield recipient, dealt
+            # negative on the target, received on the target; the received
+            # arm is suppressed on a 8731 cast (CONTRAT_*-owned 2814).
+            _mrecip = jnp.where(f["ally"], tgt, jnp.full_like(tgt, i))
+            _mdur_d = (f["mult_dealt_duration"]
+                       if f["mult_dealt_duration"] is not None
+                       else f["duration"])
+            _mdur_d = jnp.where(_mdur_d == 0.0, f["duration"], _mdur_d)
+            _mdur_r = (f["mult_received_duration"]
+                       if f["mult_received_duration"] is not None
+                       else f["duration"])
+            _mdur_r = jnp.where(_mdur_r == 0.0, f["duration"], _mdur_r)
+            if f["mult_dealt"] is not None:
+                _dpos = legal & jnp.any(f["mult_dealt"] > 0.0, axis=1)
+                dealt_mult = at(dealt_mult)[rows, _mrecip].add(
+                    jnp.where(_dpos[:, None],
+                              jnp.maximum(f["mult_dealt"], 0.0), 0.0))
+                dealt_mult_rounds = at(dealt_mult_rounds)[rows, _mrecip].set(
+                    _pool_rounds_after(dealt_mult_rounds[rows, _mrecip],
+                                       _dpos, _mdur_d))
+                _dneg = legal & jnp.any(f["mult_dealt"] < 0.0, axis=1)
+                dealt_mult = at(dealt_mult)[rows, tgt].add(
+                    jnp.where(_dneg[:, None],
+                              jnp.minimum(f["mult_dealt"], 0.0), 0.0))
+                dealt_mult_rounds = at(dealt_mult_rounds)[rows, tgt].set(
+                    _pool_rounds_after(dealt_mult_rounds[rows, tgt],
+                                       _dneg, _mdur_d))
+            if f["mult_received"] is not None:
+                _rarm_m = (legal
+                           & jnp.any(f["mult_received"] != 0.0, axis=1)
+                           & (cast_spell_id != CONTRAT_SPELL_ID))
+                received_mult = at(received_mult)[rows, tgt].add(
+                    jnp.where(_rarm_m[:, None], f["mult_received"], 0.0))
+                received_mult_rounds = at(received_mult_rounds)[rows, tgt].set(
+                    _pool_rounds_after(received_mult_rounds[rows, tgt],
+                                       _rarm_m, _mdur_r))
 
         if has_timer_family:
             # Timer-family cast physics mirroring the team body exactly:
@@ -7570,6 +8453,33 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                         eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                     if has_shield:
                         shield = _zone_shield
+                if has_aura:
+                    # Aura landing sweep (slide landing, seq twin,
+                    # before collision like the trap above):
+                    # candidates are the slid victim + sync riders.
+                    _aura_cand = grid["row_valid"][:, None] & (hp > 0.0)
+                    _moved = jnp.zeros_like(_aura_cand)
+                    _moved = at(_moved)[rows, tgt].set(_slid)
+                    _moved = _moved | ((cell != _pre_sync)
+                                       & grid["row_valid"][:, None]
+                                       & (carried_by >= 0))
+                    hp, _aura_shield, aura, _aer = _aura_fire(
+                        hp, shield if has_shield else None, aura, grid,
+                        cell, team, _aura_cand & _moved,
+                        power_eff, res_eff,
+                        _eff_max(max_hp, eroded) if has_erosion
+                        else max_hp, tables,
+                        eroded=eroded if has_erosion else None,
+                        erosion_bonus=(erosion_bonus if has_erosion
+                                       else None),
+                        contrat_source=(contrat_source if has_contrat
+                                        else None),
+                        contrat_rounds=(contrat_rounds if has_contrat
+                                        else None))
+                    if has_erosion:
+                        eroded = _aer
+                    if has_shield:
+                        shield = _aura_shield
                 _hp_pre_e = hp  # collision erosion: HP loss + shield spent (pre-shield nominal)
                 _sh_pre_e = shield if has_shield else None
                 if has_level:
@@ -7655,6 +8565,33 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                     eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
                 if has_shield:
                     shield = _zone_shield
+            if has_aura:
+                # Aura landing sweep (teleport landings, seq twin):
+                # candidates are the actors the positional block
+                # moved, plus source-carried victims.
+                _landed_pos_a = ((cell != _cell_pre_pos)
+                                 & grid["row_valid"][:, None])
+                _aura_cand = (grid["row_valid"][:, None] & (hp > 0.0)
+                              & (_landed_pos_a | (
+                                  aura[0][:, i][:, None]
+                                  & _landed_pos_a[:, i][:, None])))
+                hp, _aura_shield, aura, _aer = _aura_fire(
+                    hp, shield if has_shield else None, aura, grid,
+                    cell, team, _aura_cand,
+                    power_eff, res_eff,
+                    _eff_max(max_hp, eroded) if has_erosion
+                    else max_hp, tables,
+                    eroded=eroded if has_erosion else None,
+                    erosion_bonus=(erosion_bonus if has_erosion
+                                   else None),
+                    contrat_source=(contrat_source if has_contrat
+                                    else None),
+                    contrat_rounds=(contrat_rounds if has_contrat
+                                    else None))
+                if has_erosion:
+                    eroded = _aer
+                if has_shield:
+                    shield = _aura_shield
         if has_zone and grid is not None:
             _hp_pre_e = hp  # zone damage below erodes pre-shield: HP loss + shield spent
             _sh_pre_e = shield if has_shield else None
@@ -7671,6 +8608,23 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
             if has_shield:
                 shield = _zone_shield
+        if has_aura and grid is not None:
+            # Aura arms on a legal cast (seq twin of the team site).
+            hp, _aura_shield, aura, cell, _aer = _aura_cast_apply(
+                grid, cell, hp, shield if has_shield else None, aura,
+                tables, team, power_eff, res_eff,
+                _eff_max(max_hp, eroded) if has_erosion else max_hp,
+                rows, i, tgt, f, legal,
+                jnp.minimum(s, tables["spell_ap"].shape[2] - 1),
+                carried_by, eroded=eroded if has_erosion else None,
+                erosion_bonus=(erosion_bonus if has_erosion else None),
+                contrat_source=(contrat_source if has_contrat else None),
+                contrat_rounds=(contrat_rounds if has_contrat else None))
+            if has_erosion:
+                eroded = _aer
+            if has_shield:
+                shield = _aura_shield
+            dist = _grid_recompute_dist(grid, cell, dist, cfg)
         if ("spell_ap_delta" in tables or "spell_mp_delta" in tables
                 or "spell_buff_ap" in tables or "spell_buff_mp" in tables):
             # Ally ap/mp gains arm on `legal` (landed is hostile-only), the
@@ -7879,6 +8833,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
         if has_shield:
             shield = _zone_shield
+    if has_aura and grid is not None:
+        # Aura duration/death tick at the flip (seq twin): finite
+        # rounds spend on the ending team's close only, exactly
+        # like the glyph tick above -- per-actor advance never ticks.
+        aura = _aura_boundary(aura, hp, (team == acting[:, None])
+                              & flip[:, None])
 
     if has_dot:
         # A team flip is the incoming team's turn start, exactly like the legacy
@@ -7928,6 +8888,27 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             eroded = _erode_vec(eroded, erosion_bonus, _nom_e)
         if has_shield:
             shield = _zone_shield
+    if has_aura and grid is not None:
+        # Source turn-start (seq twin): clear the incoming sources'
+        # once-set, then pay incoming actors standing inside an
+        # aura. Gated on the flip like every seq boundary above --
+        # per-actor advance never fires.
+        _incoming_aura = ((team == (1 - acting)[:, None]) & (hp > 0.0)
+                          & (flip & still_running)[:, None])
+        aura = _aura_turn_start(
+            aura, (team == (1 - acting)[:, None]) & flip[:, None])
+        hp, _aura_shield, aura, _aer = _aura_fire(
+            hp, shield if has_shield else None, aura, grid, cell, team,
+            _incoming_aura, power_eff, res_eff,
+            _eff_max(max_hp, eroded) if has_erosion else max_hp, tables,
+            eroded=eroded if has_erosion else None,
+            erosion_bonus=(erosion_bonus if has_erosion else None),
+            contrat_source=(contrat_source if has_contrat else None),
+            contrat_rounds=(contrat_rounds if has_contrat else None))
+        if has_erosion:
+            eroded = _aer
+        if has_shield:
+            shield = _aura_shield
 
     if has_state:
         # A flip is the incoming team's turn start, exactly like the legacy
@@ -8032,6 +9013,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         power_actor_src = jnp.where(_dead, -1.0, power_actor_src)
         range_actor_src = jnp.where(_dead, -1.0, range_actor_src)
         range_spell_actor_src = jnp.where(_dead, -1.0, range_spell_actor_src)
+    if has_mult:
+        # Death clears the multiplier pools beside the buff pools.
+        _dead_m = ~alive
+        dealt_mult = jnp.where(_dead_m[:, :, None], 0.0, dealt_mult)
+        received_mult = jnp.where(_dead_m[:, :, None], 0.0, received_mult)
+        dealt_mult_rounds = jnp.where(_dead_m, 0.0, dealt_mult_rounds)
+        received_mult_rounds = jnp.where(_dead_m, 0.0, received_mult_rounds)
     acted = (team == acting[:, None])
     _pb = flip[:, None] & acted
     # ap/mp expiry is post-decrement at this flip, exactly like the team
@@ -8060,6 +9048,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     if has_invis:
         # Seq twin of the team acted-boundary invisibility tick.
         invis_rounds, invis_level = _pool_tick(invis_rounds, invis_level, _pb)
+    if has_mult:
+        # Multiplier pools tick at the flip closing the holder's turn
+        # (`_pb`), seq twin of the team acted-boundary call.
+        dealt_mult_rounds, dealt_mult = _pool_tick(
+            dealt_mult_rounds, dealt_mult, _pb)
+        received_mult_rounds, received_mult = _pool_tick(
+            received_mult_rounds, received_mult, _pb)
     if has_contrat:
         # Contrat pools tick at the flip closing the holder's turn
         # (`_pb`), seq twin of the team acted-boundary call.
@@ -8230,6 +9225,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["power_actor_src"] = power_actor_src
         out["range_actor_src"] = range_actor_src
         out["range_spell_actor_src"] = range_spell_actor_src
+    if has_mult:
+        out["dealt_mult"] = dealt_mult
+        out["received_mult"] = received_mult
+        out["dealt_mult_rounds"] = dealt_mult_rounds
+        out["received_mult_rounds"] = received_mult_rounds
     if has_limits:
         out["cast_turn_counts"] = cast_turn_counts
         out["cast_target_counts"] = cast_target_counts
@@ -8271,6 +9271,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["carried_by"] = carried_by
         if has_zone:
             _zones_to_out(out, zones)
+        if has_aura:
+            (out["aura_active"], out["aura_radius"], out["aura_base_radius"],
+             out["aura_anchor"], out["aura_detached"], out["aura_elem"],
+             out["aura_spell_slot"], out["aura_spell_id"],
+             out["aura_stride"], out["aura_blocks"], out["aura_rounds"],
+             out["aura_triggered"]) = aura
     return out
 
 
