@@ -104,7 +104,16 @@ GENERATOR = DN / "tools" / "generate_encounters.py"
 # build hashes e01bb0ac... bit-for-bit (the current main pin/actual),
 # and all four keys are all-zero float32 in the legacy build, i.e.
 # every pre-existing array stays byte-identical.
-LEGACY_SHA256 = "109e0fe5588cbeefaa445526ca18d8638a45889870a7cb45f657cafef8f5a196"
+# w51-invisbuilder integration re-baseline (merging backup/w50
+# agent_w49-invisbuilder@90afbd2 onto main@32043c49fb29edcbfa12816b4a4890db46e65b2c):
+# registered the additive spell_invis_duration [8,5,4] key in
+# build_dataset.build (WAVE2_PHYSICS_KEYS invis_duration, effect 150).
+# A/B on the merged tree: dropping spell_invis_duration from the legacy
+# build hashes 109e0fe5588cbeefaa445526ca18d8638a45889870a7cb45f657cafef8f5a196
+# bit-for-bit (the current main pin/actual), and the new key is all-zero
+# float32 in the legacy build, i.e. every pre-existing array stays
+# byte-identical.
+LEGACY_SHA256 = "63d53a2c3832693d79349e68b39b08db9b7cf7689a2bf0c1eecc42bd0e7da9a5"
 
 EXPECTED_REGIME = {
     "ap_max": 12.0,
