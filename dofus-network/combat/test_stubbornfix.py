@@ -273,9 +273,10 @@ class GreedyGateIntegrationTest(unittest.TestCase):
         calls = []
         real_make = train.make_eval_chunked_rollout
 
-        def wrap(cfg, length, opponent=None, blind=(), player="learned"):
+        def wrap(cfg, length, opponent=None, blind=(), player="learned",
+                 token_model=False):
             fn = real_make(cfg, length, opponent=opponent, blind=blind,
-                           player=player)
+                           player=player, token_model=token_model)
 
             def wrapped(params, state0, tables, key):
                 calls.append((opponent, player, int(state0["hp"].shape[0])))

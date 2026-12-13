@@ -336,8 +336,9 @@ class TrainOptIntegrationTest(unittest.TestCase):
         calls = []
         real_make = train.make_eval_chunked_rollout
 
-        def wrap(cfg, length, opponent=None, blind=()):
-            fn = real_make(cfg, length, opponent=opponent, blind=blind)
+        def wrap(cfg, length, opponent=None, blind=(), token_model=False):
+            fn = real_make(cfg, length, opponent=opponent, blind=blind,
+                           token_model=token_model)
 
             def wrapped(params, state0, tables, key):
                 calls.append((opponent, int(state0["hp"].shape[0])))
