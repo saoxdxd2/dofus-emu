@@ -33,6 +33,18 @@ from combat.encounter.mechanics import (NAMED_KIND, STEAL_ELEMENTS,
 
 SUMMON_EFFECTS = frozenset(eid for eid, kind in NAMED_KIND.items() if kind == "summon")
 
+# Best-element 1200 + damage-type heal routing carriage (w49-bestelembd):
+# mirrored literals from `live_adapter` (`BEST_DAMAGE_EFFECT_ID`,
+# `HEAL_ROUTED_ELEMENT`, `HEAL_PCT_EFFECTS`) -- this builder cannot
+# import live_adapter (bundle module set, the mechanics-port
+# constraint). Values are env element codes with env's sentinels
+# 5 = best element (3013) and 6 = without boost (143); 81/108/407 route
+# to the fire slot 2 (client default branch, see live_adapter).
+BEST_DAMAGE_EFFECT_ID = 1200
+HEAL_ROUTED_ELEMENT = {81: 2, 108: 2, 143: 6, 407: 2, 3005: 4, 3007: 3,
+                       3009: 1, 3011: 0, 3013: 5}
+HEAL_PCT_EFFECTS = frozenset({1109})
+
 ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 ELEMENT_INDEX = {name: i for i, name in enumerate(ELEMENTS)}
 DAMAGE_KINDS = {96: "WATER", 97: "EARTH", 98: "AIR", 99: "FIRE", 100: "NEUTRAL"}
@@ -247,7 +259,9 @@ class TouchData:
                  "state_add": 0.0, "state_remove": 0.0, "state_duration": 0.0,
                  "max_cast_turn": 0.0, "max_cast_target": 0.0,
                  "max_cast_fight": 0.0, "initial_cooldown": 0.0,
-                 "global_cooldown": 0.0, "min_cast_interval": 0.0}
+                 "global_cooldown": 0.0, "min_cast_interval": 0.0,
+                 "best_damage": 0.0, "heal_elem": 2.0, "heal_pct": 0.0,
+                 "heal_bonus": 0.0}
         while len(rows) < slots:
             rows.append(dict(empty))
         return rows[:slots]
@@ -394,6 +408,40 @@ class TouchData:
         columns["steal_element"] = ELEMENT_INDEX[steal_elem] if steal_elem else 0
         columns["triggered_start_of_turn_heal"] = hot.get("TB", (0.0, 0))[0]
         columns["triggered_end_of_turn_heal"] = hot.get("TE", (0.0, 0))[0]
+        # Best-element 1200 amount + routed-heal components (BD mech
+        # carriage, w49-bestelembd): the live `_best_component` /
+        # `_heal_routing_component` rules -- strongest instant tier,
+        # elem of the strongest routed row, 1109 percent points off
+        # `diceNum` -- priced in THIS builder's NdS `_expected`
+        # convention (its damage lines sum `_expected` per row; no
+        # crit tier exists on this path, pre-existing). Heal bonus is
+        # 0.0: no monster grade carries a `heals` stat (the live
+        # ctx-less value). Timed (duration != 0) routed rows stay with
+        # the HoT/tick columns above -- the routed tick-elem
+        # reassignment is a live-path residual here, like every Touch
+        # TB row. The four keys ride the `**columns` spread below for
+        # every retained row, exactly like the steal pair.
+        best_damage = 0.0
+        routed_heal = None  # (amount, env element code), strongest tier
+        heal_pct = 0.0
+        for eff in (level.get("effects") or []):
+            if int(eff.get("duration") or 0) != 0:
+                continue
+            eid = int(eff.get("effectId") or eff.get("effect_id") or -1)
+            if eid == BEST_DAMAGE_EFFECT_ID:
+                best_damage = max(best_damage, _expected(eff))
+            elif eid in HEAL_ROUTED_ELEMENT:
+                amt = _expected(eff)
+                if amt > 0 and (routed_heal is None or amt > routed_heal[0]):
+                    routed_heal = (amt, HEAL_ROUTED_ELEMENT[eid])
+            elif eid in HEAL_PCT_EFFECTS:
+                lo = int(eff.get("diceNum") or eff.get("dice_num") or 0)
+                if lo < 10000:
+                    heal_pct = max(heal_pct, float(lo))
+        columns["best_damage"] = best_damage
+        columns["heal_elem"] = float(routed_heal[1]) if routed_heal else 2.0
+        columns["heal_pct"] = heal_pct
+        columns["heal_bonus"] = 0.0
         if hot and "duration" not in columns:
             columns["duration"] = float(max(d for _v, d in hot.values()))
         # A summon writes its species id into `diceNum` and one entry per body into `diceSide`, so
@@ -446,6 +494,13 @@ class TouchData:
         # a pure poison instants at 0 and a state-only cast carries no damage
         # line, so without this both vanish from the kit (952 is in neither
         # map, so the notification row retains nothing, as live).
+        # Pure routed heal (no classic heal line priced above) carries
+        # its EV in `heal` so the cast can pay -- the live
+        # `_apply_family_columns` repricing under its heal-if-no-damage
+        # rule; the Touch guard `heal == 0` keeps classic summed heal
+        # lines bit-exact (Touch sums heal rows, live maxes them).
+        if damage <= 0.0 and heal <= 0.0 and routed_heal is not None:
+            heal = routed_heal[0]
         has_mechanic = (any(columns[k] for k in ("kill", "push", "ap_delta", "mp_delta",
                                                   "duration_cut", "dispel_spell",
                                                   "dispel_all", "roll_clamp",
@@ -458,6 +513,16 @@ class TouchData:
                                                   # so this is the belt: the
                                                   # steal half alone is a cast).
                                                   "steal_damage",
+                                                  # Best-element 1200 /
+                                                  # percent-heal halves:
+                                                  # a pure 1200 or pure
+                                                  # 1109 row retains the
+                                                  # slot labelled, like
+                                                  # the steal half (a
+                                                  # pure routed flat heal
+                                                  # retains via its
+                                                  # repriced `heal` above).
+                                                  "best_damage", "heal_pct",
                                                   "range_delta", "range_spell_delta",
                                                   "range_steal", "range_lock",
                                                   "teleport_kind", "swap", "carry",
@@ -575,7 +640,12 @@ class TouchData:
                         or (damage == 0.0 and heal == 0.0
                             and any(v > 0
                                     for v in (columns.get("mult_dealt")
-                                              or []))),
+                                              or [])))
+                        # Pure percent-heal (1109, no flat line): an
+                        # ally cast, mirroring live's family-columns
+                        # flip. A pure routed flat heal flips via its
+                        # repriced `heal` above (`heal > damage`).
+                        or (damage == 0.0 and heal == 0.0 and heal_pct > 0),
                 # Boostability carriage, verbatim off the Touch level
                 # (`rangeCanBeBoosted`): 1.0 unless the level explicitly
                 # carries False (absent prices ungated, the mechanics

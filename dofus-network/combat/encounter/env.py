@@ -675,6 +675,57 @@ COOLDOWN_MOD_TABLES = ("spell_cooldown_mod_spell", "spell_cooldown_mod",
 # lands on the caster. Physics-only, not observed.
 SELF_TABLES = ("spell_self_damage", "spell_self_damage_elem", "spell_self_heal")
 
+# Best-element damage (effect 1200) + damage-type heal routing (w49
+# bestelemheal, census families #3/#1). Physics-only like the tables
+# above: NOT in MECH_TABLES, `observe` never emits them, widths unchanged.
+#
+# Characteristic-availability verdict (traced, not assumed): NO spec key
+# carries per-actor STR/AGI/INT/CHA characteristic values -- `spec` holds
+# only `power` ([B,N] scalar %, or [B,N,5] per-element %), and shipped
+# builders emit the scalar form (build_dataset folds the declared
+# element1500 into spell damage at pick time and writes scalar power;
+# live_adapter writes harvested scalar power). The per-element power
+# vector is therefore the only per-element channel env state has, and it
+# already conflates characteristic + element damage bonus into the one
+# % the damage core scales by -- which is exactly how the client
+# composes them (script.js:87093 `power% = stat + bonuses`). Best-element
+# argmax thus runs over the power slots (earth/fire/water/air, client
+# loop order), strict `>`; the client's second tie-break key
+# (`<elem>DamageBonus`, script.js:66531-32) has NO separate channel in
+# state, so equal slots keep the earliest element -- earth on a full tie,
+# which is also the client result when stats and bonuses are all equal
+# (the shipped omni-scalar board). Exact missing fields for full-fidelity
+# tie-break: a per-actor `<elem>_damage_bonus` [B,N,5] vector beside a
+# pure characteristic vector -- follow-up, not invented here.
+#
+# `spell_best_damage` is the 1200 component's EV (pre power/resist, the
+# `spell_damage` scalar's units) priced by the builder under mech gating
+# exactly like the 1207 steal component; 0 = no best component. Absent
+# table = legacy fight bit for bit (1200 contributed zero damage).
+BEST_ELEM_TABLES = ("spell_best_damage",)
+# Heal routing (`_getComputedHealDamages`, script.js:86831-58):
+# `heal = floor(base * (100+stat_elem)/100) + (base>0 ? healBonus : 0)
+#        + floor(pct% * target_effective_max_hp)` -- the last term is
+# effect 1109 (diceNum = percent points of the TARGET's effective max,
+# script.js:86592 `e.diceNum * C / 100`; not %-of-damage-done). Three
+# columns, one family, presence-gated together:
+#   spell_heal_elem  -- env element index for the flat heal's stat slot
+#     (0 neutral / 1 earth / 2 fire / 3 water / 4 air), 5 = best element
+#     (effect 3013: argmax over the caster's power slots, same pick as
+#     1200), 6 = without-boost (effect 143: multiplier 1, script.js
+#     WITHOUT_BOOST). Neutral routes to the int/fire slot -- the client
+#     heal switch's `default` branch (script.js:86853-55).
+#   spell_heal_pct   -- 1109 percent points (0 = none).
+#   spell_heal_bonus -- the caster's flat healBonus characteristic,
+#     priced onto the row by the builder (`heals` ctx stat; build packs
+#     carry no healBonus spec key -- see live_adapter), added only when
+#     the flat base is positive, exactly as script.js:86856.
+# Absent family = legacy single fire-slot heal (`_heal_power`) bit-identical.
+HEAL_ROUTE_TABLES = ("spell_heal_elem", "spell_heal_pct", "spell_heal_bonus")
+# Sentinel heal_elem codes (outside the 0..4 element order).
+_HEAL_ELEM_BEST = 5
+_HEAL_ELEM_NO_BOOST = 6
+
 # Glyph/trap zone entities (grid path only): per-cell state
 # (`zone_kind_cell`/`zone_owner`/`zone_dmg`/`zone_elem`/`zone_spell`/
 # `zone_endturn_cell`/`zone_rounds`, all [B, 560]) created in
@@ -3850,6 +3901,17 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
     out["punishment_duration"] = (
         tables["spell_punishment_duration"][b, i, idx]
         if "spell_punishment_duration" in tables else None)
+    # Best-element / heal-routing scalars (BEST_ELEM_TABLES /
+    # HEAL_ROUTE_TABLES): None when the family table is absent, selecting
+    # the legacy arithmetic at every cast site bit for bit -- the same
+    # presence pattern as the per-element vectors below.
+    for out_key, table_key in (
+            ("best_damage", "spell_best_damage"),
+            ("heal_elem", "spell_heal_elem"),
+            ("heal_pct", "spell_heal_pct"),
+            ("heal_bonus", "spell_heal_bonus")):
+        out[out_key] = (tables[table_key][b, i, idx]
+                        if table_key in tables else None)
     if ("spell_self_damage_elem" in tables
             and tables["spell_self_damage_elem"].ndim == 3):
         # Legacy live_adapter emission: a scalar dominant-element index per
@@ -4510,6 +4572,102 @@ def _heal_power(power: jax.Array, i: int) -> jax.Array:
     return _heal_stat_row(power[:, i])
 
 
+def _best_element(power_row: jax.Array) -> jax.Array:
+    """Best-element pick ([B] env element index 1..4) for one actor row.
+
+    Client `getElementEffect` (script.js:66529-33): candidates in
+    earth/fire/water/air order, a challenger replaces the incumbent iff
+    stat strictly greater, or stat equal and its element damage bonus
+    strictly greater (`n[a] === n[s] && o[a] < o[s] ? a = s : n[a] < n[s]
+    && (a = s)`). Env state carries no separate damage-bonus channel
+    (see BEST_ELEM_TABLES), so the second key is absent and equal slots
+    keep the incumbent -- `jnp.argmax`'s first-maximum rule over slots
+    1..4 is the same sequential strict-`>` pick. A scalar row ties
+    everywhere and picks earth (1), the client's omni-equal answer.
+
+    w51-bestelem integration: the argmax reads the row `_power_row_elems`
+    produces post-foldfix (scalar rows broadcast, neutral slot replaced
+    by earth) -- on folded rows slot 0 is the common %power anchor
+    (150), so slots 1..4 carry element-stat + anchor and the argmax is
+    the element-stat argmax; on budget-split rows slot 0 is 0."""
+    elems = _power_row_elems(power_row)
+    return (jnp.argmax(elems[:, 1:5], axis=1) + 1).astype(jnp.int32)
+
+
+def _heal_routed_power(power_row: jax.Array, heal_elem: jax.Array) -> jax.Array:
+    """Caster power (%) a heal routes to, per routed element code.
+
+    `power_row` is one actor's [B] scalar or [B, 5] vector. Codes 0..4
+    read that element's slot with neutral (0) falling through to the
+    fire/intelligence slot (the client heal switch's default), 5 reads
+    the best-element slot, 6 (without-boost) reads 0 so the multiplier
+    is exactly 1. A scalar row returns itself whatever the code (the
+    shipped omni board, no differentiation invented).
+
+    w51-bestelem integration (foldfix INT-only heal): on per-element
+    rows the picked slot reads as an element STAT, `max(slot - slot0,
+    0)` -- `_heal_stat_row` generalized from the fire slot to the routed
+    slot. Slot 0 anchors the folded %power (150 on a folded row, 0 on
+    budget-split rows), so a folded fire heal scales on INT 1500
+    (1650-150), never on the folded 1650: the %power fold is applied
+    exactly once, to damage, and heals keep the foldfix rule."""
+    elem = heal_elem.astype(jnp.int32)
+    if power_row.ndim == 1:
+        return jnp.where(elem == _HEAL_ELEM_NO_BOOST, jnp.zeros_like(power_row), power_row)
+    routed = jnp.where(elem == 0, _HEAL_POWER_INDEX, elem)
+    routed = jnp.where(elem == _HEAL_ELEM_BEST, _best_element(power_row), routed)
+    routed = jnp.clip(routed, 0, power_row.shape[1] - 1)
+    picked = jnp.take_along_axis(power_row, routed[:, None], axis=1)[:, 0]
+    picked = jnp.maximum(picked - power_row[:, 0], 0.0)
+    return jnp.where(elem == _HEAL_ELEM_NO_BOOST, jnp.zeros_like(picked), picked)
+
+
+def _routed_heal(base: jax.Array, power_row: jax.Array, heal_elem: jax.Array,
+                 heal_bonus: jax.Array, heal_pct: jax.Array,
+                 eff_max_tgt: jax.Array) -> jax.Array:
+    """Client `_getComputedHealDamages` (script.js:86856-58) as one EV:
+    `floor(base * (100+stat_elem)/100) + (base>0 ? healBonus : 0)
+    + floor(pct * eff_max_tgt / 100)`. The pct term (1109) is percent
+    points of the TARGET's effective max HP; efficiencyMultiplier is 1
+    in this env everywhere (no zone-efficiency channel)."""
+    scaled = jnp.floor(base * (100.0 + _heal_routed_power(power_row, heal_elem)) / 100.0)
+    # Partial family (only spell_heal_elem carried): the gather leaves any
+    # absent pct/bonus table as None; coerce to 0 so the elem routing still
+    # applies instead of crashing on None arithmetic.
+    bonus = (jnp.where(base > 0.0, heal_bonus, 0.0)
+             if heal_bonus is not None else jnp.zeros_like(base))
+    pct_term = (jnp.floor(heal_pct * jnp.maximum(eff_max_tgt, 0.0) / 100.0)
+                if heal_pct is not None else jnp.zeros_like(base))
+    return scaled + bonus + pct_term
+
+
+def _best_damage(amt: jax.Array, power_row: jax.Array,
+                 res_row: jax.Array, flat=0.0, player=None,
+                 mult_pct=None) -> jax.Array:
+    """1200 component priced at the caster-row's best element: the
+    component's own power slot and the target row's same-element
+    resistance. `res_row` is the target's [B, 5] resistance row.
+
+    w51-bestelem integration (damageorder/foldfix composition): priced
+    through `_price_damage` like every other auxiliary component on
+    main -- S1 `_dmg_powered` floor on the FOLDED power slot
+    (`_power_row_pick` at the argmax element, the fold applied exactly
+    once), dealt multiplier at S4 when `mult_pct` is given, then the
+    best element's flat reduction and (player Touch-capped) resist at
+    S5/S6 via `_dmg_final`. `fixed` stays None at every call site: the
+    regime fixed flat is cast-level and already paid exactly once on
+    the spell's main damage line (a pure-1200 spell therefore pays no
+    fixed flat -- named residual, no double-count invented). `flat`
+    may be a scalar/[B] already-picked value or a [B, 5] row picked at
+    the best element here."""
+    elem = _best_element(power_row)
+    pwr = _power_row_pick(power_row, elem)
+    res = jnp.take_along_axis(res_row, elem[:, None], axis=1)[:, 0]
+    if getattr(flat, "ndim", 0) == 2:
+        flat = jnp.take_along_axis(flat, elem[:, None], axis=1)[:, 0]
+    return _price_damage(amt, pwr, res, flat, player, mult_pct=mult_pct)
+
+
 def _power_row_elems(power_row: jax.Array) -> jax.Array:
     """One actor's power (%) per element, [B, 5]. ``power_row`` is [B]
     (scalar, broadcast to every element) or [B, 5] (per-element, with the
@@ -4809,9 +4967,48 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         damage_base = jnp.floor(damage_base * contrat_mult / 100.0)
 
     heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
+    if f.get("heal_elem") is not None:
+        # Routed heal (Bestelemheal): element-stat scaling + flat
+        # healBonus + 1109 pct-of-target-effective-max term. The pct
+        # ceiling follows the same stripped/vulnerable reading the
+        # damage above took this cast (effective max, base when the
+        # board carries no erosion state).
+        _eff_t = max_hp[rows, tgt]
+        if eroded is not None:
+            _eff_t = _eff_max(_eff_t, _gather_target(eroded, tgt))
+        heal = _routed_heal(f["heal"], power_i, f["heal_elem"],
+                            f["heal_bonus"], f["heal_pct"], _eff_t)
     if caster_heals_flat is not None:
-        # Flat heal bonus (client healBonus, only on a positive base).
+        # Flat heal bonus (client healBonus, only on a positive base) --
+        # foldfix staging retained after the routed heal: the per-spell
+        # `spell_heal_bonus` inside `_routed_heal` and the regime
+        # `heals` flat here are disjoint sources on shipped packs
+        # (BD/GE spell bonus 0 + spec heals 50; live spec carries no
+        # `heals`), so each pays exactly once.
         heal = heal + jnp.where(f["heal"] > 0.0, caster_heals_flat, 0.0)
+    if f.get("best_damage") is not None:
+        # 1200 component at the caster's best element, against that
+        # element's stripped resistance (vulnerable windows zero it,
+        # like every element above), priced through `_price_damage`
+        # (dealt mult + best-element flat + player cap; fixed already
+        # paid once inside the branches above). Added at the source
+        # anchor after the rule factors: phase/received/contrat do not
+        # reprice the component (boss-rule residual, as authored).
+        # `damage_base` twin mirrors it on the base resist row
+        # (erosiontouch booking, no strip), like every branch above.
+        _bres_row = _gather_target(res, tgt) - strip_row
+        _bres_row = jnp.where(vulnerable[:, None], 0.0, _bres_row)
+        damage = damage + _best_damage(
+            f["best_damage"], power_i, _bres_row, char_flat_vec, tgt_player,
+            mult_pct=dealt_mult_pct)
+        if res_base is not None:
+            _bres_base_row = jnp.where(
+                vulnerable[:, None], 0.0, _gather_target(res_base, tgt))
+        else:
+            _bres_base_row = _bres_row
+        damage_base = damage_base + _best_damage(
+            f["best_damage"], power_i, _bres_base_row, char_flat_vec,
+            tgt_player, mult_pct=dealt_mult_pct)
     hit = jnp.where(landed & ~invuln, jnp.maximum(damage, 0.0), 0.0)
     mend = jnp.where(legal & f["ally"], heal, 0.0)
 
@@ -5441,6 +5638,8 @@ def step(state: Dict[str, jax.Array],
         tackle_invis = state.get("invis_rounds")
     else:
         tackle_block = tackle_evade = tackle_invis = None
+    has_best = "spell_best_damage" in tables
+    has_heal_route = any(key in tables for key in HEAL_ROUTE_TABLES)
     # Boss-rule physics is presence-gated on the corpus column. With no `rule_kind` every
     # block below is skipped and the old fight is reproduced bit for bit.
     has_rules = "rule_kind" in state
@@ -5778,6 +5977,12 @@ def step(state: Dict[str, jax.Array],
         # board both pickers return the legacy scalar, unchanged.
         spell_power = _power_for(power_eff, i, f["element"])
         heal_power = _heal_power(power_eff, i)
+        if has_heal_route and f.get("heal_elem") is not None:
+            # Routed heals scale on the heal element's slot (best/no-boost
+            # sentinels included); reassigning `heal_power` routes the
+            # HoT arm ticks below through the same slot. Legacy boards
+            # (no tables) keep the fire-slot read untouched.
+            heal_power = _heal_routed_power(power_eff[:, i], f["heal_elem"])
         base_dmg = f["damage"]
         _charge_amt = jnp.zeros((batch,))
         if has_charge:
@@ -5861,6 +6066,26 @@ def step(state: Dict[str, jax.Array],
         else:
             damage = scalar_damage
             damage_base = scalar_damage_base
+        if has_best and f.get("best_damage") is not None:
+            # 1200 component at the caster's argmax element (see
+            # BEST_ELEM_TABLES): priced apart from the spell's own
+            # element vector and added -- a best-element spell pays its
+            # component in exactly one element, never summed over slots.
+            # Priced through `_price_damage` at the folded best slot
+            # (flat/player-cap/dealt-mult staged; fixed None -- the
+            # regime flat already paid exactly once on the main damage
+            # line above, scalar and vector paths alike) and added BEFORE
+            # received-mult/contrat so those factors price the total
+            # like the main component. Twin on the base resist row for erosion booking.
+            _best_flat = flat_vec if flat_vec is not None else 0.0
+            damage = damage + _best_damage(
+                f["best_damage"], power_eff[:, i],
+                _gather_target(res_eff, tgt), _best_flat, tgt_player,
+                mult_pct=_epct)
+            damage_base = damage_base + _best_damage(
+                f["best_damage"], power_eff[:, i],
+                _gather_target(res, tgt), _best_flat, tgt_player,
+                mult_pct=_epct)
         if _spct is not None:
             damage = jnp.floor(damage * _spct / 100.0)
             damage_base = jnp.floor(damage_base * _spct / 100.0)
@@ -5871,7 +6096,15 @@ def step(state: Dict[str, jax.Array],
             damage = jnp.floor(damage * _cmult / 100.0)
             damage_base = jnp.floor(damage_base * _cmult / 100.0)
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
+        if has_heal_route and f.get("heal_elem") is not None:
+            _eff_tgt = (_eff_max(_gather_target(max_hp, tgt),
+                                 _gather_target(eroded, tgt))
+                        if has_erosion else _gather_target(max_hp, tgt))
+            heal = _routed_heal(f["heal"], power_eff[:, i], f["heal_elem"],
+                                f["heal_bonus"], f["heal_pct"], _eff_tgt)
         if has_heals_flat:
+            # Foldfix regime flat retained after the routed heal (each
+            # flat source pays exactly once; see `_rule_cast`).
             heal = heal + jnp.where(f["heal"] > 0.0,
                                     heals_flat_state[:, i], 0.0)
         # Steal heal-back (82/91-95/1207): 50% of the steal component's
@@ -7901,6 +8134,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         level_arr = state["level"]
         push_bonus_arr = state.get("push_bonus", jnp.zeros((batch, n)))
         push_reduction_arr = state.get("push_reduction", jnp.zeros((batch, n)))
+    has_best = "spell_best_damage" in tables
+    has_heal_route = any(key in tables for key in HEAL_ROUTE_TABLES)
     has_erosion = bool(getattr(cfg, "erosion", True))
     has_erosion_tables = "spell_erosion_pct" in tables
     # Eroded-HP damage needs the erosion pool to exist; shield splash
@@ -8286,6 +8521,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # damage/ticks (neutral -> earth), fire slot for heals.
         spell_power = _power_for(power_eff, i, f["element"])
         heal_power = _heal_power(power_eff, i)
+        if has_heal_route and f.get("heal_elem") is not None:
+            # Seq twin of the team body's routed-heal slot pick (HoT arms
+            # below read the same reassigned `heal_power`).
+            heal_power = _heal_routed_power(power_eff[:, i], f["heal_elem"])
         _charge_amt = jnp.zeros((batch,))
         if has_charge:
             # 293 charge, seq twin of the team pricing (see there); the
@@ -8376,6 +8615,21 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         else:
             damage = scalar_damage
             damage_base = scalar_damage_base
+        if has_best and f.get("best_damage") is not None:
+            # Seq twin of the team body's 1200 component (added after the
+            # stochastic/scalar/vector pick, so a stochastic roll keeps
+            # its summed-bounds residual and the best component still
+            # prices at the argmax element's EV). Staged pricing and
+            # base-resist twin mirror the team body exactly.
+            _best_flat = flat_vec if flat_vec is not None else 0.0
+            damage = damage + _best_damage(
+                f["best_damage"], power_eff[:, i],
+                _gather_target(res_eff, tgt), _best_flat, tgt_player,
+                mult_pct=_epct)
+            damage_base = damage_base + _best_damage(
+                f["best_damage"], power_eff[:, i],
+                _gather_target(res, tgt), _best_flat, tgt_player,
+                mult_pct=_epct)
         if _spct is not None:
             damage = jnp.floor(damage * _spct / 100.0)
             damage_base = jnp.floor(damage_base * _spct / 100.0)
@@ -8386,6 +8640,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             damage = jnp.floor(damage * _cmult / 100.0)
             damage_base = jnp.floor(damage_base * _cmult / 100.0)
         heal = jnp.floor(f["heal"] * (100.0 + heal_power) / 100.0)
+        if has_heal_route and f.get("heal_elem") is not None:
+            _eff_tgt = (_eff_max(_gather_target(max_hp, tgt),
+                                 _gather_target(eroded, tgt))
+                        if has_erosion else _gather_target(max_hp, tgt))
+            heal = _routed_heal(f["heal"], power_eff[:, i], f["heal_elem"],
+                                f["heal_bonus"], f["heal_pct"], _eff_tgt)
         if has_heals_flat:
             heal = heal + jnp.where(f["heal"] > 0.0,
                                     heals_flat_state[:, i], 0.0)

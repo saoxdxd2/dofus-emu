@@ -113,6 +113,79 @@ class ShieldSlotTests(unittest.TestCase):
         self.assertEqual(100.0, shield_rows[0]["shield_points"])  # 10% of grade HP
 
 
+class BestelemSlotTests(unittest.TestCase):
+    """w49-bestelembd: `slot()` carries best_damage / heal_elem /
+    heal_pct / heal_bonus (the live `_best_component` /
+    `_heal_routing_component` rules in this builder's NdS `_expected`
+    convention, strongest instant tier). Pure 1200 / routed-heal /
+    percent-heal rows retain their kit slot; a pure routed heal prices
+    its EV into `heal` (live repricing, Touch heal==0 guard); classic
+    summed heal lines are untouched. Synthetic labelled levels."""
+
+    @staticmethod
+    def _data():
+        data = TouchData.__new__(TouchData)
+        data.monsters = {}
+        return data
+
+    @staticmethod
+    def _level(effect_id, dice_num, dice_side=0, duration=0):
+        return {"spellId": 1, "apCost": 3, "minRange": 0, "range": 3,
+                "effects": [{"effectId": effect_id, "diceNum": dice_num,
+                             "diceSide": dice_side, "duration": duration,
+                             "triggers": "I", "value": 0}]}
+
+    def test_pure_best_element_retained_and_priced(self):
+        row = self._data().slot(self._level(1200, 2, 30))
+        self.assertIsNotNone(row)
+        self.assertEqual(31.0, row["best_damage"])  # 2 * (30 + 1) / 2
+        self.assertEqual(2.0, row["heal_elem"])     # live default code
+        self.assertEqual((0.0, 0.0), (row["heal_pct"], row["heal_bonus"]))
+        self.assertEqual((0.0, 0.0), (row["damage"], row["heal"]))
+        self.assertFalse(row["ally"])  # hostile best-element cast
+
+    def test_pure_routed_heal_repriced_and_ally(self):
+        row = self._data().slot(self._level(3007, 2, 10))
+        self.assertIsNotNone(row)
+        self.assertEqual(11.0, row["heal"])       # 2 * (10 + 1) / 2
+        self.assertEqual(3.0, row["heal_elem"])   # water code
+        self.assertTrue(row["ally"])
+        row = self._data().slot(self._level(3013, 3, 10))
+        self.assertEqual(5.0, row["heal_elem"])   # best-element sentinel
+        self.assertEqual(16.5, row["heal"])       # 3 * (10 + 1) / 2
+
+    def test_pure_pct_heal_retained_ally(self):
+        row = self._data().slot(self._level(1109, 10, 0))
+        self.assertIsNotNone(row)
+        self.assertEqual(10.0, row["heal_pct"])   # percent points off diceNum
+        self.assertEqual(0.0, row["heal"])
+        self.assertTrue(row["ally"])
+
+    def test_classic_heal_line_untouched(self):
+        row = self._data().slot(self._level(108, 2, 10))
+        self.assertIsNotNone(row)
+        self.assertEqual(11.0, row["heal"])       # classic sum, not repriced
+        self.assertEqual(2.0, row["heal_elem"])   # 108 fire-worded code
+
+    def test_sentinel_best_dice_prices_zero_and_drops(self):
+        self.assertIsNone(self._data().slot(self._level(1200, 10001, 15000)))
+
+    def test_kit_padding_rows_carry_components(self):
+        data = TouchData.__new__(TouchData)
+        data.monsters = {"7": {"id": 7, "spells": [1], "grades": [
+            {"grade": 1, "level": 10, "lifePoints": 100,
+             "actionPoints": 6, "movementPoints": 3}]}}
+        data.levels = {}
+        data.by_spell = {1: [self._level(1200, 2, 30)]}
+        data.vocab = None
+        kit = data.kit(7, 4, 1)
+        self.assertEqual(31.0, kit[0]["best_damage"])
+        for row in kit[1:]:
+            self.assertEqual((0.0, 2.0, 0.0, 0.0),
+                             (row["best_damage"], row["heal_elem"],
+                              row["heal_pct"], row["heal_bonus"]))
+
+
 class _StubTouch:
     """One-species fake Touch source for `build_dataset.build(touch=...)`:
     a damage row plus a shield row whose `shield_points` the corpus write

@@ -113,6 +113,12 @@ GENERATOR = DN / "tools" / "generate_encounters.py"
 # bit-for-bit (the current main pin/actual), and the new key is all-zero
 # float32 in the legacy build, i.e. every pre-existing array stays
 # byte-identical.
+# w51-bestelem integration (merging backup/w50 agent_w49-bestelembd
+# @5398f4d onto main@6f5832a25a648c99f7fa91691ab95cf77e4506da): the four
+# spell_best_damage/spell_heal_* keys register in build_dataset.build
+# ONLY under mech_tables=True, so the legacy build carries none and
+# this pin is UNCHANGED. A/B on the merged tree: mech pack minus the
+# four keys hashes 63d53a2c... bit-for-bit (file _legacy_hash method).
 LEGACY_SHA256 = "63d53a2c3832693d79349e68b39b08db9b7cf7689a2bf0c1eecc42bd0e7da9a5"
 
 EXPECTED_REGIME = {
@@ -199,6 +205,15 @@ class LegacyBitIdenticalTests(unittest.TestCase):
         # pair either -- env's tackle presence gate stays OFF there.
         self.assertNotIn("tackle_block", self.data)
         self.assertNotIn("tackle_evade", self.data)
+
+    def test_legacy_carries_no_bestelem_heal_tables(self):
+        # w49-bestelembd: the four best/routed-heal tables register
+        # only under `build(..., mech_tables=True)`; the legacy build
+        # carries none of them (absence pin -- additive-only A/B proof
+        # lives in test_bestelemheal.BdEmissionTests).
+        for key in ("spell_best_damage", "spell_heal_elem",
+                    "spell_heal_pct", "spell_heal_bonus"):
+            self.assertNotIn(key, self.data)
 
 
 class RegimeUnitTests(unittest.TestCase):

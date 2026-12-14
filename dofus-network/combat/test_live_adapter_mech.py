@@ -18,9 +18,10 @@ from pathlib import Path
 import numpy as np
 
 from combat.encounter.live_adapter import (EFFECT_ELEMENT, HEAL_EFFECTS,
-                                           FightAdapter, _CONDITION_IDS,
-                                           _CONDITION_KINDS, _PULL_IDS,
-                                           _PUSH_IDS, _apply_family_columns,
+                                           HEAL_ROUTED_ELEMENT, FightAdapter,
+                                           _CONDITION_IDS, _CONDITION_KINDS,
+                                           _PULL_IDS, _PUSH_IDS,
+                                           _apply_family_columns,
                                            _apply_limit_columns,
                                            _apply_state_columns,
                                            _apply_triggered_split,
@@ -1017,6 +1018,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
               "cooldown_set": -1.0,
               "steal_damage": 0.0, "steal_element": 0.0,
+              "best_damage": 0.0, "heal_elem": 2.0, "heal_pct": 0.0,
+              "heal_bonus": 0.0,
               "range_delta": 0.0, "range_spell_delta": 0.0,
               "range_spell": 0.0, "range_steal": 0.0,
               "range_lock": 0.0, "range_lock_spell": 0.0,
@@ -1072,6 +1075,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
               "cooldown_set": -1.0,
               "steal_damage": 0.0, "steal_element": 0.0,
+              "best_damage": 0.0, "heal_elem": 2.0, "heal_pct": 0.0,
+              "heal_bonus": 0.0,
               "range_delta": 0.0, "range_spell_delta": 0.0,
               "range_spell": 0.0, "range_steal": 0.0,
               "range_lock": 0.0, "range_lock_spell": 0.0,
@@ -1128,6 +1133,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
               "cooldown_set": -1.0,
               "steal_damage": 0.0, "steal_element": 0.0,
+              "best_damage": 0.0, "heal_elem": 2.0, "heal_pct": 0.0,
+              "heal_bonus": 0.0,
               "range_delta": 0.0, "range_spell_delta": 0.0,
               "range_spell": 0.0, "range_steal": 0.0,
               "range_lock": 0.0, "range_lock_spell": 0.0,
@@ -1185,6 +1192,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
               "cooldown_set": -1.0,
               "steal_damage": 0.0, "steal_element": 0.0,
+              "best_damage": 0.0, "heal_elem": 2.0, "heal_pct": 0.0,
+              "heal_bonus": 0.0,
               "range_delta": 0.0, "range_spell_delta": 0.0,
               "range_spell": 0.0, "range_steal": 0.0,
               "range_lock": 0.0, "range_lock_spell": 0.0,
@@ -1241,6 +1250,8 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "cooldown_mod_spell": 0.0, "cooldown_mod": 0.0,
               "cooldown_set": -1.0,
               "steal_damage": 0.0, "steal_element": 0.0,
+              "best_damage": 0.0, "heal_elem": 2.0, "heal_pct": 0.0,
+              "heal_bonus": 0.0,
               "range_delta": 0.0, "range_spell_delta": 0.0,
               "range_spell": 0.0, "range_steal": 0.0,
               "range_lock": 0.0, "range_lock_spell": 0.0,
@@ -1469,20 +1480,35 @@ class MixedTriggeredSplitTests(unittest.TestCase):
             # price dmg 0, so their `heal` is the partition EV).
             _hot = {}
             for _trig in ("TB", "TE"):
+                # w49 bestelemheal: routed heal ids (3005/3007/3009/3011/
+                # 3013/407) split TB/TE partitions exactly like the legacy
+                # ids -- `_triggered_heal` prices them by direct max-avg
+                # (legacy `_price_effects` heal counts HEAL_EFFECTS only),
+                # mirrored here tick-for-tick.
                 _part = [e for e in (lv.get("effects") or [])
-                         if e["effect_id"] in HEAL_EFFECTS
+                         if (e["effect_id"] in HEAL_EFFECTS
+                             or e["effect_id"] in HEAL_ROUTED_ELEMENT)
                          and str(e.get("triggers") or "") == _trig]
                 if _part:
                     _ds = {int(e.get("duration") or 0) for e in _part}
                     if len(_ds) == 1 and next(iter(_ds)) != 0:
-                        _hot[_trig] = (
-                            spell_row_from_level(
-                                {"spell_id": 1, "effects": _part})["heal"],
-                            next(iter(_ds)))
+                        _avg = 0.0
+                        for _e in _part:
+                            _lo = _e.get("dice_num") or 0
+                            _hi = _e.get("dice_side") or _lo
+                            if _lo >= 10000 or _hi >= 100000:
+                                continue
+                            _avg = max(_avg, (_lo + _hi) / 2.0
+                                       if (_lo or _hi)
+                                       else float(_e.get("value") or 0))
+                        _hot[_trig] = (_avg, next(iter(_ds)))
             if (split is None or is_pure) and not _crit_unmatched:
                 pre_row = self._pre_split_mech_row(lv, vocab)
                 if _hot:
-                    _diff_keys = {"heal", "duration",
+                    # `ally` joins the diff set: a pure HoT split flips it
+                    # (pre-existing `_apply_triggered_split` behavior, now
+                    # also reached by routed TB/TE heal levels).
+                    _diff_keys = {"heal", "duration", "ally",
                                   "triggered_start_of_turn_heal",
                                   "triggered_end_of_turn_heal"}
                     self.assertEqual(
@@ -2078,6 +2104,7 @@ class PositionalConditionRetentionTests(unittest.TestCase):
                  "immunity_spell", "immunity_duration",
                  "cooldown_mod_spell", "cooldown_mod", "cooldown_set",
                  "steal_damage", "steal_element",
+                 "best_damage", "heal_elem", "heal_pct", "heal_bonus",
                  "range_delta", "range_spell_delta", "range_spell",
                  "range_steal", "range_lock", "range_lock_spell",
                  "range_can_boost",
@@ -2325,6 +2352,7 @@ class SummonEmissionTests(unittest.TestCase):
                          "immunity_spell", "immunity_duration",
                          "cooldown_mod_spell", "cooldown_mod", "cooldown_set",
                          "steal_damage", "steal_element",
+                         "best_damage", "heal_elem", "heal_pct", "heal_bonus",
                  "range_delta", "range_spell_delta", "range_spell",
                  "range_steal", "range_lock", "range_lock_spell",
                  "range_can_boost",
@@ -2568,7 +2596,8 @@ class CritBlendTests(unittest.TestCase):
                 self.assertNotIn("critical_hit", grade)
                 self.assertNotIn("damage_critical", grade)
         grade = self.adapter.monsters[58]["grades"][0]
-        self.assertEqual({"critical_hit": 0.0, "damage_critical": 0.0},
+        self.assertEqual({"critical_hit": 0.0, "damage_critical": 0.0,
+                          "heals": 0.0},
                          _crit_ctx_from_grade(grade))
 
     def test_elementwise_blend_before_dominant_pick(self):

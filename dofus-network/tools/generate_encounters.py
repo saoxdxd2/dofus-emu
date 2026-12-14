@@ -177,6 +177,24 @@ AURA_COLUMNS = (
     "spell_aura_ring_heal",
 )
 
+# w49 bestelemheal carriage (live_adapter emits spell_best_damage and the
+# spell_heal_elem/spell_heal_pct/spell_heal_bonus routed-heal triple only
+# under mech_tables=True, priced by `_best_component` /
+# `_heal_routing_component` into scalar `table()` columns in
+# FightAdapter.build). These were never registered here, so
+# --mech-tables packs dropped them at savez and the env presence gates
+# (BEST_ELEM_TABLES / HEAL_ROUTE_TABLES) stayed closed in generated packs
+# (telezone/range precedent above). Registered only under --mech-tables
+# like every other optional column, so legacy packs keep their exact key
+# set; values flow from the adapter tables through `_pack_row_source` in
+# both write loops (boss and non-boss) like every other mech column. All
+# four are scalar [B, N, S] columns -- `spell_heal_elem` is a scalar
+# element-index code per spell, NOT an `_elem` amount vector.
+BESTELEM_HEAL_COLUMNS = (
+    "spell_best_damage", "spell_heal_elem", "spell_heal_pct",
+    "spell_heal_bonus",
+)
+
 # w42/w49 player-stat ladder, slow-descent order: the user-declared
 # default sheet STARTS the ladder, then the reduced tiers descend
 # slowly as FULL-REGIME scalings of that sheet (max -> high -> mid ->
@@ -792,7 +810,9 @@ def main() -> int:
         # PHYSICS_COLUMNS, the BUFF_COLUMNS and the HOT_COLUMNS, the
         # GRID_ALIGN_COLUMNS, the TELEZONE_COLUMNS + RANGE_COLUMNS
         # (teleport/swap/carry/throw/zone + range-modifier amounts),
-        # and the AURA_COLUMNS (Living Aura scalars + ring vectors).
+        # the AURA_COLUMNS (Living Aura scalars + ring vectors), and
+        # the BESTELEM_HEAL_COLUMNS (1200 best-element amount + routed-heal
+        # elem/pct/bonus triple).
         # Registering
         # only the five left generated packs
         # without ticks/state/summons even though the adapter computed them.
@@ -818,7 +838,7 @@ def main() -> int:
                     "spell_min_cast_interval") + PHYSICS_COLUMNS \
                 + BUFF_COLUMNS + HOT_COLUMNS + INVIS_COLUMNS \
                 + GRID_ALIGN_COLUMNS + TELEZONE_COLUMNS + RANGE_COLUMNS \
-                + AURA_COLUMNS:
+                + AURA_COLUMNS + BESTELEM_HEAL_COLUMNS:
             rows[_mk] = []
     _preset_regime = regime_for_stats_preset(args.stats_preset)
     if _preset_regime is not None:
