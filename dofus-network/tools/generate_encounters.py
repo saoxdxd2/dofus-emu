@@ -195,6 +195,34 @@ BESTELEM_HEAL_COLUMNS = (
     "spell_heal_bonus",
 )
 
+# AP/MP parry + damage-multiplier + trigger-rule carriage (live_adapter
+# stages spell_parry_*/spell_mult_*/spell_punishment_*/spell_charge_*
+# only under mech_tables=True -- MECH_TABLE_ROW_KEYS /
+# MECH_ELEM_TABLE_ROW_KEYS, priced by mechanics.parry_columns_for_effects
+# (160-163), multiplier_columns_for_effects (2800s) and
+# trigger_columns_for_effects (788/293); env PARRY_TABLES / MULT_TABLES /
+# TRIGGER_TABLES consumption). These were never registered here, so
+# --mech-tables packs dropped them at savez: 2965's parry priced -10 AP
+# in the adapter but shipped packs carried neither the parry pool nor
+# the multiplier/trigger physics (v19 audit §3 items 1,2,4). Registered
+# only under --mech-tables like every other optional column, so legacy
+# packs keep their exact key set; values flow from the adapter tables
+# through `_pack_row_source` in both write loops. The mult pair is the
+# [B, N, S, 5] vector sibling (MULT_CHANNELS order); durations are the
+# scalar armed-rounds pair (-1 permanent verbatim).
+PARRY_COLUMNS = (
+    "spell_parry_ap", "spell_parry_mp", "spell_parry_duration",
+    "spell_parry_trigger_mask",
+)
+MULT_COLUMNS = (
+    "spell_mult_dealt", "spell_mult_received",
+    "spell_mult_dealt_duration", "spell_mult_received_duration",
+)
+TRIGGER_COLUMNS = (
+    "spell_punishment_cap", "spell_punishment_duration",
+    "spell_charge_basic", "spell_charge_spell", "spell_charge_duration",
+)
+
 # w42/w49 player-stat ladder, slow-descent order: the user-declared
 # default sheet STARTS the ladder, then the reduced tiers descend
 # slowly as FULL-REGIME scalings of that sheet (max -> high -> mid ->
@@ -479,6 +507,11 @@ def _pack_row_source(k, spec, tables, cfg):
         src = np.asarray(spec[k])
     else:
         if k == "spell_buff_resist":
+            shape = (1, cfg.n_actors, cfg.spells, 5)
+        elif k in ("spell_mult_dealt", "spell_mult_received"):
+            # Multiplier channel vectors ([B, N, S, 5], MULT_CHANNELS
+            # order) -- same trailing-5 fallback as buff_resist, so a
+            # pack whose adapter predates them mis-shapes nothing.
             shape = (1, cfg.n_actors, cfg.spells, 5)
         elif k == "spell_kill_creatures":
             # Env kill-gate F-id vector ([B, N, S, 8], 0-padded;
@@ -810,9 +843,11 @@ def main() -> int:
         # PHYSICS_COLUMNS, the BUFF_COLUMNS and the HOT_COLUMNS, the
         # GRID_ALIGN_COLUMNS, the TELEZONE_COLUMNS + RANGE_COLUMNS
         # (teleport/swap/carry/throw/zone + range-modifier amounts),
-        # the AURA_COLUMNS (Living Aura scalars + ring vectors), and
-        # the BESTELEM_HEAL_COLUMNS (1200 best-element amount + routed-heal
-        # elem/pct/bonus triple).
+        # the AURA_COLUMNS (Living Aura scalars + ring vectors), the
+        # BESTELEM_HEAL_COLUMNS (1200 best-element amount + routed-heal
+        # elem/pct/bonus triple), and the PARRY_COLUMNS /
+        # MULT_COLUMNS / TRIGGER_COLUMNS (160-163 parry deltas, 2800s
+        # multiplier vectors + duration pair, 788/293 punishment/charge).
         # Registering
         # only the five left generated packs
         # without ticks/state/summons even though the adapter computed them.
@@ -838,7 +873,8 @@ def main() -> int:
                     "spell_min_cast_interval") + PHYSICS_COLUMNS \
                 + BUFF_COLUMNS + HOT_COLUMNS + INVIS_COLUMNS \
                 + GRID_ALIGN_COLUMNS + TELEZONE_COLUMNS + RANGE_COLUMNS \
-                + AURA_COLUMNS + BESTELEM_HEAL_COLUMNS:
+                + AURA_COLUMNS + BESTELEM_HEAL_COLUMNS \
+                + PARRY_COLUMNS + MULT_COLUMNS + TRIGGER_COLUMNS:
             rows[_mk] = []
     _preset_regime = regime_for_stats_preset(args.stats_preset)
     if _preset_regime is not None:
