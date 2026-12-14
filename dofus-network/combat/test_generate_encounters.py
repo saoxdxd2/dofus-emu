@@ -801,6 +801,150 @@ class DefaultSummonRetentionTests(unittest.TestCase):
         self.assertEqual([], adapter.player_kit_pins([]))
 
 
+class UtilityRetentionTests(unittest.TestCase):
+    """w49-utilityretain: invis/teleport/swap/AP-MP-buff casts survive the
+    top-`cfg.spells` damage cut.
+
+    Rule as built (`FightAdapter.player_kit_pins`): a sixth pin category
+    after kill>heal>summon>weapon>power-buff -- utility = expanded level
+    carrying effect 150 (invisibility), a teleport/swap line (priced
+    `teleport_kind != 0` / `swap > 0`), or `buff_ap`/`buff_mp`/
+    `buff_power > 0`. Representative: highest `_rank_damage`, ties to the
+    lowest spell id (the existing category rule); a spell already pinned
+    by an earlier category (e.g. the power-buff representative) satisfies
+    utility and frees the slot. Enemy kits ride the same `apply_pins`
+    truncation in `build`: with no caller pins for the slot, the utility
+    representative is derived from the kit (`_utility_pin_for_spell_ids`)
+    -- the mobmechanics evidence (monster 462's invisibility 6323 ranked
+    below top-4 damage) is enemy-side.
+    """
+
+    def _adapter_with(self, specs):
+        """Synthetic-level adapter: specs = {sid: [effect dicts]} cloned
+        from a shipped level row (the summon-pin fixture pattern)."""
+        from combat.encounter.live_adapter import FightAdapter
+        adapter = FightAdapter(Config(), mech_tables=True)
+        base = next(lv for lv in adapter.levels.values()
+                    if lv.get("spell_id") == 74)
+        levels = {}
+        for sid, effects in specs.items():
+            lid = 990000 + sid
+            levels[lid] = dict(base, spell_id=sid, level_id=lid,
+                               effects=effects)
+        adapter.levels = levels
+        return adapter
+
+    @staticmethod
+    def _eff(eid, dice=0, value=0, duration=0):
+        return {"effect_id": eid, "dice_num": dice, "dice_side": dice,
+                "value": value, "duration": duration, "delay": 0,
+                "target_mask": "", "zone": "", "triggers": "I"}
+
+    def test_player_utility_pin_after_power_buff(self):
+        # Kill (9905) > power-buff (9910) > utility (9903, invis with a
+        # damage rider -- highest-ranked utility candidate, ahead of the
+        # pure teleport 9904). Damage fill 9906 pins nothing.
+        adapter = self._adapter_with({
+            9903: [self._eff(97, dice=30), self._eff(150, duration=2)],
+            9904: [self._eff(4)],
+            9905: [self._eff(141, dice=10)],
+            9906: [self._eff(97, dice=50)],
+            9910: [self._eff(138, dice=20), self._eff(97, dice=4)],
+        })
+        spells = [{"id": sid, "spell_level_id": 990000 + sid}
+                  for sid in (9903, 9904, 9905, 9906, 9910)]
+        self.assertEqual([9905, 9910, 9903], adapter.player_kit_pins(spells))
+
+    def test_exempt_overcap_trim_forces_repeatable_filler(self):
+        # w51-utilityfix2 regression (reviewer probe): cap 4, six
+        # distinct pins -- kill 9905, heal 9907, summon 9908, weapon
+        # 9909, buff-damage 9910, utility-damage 9904 -- all
+        # non-repeatable, plus repeatable damage filler 9911 in the
+        # book. Fixture pattern: UtilityRetentionTests._adapter_with
+        # synthetic spell-74-cloned levels (as
+        # test_player_utility_pin_after_power_buff); the kit below
+        # simulates player_kit_pins' _kit_of / apply_pins truncation
+        # (pins, then damage-ranked rest, cut to cfg.spells == 4).
+        # Hand derivation: >= 2 pins carry non-weapon damage, so the
+        # exemption stands; removing the weapon pin leaves 5 pins,
+        # trimmed to cap [9905, 9907, 9908, 9910]; the forced loop
+        # then drops the last pin (9910) and appends the repeatable
+        # candidate 9911, and the next kit carries a repeatable.
+        # Pre-fix this returned [9905, 9907, 9908, 9910] (drop-last
+        # then break at len >= cap, filler never appended).
+        adapter = self._adapter_with({
+            9904: [self._eff(97, dice=30), self._eff(150, duration=2)],
+            9905: [self._eff(141, dice=10), self._eff(97, dice=10)],
+            9907: [self._eff(81, dice=20), self._eff(97, dice=5)],
+            9908: [self._eff(180), self._eff(97, dice=15)],
+            9909: [self._eff(100, dice=8)],
+            9910: [self._eff(138, dice=20), self._eff(97, dice=4)],
+            9911: [self._eff(97, dice=6)],
+        })
+        for lv in adapter.levels.values():
+            lv["min_cast_interval"] = 0 if lv["spell_id"] == 9911 else 1
+            lv["max_cast_per_turn"] = 1
+        spells = [{"id": sid, "spell_level_id": 990000 + sid}
+                  for sid in (9905, 9907, 9908, 9909, 9910, 9904, 9911)]
+        pins = adapter.player_kit_pins(spells)
+        self.assertEqual([9905, 9907, 9908, 9911], pins)
+        self.assertNotIn(9909, pins)  # weapon displaced by exemption
+        self.assertNotIn(9904, pins)  # utility fits only if floor allows
+        ranked_rest = [9904, 9908, 9905, 9909, 9911, 9907, 9910]
+        kit = (list(pins)
+               + [s for s in ranked_rest if s not in pins])[:4]
+        dmg_ids = {9904, 9905, 9907, 9908, 9910, 9911}  # 97-carriers, not weapon 9909
+        kit_dmg = [s for s in kit if s in dmg_ids]
+        self.assertGreaterEqual(len(kit_dmg), 2)
+        self.assertIn(9911, kit_dmg)  # >= 1 repeatable (the filler)
+
+    def test_player_utility_dedupes_onto_power_pin(self):
+        # The power-buff representative (9920, damage rider) is also the
+        # highest-ranked utility candidate: pinned once, the pure
+        # invisibility 9921 adds no second displacement.
+        adapter = self._adapter_with({
+            9920: [self._eff(138, dice=20), self._eff(97, dice=40)],
+            9921: [self._eff(150, duration=2)],
+            9922: [self._eff(97, dice=50)],
+        })
+        spells = [{"id": sid, "spell_level_id": 990000 + sid}
+                  for sid in (9920, 9921, 9922)]
+        self.assertEqual([9920], adapter.player_kit_pins(spells))
+
+    def test_enemy_invis_retained_in_build_below_top4_damage(self):
+        # 462-like synthetic monster: five damage spells + an invisibility
+        # spell ranked below the top-4 damage lines. Unpinned enemy slot
+        # (pins={} -- the GE shape passes pins only for slot 0) retains
+        # the invisibility spell, displacing only 9604's damage fill.
+        from combat.encounter.live_adapter import FightAdapter
+        adapter = self._adapter_with({
+            9601: [self._eff(97, dice=50)],
+            9602: [self._eff(97, dice=40)],
+            9603: [self._eff(97, dice=30)],
+            9604: [self._eff(97, dice=20)],
+            9605: [self._eff(97, dice=10)],
+            9606: [self._eff(97, dice=5), self._eff(150, duration=2)],
+        })
+        adapter.monsters = dict(adapter.monsters)
+        adapter.monsters[236] = dict(adapter.monsters[236],
+                                     spell_ids=[9601, 9602, 9603, 9604,
+                                                9605, 9606])
+        adapter.learned_kits = {}
+        fighters = [
+            {"id": 1, "is_me": True, "name": "me", "hp": 200,
+             "ap": 6, "mp": 3, "cell": 0},
+            {"id": 2, "is_me": False, "name": "Purple Piwi", "hp": 180,
+             "ap": 6, "mp": 3, "cell": 1},
+        ]
+        _spec, _tables, slots, _grades = adapter.build(fighters, [], pins={})
+        self.assertEqual([9606, 9601, 9602, 9603], slots[1])
+        # An explicit caller pin list for the slot always wins: no
+        # derived utility pin is prepended.
+        _spec, _tables, slots, _grades = adapter.build(
+            fighters, [], pins={1: [9601]})
+        self.assertEqual([9601, 9602, 9603, 9604], slots[1])
+
+
 class BossFetchedGradeTests(unittest.TestCase):
     """w46 fetched-grade pin: boss rows carry the grade FETCHED at the
     species' dungeon level (papycha_boss_map nearest grade), not a

@@ -25,8 +25,9 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 import numpy as np
 
 from combat.encounter.mechanics import (  # noqa: E402
-    ELEMENT_DAMAGE, KILL_CREATURE_SLOTS, STEAL_ELEMENTS, columns_from_record,
-    encode_official)
+    BUFF_AP_EFFECTS, BUFF_MP_EFFECTS, BUFF_POWER_EFFECTS, ELEMENT_DAMAGE,
+    KILL_CREATURE_SLOTS, STEAL_ELEMENTS, SWAP_EFFECT, TELEPORT_KIND_BY_EFFECT,
+    columns_from_record, encode_official)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SPELLS_PATH = REPO_ROOT / "data" / "cache" / "official_class_spells.json"
@@ -395,6 +396,15 @@ def _official_level_limits(spell_id: Any, level_data: Dict[str, Any],
 _GRAPH_SUMMON_INDEX: Optional[Tuple[Dict[int, list], Dict[int, dict]]] = None
 _GRAPH_SUMMON_IDS = (181, 1011, 1008)
 _GRAPH_DOUBLE_IDS = (180, 405)
+# Graph utility join (w49-utilityretain), the mirror of
+# `live_adapter._is_utility_effects` on effect ids: teleport kinds + swap
+# (`mechanics.TELEPORT_KIND_BY_EFFECT` keys / `SWAP_EFFECT`), AP/MP/power
+# buff grants (`mechanics.BUFF_*_EFFECTS`), and invisibility 150 as a
+# literal (the priced `invis_duration` column rides the w49-invisbuilder
+# chain; retention is by effect id, the live_adapter precedent).
+_GRAPH_UTILITY_IDS = (frozenset(TELEPORT_KIND_BY_EFFECT) | {SWAP_EFFECT, 150}
+                      | set(BUFF_AP_EFFECTS) | set(BUFF_MP_EFFECTS)
+                      | set(BUFF_POWER_EFFECTS))
 # live_adapter.EFFECT_ELEMENT mirrored: mechanics' ELEMENT_DAMAGE /
 # STEAL_ELEMENTS carry the same id set (damage 96-100, steals 82/91-95)
 # under the same element names, and ELEMENTS is the env element order,
@@ -552,6 +562,7 @@ def _graph_summon_index():
                 for lv in sp.get("levels") or []:
                     species: List[int] = []
                     creates_double = False
+                    utility = False
                     for eff in lv.get("effects") or []:
                         if not isinstance(eff, dict):
                             continue
@@ -563,12 +574,15 @@ def _graph_summon_index():
                                     or eff.get("diceNum") or 0))
                         elif eid in _GRAPH_DOUBLE_IDS:
                             creates_double = True
+                        if eid in _GRAPH_UTILITY_IDS:
+                            utility = True
                     entries.append((int(lv.get("min_player_level") or 0),
                                     species, creates_double,
                                     _graph_by_elem(lv.get("effects") or []),
                                     _graph_by_elem(
                                         _graph_critical_effects(lv)),
-                                    _graph_crit_probability_raw(lv)))
+                                    _graph_crit_probability_raw(lv),
+                                    utility))
                 if entries:
                     by_spell[int(sp["spell_id"])] = entries
         monsters: Dict[int, dict] = {}
@@ -603,6 +617,24 @@ def _graph_summon_at(spell_id: Any, required_level: int):
     eligible = [e for e in entries if e[0] <= required_level]
     pick = (max(eligible, key=lambda e: e[0]) if eligible else entries[0])
     return list(pick[1]), bool(pick[2])
+
+
+def _graph_utility_at(spell_id: Any, required_level: int) -> bool:
+    """Graph utility flag for one spell at a required level (nearest graph
+    level by the `_official_level_limits` rule, as `_graph_summon_at`):
+    True when that level carries invisibility/teleport/swap or an
+    AP/MP/power buff effect (`_GRAPH_UTILITY_IDS`). Unknown spell -> False.
+    """
+    try:
+        sid = int(spell_id)
+    except (TypeError, ValueError):
+        return False
+    entries = (_graph_summon_index()[0].get(sid) or [])
+    if not entries:
+        return False
+    eligible = [e for e in entries if e[0] <= required_level]
+    pick = (max(eligible, key=lambda e: e[0]) if eligible else entries[0])
+    return bool(pick[6])
 
 
 def _bd_summon_line(ids: List[int], level: int):
@@ -671,8 +703,13 @@ def load_class_loadouts(level: int,
             # row never existed for `pick_loadout` to retain.
             summon_ids, creates_double = _graph_summon_at(
                 spell.get("id"), int(lv.get("required_level") or 0))
+            # Utility join (w49-utilityretain), same shape: prose types no
+            # teleport/buff/invis effect ids either, so a pure utility
+            # spell (damage 0, heal 0) was dropped here before this join.
+            utility = _graph_utility_at(
+                spell.get("id"), int(lv.get("required_level") or 0))
             if row["damage"] > 0 or row["heal"] > 0 or summon_ids \
-                    or creates_double:
+                    or creates_double or utility:
                 # The same sentence the environment reads for a monster, read for the player:
                 # 264 of 1,980 class spell levels push and 36 steal MP. `encode_official` prices
                 # damage identically to `_spell_row` on all 1,980, so this is one cast described
@@ -692,6 +729,7 @@ def load_class_loadouts(level: int,
                 row.update(_official_level_limits(spell.get("id"), lv))
                 row["summon_ids"] = summon_ids
                 row["creates_double"] = bool(creates_double)
+                row["utility"] = bool(utility)
                 rows.append(row)
         if rows:
             out.append((cls.get("name") or str(cls.get("breed_id")), rows))
@@ -747,6 +785,33 @@ def _summon_representative(rows: List[Dict[str, Any]]):
     """
     cands = [r for r in rows
              if r.get("summon_ids") or r.get("creates_double")]
+    if not cands:
+        return None
+    return min(cands, key=lambda r: (-float(r.get("damage") or 0.0),
+                                     int(r.get("id") or 0)))
+
+
+def _utility_representative(rows: List[Dict[str, Any]]):
+    """The one utility spell a regime kit retains, or None.
+
+    Mirror of `live_adapter.player_kit_pins`' utility representative on BD
+    rows: candidates carry the graph utility join (`utility`, from
+    `_graph_utility_at`) or a priced utility column (`teleport_kind != 0`,
+    `swap > 0`, `buff_ap`/`buff_mp`/`buff_power > 0`, or `invis_duration`
+    when the invisbuilder chain has priced it onto the row); the
+    representative is the highest priced damage, ties to the lowest spell
+    id. Classes with no candidate reserve nothing.
+    """
+    def _is_utility(r):
+        return bool(r.get("utility")
+                    or float(r.get("teleport_kind") or 0.0) != 0.0
+                    or float(r.get("swap") or 0.0) > 0
+                    or float(r.get("buff_ap") or 0.0) > 0
+                    or float(r.get("buff_mp") or 0.0) > 0
+                    or float(r.get("buff_power") or 0.0) > 0
+                    or float(r.get("invis_duration") or 0.0) != 0.0)
+
+    cands = [r for r in rows if _is_utility(r)]
     if not cands:
         return None
     return min(cands, key=lambda r: (-float(r.get("damage") or 0.0),
@@ -863,6 +928,36 @@ def pick_loadout(rows: List[Dict[str, Any]], slots: int = 4,
                 if not pool:
                     pool = [i for i, e in enumerate(picked)
                             if not _is_heal(e)]
+                if pool:
+                    victim = min(
+                        pool,
+                        key=lambda i: (float(picked[i].get("damage") or 0.0), i))
+                    picked[victim] = _apply_stat(
+                        rep, stats.get(int(rep.get("element") or 0), 0.0))
+
+    # Utility retention (w49-utilityretain, regime/default packs only;
+    # legacy `regime=None` stays bit-identical): mirror `player_kit_pins`'
+    # utility pin -- last in kill>heal>summon>weapon>powerbuff>utility
+    # order (BD carries no weapon/power pins, so kill/heal/summon slots
+    # are the protected set here). The representative
+    # (`_utility_representative`) replaces the single lowest-damage picked
+    # slot that is neither a kill row, the heal slot, nor a retained
+    # summon; established pins are never eaten (no fallback pool), and a
+    # representative already picked -- by element, or as the summon
+    # replacement, or as a power-buff row -- frees the slot.
+    if resolved is not None:
+        rep = _utility_representative(rows)
+        if rep is not None and picked:
+            rep_key = rep.get("id") or id(rep)
+            picked_keys = {e.get("id") or id(e) for e in picked}
+            if rep_key not in picked_keys:
+                def _is_heal(entry):
+                    return bool(entry.get("ally")
+                                and float(entry.get("heal") or 0.0) > 0)
+                pool = [i for i, e in enumerate(picked)
+                        if not e.get("kill") and not _is_heal(e)
+                        and not e.get("summon_ids")
+                        and not e.get("creates_double")]
                 if pool:
                     victim = min(
                         pool,
