@@ -422,6 +422,10 @@ BESTELEM_HEAL_TABLES = ("spell_best_damage", "spell_heal_elem",
 # merged tree: `build(8, 5)` hashes 63d53a2c... and mech pack minus
 # the 4 bestelem keys hashes 63d53a2c... bit-for-bit (additive-only;
 # legacy build carries none of the four keys).
+# w51-emitcomplete: the five spell_punishment_*/spell_charge_* trigger
+# keys join the same mech gate, so the legacy hash and this constant
+# are UNCHANGED; the A/B minus-set below drops all nine mech-gated
+# keys (mech pack minus nine hashes 63d53a2c... bit-for-bit).
 BD_BASE_LEGACY_SHA256 = (
     "63d53a2c3832693d79349e68b39b08db9b7cf7689a2bf0c1eecc42bd0e7da9a5")
 
@@ -512,6 +516,11 @@ class BdEmissionTests(unittest.TestCase):
         self.assertTrue(bool((d["spell_heal_bonus"] == 0.0).all()))
 
     def test_legacy_pack_absent_and_mech_additive_only(self):
+        # w51-emitcomplete: the trigger tables ride the same mech gate
+        # and join the A/B minus-set; the legacy hash is unchanged.
+        trigger_tables = ("spell_punishment_cap", "spell_punishment_duration",
+                          "spell_charge_basic", "spell_charge_spell",
+                          "spell_charge_duration")
         legacy = build_dataset.build(8, 5)
         for key in BESTELEM_HEAL_TABLES:
             self.assertNotIn(key, legacy, key)
@@ -521,7 +530,7 @@ class BdEmissionTests(unittest.TestCase):
             self.assertIn(key, mech, key)
             self.assertEqual((8, 5, 4), mech[key].shape, key)
         minus = {k: v for k, v in mech.items()
-                 if k not in BESTELEM_HEAL_TABLES}
+                 if k not in BESTELEM_HEAL_TABLES + trigger_tables}
         self.assertEqual(BD_BASE_LEGACY_SHA256, _pack_hash(minus))
 
     def test_mech_pack_enemy_touch_rows_carry_components(self):

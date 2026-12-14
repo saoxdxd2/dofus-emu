@@ -46,6 +46,11 @@ PRICED_ROW = {
     "range_delta": 3.0, "range_can_boost": 0.0,
     "teleport_kind": 2.0, "zone_kind": 1.0,
     "test_los": 1.0, "cast_in_diagonal": 1.0,
+    # w51-emitcomplete trigger-rule keys (CONTRACT_TRIGGER below): the
+    # Touch-row shape the enemy write loop must flow into the trigger
+    # tables, and the player-loop row shape `_fill_ally` writes.
+    "punishment_cap": 100.0, "punishment_duration": 4.0,
+    "charge_basic": 30.0, "charge_spell": 12507.0, "charge_duration": 1.0,
 }
 
 # w49 wave2 contract (build_dataset.WAVE2_PHYSICS_KEYS + the buff vector
@@ -266,6 +271,65 @@ class Wave2ContractTests(unittest.TestCase):
         # Player slot stays on the boostable default (official rows
         # carry no range_can_boost carriage).
         self.assertTrue(bool((data["spell_range_can_boost"][:, 0, :] == 1.0).all()))
+
+
+class TriggerContractTests(unittest.TestCase):
+    """w51-emitcomplete: `build_dataset.build` registers + emits the
+    788/293 trigger-rule contract (env.TRIGGER_TABLES), mech-gated
+    exactly like live_adapter staging: absent on legacy builds,
+    present under `mech_tables=True`, priced row values flowing
+    through both write loops."""
+
+    COLUMNS = ("spell_punishment_cap", "spell_punishment_duration",
+               "spell_charge_basic", "spell_charge_spell",
+               "spell_charge_duration")
+    ROW_KEYS = ("punishment_cap", "punishment_duration", "charge_basic",
+                "charge_spell", "charge_duration")
+
+    def test_trigger_tables_mech_gated_present_with_shape(self):
+        legacy = build_dataset.build(8, 5)
+        for col in self.COLUMNS:
+            self.assertNotIn(col, legacy, col)
+        mech = build_dataset.build(8, 5, mech_tables=True)
+        for col in self.COLUMNS:
+            self.assertIn(col, mech, col)
+            self.assertEqual((8, 5, 4), mech[col].shape, col)
+            self.assertEqual(np.float32, mech[col].dtype, col)
+
+    def test_priced_touch_rows_reach_the_trigger_enemy_tables(self):
+        data = build_dataset.build(8, 11, touch=_PricedTouch(), stats={},
+                                   mech_tables=True)
+        alive = data["alive"][:, 1:]
+        self.assertTrue(bool(alive.any()))
+        for key in self.ROW_KEYS:
+            np.testing.assert_array_equal(
+                data["spell_" + key][:, 1:, 0][alive],
+                np.full(int(alive.sum()), PRICED_ROW[key], dtype=np.float32),
+                err_msg=key)
+
+    def test_priced_player_row_flows_through_fill_ally(self):
+        mech = build_dataset.build(8, 5, mech_tables=True)
+        tables = {k: v.copy() for k, v in mech.items()
+                  if k.startswith("spell_")}
+        spec = {
+            "hp": np.zeros((8, 5), dtype=np.float32),
+            "max_hp": np.zeros((8, 5), dtype=np.float32),
+            "ap_max": np.zeros((8, 5), dtype=np.float32),
+            "mp_max": np.zeros((8, 5), dtype=np.float32),
+            "power": np.zeros((8, 5), dtype=np.float32),
+            "res": np.zeros((8, 5, 5), dtype=np.float32),
+            "dist": np.zeros((8, 5), dtype=np.float32),
+            "initiative": np.zeros((8, 5), dtype=np.float32),
+            "alive": np.zeros((8, 5), dtype=bool),
+            "level": np.zeros((8, 5), dtype=np.float32),
+        }
+        build_dataset._fill_ally(
+            0, 0, 10, {10: [("Fake", [dict(PRICED_ROW)])]}, 4,
+            np.random.default_rng(0), tables, spec, {},
+            [], np.zeros((8, 1), dtype="<U24"), mech_tables=True)
+        for key in self.ROW_KEYS:
+            self.assertEqual(PRICED_ROW[key],
+                             float(tables["spell_" + key][0, 0, 0]), key)
 
 
 if __name__ == "__main__":

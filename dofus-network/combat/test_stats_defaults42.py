@@ -119,6 +119,11 @@ GENERATOR = DN / "tools" / "generate_encounters.py"
 # ONLY under mech_tables=True, so the legacy build carries none and
 # this pin is UNCHANGED. A/B on the merged tree: mech pack minus the
 # four keys hashes 63d53a2c... bit-for-bit (file _legacy_hash method).
+# w51-emitcomplete: the five spell_punishment_*/spell_charge_* trigger
+# keys register in build_dataset.build ONLY under mech_tables=True
+# (same gate), so the legacy build carries none and this pin is again
+# UNCHANGED. A/B: mech pack minus the nine mech-gated keys hashes
+# 63d53a2c... bit-for-bit (file _legacy_hash method).
 LEGACY_SHA256 = "63d53a2c3832693d79349e68b39b08db9b7cf7689a2bf0c1eecc42bd0e7da9a5"
 
 EXPECTED_REGIME = {

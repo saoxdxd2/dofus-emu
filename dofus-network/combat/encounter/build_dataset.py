@@ -27,7 +27,8 @@ import numpy as np
 from combat.encounter.mechanics import (  # noqa: E402
     BUFF_AP_EFFECTS, BUFF_MP_EFFECTS, BUFF_POWER_EFFECTS, ELEMENT_DAMAGE,
     KILL_CREATURE_SLOTS, STEAL_ELEMENTS, SWAP_EFFECT, TELEPORT_KIND_BY_EFFECT,
-    columns_from_record, crit_probability, encode_official)
+    columns_from_record, crit_probability, encode_official,
+    trigger_columns_for_effects)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SPELLS_PATH = REPO_ROOT / "data" / "cache" / "official_class_spells.json"
@@ -236,6 +237,21 @@ WAVE2_PHYSICS_DEFAULTS = {"range_can_boost": 1.0}
 # shape `live_adapter` stages and `env.BEST_ELEM_TABLES` /
 # `env.HEAL_ROUTE_TABLES` gather.
 BESTELEM_HEAL_KEYS = ("best_damage", "heal_elem", "heal_pct", "heal_bonus")
+
+# Trigger-rule columns (788 punishment-power + 293 charge; row keys as
+# priced by `mechanics.trigger_columns_for_effects`, staged by
+# `live_adapter._apply_trigger_columns` into the env's physics-only
+# `spell_punishment_*` / `spell_charge_*` tables, `env.TRIGGER_TABLES`).
+# Registered in `build` ONLY under `mech_tables=True` (the bestelem /
+# live_adapter gate): a legacy build carries none of the five keys and
+# stays bit-identical (LEGACY_SHA256 pin), written per row in both
+# write loops at 0.0 where the source types nothing (arms nothing).
+# Player rows price off the joined game-graph level
+# (`_bd_trigger_components` below, the bestelem join); Touch enemy
+# rows type none today (`mechanic_columns` prices no trigger keys),
+# so they read honest zeros until that builder carries them.
+TRIGGER_KEYS = ("punishment_cap", "punishment_duration", "charge_basic",
+                "charge_spell", "charge_duration")
 # Mirrored literals from `live_adapter` (BD must not import live_adapter,
 # see the summon join note): effect id 1200 "(best element)" and the
 # routed-heal family -> env element codes (81/108/407 fire slot 2 -- 108
@@ -831,6 +847,34 @@ def _bd_bestelem_heal_components(spell_id: Any, required_level: int):
     return float(best_damage), float(heal_elem), float(heal_pct), 0.0
 
 
+def _bd_trigger_components(spell_id: Any, required_level: int):
+    """Trigger-rule row keys for one official row -- the BD mirror of
+    `live_adapter`'s `_apply_trigger_columns` staging off
+    `mechanics.trigger_columns_for_effects` (788-power cap/duration +
+    293 charge basic/spell/duration). Priced off the same joined
+    game-graph level as `_bd_bestelem_heal_components` (the same index,
+    the same nearest-level rule: the encyclopedia prose types no effect
+    ids, so a "Punishment of #2..." line carries nothing to price).
+    Exec-carried rows are NOT expanded here (no resolver on this path --
+    the live path's residual, shared with the bestelem join above);
+    the graph level's own effects price verbatim. Unknown spell /
+    missing graph -> all-zero dict (arms nothing, the live defaults).
+    """
+    out = {key: 0.0 for key in TRIGGER_KEYS}
+    try:
+        sid = int(spell_id)
+    except (TypeError, ValueError):
+        return out
+    entries = _graph_bestelem_index().get(sid) or []
+    if not entries:
+        return out
+    eligible = [e for e in entries if e[0] <= int(required_level or 0)]
+    level_row = (max(eligible, key=lambda e: e[0]) if eligible
+                 else entries[0])[1]
+    out.update(trigger_columns_for_effects(level_row.get("effects") or []))
+    return out
+
+
 def load_class_loadouts(level: int,
                         payload: Optional[Dict[str, Any]] = None
                         ) -> List[Tuple[str, List[Dict[str, Any]]]]:
@@ -887,6 +931,12 @@ def load_class_loadouts(level: int,
                 row["heal_elem"] = _bd_helem
                 row["heal_pct"] = _bd_hpct
                 row["heal_bonus"] = _bd_hbonus
+                # Trigger-rule components off the same joined graph
+                # level (`_bd_trigger_components`): row keys here --
+                # `build` registers/writes the tables in both loops,
+                # zeros where the joined level carries no 788/293 row.
+                row.update(_bd_trigger_components(
+                    spell.get("id"), int(lv.get("required_level") or 0)))
                 row["summon_ids"] = summon_ids
                 row["creates_double"] = bool(creates_double)
                 row["utility"] = bool(utility)
@@ -1329,12 +1379,12 @@ def _fill_ally(b: int, a: int, level: int,
         for key in WAVE2_PHYSICS_KEYS:
             tables["spell_" + key][b, a, s] = float(
                 row.get(key, WAVE2_PHYSICS_DEFAULTS.get(key, 0.0)))
-        # Best-element / routed-heal components (mech-gated, like the
-        # live staging): official rows carry them from the graph join in
-        # `load_class_loadouts`; a row from any other builder reads the
-        # live staging defaults (0.0).
+        # Best-element / routed-heal components + trigger-rule columns
+        # (mech-gated, like the live staging): official rows carry them
+        # from the graph joins in `load_class_loadouts`; a row from any
+        # other builder reads the live staging defaults (0.0).
         if mech_tables:
-            for key in BESTELEM_HEAL_KEYS:
+            for key in BESTELEM_HEAL_KEYS + TRIGGER_KEYS:
                 tables["spell_" + key][b, a, s] = float(row.get(key, 0.0))
         vec = _self_damage_elem_vec(row)
         if vec is not None:
@@ -1647,13 +1697,14 @@ def build(samples: int, seed: int, max_enemies: int = 4,
     # from each row's `kill_creatures` (env.KILL_GATE_TABLES consumer).
     tables["spell_kill_creatures"] = np.zeros(
         (samples, n, slots, KILL_CREATURE_SLOTS), dtype=np.float32)
-    # Best-element / routed-heal tables (w49-bestelembd): registered
+    # Best-element / routed-heal tables (w49-bestelembd) and the
+    # trigger-rule tables (788/293, w51-emitcomplete): registered
     # ONLY under `mech_tables=True` -- the live_adapter gate -- so the
-    # legacy build carries none of the four keys and its hash is
+    # legacy build carries none of the nine keys and its hash is
     # untouched. Scalar `[B, N, S]` float32 like every other spell
     # table here; `heal_elem` is the scalar env element code.
     if mech_tables:
-        for key in BESTELEM_HEAL_KEYS:
+        for key in BESTELEM_HEAL_KEYS + TRIGGER_KEYS:
             tables["spell_" + key] = np.zeros(
                 (samples, n, slots), dtype=np.float32)
 
@@ -1924,11 +1975,13 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 for key in WAVE2_PHYSICS_KEYS:
                     tables["spell_" + key][b, slot, s] = float(
                         row.get(key, WAVE2_PHYSICS_DEFAULTS.get(key, 0.0)))
-                # Best-element / routed-heal components off the Touch
-                # row (`touch_source.slot` carriage); invented enemy
-                # lines type none and read the live staging defaults.
+                # Best-element / routed-heal components + trigger-rule
+                # columns off the Touch row (`touch_source.slot`
+                # carriage types the bestelem four; it types no trigger
+                # keys today -- honest 0.0 there); invented enemy lines
+                # type none and read the live staging defaults.
                 if mech_tables:
-                    for key in BESTELEM_HEAL_KEYS:
+                    for key in BESTELEM_HEAL_KEYS + TRIGGER_KEYS:
                         tables["spell_" + key][b, slot, s] = float(
                             row.get(key, 0.0))
                 vec = _self_damage_elem_vec(row)

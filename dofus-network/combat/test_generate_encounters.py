@@ -114,6 +114,21 @@ RING_COLUMNS = ("spell_aura_ring_dmg", "spell_aura_ring_heal")
 BESTELEM_HEAL_COLUMNS = ("spell_best_damage", "spell_heal_elem",
                          "spell_heal_pct", "spell_heal_bonus")
 
+# AP/MP parry (160-163), damage multipliers (2800s) and trigger rules
+# (788 punishment / 293 charge) the adapter emits under mech_tables=True
+# (tools/generate_encounters.PARRY_COLUMNS / MULT_COLUMNS /
+# TRIGGER_COLUMNS, env PARRY_TABLES / MULT_TABLES / TRIGGER_TABLES):
+# generated packs dropped all of them at savez until registered, so
+# 2965's -10 parry and the mult/trigger pools never reached training.
+# The mult pair are [B, N, S, 5] channel vectors; the rest are scalars.
+PARRY_COLUMNS = ("spell_parry_ap", "spell_parry_mp",
+                 "spell_parry_duration", "spell_parry_trigger_mask")
+MULT_COLUMNS = ("spell_mult_dealt", "spell_mult_received",
+                "spell_mult_dealt_duration", "spell_mult_received_duration")
+TRIGGER_COLUMNS = ("spell_punishment_cap", "spell_punishment_duration",
+                   "spell_charge_basic", "spell_charge_spell",
+                   "spell_charge_duration")
+
 # Every optional column a --mech-tables generated pack carries. Kept apart
 # from OPTIONAL_MECH_COLUMNS above, which is shared with the build_dataset
 # parity pin at the bottom of this file (build_dataset emits the physics
@@ -123,7 +138,8 @@ GENERATED_MECH_COLUMNS = OPTIONAL_MECH_COLUMNS + CAST_LIMIT_COLUMNS \
     + ("spell_invis_duration",) + GRID_ALIGN_COLUMNS \
     + TELEZONE_COLUMNS + RANGE_COLUMNS \
     + ("spell_eroded_pct", "spell_eroded_elem", "spell_splash_pct") \
-    + AURA_COLUMNS + BESTELEM_HEAL_COLUMNS
+    + AURA_COLUMNS + BESTELEM_HEAL_COLUMNS \
+    + PARRY_COLUMNS + MULT_COLUMNS + TRIGGER_COLUMNS
 
 # Columns whose pack shape carries a trailing element axis. Membership in
 # ELEM_COLUMNS is NOT this set: it also holds the scalar summon-damage and
@@ -131,7 +147,7 @@ GENERATED_MECH_COLUMNS = OPTIONAL_MECH_COLUMNS + CAST_LIMIT_COLUMNS \
 VECTOR_COLUMNS = frozenset({
     "spell_damage_elem", "spell_triggered_start_of_turn_elem",
     "spell_triggered_end_of_turn_elem", "spell_self_damage_elem",
-    "spell_buff_resist"})
+    "spell_buff_resist", "spell_mult_dealt", "spell_mult_received"})
 
 # The npz key set legacy mode (no --mech-tables) produced before the
 # triggered/state/summon registration existed, read off a pre-fix pack.
@@ -419,6 +435,32 @@ class GeneratedPackMechColumnsTests(unittest.TestCase):
         self.assertGreater(best_at_5901.size, 0)
         self.assertTrue(bool((best_at_5901 > 0).all()),
                         "5901 slots must carry priced spell_best_damage")
+
+    def test_mech_tables_carry_parry_mult_trigger_columns(self):
+        # w51-emitcomplete emission gap (v19 audit §3 items 1,2,4): the
+        # parry/mult/trigger columns were priced by the adapter under
+        # --mech-tables but never registered in `rows`, so generated
+        # packs dropped them at savez. Shape/presence rides the
+        # GENERATED_MECH_COLUMNS loops; pricing witnesses on the seeded
+        # Sram pack (verified seed 11, 64 boards):
+        # - spell 2965 (pure effect-162 enemy row): spell_parry_ap -10
+        #   with spell_ap_delta 0 -- the 162 row prices the parry pool,
+        #   never the AP-drain column (mechanics parry precedent).
+        # - spell_charge_basic: enemy 4762 charge rows reach the pack.
+        # Mult vectors and punishment caps price zero on these fixtures
+        # (no retained 28xx/788 row at seed 11); their pricing is pinned
+        # at the builder in test_live_adapter_mech.
+        pack = self.sram_mech
+        at_2965 = pack["spell_ids"] == 2965
+        self.assertGreater(int(at_2965.sum()), 0,
+                           "2965 absent from the seeded pack")
+        self.assertTrue(bool((pack["spell_parry_ap"][at_2965] == -10.0).all()))
+        self.assertTrue(bool((pack["spell_ap_delta"][at_2965] == 0.0).all()))
+        self.assertGreater(
+            int(np.count_nonzero(pack["spell_charge_basic"])), 0,
+            "293 charge pricing must reach generated packs")
+        for col in PARRY_COLUMNS + MULT_COLUMNS + TRIGGER_COLUMNS:
+            self.assertNotIn(col, self.sram_legacy, col)
 
     def test_mech_registration_is_additive_over_the_legacy_pack(self):
         # Same seed/samples/class: --mech-tables adds exactly the
