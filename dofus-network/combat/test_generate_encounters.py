@@ -110,7 +110,8 @@ RING_COLUMNS = ("spell_aura_ring_dmg", "spell_aura_ring_heal")
 # parity pin at the bottom of this file (build_dataset emits the physics
 # columns but not the buff/HoT ones).
 GENERATED_MECH_COLUMNS = OPTIONAL_MECH_COLUMNS + CAST_LIMIT_COLUMNS \
-    + PHYSICS_COLUMNS + BUFF_COLUMNS + HOT_COLUMNS + GRID_ALIGN_COLUMNS \
+    + PHYSICS_COLUMNS + BUFF_COLUMNS + HOT_COLUMNS \
+    + ("spell_invis_duration",) + GRID_ALIGN_COLUMNS \
     + TELEZONE_COLUMNS + RANGE_COLUMNS \
     + ("spell_eroded_pct", "spell_eroded_elem", "spell_splash_pct") \
     + AURA_COLUMNS
