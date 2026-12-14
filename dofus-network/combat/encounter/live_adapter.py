@@ -3461,13 +3461,21 @@ class FightAdapter:
         Hard damage floor (w49-foldfix, applied last): unless the pin
         list itself already carries >= 2 non-weapon damage pins (the
         `_floor_rows` flag -- conditional utility exemption, adjudication
-        B), pins are capped at `cfg.spells - 2`; exempt pins stand full,
-        displacing the weapon pin only when the list exceeds the cap.
-        The simulated final kit must carry >= 2 non-weapon damage spells
-        with >= 1 repeatable (`min_cast_interval == 0` or
-        `max_cast_per_turn >= 2`); a missing damage/repeatable slot
-        force-pins the best-ranked such spell, dropping the
-        lowest-priority (utility) pin when full.
+        B), pins are capped at `cfg.spells - 2`; exempt pins stand full
+        up to the cap (the list is trimmed to `cfg.spells` after the
+        weapon pin is displaced, so tail pins beyond the cap -- already
+        truncated by the simulated kit downstream -- cannot leave the
+        list over-full for the forced loop), displacing the weapon pin
+        only when the list exceeds the cap. The simulated final kit
+        must then carry >= 2 non-weapon damage spells with >= 1
+        repeatable (`min_cast_interval == 0` or
+        `max_cast_per_turn >= 2`) whenever the book supplies such
+        spells; a missing damage/repeatable slot force-pins the
+        best-ranked such spell, dropping the lowest-priority pin when
+        full. Residual edge: if the book carries < 2 non-weapon damage
+        spells, or none repeatable, the loop exits with the best kit
+        available (the repeatable leg is waived when no repeatable
+        damage spell exists).
         Foggernaut's book damage spells were previously evicted by
         heal+weapon+buff pins, leaving the weapon as its only damage
         column; the floor retains two book damage spells there.
@@ -3572,15 +3580,25 @@ class FightAdapter:
         # list exceeds the cap, displace the weapon pin only (remove
         # the weapon representative, order of the rest preserved) --
         # the weapon is pin-dependent (`apply_pins` treats spell 0 as
-        # an ordinary ranked row once unpinned). Otherwise slice pins
-        # at spells-2 exactly as before (priority order kept). If the
-        # simulated kit still misses the floor, the forced loop below
-        # appends damage spells only (best missing damage, else best
-        # missing repeatable), dropping the last -- lowest-priority,
-        # i.e. utility when present -- pin when the list is full, so
-        # the repeatable leg is enforced there too. Below 4 slots the
-        # floor is unsatisfiable by construction and the category pins
-        # stand verbatim.
+        # an ordinary ranked row once unpinned) -- and trim the result
+        # to the cap (also when no weapon pin was displaced): tail pins
+        # past the cap were already truncated by `_kit_of` downstream,
+        # so trimming changes no kit, but it makes len(utility) <= cap
+        # on entry to the forced loop, so its drop-last-then-append
+        # path can fire (drop to cap-1, then append) instead of
+        # dropping the last pin and breaking at len >= cap without
+        # appending the repeatable/damage candidate. Otherwise slice
+        # pins at spells-2 exactly as before (priority order kept). If
+        # the simulated kit still misses the floor, the forced loop
+        # below appends damage spells only (best missing damage, else
+        # best missing repeatable), dropping the last -- lowest-
+        # priority, i.e. utility when present -- pin when the list is
+        # full, so the repeatable leg is enforced there too, whenever
+        # the book supplies a candidate outside the kit. Residual
+        # edge: with < 2 non-weapon damage spells in the book (or none
+        # repeatable) the loop breaks with the best kit available.
+        # Below 4 slots the floor is unsatisfiable by construction and
+        # the category pins stand verbatim.
         spells_cap = int(getattr(self.cfg, "spells", 4))
         if spells_cap >= 4 and _floor_rows:
             _ranked_all = [sid for sid, _r, _d, _rep in
@@ -3600,6 +3618,7 @@ class FightAdapter:
                     _weapon_pin = min(weapon_c)[-1]
                     if _weapon_pin in utility:
                         utility.remove(_weapon_pin)
+                utility = utility[:spells_cap]
             else:
                 utility = pins[:max(0, spells_cap - 2)]
             forced: List[int] = []

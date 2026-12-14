@@ -855,6 +855,49 @@ class UtilityRetentionTests(unittest.TestCase):
                   for sid in (9903, 9904, 9905, 9906, 9910)]
         self.assertEqual([9905, 9910, 9903], adapter.player_kit_pins(spells))
 
+    def test_exempt_overcap_trim_forces_repeatable_filler(self):
+        # w51-utilityfix2 regression (reviewer probe): cap 4, six
+        # distinct pins -- kill 9905, heal 9907, summon 9908, weapon
+        # 9909, buff-damage 9910, utility-damage 9904 -- all
+        # non-repeatable, plus repeatable damage filler 9911 in the
+        # book. Fixture pattern: UtilityRetentionTests._adapter_with
+        # synthetic spell-74-cloned levels (as
+        # test_player_utility_pin_after_power_buff); the kit below
+        # simulates player_kit_pins' _kit_of / apply_pins truncation
+        # (pins, then damage-ranked rest, cut to cfg.spells == 4).
+        # Hand derivation: >= 2 pins carry non-weapon damage, so the
+        # exemption stands; removing the weapon pin leaves 5 pins,
+        # trimmed to cap [9905, 9907, 9908, 9910]; the forced loop
+        # then drops the last pin (9910) and appends the repeatable
+        # candidate 9911, and the next kit carries a repeatable.
+        # Pre-fix this returned [9905, 9907, 9908, 9910] (drop-last
+        # then break at len >= cap, filler never appended).
+        adapter = self._adapter_with({
+            9904: [self._eff(97, dice=30), self._eff(150, duration=2)],
+            9905: [self._eff(141, dice=10), self._eff(97, dice=10)],
+            9907: [self._eff(81, dice=20), self._eff(97, dice=5)],
+            9908: [self._eff(180), self._eff(97, dice=15)],
+            9909: [self._eff(100, dice=8)],
+            9910: [self._eff(138, dice=20), self._eff(97, dice=4)],
+            9911: [self._eff(97, dice=6)],
+        })
+        for lv in adapter.levels.values():
+            lv["min_cast_interval"] = 0 if lv["spell_id"] == 9911 else 1
+            lv["max_cast_per_turn"] = 1
+        spells = [{"id": sid, "spell_level_id": 990000 + sid}
+                  for sid in (9905, 9907, 9908, 9909, 9910, 9904, 9911)]
+        pins = adapter.player_kit_pins(spells)
+        self.assertEqual([9905, 9907, 9908, 9911], pins)
+        self.assertNotIn(9909, pins)  # weapon displaced by exemption
+        self.assertNotIn(9904, pins)  # utility fits only if floor allows
+        ranked_rest = [9904, 9908, 9905, 9909, 9911, 9907, 9910]
+        kit = (list(pins)
+               + [s for s in ranked_rest if s not in pins])[:4]
+        dmg_ids = {9904, 9905, 9907, 9908, 9910, 9911}  # 97-carriers, not weapon 9909
+        kit_dmg = [s for s in kit if s in dmg_ids]
+        self.assertGreaterEqual(len(kit_dmg), 2)
+        self.assertIn(9911, kit_dmg)  # >= 1 repeatable (the filler)
+
     def test_player_utility_dedupes_onto_power_pin(self):
         # The power-buff representative (9920, damage rider) is also the
         # highest-ranked utility candidate: pinned once, the pure
