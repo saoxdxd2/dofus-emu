@@ -3458,12 +3458,16 @@ class FightAdapter:
         highest `_rank_damage`, ties to the lowest spell id (heal: pure
         first, then highest raw heal, then rank).
 
-        Hard damage floor (w49-foldfix, applied last): utility pins are
-        capped at `cfg.spells - 2`, and the simulated final kit must
-        carry >= 2 non-weapon damage spells with >= 1 repeatable
-        (`min_cast_interval == 0` or `max_cast_per_turn >= 2`); a
-        missing damage/repeatable slot force-pins the best-ranked such
-        spell, dropping the lowest-priority utility pin when full.
+        Hard damage floor (w49-foldfix, applied last): unless the pin
+        list itself already carries >= 2 non-weapon damage pins (the
+        `_floor_rows` flag -- conditional utility exemption, adjudication
+        B), pins are capped at `cfg.spells - 2`; exempt pins stand full,
+        displacing the weapon pin only when the list exceeds the cap.
+        The simulated final kit must carry >= 2 non-weapon damage spells
+        with >= 1 repeatable (`min_cast_interval == 0` or
+        `max_cast_per_turn >= 2`); a missing damage/repeatable slot
+        force-pins the best-ranked such spell, dropping the
+        lowest-priority (utility) pin when full.
         Foggernaut's book damage spells were previously evicted by
         heal+weapon+buff pins, leaving the weapon as its only damage
         column; the floor retains two book damage spells there.
@@ -3562,13 +3566,21 @@ class FightAdapter:
         # by rank -- `apply_pins` semantics, simulated here on the loop
         # ranks) must carry >= 2 non-weapon damage spells, >= 1 of them
         # repeatable (min_cast_interval == 0 or max_cast_per_turn >= 2,
-        # the shipped limit fields). Utility pins are capped at
-        # spells-2 first (priority order kept); if the simulated kit
-        # still misses the floor, the best missing damage spell (or the
-        # best missing repeatable one) is force-pinned, dropping the
-        # lowest-priority utility pin when the pin list is full. Below
-        # 4 slots the floor is unsatisfiable by construction and the
-        # category pins stand verbatim.
+        # the shipped limit fields). Conditional utility exemption
+        # (adjudication B): keep the full pin list iff >= 2 pins carry
+        # the `_floor_rows` non-weapon-damage flag; when that exempt
+        # list exceeds the cap, displace the weapon pin only (remove
+        # the weapon representative, order of the rest preserved) --
+        # the weapon is pin-dependent (`apply_pins` treats spell 0 as
+        # an ordinary ranked row once unpinned). Otherwise slice pins
+        # at spells-2 exactly as before (priority order kept). If the
+        # simulated kit still misses the floor, the forced loop below
+        # appends damage spells only (best missing damage, else best
+        # missing repeatable), dropping the last -- lowest-priority,
+        # i.e. utility when present -- pin when the list is full, so
+        # the repeatable leg is enforced there too. Below 4 slots the
+        # floor is unsatisfiable by construction and the category pins
+        # stand verbatim.
         spells_cap = int(getattr(self.cfg, "spells", 4))
         if spells_cap >= 4 and _floor_rows:
             _ranked_all = [sid for sid, _r, _d, _rep in
@@ -3582,7 +3594,14 @@ class FightAdapter:
                 rest = [s for s in _ranked_all if s not in seen]
                 return (list(pin_list) + rest)[:spells_cap]
 
-            utility = pins[:max(0, spells_cap - 2)]
+            if sum(1 for s in pins if s in _dmg_ids) >= 2:
+                utility = list(pins)
+                if len(utility) > spells_cap and weapon_c:
+                    _weapon_pin = min(weapon_c)[-1]
+                    if _weapon_pin in utility:
+                        utility.remove(_weapon_pin)
+            else:
+                utility = pins[:max(0, spells_cap - 2)]
             forced: List[int] = []
             for _ in range(8):
                 planned = utility + forced

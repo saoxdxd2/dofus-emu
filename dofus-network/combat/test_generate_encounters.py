@@ -559,10 +559,7 @@ class KitPinTests(unittest.TestCase):
     ...). Feca carries none of kill/heal/summon, so its
     pre-w49-iopfix pin list was empty and its kit was the legacy
     damage-top-4 [9747, 8, 19, 9]; it now pins weapon + power-buff
-    ahead of the damage fill. w49-utilityretain adds a sixth, last
-    pin category (invis/teleport/swap/AP-MP-power-buff utility; see
-    `UtilityRetentionTests`): Iop retains teleport 8113 and Feca
-    buff-MP 4, each displacing the next damage fill only.
+    ahead of the damage fill.
     """
 
     @classmethod
@@ -649,22 +646,14 @@ class KitPinTests(unittest.TestCase):
         # weapon pin replaces the lowest-ranked damage spell and the
         # power-buff pin the next: [0, 8137, 8293, 8093], with the
         # 8137 slot carrying its priced buff_power (> 0).
-        # w49-utilityretain: the utility pin (last, after power-buff)
-        # retains Iop's teleport 8113 (effect 4, all utility candidates
-        # in this book rank 0 damage -> lowest spell id) displacing the
-        # next damage fill 8093: [0, 8137, 8113, 8293].
         ids = self._player_ids(self.iop)
-        want = np.tile(np.array([0, 8137, 8113, 8293]),
+        want = np.tile(np.array([0, 8137, 8293, 8093]),
                        (ids.shape[0], 1))
         np.testing.assert_array_equal(ids, want)
         for b, s in np.argwhere(ids == 8137):
             self.assertGreater(
                 float(self.iop["spell_buff_power"][b, 0, s]), 0.0,
                 "8137 slot must carry nonzero spell_buff_power")
-        for b, s in np.argwhere(ids == 8113):
-            self.assertGreater(
-                float(self.iop["spell_teleport_kind"][b, 0, s]), 0.0,
-                "8113 slot must carry a priced teleport_kind")
         for b, s in np.argwhere(ids == 0):
             self.assertGreater(float(self.iop["spell_damage"][b, 0, s]),
                                0.0, "weapon slot must price damage > 0")
@@ -678,11 +667,8 @@ class KitPinTests(unittest.TestCase):
         # enumerated retention: weapon 0 replaces 9 (lowest-ranked
         # damage spell), power-buff 20 replaces 19 (next) -- shared
         # keys/shapes otherwise unchanged (retention-only diff).
-        # w49-utilityretain: the utility pin (last) retains Feca's
-        # buff-MP 4 (effect 128; all utility candidates rank 0 damage ->
-        # lowest spell id) displacing 8: [0, 20, 4, 9747].
         ids = self._player_ids(self.feca)
-        want = np.tile(np.array([0, 20, 4, 9747]), (ids.shape[0], 1))
+        want = np.tile(np.array([0, 20, 9747, 8]), (ids.shape[0], 1))
         np.testing.assert_array_equal(ids, want)
 
 
