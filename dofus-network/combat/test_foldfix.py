@@ -666,11 +666,18 @@ class All16PinInvariantTests(unittest.TestCase):
                 fighters, rows, pins={0: pins})
             kit = list(slots[0])
             dmg = np.asarray(tables["spell_damage"])[0, 0]
+            # w51-bestelem: a pure-1200 row (Sacrier 5901) pays its
+            # damage through spell_best_damage with spell_damage == 0;
+            # it is a non-weapon damage spell for this invariant.
+            best = (np.asarray(tables["spell_best_damage"])[0, 0]
+                    if "spell_best_damage" in tables else None)
             level_by_id = {
                 int(r["id"]): self.adapter.levels.get(r.get("spell_level_id"))
                 for r in rows if r.get("id") is not None}
             nonweapon_dmg = [sid for i, sid in enumerate(kit)
-                             if sid != 0 and float(dmg[i]) > 0.0]
+                             if sid != 0 and (float(dmg[i]) > 0.0
+                                              or (best is not None
+                                                  and float(best[i]) > 0.0))]
             repeatable = []
             for sid in nonweapon_dmg:
                 lv = level_by_id.get(int(sid)) or {}

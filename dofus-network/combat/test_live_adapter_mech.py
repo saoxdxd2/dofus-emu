@@ -2555,7 +2555,11 @@ class CritBlendTests(unittest.TestCase):
                                           "dice_side": 30, "value": 0}],
                     "crit_probability": cp}
         actor = {"crit_chance": 50, "crit_damage": 100}
-        self.assertEqual({"critical_hit": 50.0, "damage_critical": 100.0},
+        # w51-bestelem: _crit_ctx_from_actor also carries the flat
+        # healBonus (`heals` key, 0.0 when the actor has none) for
+        # _heal_routing_component under mech gating.
+        self.assertEqual({"critical_hit": 50.0, "damage_critical": 100.0,
+                          "heals": 0.0},
                          _crit_ctx_from_actor(actor))
         self.assertEqual(0.55, _crit_probability(lvl(5), actor))
         self.assertGreater(_crit_probability(lvl(5), actor), 0.0)
