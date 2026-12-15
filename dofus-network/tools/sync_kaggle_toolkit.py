@@ -13,6 +13,17 @@ written down. This tool writes it down:
 `--check` reports drift without writing (exit 1 on drift); `--write` copies and records
 `kaggle/toolkit/TOOLKIT_MANIFEST.json` (path, source, sha256, status, generated_at). It
 never deletes a file. Re-upload the dataset after a write if a kernel should consume it.
+
+The mirror itself has been absent from the tree since be6d7ad deleted
+`kaggle/toolkit/` (330 files, pinned ones included) and, in the same commit,
+taught `tools/gate.py` suite zero and `.github/workflows/gate.yml` to skip the
+drift check while the directory is absent (`agent/regression.py`'s live-tree
+check does the same). Absent is therefore the checked-in state, not drift:
+`--check` reports it as skipped and exits 0, and only a mirror that is present
+must match exactly. `--write` still recreates sync files on purpose, but it
+cannot recreate the pinned dataset files deleted with the mirror
+(`dataset-metadata.json`, the trimmed `data/maps/_index.json`, the caches) --
+pinned entries are only ever preserved, never generated.
 """
 
 from __future__ import annotations
@@ -171,6 +182,12 @@ def main(argv: List[str] | None = None) -> int:
     mode.add_argument("--check", action="store_true", help="report drift, write nothing")
     mode.add_argument("--write", action="store_true", help="sync copies and write the manifest")
     args = parser.parse_args(argv)
+    if not args.write and not TOOLKIT.is_dir():
+        # Absent mirror = the checked-in state (see the module docstring):
+        # gate.py, gate.yml and regression.py all skip suite zero then, so a
+        # direct --check must not count every source file as missing drift.
+        print("toolkit: mirror absent (%s), skipped -- 0 drift/missing" % TOOLKIT)
+        return 0
     entries = plan()
     synced = sum(1 for item in entries if item["status"] == "sync")
     pinned = sum(1 for item in entries if item["status"] == "pinned")

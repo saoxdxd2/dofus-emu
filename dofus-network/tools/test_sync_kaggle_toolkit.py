@@ -73,6 +73,20 @@ class ToolkitTests(unittest.TestCase):
         self.assertEqual(row["source_sha256"], row["toolkit_sha256"])
         self.assertEqual(toolkit.drift(toolkit.plan(self.root, self.mirror)), [])
 
+    def test_an_absent_mirror_is_skipped_not_drift(self):
+        # kaggle/toolkit/ has been absent since be6d7ad deleted it and taught
+        # gate.py/gate.yml/regression.py to skip suite zero then; a direct
+        # --check must apply the same rule instead of counting every source
+        # file as missing. --write remains the deliberate way back.
+        absent = self.root / "kaggle" / "toolkit"
+        original = toolkit.TOOLKIT
+        toolkit.TOOLKIT = absent
+        try:
+            self.assertEqual(toolkit.main(["--check"]), 0)
+            self.assertFalse(absent.exists())
+        finally:
+            toolkit.TOOLKIT = original
+
     def test_an_unchanged_mirror_copies_nothing(self):
         self.target.write_text("x = 1\n", encoding="utf-8")
         entries = toolkit.plan(self.root, self.mirror)

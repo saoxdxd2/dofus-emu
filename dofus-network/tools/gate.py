@@ -44,8 +44,12 @@ the gate; a suite that fails prints the tail of its output. ``agent.regression``
 is an integration harness -- it drives a real client and runs minutes, not
 seconds -- so it gets its own budget (``--regression-timeout``, 900 s) instead
 of the per-suite ceiling. The vendored
-kaggle/toolkit copy is a mirror, so it is not run twice here -- drift is caught
-by ``tools/sync_kaggle_toolkit.py --check``, which is suite zero.
+kaggle/toolkit copy is a mirror, so it is not run twice here -- when that
+directory is present, drift is caught by
+``tools/sync_kaggle_toolkit.py --check``, which is suite zero. The mirror has
+been absent from the tree since be6d7ad deleted it, so suite zero is skipped
+(not failed) while it stays absent; ``--check`` applies the same rule when run
+directly.
 
 Every suite is started through a bootstrap that puts ``dofus-network`` on
 ``sys.path``: the embedded interpreter ships a ``python311._pth``, which ignores

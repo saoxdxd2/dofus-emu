@@ -63,7 +63,7 @@ facts. Expected output is stated so a mismatch is visible.
 cd dofus-network
 python -m agent.regression                      # reports checks, failures and skips; exit 0 = green
 python scratch/chain_reachability.py            # which rankers are actually reached
-python tools/sync_kaggle_toolkit.py --check     # must report 0 drift/missing; sync count moves as the toolkit grows
+python tools/sync_kaggle_toolkit.py --check     # mirror absent since be6d7ad: skipped, 0 drift/missing; sync count moves as the toolkit grows
 python -m combat.duel_value --evaluate scratch/dv_rank_v3.pkl --bench-games 200
 ```
 
@@ -78,7 +78,7 @@ teaching the rule an exception.
 | 2 | `python -m unittest combat.test_live_policy` | 36 tests, OK (~0.3 s) |
 | 3 | `python -m unittest combat.test_duel_value combat.test_battle_solver combat.test_side_swap` | 102 tests, OK (~38 s) |
 | 4 | `python scratch/chain_reachability.py` | `hp_choice_stats {'asked': 1}` on the adjacent board — proves the shipped ranker is reached |
-| 5 | `python tools/sync_kaggle_toolkit.py --check` | `0 drift/missing`. The `N sync, M pinned` counts grow as files are added, so only the drift count is the invariant; do not freeze it. Any drift means a mirrored file was edited without re-syncing (`--write`). |
+| 5 | `python tools/sync_kaggle_toolkit.py --check` | Mirror absent (the checked-in state since be6d7ad deleted `kaggle/toolkit/`): reports `mirror absent ..., skipped -- 0 drift/missing`, exit 0. When a mirror is present it must report `0 drift/missing`. The `N sync, M pinned` counts grow as files are added, so only the drift count is the invariant; do not freeze it. Any drift means a mirrored file was edited without re-syncing (`--write`). |
 | 6 | `python -m combat.duel_value --evaluate scratch/dv_rank_v3.pkl --bench-games 200` | a `benchmark` JSON block. Reproduces the −0.1463 duel result. |
 
 ### The gate's state on 2026-11-11, and what it cost to learn
@@ -128,7 +128,7 @@ by file and line.
 | **§L.x** | Subsections of **section L** in `ARCH_REASSESSMENT.md` (L.1–L.43). `§XI`/`§XII`/`§XIII` are top-level roman sections of the same file. Two numbering schemes, one file. | `ARCH_REASSESSMENT.md` |
 | **the gate** | ⚠️ **Ambiguous, always disambiguate.** `agent/regression.py` = the regression test gate. `agent/gate.py` = a shadow-only repeat-streak veto. Different things. | both |
 | **the ladder** | `agent/hunting.py`'s engagement ladder: `join` → `travel`, gated by a *learned risk budget* (total monster level ÷ own level, raised by wins, lowered by losses). | `hunting.py` |
-| **toolkit mirror** | `kaggle/toolkit/` — a byte-copy of selected files for Kaggle. Editing a mirrored file without re-running the sync leaves the copy stale; `test_kaggle_toolkit_sync` catches it. | `tools/sync_kaggle_toolkit.py` |
+| **toolkit mirror** | `kaggle/toolkit/` — a byte-copy of selected files for Kaggle, absent from the tree since be6d7ad deleted it (gate suite zero skips while absent). When present, editing a mirrored file without re-running the sync leaves the copy stale; `test_kaggle_toolkit_sync` catches it. | `tools/sync_kaggle_toolkit.py` |
 | **`<!--f:name-->`** | A **fact tag**. A current measurement immediately before it is machine-checked, e.g. `31<!--f:tools-->` comes from the capability registry. Tags include `tools`, `live_steps` and `fight_head_wins`. `test_docs_quote_measurements_by_tag` reports drift **by file and line**. Keep dated test outcomes untagged and associated with their own run. | `agent/regression.py` |
 | **asked / fired / changed** | Per-branch counters on `LivePolicy`. A branch that never ran and a branch that ran and agreed are different findings, and only the counters separate them. | `value_choice_stats`, `hp_choice_stats` |
 | **`value_ready`** | Whether the observation contract carries the enemy's spellbook. Gates `_value_choice`. ⚠️ It is assigned **only on the actor path** (`live_policy.py:967`), which `_solver_turn` returns before reaching — so on the solver path it is always stale. | §6 of `COMBAT_POLICY_PLAN.md` |
