@@ -14,11 +14,15 @@ all modes share the one ``ENTRY_TEMPLATE``) and via
 list literals in the rendered ``main()`` each contain
 ``"--gather-active"`` exactly once and every prior pinned argv token
 (samples 1024 / epochs 2 / minibatch 16384 / cap 60 / sequential /
-stochastic-damage) intact; stripping the added token from the
-rendered text leaves the pre-bake suffix, i.e. the diff vs the
-baseline render is that flag only. ``--pbrs`` / ``--token-model``
-remain absent (not this slice) and the ``ONLY_CLASSES`` /
-``STOP_AFTER_FIRST_CLASS`` bakes are unchanged.
+stochastic-damage) intact; stripping the full baked suffix
+(``--gather-active`` plus the w51 pilot flags ``--pbrs`` /
+``--unified-collector`` / ``--rollout-horizon 256`` /
+``--absorb-forced-pass``, pinned in ``test_entrybake_pilot``) from
+the rendered text leaves the pre-bake suffix, i.e. the diff vs the
+baseline render is that suffix only. ``--token-model`` remains
+absent (deferred: token+init refusal, see test_entrybake_pilot)
+and the ``ONLY_CLASSES`` / ``STOP_AFTER_FIRST_CLASS`` bakes are
+unchanged.
 """
 
 from __future__ import annotations
@@ -83,14 +87,21 @@ class EntryBakeGatherTest(unittest.TestCase):
         self.assertEqual(lists[0].count('"--opponent"'), 1)
         self.assertIn('"heuristic"', lists[0])
         self.assertIn('"empirical"', lists[1])
-        # Diff vs baseline render == the added flag only: stripping
-        # the token restores the pre-bake argv suffix at both sites.
-        stripped = text.replace(', "--gather-active"', "")
-        self.assertNotIn("--gather-active", stripped)
+        # Diff vs baseline render == the baked suffix only:
+        # stripping --gather-active plus the w51 pilot flags (pinned
+        # in test_entrybake_pilot) restores the pre-bake argv suffix
+        # at both sites.
+        stripped = text.replace(
+            ', "--gather-active", "--pbrs", "--unified-collector", '
+            '"--rollout-horizon", "256", "--absorb-forced-pass"', "")
+        for baked in ('"--gather-active"', '"--pbrs"',
+                      '"--unified-collector"', '"--rollout-horizon"',
+                      '"--absorb-forced-pass"'):
+            self.assertNotIn(baked, stripped)
         self.assertEqual(
             stripped.count('"--sequential", "--stochastic-damage"]'), 2)
-        # Not this slice: the other opt-in learner flags stay absent.
-        self.assertNotIn('"--pbrs"', text)
+        # --token-model stays deferred (token+init refusal; see
+        # test_entrybake_pilot for the pinned rationale).
         self.assertNotIn('"--token-model"', text)
 
     def test_full_and_pair_renders_gpu_and_tpu(self):
