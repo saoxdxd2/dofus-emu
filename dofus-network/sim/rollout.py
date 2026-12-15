@@ -44,7 +44,7 @@ if str(REPO_ROOT) not in sys.path:
 from agent.features import objective_type  # noqa: E402
 from agent.planner import QuestPlanner  # noqa: E402
 from ai.train_planner_student import TOOLS, features  # noqa: E402
-from sim.world import World  # noqa: E402
+from sim.world import World, planner_quest_table  # noqa: E402
 
 _STACK = None
 _FORESIGHT = None
@@ -131,6 +131,11 @@ def episode(level: int, steps: int, seed: int, rng: random.Random,
             min_uncertainty: float = 0.40, dagger_only: bool = False) -> List[Dict[str, Any]]:
     world = World(level=level, seed=seed, max_steps=steps, noise=noise, calibrated=calibrated)
     planner = QuestPlanner(level_hint=level)
+    if not planner.quests:
+        # Clean checkout: the planner's own cache table is empty (see
+        # sim.world.planner_quest_table), so its curriculum — and the
+        # _client_quests seed below — would be empty and choose() None.
+        planner.quests = planner_quest_table()
     planner._client_quests |= set(planner._curriculum(level))
     rows: List[Dict[str, Any]] = []
 
