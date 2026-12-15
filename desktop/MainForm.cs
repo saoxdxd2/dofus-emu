@@ -147,6 +147,16 @@ namespace DofusFarm.UI
         private AgentDirectiveBridge _agentBridge;
 
         private readonly LogController _logController;
+
+        // Log() can be reached from InitializeComponent (via BuildPages)
+        // before the constructor assigns _logController. Queue those early
+        // lines (bounded) and flush them once the controller starts.
+        private readonly object _pendingLogLock = new object();
+
+        private readonly Queue<string> _pendingLogMessages = new Queue<string>();
+
+        private const int MaxPendingLogMessages = 512;
+
         private readonly InstanceController _instanceController;
         private readonly FarmController _farmController;
         private readonly AiController _aiController;
@@ -380,6 +390,8 @@ namespace DofusFarm.UI
             _logController = new LogController();
 
             _logController.Start();
+
+            FlushPendingLogMessages();
 
             InitializeEngine();
 
@@ -2234,7 +2246,7 @@ namespace DofusFarm.UI
 
 
 
-            _logController.Enqueue(msg);
+            EnqueueLog(msg);
 
 
 
@@ -2271,6 +2283,60 @@ namespace DofusFarm.UI
                     });
 
                 }
+
+            }
+
+        }
+
+
+
+        private void EnqueueLog(string msg)
+
+        {
+
+            lock (_pendingLogLock)
+
+            {
+
+                LogController controller = _logController;
+
+                if (controller != null)
+
+                {
+
+                    controller.Enqueue(msg);
+
+                    return;
+
+                }
+
+                _pendingLogMessages.Enqueue(msg);
+
+                while (_pendingLogMessages.Count > MaxPendingLogMessages)
+
+                    _pendingLogMessages.Dequeue();
+
+            }
+
+        }
+
+
+
+        private void FlushPendingLogMessages()
+
+        {
+
+            LogController controller = _logController;
+
+            if (controller == null) return;
+
+            lock (_pendingLogLock)
+
+            {
+
+                while (_pendingLogMessages.Count > 0)
+
+                    controller.Enqueue(_pendingLogMessages.Dequeue());
 
             }
 
