@@ -2445,7 +2445,7 @@
                                     if (!row || row.at_action == null) return;
                                     const sigs = window.__agentBattleSigs || (window.__agentBattleSigs = {});
                                     const sig = [row.type, row.at_action, row.source, row.target,
-                                                 row.spell, row.loss, row.value, row.delta].join('|');
+                                                 row.spell, row.loss, row.value, row.delta, row.amount].join('|');
                                     if (sigs[sig]) return;
                                     sigs[sig] = 1;
                                     fightRing.push(row);
@@ -2500,7 +2500,7 @@
                                         const ring = window.__agentBattleRing || (window.__agentBattleRing = []);
                                         const sigs = window.__agentBattleSigs || (window.__agentBattleSigs = {});
                                         const sig = [grow.type, grow.at_action, grow.source, grow.target,
-                                                   grow.spell, grow.loss, grow.value, grow.delta].join('|');
+                                                   grow.spell, grow.loss, grow.value, grow.delta, grow.amount].join('|');
                                         if (!sigs[sig]) {
                                             sigs[sig] = 1;
                                             ring.push(grow);
@@ -4521,6 +4521,13 @@
                 permanent_damages: msg.permanentDamages != null
                     ? Number(msg.permanentDamages) : null,
                 shield_loss: msg.shieldLoss != null ? Number(msg.shieldLoss) : null,
+                // 308/309 dodge rows (GameActionFightDodgePointLossMessage) and
+                // ReduceDamagesMessage carry the figure in `amount`, not in
+                // loss/value/delta; dropping it made a dodge indistinguishable
+                // from a 0 AP/MP loss.
+                amount: msg.amount != null ? Number(msg.amount) : null,
+                key_movements: Array.isArray(msg.keyMovements)
+                    ? msg.keyMovements.slice(0, 32) : null,
                 fight_id: msg.fightId != null ? Number(msg.fightId) : null
             };
         };
@@ -4547,7 +4554,7 @@
                     const row = _agentBattleRow(mm, t);
                     if (!row || row.at_action == null) continue;
                     const sig = [row.type, row.at_action, row.source, row.target,
-                               row.spell, row.loss, row.value, row.delta].join('|');
+                               row.spell, row.loss, row.value, row.delta, row.amount].join('|');
                     if (sigs[sig]) continue;
                     sigs[sig] = 1;
                     ring.push(row);
@@ -5020,6 +5027,13 @@
                 if (_agentClientErrors.length) {
                     snap.client_errors = _agentClientErrors.slice(-5);
                 }
+                // Inbound chat, last 20 of the bounded (200) ring tapped at the
+                // same gui.chat seam as the client-errors hook above.
+                try { _agentHookChat(window.gui && window.gui.chat); }
+                catch (eHookChat) {}
+                snap.chat = (window.__agentChatRing || []).slice(-20);
+                snap.chat_truncated = (window.__agentChatRing || []).length > 20
+                    || (window.__agentChatDropped || 0) > 0;
 
                 // Quest state. Without it the planner is blind: it cannot tell which
                 // quests are open, which objective is current, or which one is ready to
@@ -6950,11 +6964,95 @@
                     return orig.apply(chat, arguments);
                 };
                 wrapped.__agentHooked = true;
+                // The chat hook below may already have wrapped logError; keep its
+                // marker on this wrapper or the next snapshot would stack a
+                // second copy of one of the two hooks.
+                wrapped.__agentChatHooked = !!orig.__agentChatHooked;
                 chat.logError = wrapped;
                 return true;
             };
         };
         const _agentHookClientErrors = _agentMakeErrorHook(_agentClientErrors);
+
+        // Inbound chat capture. Only outbound `chat.say` existed, so what other
+        // players (and the server) said never reached a snapshot. The bundle
+        // routes player chat (`ChatServerMessage` et al.) through
+        // `gui.chat._logNewMessage(msg)` with {channel, senderId, senderName,
+        // content}, and system text through `logMsg(text, channel)` /
+        // `logError(text)` -- the same seam `_agentHookClientErrors` uses -- so
+        // all three are tapped into one bounded ring. Wrappers call straight
+        // through and carry markers so a snapshot cannot stack a second copy;
+        // the logError wrapper propagates `__agentHooked` for the same reason
+        // the error hook propagates `__agentChatHooked` above.
+        const _agentChatRing = window.__agentChatRing
+            || (window.__agentChatRing = []);
+        const _agentChatPush = function(channel, sender, text) {
+            try {
+                const msg = String(text == null ? '' : text)
+                    .replace(/\s+/g, ' ').trim();
+                if (!msg) return;
+                _agentChatRing.push({
+                    channel: channel != null ? channel : null,
+                    sender: sender != null && sender !== '' ? String(sender) : null,
+                    text: msg.slice(0, 500),
+                    at: Date.now()
+                });
+                while (_agentChatRing.length > 200) {
+                    _agentChatRing.shift();
+                    window.__agentChatDropped = (window.__agentChatDropped || 0) + 1;
+                }
+            } catch (e) {}
+        };
+        const _agentHookChat = function(chat) {
+            if (!chat) return false;
+            let hooked = false;
+            try {
+                if (typeof chat.logMsg === 'function' && !chat.logMsg.__agentChatHooked) {
+                    const origLogMsg = chat.logMsg;
+                    const wrappedLogMsg = function(text, channel) {
+                        try {
+                            _agentChatPush(channel != null ? channel : null, null, text);
+                        } catch (e) {}
+                        return origLogMsg.apply(chat, arguments);
+                    };
+                    wrappedLogMsg.__agentChatHooked = true;
+                    chat.logMsg = wrappedLogMsg;
+                    hooked = true;
+                }
+                if (typeof chat.logError === 'function' && !chat.logError.__agentChatHooked) {
+                    const origLogError = chat.logError;
+                    const wrappedLogError = function(text) {
+                        try { _agentChatPush('error', null, text); } catch (e) {}
+                        return origLogError.apply(chat, arguments);
+                    };
+                    wrappedLogError.__agentChatHooked = true;
+                    wrappedLogError.__agentHooked = !!origLogError.__agentHooked;
+                    chat.logError = wrappedLogError;
+                    hooked = true;
+                }
+                if (typeof chat._logNewMessage === 'function'
+                        && !chat._logNewMessage.__agentChatHooked) {
+                    const origNewMessage = chat._logNewMessage;
+                    const wrappedNewMessage = function(msg) {
+                        try {
+                            if (msg && typeof msg === 'object') {
+                                _agentChatPush(
+                                    msg.channel != null ? msg.channel : null,
+                                    msg.senderName != null ? msg.senderName
+                                        : (msg.senderId != null ? msg.senderId
+                                            : msg.sender),
+                                    msg.content != null ? msg.content : msg.text);
+                            }
+                        } catch (e) {}
+                        return origNewMessage.apply(chat, arguments);
+                    };
+                    wrappedNewMessage.__agentChatHooked = true;
+                    chat._logNewMessage = wrappedNewMessage;
+                    hooked = true;
+                }
+            } catch (e) {}
+            return hooked;
+        };
 
         // What the tutorial currently allows.
         //
@@ -9139,7 +9237,7 @@
                                     const ring = window.__agentBattleRing || (window.__agentBattleRing = []);
                                     const sigs = window.__agentBattleSigs || (window.__agentBattleSigs = {});
                                     const sig = [row.type, row.at_action, row.source, row.target,
-                                                 row.spell, row.loss, row.value, row.delta].join('|');
+                                                 row.spell, row.loss, row.value, row.delta, row.amount].join('|');
                                     if (!sigs[sig]) {
                                         sigs[sig] = 1;
                                         ring.push(row);
@@ -9674,7 +9772,9 @@
                                 loss: rr.loss,
                                 permanent_damages: rr.permanent_damages,
                                 shield_loss: rr.shield_loss,
-                                key_movements: null
+                                amount: rr.amount != null ? rr.amount : null,
+                                key_movements: rr.key_movements != null
+                                    ? rr.key_movements : null
                             });
                         }
                     }
@@ -9706,6 +9806,7 @@
                             loss: num(msg.loss),
                             permanent_damages: num(msg.permanentDamages),
                             shield_loss: num(msg.shieldLoss),
+                            amount: num(msg.amount),
                             key_movements: Array.isArray(msg.keyMovements)
                                 ? msg.keyMovements.slice(0, 32) : null
                         });
@@ -11921,6 +12022,35 @@
                     snap.inventory ? null : 'inventory is not exposed by this client build (probe: playerData.inventory missing)');
             },
             'state.snapshot': function() { return _agentResult(true, _agentSnapshot()); },
+            // The snapshot has no fighters/spells/cooldowns and only a 12-row
+            // battle-log tail; `fight.state` is the rich read. `state.full`
+            // bundles both in one call instead of making the caller know to
+            // ask twice: snapshot plus the fight.state body, unpacked from
+            // the existing handler's `_agentResult` JSON string. A fight
+            // handler that cannot answer (no combat managers) leaves
+            // `fight: null` and says why in `fight_error`; the snapshot is
+            // still returned.
+            'state.full': function(args) {
+                const snapshot = _agentSnapshot();
+                let fight = null;
+                let fightError = null;
+                try {
+                    const raw = _agentHandlers['fight.state'](args || {});
+                    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+                    if (parsed && parsed.ok) {
+                        fight = parsed.data || null;
+                    } else {
+                        fightError = (parsed && parsed.error) || 'fight.state unavailable';
+                    }
+                } catch (eFight) {
+                    fightError = String(eFight);
+                }
+                return _agentResult(true, {
+                    snapshot: snapshot,
+                    fight: fight,
+                    fight_error: fightError
+                });
+            },
             // Auto-login, without inventing an auth flow. The login screen is Ankama's own
             // native DOM UI (script.js builds `className:["btnPlay","greenButtonV2"]`), so the
             // game's buttons are real elements with their own listeners: this presses the one
@@ -12285,6 +12415,23 @@
                     'nothing on the login screen could be pressed (no visible button and no '
                     + 'loginScreen method)');
                 return _agentResult(true, out);
+            },
+            // Inbound chat ring (see `_agentHookChat`): last N retained
+            // messages, oldest first. `limit` is capped at the ring's own
+            // bound (200); `truncated` is true when older messages were
+            // evicted from the ring or fall outside the returned window.
+            'chat.recent': function(args) {
+                try { _agentHookChat(window.gui && window.gui.chat); } catch (e) {}
+                const ring = window.__agentChatRing || [];
+                const limit = _agentCap(args && args.limit, 1, 200, 50);
+                const messages = ring.slice(-limit);
+                const dropped = window.__agentChatDropped || 0;
+                return _agentResult(true, {
+                    messages: messages,
+                    truncated: dropped > 0 || ring.length > messages.length,
+                    dropped: dropped,
+                    retained: ring.length
+                });
             },
             'chat.say': function(args) {
                 const text = (args && args.text) || '';

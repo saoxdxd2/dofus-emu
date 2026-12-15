@@ -331,6 +331,46 @@ if (actionsBlock) {
                             {fightMessagesStack: [{_messageType: 'Y', spellId: 2}]});
     check('the ring wins over a stale stack',
         both && both.length === 1 && both[0].spell_id === 1, JSON.stringify(both));
+
+    // 308/309 dodge rows: the figure is in `amount`, on both the ring path
+    // and the stack fallback, or a dodge reads as a 0 AP/MP loss.
+    const dodgeRing = runActions({
+        __agentBattleRing: [
+            {type: 'GameActionFightDodgePointLossMessage', at_action: 308,
+             source: -1, target: 7, amount: 2, key_movements: [10, 11]},
+            {type: 'GameActionFightDodgePointLossMessage', at_action: 309,
+             source: -1, target: 7, amount: 1, key_movements: null}
+        ]
+    }, {fightMessagesStack: []});
+    check('a ring dodge row keeps its amount in last_actions',
+        dodgeRing && dodgeRing.length === 2 && dodgeRing[0].amount === 2
+        && dodgeRing[0].action_id === 308 && dodgeRing[1].amount === 1
+        && dodgeRing[1].action_id === 309, JSON.stringify(dodgeRing));
+    check('a ring row keeps its key_movements, like the stack fallback',
+        dodgeRing && dodgeRing[0].key_movements.join(',') === '10,11'
+        && dodgeRing[1].key_movements === null, JSON.stringify(dodgeRing));
+
+    const dodgeStack = runActions({}, {fightMessagesStack: [
+        {_messageType: 'GameActionFightDodgePointLossMessage', actionId: 308,
+         sourceId: -1, targetId: 7, amount: 3, keyMovements: [5, 6]}
+    ]});
+    check('a stack dodge row keeps its amount in last_actions',
+        dodgeStack && dodgeStack.length === 1 && dodgeStack[0].amount === 3
+        && dodgeStack[0].key_movements.join(',') === '5,6',
+        JSON.stringify(dodgeStack));
+
+    // All four taps (connection emit, gui emit, stack harvest, fight-sequence
+    // tap) dedupe through the one `__agentBattleSigs` dict, so a signature
+    // that omits `amount` anywhere lets two dodge rows differing only by
+    // amount collapse -- or, mixed across taps, double-count. The harvest
+    // signature is covered behaviourally in test_battle_log.js; this pins
+    // every signature line in the source.
+    const sigLines = src.split('\n').filter((l) =>
+        /\.loss,/.test(l) && /\.value,/.test(l) && /\.delta/.test(l)
+        && l.indexOf("join('|')") >= 0);
+    check('every battle dedupe sig includes amount, so amount-only rows stay distinct',
+        sigLines.length === 4 && sigLines.every((l) => /\.amount\]/.test(l)),
+        sigLines.join(' // '));
 }
 
 // --- the spell facts block: what `castable` means when the client cannot answer ---
