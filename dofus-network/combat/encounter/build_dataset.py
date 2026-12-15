@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -62,14 +63,23 @@ ELEMENTS = ("neutral", "earth", "fire", "water", "air")
 # `lock`/`dodge` additionally derive the env tackle stats at the end of
 # `build` (regime packs only): `tackle_block` := spec `lock`,
 # `tackle_evade` := spec `dodge`, the [B, N] float32 pair
-# `env.initial_state` presence-gates on -- player 50/50 at the declared
-# sheet, enemy slots 0.0 (their carried lock/dodge are never written;
-# grade-derived monster tackle is the deferred formula-vs-Touch
-# follow-up, not invented here). Legacy `regime=None` packs stamp
-# neither pair, so tackle stays OFF bit-identical there.
+# `env.initial_state` presence-gates on -- player/ally slots carry the
+# declared sheet's lock/dodge verbatim (BD sources no player agility, so
+# no fold is invented there), enemy slots carry their grade's sourced
+# tackleBlock/tackleEvade bases plus the client agility/10 fold into
+# both (w52: `trunc(agility/10)`, script.js:61388 -- see the enemy loop;
+# raw Touch grades backfilled through the same seam initiative agility
+# already uses, community-cache grades ship neither field and stay
+# honest 0.0). Legacy `regime=None` packs stamp neither pair (no sourced
+# lock/dodge/agility exists on that path), so the env presence gate
+# stays OFF there.
 # Legacy behaviour is the default: `regime=None` everywhere below, which
 # adds no spec keys and consumes no different RNG draws (proven by the
 # w42 SHA pin over build(8, 5) in test_stats_defaults42.py).
+# w52 note: that pin re-baselines -- the client level pick changes
+# which legacy spell rows price (see `_client_level_pick`); the pin
+# impact is flagged with before/after hashes in the w52 handoff, not
+# silently re-pinned here.
 DEFAULT_REGIME: Dict[str, float] = {
     "ap_max": 12.0,
     "mp_max": 6.0,
@@ -269,14 +279,42 @@ def _avg(roll: Dict[str, Any]) -> float:
     return (float(roll.get("min_roll") or 0) + float(roll.get("max_roll") or 0)) / 2.0
 
 
+def _client_level_pick(entries, threshold, level_of):
+    """One level row by the client's own selection rule.
+
+    Client `Spell#setLevelByPlayerLevel` (`client/beautified/script.js:
+    65359-65366`) walks `spell.spellLevels` in stored order: at the first
+    level whose `minPlayerLevel` exceeds the player level it calls
+    `setLevel(i)`, which resolves to index `i - 1`
+    (`_getSpellLevelByLevel`, script.js:65376, `spellLevels[e - 1]`) --
+    i.e. the PREVIOUS stored level; when no level exceeds, it calls
+    `setLevel(t.length)`, the last stored level. Stored order is client
+    order (`mechanics.py:547-551`: spells.jsonl stored order matches
+    `class_Spells.spellLevels` for every shipped spell), so entries are
+    walked as stored and never sorted by their level key (sorting breaks
+    the non-monotonic spells 2429/2519/2532). On the monotonic breed
+    tier patterns (`[b, b, b, b, b+50, b+100]`, all 352 breed spells)
+    this is exactly last-of-tie among eligible levels -- the behaviour
+    the old Python `max` (first-tie wins) got wrong. First-exceeding at
+    index 0 has no previous level (the client's `setLevel(0)` is invalid
+    there); BD's pre-existing fallback is the first row, kept.
+    """
+    items = list(entries or [])
+    if not items:
+        return None
+    threshold = int(threshold)
+    for i, entry in enumerate(items):
+        if int(level_of(entry) or 0) > threshold:
+            return items[i - 1] if i else items[0]
+    return items[-1]
+
+
 def _spell_at_level(spell: Dict[str, Any], level: int) -> Optional[Dict[str, Any]]:
     levels = spell.get("levels") or []
     if not levels:
         return None
-    eligible = [row for row in levels
-                if int(row.get("required_level") or 0) <= level]
-    return max(eligible, key=lambda row: int(row.get("required_level") or 0)) \
-        if eligible else levels[0]
+    return _client_level_pick(
+        levels, level, lambda row: int(row.get("required_level") or 0))
 
 
 def _spell_row(spell: Dict[str, Any], level_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -387,11 +425,12 @@ def _official_level_limits(spell_id: Any, level_data: Dict[str, Any],
     limit columns the env reads, and 1,034 of their 1,980 levels carry a
     per-turn cap (547 per-target) the corpus used to register as unlimited.
     Join, in order: the exact graph level when the official row carries a
-    `spell_level_id` (330 of 1,980 do); else the spell's graph level with
-    the highest `min_player_level` not above the official row's
-    `required_level` (the first graph level when none is eligible, mirroring
-    `live_adapter._pick_level`); else zeros, counted unmatched. The chosen
-    kind is tallied in `OFFICIAL_LIMIT_JOIN`.
+    `spell_level_id` (330 of 1,980 do); else the spell's graph level by
+    the client stored-order rule (`_client_level_pick` on
+    `min_player_level` at the official row's `required_level` -- the
+    graph rows are indexed in spells.jsonl stored order); else zeros,
+    counted unmatched. The chosen kind is tallied in
+    `OFFICIAL_LIMIT_JOIN`.
     """
     by_level_id, by_spell = _graph_limit_index()
     level_id = level_data.get("spell_level_id")
@@ -410,9 +449,7 @@ def _official_level_limits(spell_id: Any, level_data: Dict[str, Any],
                 "global_cooldown": 0.0, "min_cast_interval": 0.0}
     OFFICIAL_LIMIT_JOIN["nearest"] += 1
     required = int(level_data.get("required_level") or 0)
-    eligible = [entry for entry in cands if entry[0] <= required]
-    pick = (max(eligible, key=lambda entry: entry[0]) if eligible
-            else cands[0])
+    pick = _client_level_pick(cands, required, lambda entry: entry[0])
     return dict(pick[1])
 
 
@@ -644,9 +681,9 @@ def _graph_summon_index():
 def _graph_summon_at(spell_id: Any, required_level: int):
     """`([species ids], creates_double)` for one spell at a required level.
 
-    Nearest graph level by the `_official_level_limits` rule: highest
-    `min_player_level` not above `required_level`, else the first level.
-    Unknown spell -> ([], False).
+    Graph level by the `_official_level_limits` rule (`_client_level_pick`
+    over the stored-order entries at `required_level`). Unknown spell ->
+    ([], False).
     """
     try:
         sid = int(spell_id)
@@ -655,8 +692,7 @@ def _graph_summon_at(spell_id: Any, required_level: int):
     entries = (_graph_summon_index()[0].get(sid) or [])
     if not entries:
         return [], False
-    eligible = [e for e in entries if e[0] <= required_level]
-    pick = (max(eligible, key=lambda e: e[0]) if eligible else entries[0])
+    pick = _client_level_pick(entries, required_level, lambda e: e[0])
     return list(pick[1]), bool(pick[2])
 
 
@@ -673,8 +709,7 @@ def _graph_utility_at(spell_id: Any, required_level: int) -> bool:
     entries = (_graph_summon_index()[0].get(sid) or [])
     if not entries:
         return False
-    eligible = [e for e in entries if e[0] <= required_level]
-    pick = (max(eligible, key=lambda e: e[0]) if eligible else entries[0])
+    pick = _client_level_pick(entries, required_level, lambda e: e[0])
     return bool(pick[6])
 
 
@@ -716,9 +751,7 @@ def _bd_summon_line(ids: List[int], level: int):
             continue
         if not entries:
             continue
-        eligible = [e for e in entries if e[0] <= ref_level]
-        pick = (max(eligible, key=lambda e: e[0]) if eligible
-                else entries[0])
+        pick = _client_level_pick(entries, ref_level, lambda e: e[0])
         damage = max(damage, _bd_level_damage(
             pick[3], pick[4], pick[5], crit_hit_bonus, crit_damage_bonus))
     return len(real), float(nearest.get("life_points") or 0.0), float(damage)
@@ -781,10 +814,10 @@ def _bd_bestelem_heal_components(spell_id: Any, required_level: int):
     (routed-heal element code + 1109 percent), ctx-free exactly as the
     live components price a ctx-less caster (crit bonus and heal bonus
     both 0.0; no BD row carries a caster ctx at load time). The graph
-    level joins by the `_official_level_limits` rule (highest
-    `min_player_level` not above `required_level`, else the first
-    level); unknown spell / missing graph -> `(0.0, 2.0, 0.0, 0.0)`, the
-    live defaults (fire-slot heal code 2).
+    level joins by the `_official_level_limits` rule
+    (`_client_level_pick` over the stored-order entries at
+    `required_level`); unknown spell / missing graph ->
+    `(0.0, 2.0, 0.0, 0.0)`, the live defaults (fire-slot heal code 2).
 
     Residuals vs the full live path, by construction of this input:
     graph rows carry no `triggers` and this join carries no
@@ -802,9 +835,8 @@ def _bd_bestelem_heal_components(spell_id: Any, required_level: int):
     entries = _graph_bestelem_index().get(sid) or []
     if not entries:
         return 0.0, 2.0, 0.0, 0.0
-    eligible = [e for e in entries if e[0] <= int(required_level or 0)]
-    level_row = (max(eligible, key=lambda e: e[0]) if eligible
-                 else entries[0])[1]
+    level_row = _client_level_pick(
+        entries, int(required_level or 0), lambda e: e[0])[1]
     effects = level_row.get("effects") or []
 
     best_damage = 0.0
@@ -868,9 +900,8 @@ def _bd_trigger_components(spell_id: Any, required_level: int):
     entries = _graph_bestelem_index().get(sid) or []
     if not entries:
         return out
-    eligible = [e for e in entries if e[0] <= int(required_level or 0)]
-    level_row = (max(eligible, key=lambda e: e[0]) if eligible
-                 else entries[0])[1]
+    level_row = _client_level_pick(
+        entries, int(required_level or 0), lambda e: e[0])[1]
     out.update(trigger_columns_for_effects(level_row.get("effects") or []))
     return out
 
@@ -1746,8 +1777,10 @@ def build(samples: int, seed: int, max_enemies: int = 4,
     party_classes = np.zeros((samples, max(allies, 1)), dtype="<U24")
     if allies > 1:
         party_classes[:, 0] = ""
-    # (monster_id, grade) -> raw Touch agility, filled on first use per grade.
-    agility_cache: Dict[Tuple[int, int], Optional[float]] = {}
+    # (monster_id, grade) -> raw Touch grade fields the monster_rows
+    # translation drops (agility/tackleBlock/tackleEvade), filled on
+    # first use per grade.
+    raw_grade_cache: Dict[Tuple[int, int], Optional[Dict[str, Any]]] = {}
 
     for b in range(samples):
         level = int(levels[int(rng.integers(len(levels)))])
@@ -1849,18 +1882,40 @@ def build(samples: int, seed: int, max_enemies: int = 4,
             # dict carrying "agility" wins directly. The community cache
             # grades carry no agility at all (verified key set), so there the
             # initiative is the documented unverified fallback 4 x level.
+            # The same raw backfill supplies the grade tackle bases for the
+            # regime tackle stats below (raw Touch grades carry
+            # `tackleBlock`; `tackleEvade` has no grade field -- client
+            # bases are 0 and the agility fold carries it, see below).
             agility = grade.get("agility")
-            if agility is None and touch is not None:
+            tackle_block_base = grade.get("tackleBlock")
+            if tackle_block_base is None:
+                tackle_block_base = grade.get("tackle_block")
+            tackle_evade_base = grade.get("tackleEvade")
+            if tackle_evade_base is None:
+                tackle_evade_base = grade.get("tackle_evade")
+            if touch is not None and (agility is None
+                                      or tackle_block_base is None
+                                      or tackle_evade_base is None):
                 _tkey = (int(monster.get("id") or 0), int(grade.get("grade") or -1))
-                if _tkey not in agility_cache:
-                    agility_cache[_tkey] = None
+                if _tkey not in raw_grade_cache:
+                    raw_grade_cache[_tkey] = None
                     _tmon = touch.monster(_tkey[0]) if hasattr(touch, "monster") else None
                     if _tmon is not None:
                         for _tg in touch.grades(_tmon):
                             if int(_tg.get("grade") or -1) == _tkey[1]:
-                                agility_cache[_tkey] = _tg.get("agility")
+                                raw_grade_cache[_tkey] = {
+                                    "agility": _tg.get("agility"),
+                                    "tackleBlock": _tg.get("tackleBlock"),
+                                    "tackleEvade": _tg.get("tackleEvade")}
                                 break
-                agility = agility_cache[_tkey]
+                _raw_grade = raw_grade_cache[_tkey]
+                if _raw_grade is not None:
+                    if agility is None:
+                        agility = _raw_grade.get("agility")
+                    if tackle_block_base is None:
+                        tackle_block_base = _raw_grade.get("tackleBlock")
+                    if tackle_evade_base is None:
+                        tackle_evade_base = _raw_grade.get("tackleEvade")
             spec["initiative"][b, slot] = (4.0 * float(agility)
                                           if agility is not None else 4.0 * glevel)
             spec["alive"][b, slot] = True
@@ -1872,10 +1927,28 @@ def build(samples: int, seed: int, max_enemies: int = 4,
                 # game-graph grades carry wisdom/pa_dodge/pm_dodge, the
                 # community cache ships none (0.0 there, never invented).
                 # The rest of the carried schema is player-regime only
-                # and stays 0.0 on the enemy side.
+                # and stays 0.0 on the enemy side -- except lock/dodge,
+                # which carry the grade's sourced tackle stats into the
+                # emission at the end of `build`: base tackleBlock (raw
+                # Touch backfill above; no grade tackleEvade field
+                # exists, base 0) plus the client agility fold
+                # `trunc(agility/10)` added to BOTH stats
+                # (`script.js:61388`: agility buffs add `~~(e / 10)` to
+                # tackleEvade and tackleBlock; monster display block =
+                # `(tackleBlock || 0) + floor(agility * S)`,
+                # script.js:48390; harvested fighters confirm it --
+                # Purple Piwi grade 5 agility 50 / tackleBlock 0 ships
+                # tackle 5/5). Cache grades ship neither agility nor
+                # tackleBlock, so both read the honest 0.0 there.
                 spec["wisdom"][b, slot] = float(grade.get("wisdom") or 0.0)
                 spec["pa_dodge"][b, slot] = float(grade.get("pa_dodge") or 0.0)
                 spec["pm_dodge"][b, slot] = float(grade.get("pm_dodge") or 0.0)
+                _agility_fold = (math.trunc(float(agility) / 10.0)
+                                   if agility is not None else 0.0)
+                spec["lock"][b, slot] = (float(tackle_block_base or 0.0)
+                                         + _agility_fold)
+                spec["dodge"][b, slot] = (float(tackle_evade_base or 0.0)
+                                          + _agility_fold)
             enemy_inits.append(spec["initiative"][b, slot])
             kit = (touch.kit(int(monster.get("id") or 0), slots,
                              int(grade.get("grade") or 1)) if touch is not None else None)
@@ -2105,15 +2178,19 @@ def build(samples: int, seed: int, max_enemies: int = 4,
         # end-appends the 5-dim cell block; non-grid packs never stamp it.
         spec["cell_obs"] = np.ones((samples,), dtype=np.int32)
     if resolved_regime is not None:
-        # Tackle emission (w49-tackleemit): env's presence gate reads the
-        # FINAL [B, N] float32 stats `tackle_block`/`tackle_evade` off the
-        # spec (`initial_state` stamps state iff BOTH keys are present).
-        # Derived verbatim from the carried regime lock/dodge stamped in
-        # the loops above -- player slots carry the declared (or partial-
-        # regime) lock/dodge, enemy slots keep their unwritten carried
-        # 0.0. No grade derivation: monster tackleBlock/agility pricing
-        # is the separate formula-vs-Touch follow-up. Legacy regime=None
-        # packs never reach here: no keys, tackle OFF bit-identical.
+        # Tackle emission (w49-tackleemit, w52 enemy sourcing): env's
+        # presence gate reads the FINAL [B, N] float32 stats
+        # `tackle_block`/`tackle_evade` off the spec (`initial_state`
+        # stamps state iff BOTH keys are present). Derived verbatim from
+        # the lock/dodge stamped in the loops above -- player/ally slots
+        # carry the declared (or partial-regime) lock/dodge (BD sources
+        # no player agility, so no agility/10 fold is invented there),
+        # enemy slots carry their grade's tackleBlock/tackleEvade bases
+        # plus `trunc(agility/10)` to both stats (client
+        # script.js:61388, display script.js:48390; cache grades ship
+        # neither field and keep honest 0.0). Legacy regime=None packs
+        # never reach here: no sourced lock/dodge/agility exists on that
+        # path, so no keys are stamped and the gate stays OFF.
         spec["tackle_block"] = spec["lock"].astype(np.float32)
         spec["tackle_evade"] = spec["dodge"].astype(np.float32)
     data = {**tables, **spec, "_classes": np.asarray(meta_classes)}
