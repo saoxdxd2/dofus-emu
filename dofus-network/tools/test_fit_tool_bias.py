@@ -217,7 +217,12 @@ def test_the_shipped_sidecar_is_consistent() -> None:
     path = REPO_ROOT / "models" / "tool_policy.json"
     payload = json.loads(path.read_text(encoding="utf-8"))
     block = payload.get("tool_bias")
-    check("the shipped sidecar is still readable", payload["temperature"] == 0.25,
+    # Pinned to the shipped model's fitted calibration temperature. The 0.25
+    # pin dates from the model this test was written against (981143b); the
+    # retrain in dde3751 shipped a new ONNX + sidecar pair with T = 0.45
+    # (graph logit_scale = 1/0.45), so the pin moved with the model, not the
+    # other way round.
+    check("the shipped sidecar is still readable", payload["temperature"] == 0.45,
           str(payload.get("temperature")))
     if block:
         check("a shipped bias names post_scale units", block.get("units") == "post_scale",

@@ -8,7 +8,7 @@ already applies one (`tool_penalty`, subtracted from the logits).
 
 Units. The graph this scores through already carries the calibration scale
 (`ai/dedicated_policy.py` folds `logit_scale` = 1/T into the logits, and the
-shipped sidecar says T = 0.25, so every logit is multiplied by 4). The bias is
+shipped sidecar says T = 0.45, so every logit is multiplied by 1/T). The bias is
 therefore fitted in post-scale logit units and must be applied to the graph's own
 output unchanged. Dividing it by T -- the natural-looking move, since the vector
 "belongs to the softmax" -- would multiply it by four and overshoot the fitted
@@ -169,7 +169,7 @@ def bias_block(tools, costs, temperature: float, train_gain: float, delta,
     `units: post_scale` is the load-bearing field: it says the numbers are already
     in the exported graph's logits (scaled by 1/T), so a consumer applies them
     directly. A reader that divides by `temperature` on top would multiply the
-    bias by `graph_scale` again -- 4x for the shipped 0.25 -- which is the mistake
+    bias by `graph_scale` again -- 1/T, 2.22x for the shipped 0.45 -- which is the mistake
     this schema exists to make impossible to commit by accident.
     """
     delta = np.asarray(delta, dtype=np.float64)
