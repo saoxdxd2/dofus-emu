@@ -179,7 +179,15 @@ class ParityTests(unittest.TestCase):
         obs, glob, _ = observe(s2, tables, LEGACY_CFG)
         self.assertEqual(tuple(obs.shape), (1, 3, 40))
         self.assertEqual(tuple(glob.shape), (1, 9))
-        np.testing.assert_array_equal(
+        # The literals below were captured under a float64-promoting backend:
+        # the four spell log features are float32(log1p) / float64(log 301|61)
+        # there, while the gate's JAX (x64 off) keeps the division float32.
+        # The two differ by at most one float32 ulp (max 1.97e-08 here, and
+        # float32(pin) == actual for every differing entry), so obs/glob are
+        # compared to 1e-6 -- still ~1000x tighter than any semantic move
+        # (one damage point moves a log feature by ~3e-3). The state
+        # trajectory above stays exact assertEqual.
+        np.testing.assert_allclose(
             np.asarray(obs)[0, 0],
             np.asarray([1.0, 1.0, 1.0, 1.0, 1.0, 0.4166666567325592, 0.0, 0.0,
                         0.0, 0.0, 0.0, 0.0, 0.0, 0.4166666567325592,
@@ -187,15 +195,17 @@ class ParityTests(unittest.TestCase):
                         0.0, 0.267245443378041, 0.0, 1.6666666269302368,
                         0.0833333358168602, 1.0, 0.6889345843032159, 0.0, 0.0,
                         0.0, 0.30474372950996303, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
-                        0.0, 0.0, 0.0, 0.0]))
+                        0.0, 0.0, 0.0, 0.0]),
+            rtol=1e-6, atol=1e-6)
         # Their mean hp_ratio reads effective ceilings under erosion:
         # actor 1 took 20 damage (eroded 2, eff 98) -> 40/98, actor 2
         # untouched at 60/100; (0.40816328 + 0.6) / 2.
-        np.testing.assert_array_equal(
+        np.testing.assert_allclose(
             np.asarray(glob)[0],
             np.asarray([1.0, 1.0, 0.0625, 1.0, 0.504081666469574,
                         0.4166666567325592,
-                        0.4166666567325592, 1.0, 0.0]))
+                        0.4166666567325592, 1.0, 0.0]),
+            rtol=1e-6, atol=1e-6)
 
     def test_a_zero_rule_column_plays_out_the_same_fight(self):
         # The contract states absent == all zeros == old fight. A board that carries the
