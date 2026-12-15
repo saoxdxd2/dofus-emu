@@ -1003,6 +1003,11 @@ namespace DofusFarm.UI
 
             if (refreshMs > 0) _syncTimer.Start();
 
+            // SafeUi drops work until the handle exists; force one rebuild
+            // as soon as it is created so a cold-start refresh dispatched
+            // pre-handle is retried immediately, not only on a later tick.
+            HandleCreated += delegate { RefreshGrid(true); };
+
 
 
             RefreshDofusVersion(false);
@@ -2839,7 +2844,10 @@ namespace DofusFarm.UI
 
                     if (!forceRedraw && string.Equals(newSig, _lastStateSignature, StringComparison.Ordinal)) return;
 
-                    _lastStateSignature = newSig;
+                    // Assigned inside the SafeInvoke delegate below, only after
+                    // rows are built: pre-handle the dispatch is dropped, so
+                    // burning the signature here would suppress every later
+                    // timer tick for this state.
 
 
 
@@ -3006,6 +3014,26 @@ namespace DofusFarm.UI
 
 
 
+                                    SetCellValue(row, 8, "AI");
+
+
+
+                                    SetCellValue(row, 9, "Edit");
+
+
+
+                                    SetCellValue(row, 10, "Clone");
+
+
+
+                                    SetCellValue(row, 11, "Reset");
+
+
+
+                                    SetCellValue(row, 12, "Delete");
+
+
+
                                 }
 
 
@@ -3026,7 +3054,7 @@ namespace DofusFarm.UI
 
 
 
-                                        "Edit", "Clone", "Reset", "Delete");
+                                        "AI", "Edit", "Clone", "Reset", "Delete");
 
 
 
@@ -3099,9 +3127,11 @@ namespace DofusFarm.UI
 
                             _lblActiveBadge.ForeColor = runningCount > 0 ? ColGreen : ColMuted;
 
+                            _lastStateSignature = newSig;
+
                         }
 
-                        finally { _grid.ResumeLayout(); }
+                        finally { _grid.ResumeLayout(); _grid.Invalidate(); }
 
                     });
 
