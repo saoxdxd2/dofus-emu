@@ -73,9 +73,20 @@ class SelfDamageElemTests(unittest.TestCase):
     def test_amounts_vector_prices_per_element_then_sums(self):
         # (a) Two nonzero elements, each floored against its own power slot
         # (target/exec-caster row) and the caster's own resistance:
-        #   earth: floor(10 * (100+100)/100 * (100-50)/100) = 10
+        #   earth: floor(10 * (100+100)/100 * (100-35)/100) = 13
         #   fire:  floor(10 * (100+0)/100   * (100-25)/100) = 7
-        # Total 17 off the caster; the target takes no normal damage.
+        # Total 20 off the caster; the target takes no normal damage.
+        # Pin re-baselined (w51-fix-selfelem): actor 0 on this allies=1
+        # board is the player side (`team_of`, env.py:909), and the
+        # self-damage victim is the caster itself, so the Touch player
+        # resist cap applies (`self_player` -> `_elem_total`,
+        # env.py:6139/8667): its earth resist 50 caps at
+        # MAX_PLAYER_RESIST=35 (env.py:4718, bf31490; client staged
+        # order script.js L87093 `l = max(MAX_RESISTANCE, l)` for
+        # FIGHT_CHARACTER_TYPE actors, Touch value 35 per
+        # test_damageorder). The 50->35 correction re-pinned the
+        # damageorder/env_mechanics pins but missed this fixture,
+        # whose resist-50 input had passed under the old cap-50.
         amounts = np.zeros((1, 2, 2, 5), dtype=np.float32)
         amounts[0, 0, 0] = [0.0, 10.0, 10.0, 0.0, 0.0]
         tables = _tables(
@@ -90,7 +101,7 @@ class SelfDamageElemTests(unittest.TestCase):
         for sequential in (False, True):
             with self.subTest(sequential=sequential):
                 hp = _run(tables, power, res, sequential=sequential)
-                self.assertEqual([83.0, 100.0], hp.tolist())
+                self.assertEqual([80.0, 100.0], hp.tolist())
 
     def test_scalar_index_table_matches_amounts(self):
         # (b) Legacy [1, N, S] scalar-index emission (fire = 2) expands to
