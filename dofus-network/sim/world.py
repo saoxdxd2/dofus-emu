@@ -45,6 +45,93 @@ def _load(name: str) -> Any:
         return json.load(fh)
 
 
+def _load_quest_rows() -> List[Dict[str, Any]]:
+    """Quest rows in the DofusDB cache shape World and the planner read.
+
+    `data/cache/quests_full.json` was deleted with the rest of the runtime
+    cache (8b4bb87) while both loaders still read it, so a clean checkout
+    silently built an empty world: `_load` falls back to `[]` and the
+    planner's shared table to `{}`. The committed game-graph export
+    (`data/game_graph/quest_graph.jsonl`, 3,552 quests / 11,068 objectives)
+    carries no `level_min` or `start_position`, so the fallback derives
+    `level_min` from the first step's `optimal_level` and leaves the start
+    empty; the canonical cache, when present, is used verbatim.
+    """
+    raw = _load("quests_full.json")
+    if raw:
+        return raw
+    path = REPO_ROOT / "data" / "game_graph" / "quest_graph.jsonl"
+    if not path.exists():
+        return []
+    rows: List[Dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            quest = json.loads(line)
+        except ValueError:
+            continue
+        steps = []
+        for step in quest.get("steps") or []:
+            objectives = []
+            for obj in step.get("objectives") or []:
+                params = obj.get("params")
+                if isinstance(params, list):
+                    params = {"parameter%d" % i: v for i, v in enumerate(params)}
+                elif not isinstance(params, dict):
+                    params = {}
+                objectives.append({
+                    "id": obj.get("objective_id", obj.get("id")),
+                    "type_id": obj.get("type_id", obj.get("type")),
+                    "map_id": obj.get("map_id") or 0,
+                    "params": params,
+                })
+            steps.append({
+                "id": step.get("step_id", step.get("id")),
+                "optimal_level": step.get("optimal_level"),
+                "objectives": objectives,
+            })
+        if not steps:
+            continue
+        qid = quest.get("quest_id", quest.get("id"))
+        if qid is None:
+            continue
+        try:
+            level_min = int(steps[0].get("optimal_level") or 1)
+        except (TypeError, ValueError):
+            level_min = 1
+        rows.append({
+            "id": int(qid),
+            "name": {"en": quest.get("name_id") or str(qid)},
+            "level_min": level_min,
+            "start_position": [],
+            "steps": steps,
+        })
+    return rows
+
+
+def planner_quest_table() -> Dict[int, Dict[str, Any]]:
+    """The planner-shaped quest table for the sim, from the same rows World uses.
+
+    The planner loads `quests_full.json` itself (`agent.planner_utils`) and
+    gets `{}` on a clean checkout, so sim harnesses inject this table when
+    theirs is empty — otherwise the `_client_quests` seed in rollout/run is
+    built from an empty curriculum and `choose()` returns None at step 0.
+    Rows are parsed fresh here, never shared with a World's steps.
+    """
+    table: Dict[int, Dict[str, Any]] = {}
+    for q in _load_quest_rows():
+        if not q.get("steps"):
+            continue
+        try:
+            qid = int(q["id"])
+            level_min = int(q.get("level_min") or 1)
+        except (KeyError, TypeError, ValueError):
+            continue
+        table[qid] = {"id": qid, "level_min": level_min, "steps": q["steps"]}
+    return table
+
+
 _MAP_GRAPH: Optional[Dict[int, Dict[str, Any]]] = None
 
 
@@ -110,7 +197,7 @@ class World:
         # with real tracker history instead of synthetic obs shapes.
         self.spawn_delay = int(spawn_delay or 0)
         self._spawn_seen: Dict[Tuple[int, Any], int] = {}
-        raw = _load("quests_full.json")
+        raw = _load_quest_rows()
         if kb_limit:
             raw = raw[:kb_limit]
         self.quests: Dict[int, Quest] = {}

@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from sim.world import World  # noqa: E402
+from sim.world import World, planner_quest_table  # noqa: E402
 
 GOALS = ["do all the quests"]
 
@@ -141,6 +141,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         # The symbolic world *is* the client here, and it offers these quests. The
         # live G31 guard refuses any id the client never reported; without this seed
         # every sim run ends at step 0, which reads as a broken planner.
+        if not policy.quests:
+            # Clean checkout: the planner's own cache table is empty (see
+            # sim.world.planner_quest_table), so the seed below would be
+            # built from an empty curriculum and choose() would return None.
+            policy.quests = planner_quest_table()
         policy._client_quests |= set(policy._curriculum(args.level))
 
     score = run(policy, args.level, args.steps, args.seed, args.verbose, args.noise,
