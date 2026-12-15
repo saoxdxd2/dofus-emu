@@ -144,7 +144,9 @@ client/archives/
 
 # Runtime data + model weights + trajectories: keep on disk, not in Git.
 # These are read from the working tree; nothing checks git-tracked-ness.
-dofus-network/data/maps/
+# (no trailing slash on data/maps: the gate symlinks that dir into linked
+# worktrees, and a dir-only pattern does not match a symlink-to-dir.)
+dofus-network/data/maps
 dofus-network/trajectories/
 dofus-network/models/*
 !dofus-network/models/tool_policy.onnx

@@ -40,6 +40,82 @@ PY="${PYTHON:-python3}"
 : "${XLA_FLAGS:=--xla_cpu_multi_thread_eigen=false}"; export XLA_FLAGS
 : "${PYTHONUNBUFFERED:=1}"; export PYTHONUNBUFFERED
 
+# --- ensure-maps: parity with ensure_maps() in tools/gate.py ---
+# data/maps is gitignored (2697 files, main checkout only), so a fresh
+# linked worktree has none and suites FileNotFoundError on
+# data/maps/100139008.json. If missing here but present in $DOFUS_MAPS_DIR
+# or the main checkout (git-common-dir's parent; fallback: the
+# .worktrees/<id> layout), symlink the dir in. Read-only share: no gate
+# suite writes into data/maps (grep-verified; only explicit non-gate
+# tools do). Existing target (real dir, working symlink) untouched; a
+# broken symlink is removed and re-provisioned. A relative
+# $DOFUS_MAPS_DIR is absolutized first (ln -s would otherwise store it
+# verbatim, to be resolved from the link's dir -- a broken link).
+# Absent everywhere, suites fail as before.
+ensure_maps() {
+  local network_dir repo_root target sentinel source common main_root env_dir
+  network_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  repo_root="$(dirname "$network_dir")"
+  target="$network_dir/data/maps"
+  sentinel="$target/100139008.json"
+  if [ -f "$sentinel" ]; then
+    return 0
+  fi
+  if [ -L "$target" ] && [ ! -e "$target" ]; then
+    # Broken symlink (e.g. a verbatim relative $DOFUS_MAPS_DIR stored by
+    # an older version): remove the link only -- never a real dir/file --
+    # and fall through to re-provision.
+    printf '[run_pytest_heavy] %s is a broken symlink; removing it and re-provisioning\n' "$target" >&2
+    rm -f "$target"
+  elif [ -e "$target" ] || [ -L "$target" ]; then
+    printf '[run_pytest_heavy] %s exists but %s is missing; leaving it untouched\n' "$target" "$sentinel" >&2
+    return 0
+  fi
+  source=""
+  if [ -n "${DOFUS_MAPS_DIR:-}" ]; then
+    env_dir="${DOFUS_MAPS_DIR}"
+    case "$env_dir" in
+      "~/"*) env_dir="${HOME:-}/${env_dir#"~/"}" ;;
+      "~") env_dir="${HOME:-}" ;;
+    esac
+    if [ -f "$env_dir/100139008.json" ]; then
+      source="$(cd "$env_dir" 2>/dev/null && pwd)"
+    fi
+  fi
+  if [ -z "$source" ]; then
+    common="$(git -C "$network_dir" rev-parse --git-common-dir 2>/dev/null)"
+    case "$common" in
+      "") ;;
+      /*) ;;
+      *) common="$network_dir/$common" ;;
+    esac
+    if [ -n "$common" ] && [ "$(basename "$common")" = ".git" ]; then
+      main_root="$(dirname "$common")"
+      if [ "$main_root" != "$repo_root" ] && [ -f "$main_root/dofus-network/data/maps/100139008.json" ]; then
+        source="$main_root/dofus-network/data/maps"
+      fi
+    fi
+    if [ -z "$source" ] && [ "$(basename "$(dirname "$repo_root")")" = ".worktrees" ]; then
+      main_root="$(dirname "$(dirname "$repo_root")")"
+      if [ -f "$main_root/dofus-network/data/maps/100139008.json" ]; then
+        source="$main_root/dofus-network/data/maps"
+      fi
+    fi
+  fi
+  if [ -z "$source" ]; then
+    printf '[run_pytest_heavy] data/maps missing here and absent from $DOFUS_MAPS_DIR and the main checkout; suites that need 100139008.json will fail FileNotFoundError as before\n' >&2
+    return 0
+  fi
+  mkdir -p "$(dirname "$target")"
+  if ln -s "$source" "$target"; then
+    printf '[run_pytest_heavy] data/maps missing in this checkout; symlinked %s -> %s (read-only share, gitignored)\n' "$target" "$source" >&2
+  else
+    printf '[run_pytest_heavy] ERROR: could not symlink %s -> %s\n' "$target" "$source" >&2
+  fi
+  return 0
+}
+ensure_maps
+
 ARGS=("$@")
 has_plugin=0
 for arg in "${ARGS[@]}"; do
