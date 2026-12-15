@@ -47,10 +47,13 @@ PY="${PYTHON:-python3}"
 # or the main checkout (git-common-dir's parent; fallback: the
 # .worktrees/<id> layout), symlink the dir in. Read-only share: no gate
 # suite writes into data/maps (grep-verified; only explicit non-gate
-# tools do). Existing target (real dir, symlink, anything) untouched;
-# absent everywhere, suites fail as before.
+# tools do). Existing target (real dir, working symlink) untouched; a
+# broken symlink is removed and re-provisioned. A relative
+# $DOFUS_MAPS_DIR is absolutized first (ln -s would otherwise store it
+# verbatim, to be resolved from the link's dir -- a broken link).
+# Absent everywhere, suites fail as before.
 ensure_maps() {
-  local network_dir repo_root target sentinel source common main_root
+  local network_dir repo_root target sentinel source common main_root env_dir
   network_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
   repo_root="$(dirname "$network_dir")"
   target="$network_dir/data/maps"
@@ -58,14 +61,28 @@ ensure_maps() {
   if [ -f "$sentinel" ]; then
     return 0
   fi
-  if [ -e "$target" ] || [ -L "$target" ]; then
+  if [ -L "$target" ] && [ ! -e "$target" ]; then
+    # Broken symlink (e.g. a verbatim relative $DOFUS_MAPS_DIR stored by
+    # an older version): remove the link only -- never a real dir/file --
+    # and fall through to re-provision.
+    printf '[run_pytest_heavy] %s is a broken symlink; removing it and re-provisioning\n' "$target" >&2
+    rm -f "$target"
+  elif [ -e "$target" ] || [ -L "$target" ]; then
     printf '[run_pytest_heavy] %s exists but %s is missing; leaving it untouched\n' "$target" "$sentinel" >&2
     return 0
   fi
   source=""
-  if [ -n "${DOFUS_MAPS_DIR:-}" ] && [ -f "$DOFUS_MAPS_DIR/100139008.json" ]; then
-    source="$DOFUS_MAPS_DIR"
-  else
+  if [ -n "${DOFUS_MAPS_DIR:-}" ]; then
+    env_dir="${DOFUS_MAPS_DIR}"
+    case "$env_dir" in
+      "~/"*) env_dir="${HOME:-}/${env_dir#"~/"}" ;;
+      "~") env_dir="${HOME:-}" ;;
+    esac
+    if [ -f "$env_dir/100139008.json" ]; then
+      source="$(cd "$env_dir" 2>/dev/null && pwd)"
+    fi
+  fi
+  if [ -z "$source" ]; then
     common="$(git -C "$network_dir" rev-parse --git-common-dir 2>/dev/null)"
     case "$common" in
       "") ;;
