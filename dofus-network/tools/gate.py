@@ -120,6 +120,96 @@ TRAINING_SUITES = {
 }
 
 
+MAPS_DIR = ROOT / "data" / "maps"
+MAPS_SENTINEL = "100139008.json"
+
+
+def _main_checkout_maps_dir():
+    """``data/maps`` in the main checkout, or None.
+
+    ``data/maps`` is gitignored (2697 files live only in the main checkout),
+    so a linked worktree starts without it. The main checkout is derived
+    from ``git rev-parse --git-common-dir``: in a linked worktree that is
+    ``<main>/.git``, whose parent is the main checkout root (in the main
+    checkout itself it resolves to this checkout, which is skipped).
+    Fallback: the ``.worktrees/<id>`` layout, two parents above this root.
+    """
+    repo_root = ROOT.parent
+    candidates = []
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--git-common-dir"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        proc = None
+    if proc is not None and proc.returncode == 0:
+        common = Path(proc.stdout.strip())
+        if not common.is_absolute():
+            common = ROOT / common
+        if common.name == ".git":
+            candidates.append(common.parent)
+    if repo_root.parent.name == ".worktrees":
+        candidates.append(repo_root.parent.parent)
+    seen = set()
+    for root in candidates:
+        if root in seen or root == repo_root:
+            continue
+        seen.add(root)
+        maps = root / "dofus-network" / "data" / "maps"
+        if (maps / MAPS_SENTINEL).is_file():
+            return maps.resolve()
+    return None
+
+
+def ensure_maps():
+    """Symlink ``data/maps`` from the main checkout when this checkout lacks it.
+
+    A fresh worktree has no ``data/maps`` (gitignored, root-checkout only)
+    and every suite that reads ``data/maps/100139008.json`` dies with
+    FileNotFoundError. When the sentinel map is missing here but present in
+    ``$DOFUS_MAPS_DIR`` or the main checkout, link the directory in: a
+    read-only share, since no gate suite writes into ``data/maps``
+    (grep-verified; the only writers are explicit non-gate tools), the
+    link itself is gitignored, and an existing target -- real dir,
+    symlink, anything -- is never overwritten. Absent everywhere, nothing
+    is fabricated: the suites fail exactly as before. Returns the maps
+    dir when present (linked or not), else None.
+    """
+    sentinel = MAPS_DIR / MAPS_SENTINEL
+    if sentinel.is_file():
+        return MAPS_DIR
+    if MAPS_DIR.is_symlink() or MAPS_DIR.exists():
+        print("[gate] %s exists but %s is missing; leaving it untouched "
+              "(never overwriting an existing data/maps)" % (MAPS_DIR, MAPS_SENTINEL))
+        return None
+    source = None
+    env_dir = os.environ.get("DOFUS_MAPS_DIR")
+    if env_dir:
+        candidate = Path(env_dir).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path.cwd() / candidate
+        if (candidate / MAPS_SENTINEL).is_file():
+            source = candidate.resolve()
+    if source is None:
+        source = _main_checkout_maps_dir()
+    if source is None:
+        print("[gate] data/maps missing in this checkout and absent from "
+              "$DOFUS_MAPS_DIR and the main checkout; suites that need %s "
+              "will fail FileNotFoundError as before" % MAPS_SENTINEL)
+        return None
+    try:
+        MAPS_DIR.parent.mkdir(parents=True, exist_ok=True)
+        MAPS_DIR.symlink_to(source, target_is_directory=True)
+    except OSError as exc:
+        print("[gate] could not symlink %s -> %s (%s)" % (MAPS_DIR, source, exc))
+        return MAPS_DIR if sentinel.is_file() else None
+    print("[gate] data/maps missing in this checkout; symlinked %s -> %s "
+          "(read-only share of the main checkout's gitignored maps; "
+          "$DOFUS_MAPS_DIR overrides the source)" % (MAPS_DIR, source))
+    return MAPS_DIR
+
+
 def missing_optional(output):
     """Name of the optional dependency whose absence caused this failure."""
     for name in OPTIONAL_IMPORTS:
@@ -376,6 +466,12 @@ def main(argv=None):
         print("\n%d step(s), %d training suite(s) skipped" % (
             len(steps), len(skipped_training)))
         return 0
+
+    # Provision the gitignored map corpus before any suite runs (see
+    # ensure_maps): a fresh worktree has no data/maps and the suites that
+    # read 100139008.json would all FileNotFoundError. After --list, so
+    # listing stays a pure, side-effect-free query.
+    ensure_maps()
 
     results, failures, blocked, advisory_failed = [], [], [], []
     started = time.time()
