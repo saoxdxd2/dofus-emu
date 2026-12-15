@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
@@ -26,6 +27,13 @@ namespace DofusFarm.Engine
         private int _closedNotified;
         private int _evalSeq;
         private volatile int _oauthDebugPort;
+        // The tab that holds the authorize session (set by the OpenOAuthWindow
+        // poll / TryPollBrowserUrl when the ankama-guest flow tab is seen).
+        // The authorization code is bound to that browser session, so the
+        // POST /token fetch must run in exactly this tab (same DevTools wsUrl).
+        private volatile string _oauthAuthorizingWsUrl;
+        private volatile string _oauthAuthorizingTabId;
+        private volatile string _oauthAuthorizingTabUrl;
         private readonly ConcurrentDictionary<int, TaskCompletionSource<string>> _pendingEvals = new ConcurrentDictionary<int, TaskCompletionSource<string>>();
 
         public string InstanceId { get { return _options.InstanceId; } }
@@ -183,14 +191,36 @@ namespace DofusFarm.Engine
             if (!string.IsNullOrEmpty(_options.InstanceId)) query["instance"] = _options.InstanceId;
             int relayPort = _options.ProxyPort >= 1 && _options.ProxyPort <= 65535 ? _options.ProxyPort : 0;
             query["relayPort"] = relayPort.ToString(CultureInfo.InvariantCulture);
-            // The Linux launcher has no APK metadata resolver, and the shipped
-            // build reports 1.75.0, which the live servers reject with
-            // INCOMPATIBLE_APP_VERSION. standalone.html feeds this param into
-            // window.appInfo.version, the value the login handshake advertises.
-            if (string.IsNullOrEmpty(query["appVersion"]))
-                query["appVersion"] = string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DOFUS_APP_VERSION"))
-                    ? "4.0.0"
-                    : Environment.GetEnvironmentVariable("DOFUS_APP_VERSION");
+            // Version authority: no compiled-in/fake literals here (the old
+            // appVersion=4.0.0 fallback and the shipped 1.75.0 build both drew
+            // INCOMPATIBLE_APP_VERSION). appVersion comes from the resolver
+            // cache refreshed at startup (DynamicVersionResolver tiers: fresh
+            // cache, then the live store query; the cache's buildVersion is in
+            // turn re-synced from the live-manifest adoption by
+            // ClientBundle.EnsureUpToDate, which Start() already ran before
+            // ThreadMain). buildVersion comes from the served script.js bytes
+            // themselves (ClientBundle.ServedBuildVersion) — the same bytes
+            // that assign window.buildVersion at page load, so host and page
+            // cannot disagree. standalone.html feeds both params into
+            // window.appInfo, the values the login handshake advertises.
+            // When a source resolves nothing, the param is omitted (the page
+            // then falls back to null) rather than sending a fabricated one;
+            // ResolveAuthIdentity logs the warning.
+            DofusVersionInfo identity = null;
+            try { identity = DynamicVersionResolver.ResolveAuthIdentity(null, Log); }
+            catch (Exception ex) { Log("version resolve error: " + ex.Message); }
+            if (string.IsNullOrEmpty(query["appVersion"]) && identity != null
+                && !string.IsNullOrEmpty(identity.AppVersion))
+                query["appVersion"] = identity.AppVersion;
+            if (string.IsNullOrEmpty(query["buildVersion"]))
+            {
+                string servedBuild = ClientBundle.ServedBuildVersion();
+                if (string.IsNullOrEmpty(servedBuild) && identity != null) servedBuild = identity.BuildVersion;
+                if (!string.IsNullOrEmpty(servedBuild)) query["buildVersion"] = servedBuild;
+            }
+            if (string.IsNullOrEmpty(query["versionCode"]) && identity != null
+                && !string.IsNullOrEmpty(identity.VersionCode))
+                query["versionCode"] = identity.VersionCode;
             uri.Query = query.ToString();
             return uri.Uri.AbsoluteUri;
         }
@@ -426,6 +456,11 @@ namespace DofusFarm.Engine
                 OAuthFlowGate.Wait();
                 try
                 {
+                    // Fresh flow, fresh browser: forget the previous flow's tab.
+                    _oauthAuthorizingWsUrl = null;
+                    _oauthAuthorizingTabId = null;
+                    _oauthAuthorizingTabUrl = null;
+                    _oauthDebugPort = 0;
                     string callbackDir = System.IO.Path.Combine(PlatformPaths.AppDataRoot, "oauth");
                     string cbFile = System.IO.Path.Combine(callbackDir, "callback.txt");
                     try { System.IO.Directory.CreateDirectory(callbackDir); } catch { }
@@ -489,6 +524,12 @@ namespace DofusFarm.Engine
                         for (int i = 0; i < 360; i++) // up to 3 minutes for a human to pass the check
                         {
                             Thread.Sleep(500);
+
+                            // Pin the authorize-flow tab (same wsUrl that will
+                            // carry the code) while it is still on the
+                            // ankama-guest URL, before redirects move it to
+                            // login-authorized / dofustouch://.
+                            if (debugPort > 0) CaptureAuthorizingTab(debugPort, oauthUrl);
 
                             string url = null;
 
@@ -606,34 +647,116 @@ namespace DofusFarm.Engine
             return null;
         }
 
-        /// <summary>Read the DevTools tab list and return a login-authorized URL carrying a code.</summary>
-        private string TryPollBrowserUrl(int port)
+        private sealed class DevToolsTab
         {
+            public string Id;
+            public string Url;
+            public string WsUrl;
+        }
+
+        private static List<DevToolsTab> ListDevToolsTabs(int port)
+        {
+            var tabs = new List<DevToolsTab>();
             try
             {
                 using (var wc = new System.Net.WebClient())
                 {
                     wc.Proxy = null;
                     string json = wc.DownloadString("http://127.0.0.1:" + port + "/json/list");
-                    if (string.IsNullOrEmpty(json)) return null;
+                    if (string.IsNullOrEmpty(json)) return tabs;
                     using (var doc = System.Text.Json.JsonDocument.Parse(json))
                     {
+                        if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Array) return tabs;
                         foreach (var tab in doc.RootElement.EnumerateArray())
                         {
-                            if (!tab.TryGetProperty("url", out var u) ||
-                                u.ValueKind != System.Text.Json.JsonValueKind.String) continue;
-                            string s = u.GetString() ?? "";
-                            if (s.IndexOf("code=", StringComparison.Ordinal) < 0) continue;
-                            if (s.IndexOf("login-authorized", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                s.StartsWith("dofustouch://authorized", StringComparison.OrdinalIgnoreCase))
-                            {
-                                return s;
-                            }
+                            string id = tab.TryGetProperty("id", out var ip) &&
+                                ip.ValueKind == System.Text.Json.JsonValueKind.String ? ip.GetString() : null;
+                            string url = tab.TryGetProperty("url", out var up) &&
+                                up.ValueKind == System.Text.Json.JsonValueKind.String ? up.GetString() ?? "" : "";
+                            string ws = tab.TryGetProperty("webSocketDebuggerUrl", out var wp) &&
+                                wp.ValueKind == System.Text.Json.JsonValueKind.String ? wp.GetString() : null;
+                            if (!string.IsNullOrEmpty(ws)) tabs.Add(new DevToolsTab { Id = id, Url = url, WsUrl = ws });
                         }
                     }
                 }
             }
             catch { }
+            return tabs;
+        }
+
+        private void NoteAuthorizingTab(DevToolsTab tab)
+        {
+            if (tab == null || string.IsNullOrEmpty(tab.WsUrl)) return;
+            _oauthAuthorizingWsUrl = tab.WsUrl;
+            _oauthAuthorizingTabId = tab.Id;
+            _oauthAuthorizingTabUrl = tab.Url;
+        }
+
+        private static bool IsCodeTabUrl(string url)
+        {
+            return !string.IsNullOrEmpty(url)
+                && url.IndexOf("code=", StringComparison.Ordinal) >= 0
+                && (url.IndexOf("login-authorized", StringComparison.OrdinalIgnoreCase) >= 0
+                    || url.StartsWith("dofustouch://authorized", StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>
+        /// Pin the tab carrying this authorize flow: the recorded tab while it
+        /// still exists (its URL moves through the flow), else the tab now
+        /// carrying the code, else the tab on the original oauthUrl (or its
+        /// ankama-guest/auth-login predecessor), else any auth.ankama.com tab
+        /// in this dedicated browser. Never records an unrelated tab.
+        /// </summary>
+        private void CaptureAuthorizingTab(int port, string oauthUrl)
+        {
+            var tabs = ListDevToolsTabs(port);
+            if (tabs.Count == 0) return;
+            string prefix = null;
+            if (!string.IsNullOrEmpty(oauthUrl))
+            {
+                int q = oauthUrl.IndexOf('?');
+                prefix = q >= 0 ? oauthUrl.Substring(0, q) : oauthUrl;
+            }
+            DevToolsTab chosen = null;
+            foreach (var tab in tabs)
+            {
+                if (!string.IsNullOrEmpty(_oauthAuthorizingTabId) && _oauthAuthorizingTabId == tab.Id) { chosen = tab; break; }
+            }
+            if (chosen == null)
+            {
+                foreach (var tab in tabs)
+                {
+                    if (!string.IsNullOrEmpty(_oauthAuthorizingWsUrl) && _oauthAuthorizingWsUrl == tab.WsUrl) { chosen = tab; break; }
+                }
+            }
+            if (chosen == null)
+                foreach (var tab in tabs) if (IsCodeTabUrl(tab.Url)) { chosen = tab; break; }
+            if (chosen == null && !string.IsNullOrEmpty(prefix))
+                foreach (var tab in tabs)
+                    if (!string.IsNullOrEmpty(tab.Url) && tab.Url.StartsWith(prefix, StringComparison.Ordinal)) { chosen = tab; break; }
+            if (chosen == null)
+                foreach (var tab in tabs)
+                    if (tab.Url != null && (tab.Url.IndexOf("ankama-guest", StringComparison.OrdinalIgnoreCase) >= 0
+                        || tab.Url.IndexOf("auth.ankama.com/login", StringComparison.OrdinalIgnoreCase) >= 0
+                        || tab.Url.IndexOf("login-authorized", StringComparison.OrdinalIgnoreCase) >= 0)) { chosen = tab; break; }
+            if (chosen == null)
+                foreach (var tab in tabs)
+                    if (tab.Url != null && tab.Url.IndexOf("auth.ankama.com", StringComparison.OrdinalIgnoreCase) >= 0) { chosen = tab; break; }
+            if (chosen != null) NoteAuthorizingTab(chosen);
+        }
+
+        /// <summary>Read the DevTools tab list and return a login-authorized URL carrying a code.</summary>
+        private string TryPollBrowserUrl(int port)
+        {
+            foreach (var tab in ListDevToolsTabs(port))
+            {
+                if (IsCodeTabUrl(tab.Url))
+                {
+                    // This tab issued the code; it is the authorizing tab.
+                    NoteAuthorizingTab(tab);
+                    return tab.Url;
+                }
+            }
             return null;
         }
 
@@ -691,50 +814,66 @@ namespace DofusFarm.Engine
             ClientWebSocket ws = null;
             try
             {
+                // Select the tab that holds the authorize session, by wsUrl:
+                // (1) the tab recorded when the ankama-guest flow was seen
+                // (CaptureAuthorizingTab / TryPollBrowserUrl), verified still
+                // present in this dedicated browser; (2) the tab now carrying
+                // the code (login-authorized / dofustouch://authorized?code=);
+                // (3) a tab still on the authorize flow (ankama-guest /
+                // auth.ankama.com/login / login-authorized); (4) any other
+                // auth.ankama.com tab in this per-flow browser. The pre-fix
+                // code fell back to ANY tab and, on a miss, opened a NEW
+                // auth.ankama.com tab — a different session from the one that
+                // issued the (session-bound) code, hence
+                // AnkamaAuthorizationNotFound even inside the chromium
+                // exchange. On a miss we now give up (callers fall back) and
+                // NEVER open a new tab; a surviving authorizing tab whose URL
+                // has moved off auth.ankama.com is navigated/reused below.
                 string wsUrl = null;
+                string tabUrl = null;
                 for (int attempt = 0; attempt < 3 && string.IsNullOrEmpty(wsUrl); attempt++)
                 {
-                    try
+                    var tabs = ListDevToolsTabs(port);
+                    DevToolsTab chosen = null;
+                    foreach (var tab in tabs)
                     {
-                        using (var wc = new System.Net.WebClient())
+                        if (!string.IsNullOrEmpty(_oauthAuthorizingTabId) && _oauthAuthorizingTabId == tab.Id) { chosen = tab; break; }
+                    }
+                    if (chosen == null)
+                    {
+                        foreach (var tab in tabs)
                         {
-                            wc.Proxy = null;
-                            string json = wc.DownloadString("http://127.0.0.1:" + port + "/json/list");
-                            using (var doc = System.Text.Json.JsonDocument.Parse(json))
-                            {
-                                foreach (var tab in doc.RootElement.EnumerateArray())
-                                {
-                                    if (!tab.TryGetProperty("webSocketDebuggerUrl", out var w) ||
-                                        w.ValueKind != System.Text.Json.JsonValueKind.String) continue;
-                                    string u = tab.TryGetProperty("url", out var up) &&
-                                        up.ValueKind == System.Text.Json.JsonValueKind.String ? up.GetString() ?? "" : "";
-                                    if (u.IndexOf("auth.ankama.com", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                                        u.IndexOf("dofustouch", StringComparison.OrdinalIgnoreCase) < 0)
-                                    {
-                                        wsUrl = w.GetString();
-                                        break;
-                                    }
-                                    if (string.IsNullOrEmpty(wsUrl)) wsUrl = w.GetString();
-                                }
-                            }
+                            if (!string.IsNullOrEmpty(_oauthAuthorizingWsUrl) && _oauthAuthorizingWsUrl == tab.WsUrl) { chosen = tab; break; }
                         }
                     }
-                    catch { }
-                    if (string.IsNullOrEmpty(wsUrl) && attempt == 0)
+                    if (chosen == null)
+                        foreach (var tab in tabs) if (IsCodeTabUrl(tab.Url)) { chosen = tab; break; }
+                    if (chosen == null)
+                        foreach (var tab in tabs)
+                            if (tab.Url != null && (tab.Url.IndexOf("ankama-guest", StringComparison.OrdinalIgnoreCase) >= 0
+                                || tab.Url.IndexOf("auth.ankama.com/login", StringComparison.OrdinalIgnoreCase) >= 0
+                                || tab.Url.IndexOf("login-authorized", StringComparison.OrdinalIgnoreCase) >= 0)) { chosen = tab; break; }
+                    if (chosen == null)
+                        foreach (var tab in tabs)
+                            if (tab.Url != null && tab.Url.IndexOf("auth.ankama.com", StringComparison.OrdinalIgnoreCase) >= 0) { chosen = tab; break; }
+                    if (chosen != null)
                     {
-                        try
-                        {
-                            using (var wc = new System.Net.WebClient())
-                            {
-                                wc.Proxy = null;
-                                wc.DownloadString("http://127.0.0.1:" + port + "/json/new?https://auth.ankama.com/");
-                            }
-                            Thread.Sleep(2500);
-                        }
-                        catch { }
+                        wsUrl = chosen.WsUrl;
+                        tabUrl = chosen.Url;
+                        NoteAuthorizingTab(chosen);
                     }
+                    if (string.IsNullOrEmpty(wsUrl) && attempt < 2) Thread.Sleep(500);
                 }
-                if (string.IsNullOrEmpty(wsUrl)) return false;
+                if (string.IsNullOrEmpty(wsUrl))
+                {
+                    Log("oauth chromium exchange: no authorizing tab found on port " + port
+                        + " (recorded ws=" + (_oauthAuthorizingWsUrl ?? "none")
+                        + " url=" + PlatformPaths.UrlForLog(_oauthAuthorizingTabUrl ?? "none")
+                        + "); not opening a new auth tab");
+                    return false;
+                }
+                Log("oauth chromium exchange: selected authorizing tab ws=" + wsUrl
+                    + " url=" + PlatformPaths.UrlForLog(tabUrl ?? ""));
 
                 string expr =
                     "(async()=>{try{" +
@@ -744,57 +883,72 @@ namespace DofusFarm.Engine
                     "const r=await fetch('https://auth.ankama.com/token',{method:'POST',credentials:'include'," +
                     "headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b.toString()});" +
                     "const t=await r.text();" +
-                    "return JSON.stringify({status:r.status,body:t});" +
-                    "}catch(e){return JSON.stringify({status:0,error:String(e)});}})()";
-                string request = "{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":" + JsonQuote(expr) + ",\"awaitPromise\":true,\"returnByValue\":true}}";
+                    "return JSON.stringify({status:r.status,body:t,href:location.href,cookieLen:(document.cookie||'').length});" +
+                    "}catch(e){return JSON.stringify({status:0,error:String(e),href:location.href,cookieLen:(document.cookie||'').length});}})()";
 
                 using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
                 {
                     ws = new ClientWebSocket();
                     ws.ConnectAsync(new Uri(wsUrl), cts.Token).GetAwaiter().GetResult();
-                    byte[] sendBytes = Encoding.UTF8.GetBytes(request);
-                    ws.SendAsync(new ArraySegment<byte>(sendBytes), WebSocketMessageType.Text, true, cts.Token).GetAwaiter().GetResult();
 
-                    var buffer = new byte[65536];
-                    var message = new StringBuilder();
-                    while (true)
+                    // If the authorizing tab already navigated off
+                    // auth.ankama.com (login-authorized on the dt-proxy host,
+                    // or the dofustouch:// deep link, from which no fetch can
+                    // run), navigate THAT SAME TAB back to auth.ankama.com
+                    // and reuse it: same tab, same profile cookie jar (the
+                    // session that issued the code), never a new tab. A tab
+                    // already on auth.ankama.com is left exactly where the
+                    // authorize flow put it.
+                    bool onAuthHost = !string.IsNullOrEmpty(tabUrl)
+                        && tabUrl.IndexOf("https://auth.ankama.com", StringComparison.OrdinalIgnoreCase) == 0;
+                    if (!onAuthHost)
                     {
-                        var result = ws.ReceiveAsync(new ArraySegment<byte>(buffer), cts.Token).GetAwaiter().GetResult();
-                        if (result.MessageType == WebSocketMessageType.Close) return false;
-                        message.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
-                        if (!result.EndOfMessage) continue;
-
-                        string text = message.ToString();
-                        message.Clear();
-                        using (var doc = System.Text.Json.JsonDocument.Parse(text))
+                        Log("oauth chromium exchange: authorizing tab is off auth.ankama.com ("
+                            + PlatformPaths.UrlForLog(tabUrl ?? "") + "); navigating the same tab to https://auth.ankama.com/ to reuse its session");
+                        string navReq = "{\"id\":1,\"method\":\"Page.navigate\",\"params\":{\"url\":\"https://auth.ankama.com/\"}}";
+                        DevToolsSend(ws, navReq, cts.Token);
+                        DevToolsWaitForId(ws, 1, cts.Token);
+                        for (int poll = 0; poll < 10; poll++)
                         {
-                            var root = doc.RootElement;
-                            if (!root.TryGetProperty("id", out var idProp) ||
-                                idProp.ValueKind != System.Text.Json.JsonValueKind.Number ||
-                                idProp.GetInt32() != 1) continue;
-                            if (!root.TryGetProperty("result", out var res) ||
-                                !res.TryGetProperty("result", out var rr) ||
-                                !rr.TryGetProperty("value", out var val) ||
-                                val.ValueKind != System.Text.Json.JsonValueKind.String) return false;
-                            string payload = val.GetString() ?? "";
-                            using (var pdoc = System.Text.Json.JsonDocument.Parse(payload))
-                            {
-                                var pr = pdoc.RootElement;
-                                int status = pr.TryGetProperty("status", out var st) ? st.GetInt32() : 0;
-                                string body = pr.TryGetProperty("body", out var bo) &&
-                                    bo.ValueKind == System.Text.Json.JsonValueKind.String ? bo.GetString() : null;
-                                Log("oauth chromium exchange: POST /token -> " + status +
-                                    (string.IsNullOrEmpty(body) ? "" : " " +
-                                        (body.IndexOf("access_token", StringComparison.Ordinal) >= 0 ? "tokens received" : Snippet(body))));
-                                if (status == 200 && !string.IsNullOrEmpty(body) &&
-                                    body.IndexOf("access_token", StringComparison.Ordinal) >= 0)
-                                {
-                                    raw = body;
-                                    return true;
-                                }
-                                return false;
-                            }
+                            string where = DevToolsEvaluate(ws, 2, "(function(){return JSON.stringify({href:location.href,ready:document.readyState,cookieLen:(document.cookie||'').length});})()", cts.Token);
+                            if (where != null && where.IndexOf("auth.ankama.com", StringComparison.OrdinalIgnoreCase) >= 0
+                                && where.IndexOf("\"ready\":\"complete\"") >= 0) break;
+                            Thread.Sleep(500);
                         }
+                    }
+
+                    // Instrumentation at the fetch site: which tab (wsUrl),
+                    // where it is, and document.cookie length (HttpOnly
+                    // cookies are invisible to document.cookie, so length 0
+                    // does not prove "no session" — but any future 403 is now
+                    // attributable to an exact tab instead of a guess).
+                    string atFetch = DevToolsEvaluate(ws, 3,
+                        "(function(){return JSON.stringify({href:location.href,cookieLen:(document.cookie||'').length});})()", cts.Token);
+                    Log("oauth chromium exchange: fetch site ws=" + wsUrl + " at=" + (atFetch ?? "unreadable"));
+
+                    string payload = DevToolsEvaluate(ws, 4, expr, cts.Token);
+                    if (string.IsNullOrEmpty(payload)) return false;
+                    using (var pdoc = System.Text.Json.JsonDocument.Parse(payload))
+                    {
+                        var pr = pdoc.RootElement;
+                        int status = pr.TryGetProperty("status", out var st) ? st.GetInt32() : 0;
+                        string body = pr.TryGetProperty("body", out var bo) &&
+                            bo.ValueKind == System.Text.Json.JsonValueKind.String ? bo.GetString() : null;
+                        string href = pr.TryGetProperty("href", out var ho) &&
+                            ho.ValueKind == System.Text.Json.JsonValueKind.String ? ho.GetString() : null;
+                        int cookieLen = pr.TryGetProperty("cookieLen", out var cl) ? cl.GetInt32() : -1;
+                        Log("oauth chromium exchange: POST /token -> " + status
+                            + " ws=" + wsUrl + " tab=" + PlatformPaths.UrlForLog(href ?? "")
+                            + " cookieLen=" + cookieLen
+                            + (string.IsNullOrEmpty(body) ? "" : " " +
+                                (body.IndexOf("access_token", StringComparison.Ordinal) >= 0 ? "tokens received" : Snippet(body))));
+                        if (status == 200 && !string.IsNullOrEmpty(body) &&
+                            body.IndexOf("access_token", StringComparison.Ordinal) >= 0)
+                        {
+                            raw = body;
+                            return true;
+                        }
+                        return false;
                     }
                 }
             }
@@ -807,6 +961,51 @@ namespace DofusFarm.Engine
             {
                 try { ws?.Dispose(); } catch { }
             }
+        }
+
+        private static void DevToolsSend(ClientWebSocket ws, string request, CancellationToken token)
+        {
+            byte[] sendBytes = Encoding.UTF8.GetBytes(request);
+            ws.SendAsync(new ArraySegment<byte>(sendBytes), WebSocketMessageType.Text, true, token).GetAwaiter().GetResult();
+        }
+
+        /// <summary>Read messages (ignoring events) until the response with this id arrives. Value or null.</summary>
+        private static string DevToolsWaitForId(ClientWebSocket ws, int id, CancellationToken token)
+        {
+            var buffer = new byte[65536];
+            var message = new StringBuilder();
+            while (true)
+            {
+                var result = ws.ReceiveAsync(new ArraySegment<byte>(buffer), token).GetAwaiter().GetResult();
+                if (result.MessageType == WebSocketMessageType.Close) return null;
+                message.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
+                if (!result.EndOfMessage) continue;
+                string text = message.ToString();
+                message.Clear();
+                try
+                {
+                    using (var doc = System.Text.Json.JsonDocument.Parse(text))
+                    {
+                        var root = doc.RootElement;
+                        if (!root.TryGetProperty("id", out var idProp) ||
+                            idProp.ValueKind != System.Text.Json.JsonValueKind.Number ||
+                            idProp.GetInt32() != id) continue;
+                        if (!root.TryGetProperty("result", out var res) ||
+                            !res.TryGetProperty("result", out var rr) ||
+                            !rr.TryGetProperty("value", out var val) ||
+                            val.ValueKind != System.Text.Json.JsonValueKind.String) return null;
+                        return val.GetString() ?? "";
+                    }
+                }
+                catch { return null; }
+            }
+        }
+
+        private static string DevToolsEvaluate(ClientWebSocket ws, int id, string expr, CancellationToken token)
+        {
+            string request = "{\"id\":" + id + ",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":" + JsonQuote(expr) + ",\"awaitPromise\":true,\"returnByValue\":true}}";
+            DevToolsSend(ws, request, token);
+            return DevToolsWaitForId(ws, id, token);
         }
 
         /// <summary>Normalize a login-authorized URL into the deep link and hand it to the client.</summary>
