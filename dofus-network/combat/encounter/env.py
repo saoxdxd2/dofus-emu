@@ -8485,8 +8485,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 dest_cell=_dest_abs_i, tackle_block=tackle_block,
                 tackle_evade=tackle_evade, ap_now=ap[:, i],
                 invis_rounds=invis_rounds,
-                actor_state=(state_id if (has_state or has_timer_family)
-                             else None))
+                # Seq twin: the micro-step's only actor walks before any
+                # cast can update `state_id`, so the carried snapshot IS
+                # current here (and reading `state` directly keeps the
+                # gate live on boards whose state channel was injected
+                # without STATE tables, where the local stays undefined).
+                actor_state=state.get("state_id"))
             cell = jnp.where(grid["row_valid"][:, None], new_cell, cell)
             if has_tackle:
                 # Tackle AP loss of the walk just taken, seq twin of
