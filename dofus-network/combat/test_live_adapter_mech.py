@@ -85,6 +85,28 @@ def level_for(adapter, spell_id, ref_level=1):
     return (max(elig, key=lambda x: x.get("min_player_level") or 0) if elig else cands[0])
 
 
+def client_level_for(adapter, spell_id, ref_level=1):
+    """w52 client stored-order pick, re-derived here (script.js:65359-66).
+
+    `_pick_level` in live_adapter now follows the client rule (first
+    stored level exceeding ref -> previous stored level; none
+    exceeding -> last stored; first-exceeding at index 0 -> first
+    row). Enemy-row baselines below re-derive expectations with this
+    walk instead of `level_for`'s pre-w52 first-tie max, so the
+    identity tests compare against the client-rule behaviour rather
+    than main's repriced-away picks. `level_for` itself is untouched:
+    player-path tests fetch explicit rows through it.
+    """
+    cands = [lv for lv in adapter.levels.values() if lv["spell_id"] == spell_id]
+    if not cands:
+        return None
+    ref_level = int(ref_level or 0)
+    for i, lv in enumerate(cands):
+        if int(lv.get("min_player_level") or 0) > ref_level:
+            return cands[i - 1] if i else cands[0]
+    return cands[-1]
+
+
 class MechanicColumnsJsonlTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -161,6 +183,8 @@ class MechanicColumnsJsonlTests(unittest.TestCase):
                           "teleport_kind": 0.0, "teleport_ref": 0.0,
                           "swap": 0.0, "carry": 0.0, "throw": 0.0,
                           "zone_kind": 0.0, "zone_radius": 0.0, "zone_shape": 0.0,
+                          "zone_min_size": 0.0, "zone_width": 0.0,
+                          "zone_min_width": 0.0, "zone_los": 0.0,
                           "zone_damage": 0.0, "zone_spell": 0.0,
                           "zone_endturn": 0.0, "zone_duration": 0.0,
                           "zone_elem": 0.0, "bomb_count": 0.0, "aura": 0.0,
@@ -284,12 +308,15 @@ class FightAdapterMechEmissionTests(unittest.TestCase):
         for key in MECH_TABLES:
             self.assertEqual(0.0, float(tables[key][0, 0, 0]), key)
 
-    def test_adapter_spec_carries_no_tackle_keys_presence0(self):
-        # w49-tackleemit: FightAdapter stamps no lock/dodge (captures and
-        # graph grades carry none), so it emits no tackle pair either --
-        # env's gate stays off on live boards instead of activating on
-        # invented 0/0 stats. Regime packs derive the pair from the
-        # lock/dodge stamp in generate_encounters._write_default_regime.
+    def test_adapter_spec_carries_sourced_tackle_pair(self):
+        # w52 supersedes the w49 presence0 pin: FightAdapter stamps
+        # the tackle pair from the resolved grade (raw tackle bases +
+        # trunc(agility/10) fold, the build_dataset 97a88fd mirror --
+        # enemy pins live in test_w52_monsters_stamp), so env's gate
+        # reads sourced values on live boards. This player-only board
+        # resolves no enemy grade and carries no player tackle pair,
+        # so both keys read the honest 0.0; lock/dodge still ship no
+        # key (no grade field carries them).
         adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
         sp = {"id": 999999, "ap_cost": 2, "min_range": 1, "range": 4,
               "spell_level_id": None}
@@ -297,8 +324,11 @@ class FightAdapterMechEmissionTests(unittest.TestCase):
                      "ap": 6, "mp": 3, "cell": 0}]
         spec, _tables, slots, _grades = adapter.build(fighters, [sp])
         self.assertEqual([999999], slots[0])
-        for key in ("lock", "dodge", "tackle_block", "tackle_evade"):
+        for key in ("lock", "dodge"):
             self.assertNotIn(key, spec)
+        for key in ("tackle_block", "tackle_evade"):
+            self.assertIn(key, spec)
+            self.assertEqual(0.0, float(spec[key][0, 0]))
 
     def test_mechanic_columns_do_not_add_missing_pushed_spell(self):
         adapter = FightAdapter(Config(spells=4, enemies=0), mech_tables=True)
@@ -379,12 +409,15 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
         self.assertAlmostEqual(3.8, row["triggered_start_of_turn"])  # crit-blended tick
         self.assertEqual(2.0, row["duration"])
 
-    def _main_style_enemy_rows(self, adapter, spell_ids, ref_level):
-        """`main`'s `_rows_for_spell_ids`: instant-damage rank, no tick key."""
+    def _client_pick_enemy_rows(self, adapter, spell_ids, ref_level):
+        """Client-pick `_rows_for_spell_ids` baseline: instant-damage
+        rank, no tick key (w52: `main`'s first-tie pick repriced away;
+        the pick is now the client stored-order walk, re-derived via
+        `client_level_for` above -- rank/no-tick semantics unchanged)."""
         vocab = _mechanic_vocab()
         picked = []
         for sid in spell_ids:
-            lv = level_for(adapter, sid, ref_level)
+            lv = client_level_for(adapter, sid, ref_level)
             if lv is None:
                 continue
             row = spell_row_from_level(lv)
@@ -399,17 +432,21 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
         picked.sort(key=lambda rc: (-rc[0]["damage"], -rc[0]["heal"], -rc[1]))
         return [r for r, _cond in picked]
 
-    def test_mech_tables_false_enemy_kit_is_identical_to_main(self):
+    def test_mech_tables_false_enemy_kit_matches_client_pick_baseline(self):
         # Setting/ranking `triggered_start_of_turn` with mech_tables=false
         # ranked a poison at instant+tick (spell 5186: 11+11 beats spell
         # 5184's 15.875 crit-blended) and reordered kits vs main. Off means off: no tick
-        # key, instant damage intact, main's order and numeric fields.
+        # key, instant damage intact, client-pick order and numeric fields.
+        # w52 re-baseline: the baseline pick is the client stored-order
+        # walk (spell 219: stored idx0 level 1091 dice5 -> idx4 level
+        # 1095 dice9; spell 66 unchanged -- all mins 7 > ref 1, both
+        # rules fall back to stored idx0 level 326).
         adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
         for spell_ids in ([5186, 5184], [POISON_SPELL], [POISONING_SPELL],
                           [5186, 5184, POISON_SPELL, POISONING_SPELL]):
             with self.subTest(spell_ids=spell_ids):
                 got = adapter._rows_for_spell_ids(spell_ids, 1)
-                want = self._main_style_enemy_rows(adapter, spell_ids, 1)
+                want = self._client_pick_enemy_rows(adapter, spell_ids, 1)
                 self.assertEqual(want, got)
                 for row in got:
                     self.assertNotIn("triggered_start_of_turn", row)
@@ -424,9 +461,11 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
                           poison["element"], poison["duration"]))
         self.assertAlmostEqual(3.8, poison["damage"])  # crit-blended lumped (was 3.5)
         poisoning = adapter._rows_for_spell_ids([POISONING_SPELL], 1)[0]
-        self.assertEqual((POISONING_SPELL, POISONING_LEVEL, 5.0, 1, 3.0),
+        # w52 client pick at ref 1: stored idx4 level 1095 (dice 9 flat
+        # TB), not idx0 level 1091 (dice 5) -- damage 9.0, element/dur same.
+        self.assertEqual((POISONING_SPELL, 1095, 9.0, 1, 3.0),
                          (poisoning["spell_id"],
-                          level_for(adapter, POISONING_SPELL)["level_id"],
+                          client_level_for(adapter, POISONING_SPELL)["level_id"],
                           poisoning["damage"], poisoning["element"],
                           poisoning["duration"]))
 
@@ -514,7 +553,13 @@ class StartOfTurnDamageEmissionTests(unittest.TestCase):
         self.assertEqual(0.0, float(tables["spell_triggered_end_of_turn"][0, 0, 0]))
         self.assertEqual(1.0, float(tables["spell_duration"][0, 0, 0]))
         row = adapter._rows_for_spell_ids([MIXED_SPELL], 1)[0]
-        self.assertAlmostEqual(19.5, row["damage"])  # crit-blended
+        # w52 client pick at ref 1: stored idx4 level 2347 (I dice
+        # 26-45, crit 46-50, cp15: 0.85*35.5+0.15*48 = 37.375), not
+        # idx0 level 2343 priced in the player tables above. TB dice
+        # 10/dur 1 identical on both levels.
+        self.assertAlmostEqual(37.375, row["damage"])  # crit-blended
+        self.assertAlmostEqual(29.0, row["dmg_min"], places=4)   # 0.85*26+0.15*46
+        self.assertAlmostEqual(45.75, row["dmg_max"], places=4)  # 0.85*45+0.15*50
         self.assertEqual(10.0, row["triggered_start_of_turn"])
         self.assertEqual(1.0, row["duration"])
 
@@ -613,12 +658,13 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
         self.assertEqual(0.0, row["triggered_start_of_turn"])
         self.assertEqual(3.0, row["duration"])
 
-    def _main_style_enemy_rows(self, adapter, spell_ids, ref_level):
-        """Pre-TE enemy rows: instant-damage rank, no tick keys."""
+    def _client_pick_enemy_rows(self, adapter, spell_ids, ref_level):
+        """Client-pick pre-TE enemy rows: instant-damage rank, no tick
+        keys (w52 stored-order pick via `client_level_for`)."""
         vocab = _mechanic_vocab()
         picked = []
         for sid in spell_ids:
-            lv = level_for(adapter, sid, ref_level)
+            lv = client_level_for(adapter, sid, ref_level)
             if lv is None:
                 continue
             row = spell_row_from_level(lv)
@@ -633,19 +679,23 @@ class EndOfTurnDamageEmissionTests(unittest.TestCase):
         picked.sort(key=lambda rc: (-rc[0]["damage"], -rc[0]["heal"], -rc[1]))
         return [r for r, _cond in picked]
 
-    def test_mech_tables_false_enemy_kit_is_identical_to_main(self):
+    def test_mech_tables_false_enemy_kit_matches_client_pick_baseline(self):
         # mech_tables=false means off for TE too: no tick keys, instant damage
-        # intact, main's order and numeric fields -- for the 282 host kit
+        # intact, client-pick order and numeric fields -- for the 282 host kit
         # (Kanniball Sarbak / Kannemik spell_ids) and for Klime's kit, whose
         # 3490 is pure TE. The [3490, 76] pair is the blocker-1 probe: counting
         # the tick while mech_tables=false would rank 3490 at 30+30=60 and
         # beat spell 76's instant; correctly ranked off, 30.0 loses.
+        # w52 re-baseline: spell 213 client pick at ref 1 is stored
+        # idx5 level 10762 (dice 13-15, crit 16, cp5: 14.1), not idx0
+        # level 1061 (9.1); spells 282/283 levels are dice-flat across
+        # ranks, so their rows are unchanged (3.15 tick/damage kept).
         adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
         for spell_ids in (KLIME_KIT, [282, 283, 213], [TE_KLIME_SPELL, 76],
                           [TE_SPELL, 76]):
             with self.subTest(spell_ids=spell_ids):
                 got = adapter._rows_for_spell_ids(spell_ids, 1)
-                want = self._main_style_enemy_rows(adapter, spell_ids, 1)
+                want = self._client_pick_enemy_rows(adapter, spell_ids, 1)
                 self.assertEqual(want, got)
                 for row in got:
                     self.assertNotIn("triggered_end_of_turn", row)
@@ -921,11 +971,13 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         return _apply_triggered_split(row, lv)
 
     def _pre_split_rows(self, adapter, spell_ids, ref_level):
-        """Pre-split `mech_tables=False` enemy rows (no tick keys, damage rank)."""
+        """Pre-split `mech_tables=False` enemy rows (no tick keys, damage
+        rank) at the w52 client stored-order pick (`client_level_for`):
+        the split wiring is what this baseline isolates, not the pick."""
         vocab = _mechanic_vocab()
         picked = []
         for sid in spell_ids:
-            lv = level_for(adapter, sid, ref_level)
+            lv = client_level_for(adapter, sid, ref_level)
             if lv is None:
                 continue
             row = spell_row_from_level(lv)
@@ -951,7 +1003,7 @@ class MixedTriggeredSplitTests(unittest.TestCase):
                 ids.add(lv["spell_id"])
         return sorted(ids)
 
-    def test_pure_rows_are_byte_identical_to_pre_split_rows(self):
+    def test_pure_rows_match_client_pick_expectations(self):
         # w42-testdicts: rows also gain the always-present mech-gated keys
         # emitted on every on-mode row -- triggered_*_heal
         # (_apply_triggered_split live_adapter.py:1136-1137), buff_*
@@ -975,6 +1027,11 @@ class MixedTriggeredSplitTests(unittest.TestCase):
         # nowhere in these five).
         # Named witnesses: spell 66 / level 326 / effect 98 (pure TB),
         # spell 282 / level 1406 (pure TE), spell 202 / level 1006 (pure I).
+        # w52 client pick (ref_level 1): spell 469 reprices to stored
+        # idx4 level 2347 (I dice 26-45 / crit 46-50) -- its dict below
+        # is re-derived from that level; spells 66 (mins 7 > ref 1:
+        # both rules idx0), 282 (dice flat across ranks 1406-1410),
+        # 202 and 1014 (single stored level) are pick-invariant.
         adapter = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
         lv326 = adapter.levels[326]
         self.assertEqual((98, "TB", 3, 4, 2),
@@ -1155,16 +1212,16 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "state_add_self_id": 0.0, "state_add_self_duration": 0.0,
               "state_remove_self_id": 0.0},
             adapter._rows_for_spell_ids([202], 1)[0])
-        # Mixed picked rows (ref_level 1 picks levels 2343 / 5536).
+        # Mixed picked rows (ref_level 1 client-picks levels 2347 / 5536).
         self.assertEqual(
             {"spell_id": 469, "ap": 4.0, "rmin": 1.0, "rmax": 10.0,
-             "damage": 0.85 * 18.0 + 0.15 * 28.0, "dmg_min": 0.85 * 11.0 + 0.15 * 26.0,
-             "dmg_max": 0.85 * 25.0 + 0.15 * 30.0, "heal": 0.0,  # cp15-blended
+             "damage": 0.85 * 35.5 + 0.15 * 48.0, "dmg_min": 0.85 * 26.0 + 0.15 * 46.0,
+             "dmg_max": 0.85 * 45.0 + 0.15 * 50.0, "heal": 0.0,  # cp15-blended, level 2347 dice
              "element": 2, "ally": False, "kill": 0.0, "kill_creatures": [], "kill_enemy": 0.0,
              "kill_summoner": 0.0, "push": 0.0,
              "ap_delta": 0.0, "mp_delta": 0.0, "duration": 1.0,
              "triggered_start_of_turn": 10.0, "triggered_end_of_turn": 0.0,
-             "damage_elem": (0.0, 0.0, 0.85 * 18.0 + 0.15 * 28.0, 0.0, 0.0),
+             "damage_elem": (0.0, 0.0, 0.85 * 35.5 + 0.15 * 48.0, 0.0, 0.0),
              "triggered_start_of_turn_elem": (0.0, 0.0, 10.0, 0.0, 0.0),
              "triggered_end_of_turn_elem": (0.0,) * 5,
              "state_add_id": 0.0, "state_add_duration": 0.0,
@@ -1273,10 +1330,12 @@ class MixedTriggeredSplitTests(unittest.TestCase):
               "state_remove_self_id": 0.0},
             adapter._rows_for_spell_ids([1014], 1)[0])
 
-    def test_mech_tables_false_mixed_rows_are_identical_to_pre_split(self):
+    def test_mech_tables_false_mixed_rows_match_client_pick_baseline(self):
         # Quantified legacy diff: zero, by construction -- the split only runs
         # under mech_tables=True, so off keeps the lumped instant (tick damage
         # included, never ticking) and pre-split ranking for every mixed spell.
+        # w52: the baseline pick is the client stored-order walk (e.g.
+        # spell 469 idx4 level 2347 lumped 37.375, not idx0 19.5).
         off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
         mixed_ids = self._mixed_spell_ids(off)
         self.assertIn(469, mixed_ids)
@@ -1294,9 +1353,11 @@ class MixedTriggeredSplitTests(unittest.TestCase):
                 for row in got:
                     self.assertNotIn("triggered_start_of_turn", row)
                     self.assertNotIn("triggered_end_of_turn", row)
-        # Spell 832 is a level where split instant (1.5 water) differs from the
+        # Spell 832 is a level where split instant (water) differs from the
         # lumped dominant (tick fire) -- off must still price the lumped row.
-        lv832 = level_for(off, 832, 1)
+        # w52 client pick: stored idx4 level 4624 (I water 3-10 avg 6.5,
+        # TB fire 10) -- lumped 10.0, split instant 6.5.
+        lv832 = client_level_for(off, 832, 1)
         lumped = expected_damage(lv832)
         self.assertEqual(lumped[0], off._rows_for_spell_ids([832], 1)[0]["damage"])
         on = FightAdapter(Config(spells=1, enemies=0), mech_tables=True)
@@ -1725,16 +1786,33 @@ class StateCarriageTests(unittest.TestCase):
         self.assertEqual(want, off_row)
 
     def test_state_carries_no_damage_rank(self):
-        # Ranking is unchanged: on and off adapters order the add/remove pair
-        # (and a plain damage spell) identically -- a state id is not damage.
+        # A state id is not damage: ranking carries neither state_add_id
+        # nor state_remove_id on either mode. w52 client picks at ref 1
+        # (851: idx4 level 4725, dice/state flat vs idx0 -- row
+        # unchanged; 852: idx4 level 4730, earth 3-7 + air 7-16) make
+        # the modes legitimately disagree on ORDER for the pair: off
+        # ranks dominant-only (851: 13.0 earth > 852: 11.5 air), on
+        # ranks the summed elements (852: 5.0 + 11.5 = 16.5 > 851:
+        # 13.0 + 3.0 = 16.0). The state columns (852 adds 13/dur2 at
+        # 4730, removes 12) ride along unranked in both orders.
         on = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
         off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
-        for spell_ids in ([STATE_ADD_SPELL, STATE_REMOVE_SPELL],
-                          [STATE_ADD_SPELL, 202]):
-            with self.subTest(spell_ids=spell_ids):
-                self.assertEqual(
-                    [r["spell_id"] for r in off._rows_for_spell_ids(spell_ids, 1)],
-                    [r["spell_id"] for r in on._rows_for_spell_ids(spell_ids, 1)])
+        self.assertEqual(
+            [STATE_ADD_SPELL, STATE_REMOVE_SPELL],
+            [r["spell_id"] for r in off._rows_for_spell_ids(
+                [STATE_ADD_SPELL, STATE_REMOVE_SPELL], 1)])
+        self.assertEqual(
+            [STATE_REMOVE_SPELL, STATE_ADD_SPELL],
+            [r["spell_id"] for r in on._rows_for_spell_ids(
+                [STATE_ADD_SPELL, STATE_REMOVE_SPELL], 1)])
+        self.assertEqual(
+            [202, STATE_ADD_SPELL],
+            [r["spell_id"] for r in off._rows_for_spell_ids(
+                [STATE_ADD_SPELL, 202], 1)])
+        self.assertEqual(
+            [202, STATE_ADD_SPELL],
+            [r["spell_id"] for r in on._rows_for_spell_ids(
+                [STATE_ADD_SPELL, 202], 1)])
 
 
 class StealVocabTests(unittest.TestCase):
@@ -1991,9 +2069,11 @@ class PositionalConditionRetentionTests(unittest.TestCase):
                    for eid in ids)
 
     def _old_rows(self, spell_ids, ref_level=1):
+        # Pre-wave CONDITION rule (below), w52 client stored-order pick:
+        # this baseline isolates the condition change, not the pick.
         picked = []
         for sid in spell_ids:
-            lv = level_for(self.adapter, sid, ref_level)
+            lv = client_level_for(self.adapter, sid, ref_level)
             if lv is None:
                 continue
             row = spell_row_from_level(lv)
@@ -2133,17 +2213,20 @@ class PositionalConditionRetentionTests(unittest.TestCase):
             self.assertEqual(off_row,
                              {k: v for k, v in on_row.items() if k not in extra})
 
-    def test_boss_kits_without_positional_spells_are_row_identical(self):
+    def test_boss_kits_without_positional_spells_match_old_conditions_client_pick(self):
         # Spot-check two boss kits with no positional effect in any picked
         # level (graph spell lists): monster 230 "LeChouque" and monster 252
-        # "Smiths' Chest". Their off-rows must equal the pre-wave rebuild.
+        # "Smiths' Chest". Their off-rows must equal the pre-wave-condition
+        # rebuild at the w52 client pick (230 reprices: 323 idx4 level
+        # 1615 dmg 23, 222 idx4 level 1110 dmg 41.625, 241 idx4 level
+        # 1205 heal 200.5 -- all stored idx0->idx4, mins all 0).
         positional = {400, 401, 1091, 4, 8, 50}
         for monster_id in (230, 252):
             with self.subTest(monster_id=monster_id):
                 kit = self.adapter.monsters[monster_id]["spell_ids"]
                 self.assertTrue(self.adapter.monsters[monster_id]["is_boss"])
                 for sid in kit:
-                    lv = level_for(self.adapter, sid, 1)
+                    lv = client_level_for(self.adapter, sid, 1)
                     self.assertFalse(
                         positional & {e["effect_id"] for e in lv["effects"]})
                 off = FightAdapter(Config(spells=4, enemies=1), mech_tables=False)
@@ -2184,7 +2267,9 @@ class SummonEmissionTests(unittest.TestCase):
         nearest = min(grades, key=lambda g: abs(g["level"] - summoner_level))
         damage = 0.0
         for sid in adapter.monsters[ids[0]]["spell_ids"]:
-            lv = level_for(adapter, sid, nearest["level"])
+            # w52: kit damage prices at the client stored-order pick,
+            # the same walk `_summon_line` prices through.
+            lv = client_level_for(adapter, sid, nearest["level"])
             if lv is not None:
                 damage = max(damage, expected_damage(lv)[0])
         return (float(len(ids)), float(nearest["life_points"]), float(damage))
@@ -2205,18 +2290,21 @@ class SummonEmissionTests(unittest.TestCase):
         adapter, tables, grades = self._jelly_build(True)
         # Summoner grade: hp 1400 is monster 58 grade 1 (level 60).
         self.assertEqual(60, grades["Royal Blue Jelly"]["level"])
-        lv = level_for(adapter, 218, 60)
-        self.assertEqual(1086, lv["level_id"])
-        self.assertEqual([(181, 55, 1)],
+        # w52 client pick at grade level 60: stored idx4 level 1090
+        # (mins all 0), not idx0 level 1086 -- same summon species 55.
+        lv = client_level_for(adapter, 218, 60)
+        self.assertEqual(1090, lv["level_id"])
+        self.assertEqual([(181, 55, 5)],
                          [(e["effect_id"], e["dice_num"], e["dice_side"])
                           for e in lv["effects"]])
         # Species 55 grades are levels 46/50/54/58/62: nearest to 60 ties
-        # 58 and 62, first-minimum wins (grade 4, 730 HP). Kit spells 321
-        # (dice 12-20 -> 16) and 664 (dice 16-20 -> 18, crit-blended 18.15):
-        # max plain damage 18.15.
+        # 58 and 62, first-minimum wins (grade 4, 730 HP). Kit spells at
+        # the client pick for ref 58: 321 idx4 level 1605 (dice 16-24 ->
+        # 20) and 664 idx4 level 2872 (dice 20-24 -> 22, crit 25 cp5 ->
+        # 0.95*22+0.05*25 = 22.15): max plain damage 22.15.
         want = self._expected_summon(adapter, lv, 60)
         self.assertEqual((1.0, 730.0), want[:2])
-        self.assertAlmostEqual(18.15, want[2])
+        self.assertAlmostEqual(22.15, want[2])
         got = tuple(float(tables[k][0, 1, 0]) for k in SUMMON_TABLES)
         self.assertEqual(want[:2], got[:2])
         self.assertAlmostEqual(want[2], got[2], places=4)  # float32 table
@@ -2227,18 +2315,21 @@ class SummonEmissionTests(unittest.TestCase):
 
     def test_multi_species_spell_318_counts_five_bodies_priced_as_first_species(self):
         adapter = FightAdapter(Config(spells=4, enemies=1), mech_tables=True)
-        lv = level_for(adapter, 318, 136)
-        self.assertEqual(1586, lv["level_id"])
+        # w52 client pick at ref 136: stored idx5 level 22104 (mins all
+        # 0), not idx0 level 1586 -- same five summon species rows.
+        lv = client_level_for(adapter, 318, 136)
+        self.assertEqual(22104, lv["level_id"])
         self.assertEqual([992, 991, 254, 917, 259],
                          [e["dice_num"] for e in lv["effects"]
                           if e["effect_id"] == 181])
         # Homogenisation residual (inherited from touch_source): all five
         # bodies price as species[0]=992 -- nearest grade to summoner level
-        # 136 is level 137 (3600 HP); its kit's strongest plain line is
-        # spell 5098 dice 27-33 -> 30, crit-blended to 30.2.
+        # 136 is level 137 (3600 HP); its kit at the client pick for ref
+        # 137: spell 5098 idx1 level 24410 dice 37-43 -> 40, crit 43-49
+        # cp5 -> 0.95*40+0.05*46 = 40.3 (584 idx4: 20; 206 idx4: 17.675).
         want = self._expected_summon(adapter, lv, 136)
         self.assertEqual((5.0, 3600.0), want[:2])
-        self.assertAlmostEqual(30.2, want[2])
+        self.assertAlmostEqual(40.3, want[2])
         row = adapter._rows_for_spell_ids([318], 136)[0]
         self.assertEqual((want[0], want[1], want[2]),
                          (row["summon_bodies"], row["summon_hp"],
@@ -2688,7 +2779,8 @@ class ExecuteSpellTests(unittest.TestCase):
         nearest = min(grades, key=lambda g: abs(g["level"] - summoner_level))
         damage = 0.0
         for sid in self.adapter.monsters[ids[0]]["spell_ids"]:
-            kit_lv = level_for(self.adapter, sid, nearest["level"])
+            # w52: client stored-order kit pick, mirroring `_summon_line`.
+            kit_lv = client_level_for(self.adapter, sid, nearest["level"])
             if kit_lv is not None:
                 damage = max(damage, expected_damage(kit_lv)[0])
         return (float(len(ids)), float(nearest["life_points"]), float(damage))
@@ -2757,10 +2849,14 @@ class ExecuteSpellTests(unittest.TestCase):
                 self.assertEqual(0, skipped)
                 self.assertEqual(2, sum(1 for e in expanded if e["effect_id"] == 216))
         row = self.adapter._rows_for_spell_ids([2332], 1)[0]
-        self.assertEqual(16066, level_for(self.adapter, 2332, 1)["level_id"])
-        self.assertEqual((0.0, 5.0, 1.0),
+        # w52 client pick at ref 1: stored idx5 level 16269 (mins all
+        # 1) -- rider 792 -> 2337 rank 6, whose level 16274 carries
+        # effect 91 TB dice 10 duration 3; range 1-8 on the picked row.
+        self.assertEqual(16269, client_level_for(self.adapter, 2332, 1)["level_id"])
+        self.assertEqual((0.0, 10.0, 3.0),
                          (row["damage"], row["triggered_start_of_turn"],
                           row["duration"]))
+        self.assertEqual(8.0, row["rmax"])
 
     def test_scout_witness_46_state_columns_and_rank2_dice(self):
         # Spell 46 level 226: 792 -> 9739 r1 (950 state 1080 dur 1) and
@@ -2884,7 +2980,10 @@ class ExecuteSpellTests(unittest.TestCase):
         self.assertEqual((20.0, 4, 0.0, 19.0, 21.0),
                          expected_damage(lv2, level_resolver=self.resolver))
         row = self.adapter._rows_for_spell_ids([6063], 1)[0]
-        self.assertEqual(18.0, row["damage"])
+        # w52 client pick at ref 1: stored idx5 level 26731 -- rider
+        # 1160 -> 6061 rank 6 (level 26719: normal empty, crit 98 dice
+        # 29-31, cp0) prices 30.0, the rank-6 rung of 18/20/.../30.
+        self.assertEqual(30.0, row["damage"])
 
     def test_crit_tier_anomalies_still_skip(self):
         # Tier-independent anomaly rules: the 3 shipped crit-list
@@ -2926,7 +3025,9 @@ class ExecuteSpellTests(unittest.TestCase):
         parent_mech = mechanic_columns_jsonl(lv426, self.vocab)
         self.assertEqual((0.0, 0.0), (parent_mech["kill"], parent_mech["ap_delta"]))
         row = self.adapter._rows_for_spell_ids([426], 1)[0]
-        self.assertEqual(2128, level_for(self.adapter, 426, 1)["level_id"])
+        # Client pick == old pick here: stored mins 73+ all exceed
+        # ref 1, so both rules take stored idx0 level 2128.
+        self.assertEqual(2128, client_level_for(self.adapter, 426, 1)["level_id"])
         # INVERTED kill leg (w49-killpricefix predicate, ported by
         # w49-killgate): the rider 141 (3932, mask `a,F115,F114,...`)
         # is own-summon-typed with no enemy permit, so expanded-row
@@ -2947,12 +3048,18 @@ class ExecuteSpellTests(unittest.TestCase):
         self.assertEqual([], [e for e in lv4011["effects"]
                               if e["effect_id"] in (181, 1011, 1008)])
         row792 = self.adapter._rows_for_spell_ids([4011], 1)[0]
+        # w52 client pick at ref 1: stored idx1 level 21556 (direct
+        # 181 -> 3551, no rider, no 950). Its summon columns still
+        # equal the 21553 exec pricing (rank-2 expansion of 21553
+        # resolves the same species 3551 / nearest grade / kit: both
+        # (1.0, 2700.0, 78.625)) -- only the parent-carried state
+        # columns move: 21553's 950 (168, dur -1) is not on 21556.
         self.assertEqual(self._expected_summon(21553, 1),
                          (row792["summon_bodies"], row792["summon_hp"],
                           row792["summon_damage"]))
         self.assertEqual(1.0, row792["summon_bodies"])
-        self.assertEqual(-1.0, row792["state_add_duration"])
-        self.assertEqual(168.0, row792["state_add_id"])  # parent 950 kept
+        self.assertEqual(0.0, row792["state_add_duration"])
+        self.assertEqual(0.0, row792["state_add_id"])  # no 950 on picked level 21556
 
     def test_anomaly_rows_shipped_skip_and_counts(self):
         # Normal-list anomalies over the whole shipped graph: diceSide 0
@@ -3106,7 +3213,9 @@ class ExecuteSpellTests(unittest.TestCase):
         self.assertEqual(15.5, row["damage"])
         self.assertNotIn("triggered_start_of_turn", row)
         row_tb = off._rows_for_spell_ids([2332], 1)[0]
-        self.assertEqual(5.0, row_tb["damage"])  # TB tick lumped, never ticking
+        # w52 client pick: level 16269 rank-6 TB dice 10 (see
+        # test_rank_selection_2332_tb_tick) -- lumped 10.0 off-mode.
+        self.assertEqual(10.0, row_tb["damage"])  # TB tick lumped, never ticking
         self.assertNotIn("summon_bodies", row_tb)
 
     def test_expanded_level_identity_and_no_mutation(self):
