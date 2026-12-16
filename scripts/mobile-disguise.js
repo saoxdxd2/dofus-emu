@@ -7602,7 +7602,7 @@
             const pd = (window.gui && window.gui.playerData) || null;
             const pos = (pd && pd.position) || {};
             const coords = pos.coordinates || {};
-            const mapId = pos.mapId != null ? pos.mapId
+            let mapId = pos.mapId != null ? pos.mapId
                 : (iso && iso.mapData && iso.mapData.mapId != null
                     ? iso.mapData.mapId : null);
             let playerCell = null;
@@ -7616,13 +7616,70 @@
             } catch (e) {}
             const mr = iso && iso.mapRenderer;
             const map = (mr && mr.map) || (iso && iso.mapData) || {};
+            if (mapId == null) {
+                // `isoEngine.mapData.mapId` is absent on this build (see the
+                // NPC reader above); the renderer keys its map by `id`
+                // (`setMap`: `this.mapId = i.id` in the bundle).
+                try {
+                    if (iso && iso.mapData && iso.mapData.id != null) mapId = iso.mapData.id;
+                    else if (mr && mr.map && mr.map.id != null) mapId = mr.map.id;
+                } catch (eMid) {}
+            }
             const dirs = ['left', 'right', 'top', 'bottom'];
             const keys = { left: 'leftNeighbourId', right: 'rightNeighbourId',
                          top: 'topNeighbourId', bottom: 'bottomNeighbourId' };
+            // Live page sources for neighbour ids when the picked map object
+            // carries none. Measured live 2026-12-16 (R4-stuck): map
+            // 150736385 reported neighbours {} and exits [] while manual edge
+            // walks crossed fine, because `_agentMapDetails` read fields only
+            // from the one picked object. `isoEngine.mapData` (the object
+            // `mapRenderer.setMap` installs as `mapRenderer.map`) and the
+            // fight manager's own map copy are the same live page's other
+            // holders; each is consulted only for a field the picked object
+            // lacks. Nothing here invents an id: a field on no live object
+            // stays missing, and the exit then falls back to the client's
+            // flagged cells with map_id null (below), never to a guess.
+            const fmLive = (window.gui && window.gui.fightManager)
+                || window.fightManager || null;
+            const altMaps = [];
+            try {
+                const cands = [iso && iso.mapData, mr && mr.map,
+                               fmLive && fmLive.map, fmLive && fmLive.mapData];
+                for (let ai = 0; ai < cands.length; ai++) {
+                    const cand = cands[ai];
+                    if (cand && cand !== map && altMaps.indexOf(cand) < 0) {
+                        altMaps.push(cand);
+                    }
+                }
+            } catch (eAlt) {}
+            const neighbourOf = function (src, d) {
+                try {
+                    if (!src) return null;
+                    const direct = src[keys[d]];
+                    if (direct != null && Number(direct) > 0) return Number(direct);
+                    const box = src.neighbours || src.neighbors;
+                    if (box && typeof box === 'object') {
+                        const boxed = box[d];
+                        const bn = (boxed && typeof boxed === 'object')
+                            ? (boxed.mapId != null ? boxed.mapId : boxed.id)
+                            : boxed;
+                        if (bn != null && Number(bn) > 0) return Number(bn);
+                    }
+                } catch (eNb) {}
+                return null;
+            };
             const byDir = {};
             let flagsAvailable = false;
+            let cells = map.cells || [];
+            if (!cells.length) {
+                for (let ai = 0; ai < altMaps.length; ai++) {
+                    if (altMaps[ai].cells && altMaps[ai].cells.length) {
+                        cells = altMaps[ai].cells;
+                        break;
+                    }
+                }
+            }
             try {
-                const cells = map.cells || [];
                 if (mr && typeof mr.getChangeMapFlags === 'function') {
                     flagsAvailable = true;
                     for (let c = 0; c < cells.length; c++) {
@@ -7667,6 +7724,7 @@
             const gate = (tutorial && tutorial.can_change_map) || null;
             const neighbours = {};
             const exits = [];
+            let exitsFallback = false;
             const walkTest = (mr && typeof mr.isWalkable === 'function')
                 ? function (i) { return mr.isWalkable(i); } : null;
             const borderCache = {};
@@ -7674,11 +7732,21 @@
                 const d = dirs[di];
                 const raw = map[keys[d]];
                 let nid = raw != null && Number(raw) > 0 ? Number(raw) : null;
+                let viaFallback = false;
+                if (nid == null) {
+                    // The picked object names no neighbour on this edge:
+                    // ask the page's other live map holders before giving
+                    // up on the edge (see altMaps above).
+                    for (let ai = 0; ai < altMaps.length && nid == null; ai++) {
+                        nid = neighbourOf(altMaps[ai], d);
+                    }
+                    viaFallback = nid != null;
+                }
                 if (nid != null) neighbours[d] = nid;
-                if (nid == null) continue;
+                if (viaFallback) exitsFallback = true;
                 let listed = (byDir[d] && byDir[d].length) ? byDir[d] : null;
-                let inferred = false;
-                if (!listed) {
+                let inferred = viaFallback;
+                if (!listed && nid != null) {
                     // No flagged cells on this edge: fall back to the border
                     // geometry. This build publishes `getChangeMapFlags` but
                     // no `c` bit on any cell (measured 2026-12-07: training
@@ -7690,11 +7758,28 @@
                     // the server may genuinely have no exit there (measured:
                     // every inferred bottom-row cell on 145490435 was refused)
                     // -- the edge-try rotation bounds that waste per cell.
+                    // Border cells alone prove nothing without a neighbour
+                    // id from some live object, so this stays gated on nid.
                     if (!borderCache[d]) {
-                        borderCache[d] = _agentBorderCells(d, map.cells, walkTest);
+                        borderCache[d] = _agentBorderCells(d, cells, walkTest);
                     }
                     listed = borderCache[d];
-                    inferred = listed.length > 0;
+                    if (listed.length) inferred = true;
+                }
+                if (nid == null) {
+                    // No live object names a destination on this edge, but
+                    // the client's own change-map flags mark exit cells
+                    // there: the exit is real, its destination is not ours
+                    // to invent. Flagged cells only -- border geometry
+                    // without a neighbour or a flag is not an exit.
+                    if (listed && listed.length) {
+                        exits.push({ direction: d, map_id: null,
+                                     blocked: !!(gate && gate[d] === false),
+                                     inferred: true,
+                                     cells: nearest(listed).slice(0, 6) });
+                        exitsFallback = true;
+                    }
+                    continue;
                 }
                 if (!listed || !listed.length) continue;
                 exits.push({ direction: d, map_id: nid,
@@ -7769,6 +7854,7 @@
                 terrain: terrain,
                 neighbours: neighbours,
                 exits: exits,
+                exits_source: exitsFallback ? 'live-page-fallback' : 'map',
                 doors: _agentDoorList(mapId),
                 npcs: npcs,
                 interactives: interactives,
@@ -10043,7 +10129,8 @@
                             'no exit to the ' + dir + ' on map ' + here
                             + '; its exits are '
                             + exits.map(function (e) {
-                                return e.direction + '->' + e.map_id;
+                                return e.direction + '->'
+                                    + (e.map_id == null ? '?' : e.map_id);
                             }).join(', '));
                     }
                     if (!edge) {
@@ -10136,12 +10223,26 @@
                                       return dd.cell + '->' + dd.to_map;
                                   }).join(', ') : '; it publishes no door either'));
                     }
-                    wantMap = Number(edge.map_id);
+                    wantMap = edge.map_id != null ? Number(edge.map_id) : null;
                 }
 
                 // Cross to another map through the edge that leads there.
-                if (wantMap && Number(wantMap) !== Number(here)) {
+                // A fallback exit may carry no destination map id (flagged
+                // cells, no live neighbour id): crossing by direction still
+                // works because the client's own transition resolves the
+                // neighbour itself, so `dir` alone enters here too.
+                if ((wantMap || dir)
+                        && (wantMap == null || Number(wantMap) !== Number(here))) {
                     const crossing = dir ? exitFor(dir) : exitTo(wantMap);
+                    const crossingMap = (crossing && crossing.map_id != null)
+                        ? Number(crossing.map_id) : null;
+                    const requestCrossing = function () {
+                        if (crossingMap != null) {
+                            iso._requestMapChange(crossingMap, changeDir);
+                        } else if (typeof iso.gotoNeighbourMap === 'function') {
+                            iso.gotoNeighbourMap(changeDir, exitCell, 0, 0);
+                        }
+                    };
                     if (!crossing) {
                         // A remembered door on this map reaches the target directly.
                         // Stepping on the cell is the transition, so the walk *is* the
@@ -10186,10 +10287,19 @@
                             'map ' + wantMap + ' is not adjacent to ' + here
                             + '; take one of the exits: '
                             + exits.map(function (e) {
-                                return e.direction + '->' + e.map_id;
+                                return e.direction + '->'
+                                    + (e.map_id == null ? '?' : e.map_id);
                             }).join(', '));
                     }
-                    if (dir && Number(crossing.map_id) !== Number(wantMap)) {
+                    if (dir && wantMap != null && crossingMap == null) {
+                        return _agentResult(false, { map_id: here, target_map: wantMap,
+                            direction: dir, exits: exits },
+                            'the ' + dir + ' exit on map ' + here + ' is flagged'
+                            + ' but no live map object names its destination;'
+                            + ' ask by direction alone, not by map id');
+                    }
+                    if (dir && wantMap != null && crossingMap != null
+                            && crossingMap !== Number(wantMap)) {
                         return _agentResult(false, { map_id: here, target_map: wantMap,
                             direction: dir, exit_map: crossing.map_id, exits: exits },
                             'the ' + dir + ' exit leads to ' + crossing.map_id
@@ -10202,7 +10312,7 @@
                             'the tutorial restricts map changes on the ' + changeDir
                             + ' edge, so the ' + changeDir + ' neighbour '
                             + crossing.map_id + ' cannot be reached yet.',
-                            { map_id: here, target_map: Number(crossing.map_id),
+                            { map_id: here, target_map: crossingMap,
                               direction: changeDir });
                     }
                     let exitCell = wantCell;
@@ -10249,10 +10359,10 @@
                             'the client reports a ' + changeDir + ' neighbour but no '
                             + changeDir + ' border cell to walk to');
                     }
-                    const outcome = { from_map: here, to_map: Number(crossing.map_id),
+                    const outcome = { from_map: here, to_map: crossingMap,
                         requested_map: wantMap, direction: changeDir, cell: exitCell };
                     window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(), stage: 'walking_to_edge',
-                        from_map: here, to_map: Number(crossing.map_id),
+                        from_map: here, to_map: crossingMap,
                         direction: changeDir, cell: exitCell };
                     try {
                         // `gotoNeighbourMap` walks to the border and sends the change
@@ -10288,7 +10398,7 @@
                                     && typeof iso._requestMapChange === 'function') {
                                 window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(),
                                     stage: 'edge_step_off', from_map: here,
-                                    to_map: Number(crossing.map_id),
+                                    to_map: crossingMap,
                                     direction: changeDir, cell: exitCell, off: offEdge };
                                 // Walk back with the client's own two steps by hand
                                 // (walk, arrived on the cell, request the change)
@@ -10305,7 +10415,7 @@
                                             window.__agentLastNav = { action_id: args && args.__action_id || null,
                                                 at: Date.now(), stage: 'walk_stopped_short',
                                                 from_map: here,
-                                                to_map: Number(crossing.map_id),
+                                                to_map: crossingMap,
                                                 direction: changeDir, cell: exitCell,
                                                 off: offEdge,
                                                 reached: reachedBack == null ? null : Number(reachedBack),
@@ -10314,11 +10424,11 @@
                                         }
                                         window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(),
                                             stage: 'change_requested', from_map: here,
-                                            to_map: Number(crossing.map_id),
+                                            to_map: crossingMap,
                                             direction: changeDir, cell: exitCell,
                                             off: offEdge,
                                             via: '_movePlayerOnMap back onto the border cell, then _requestMapChange' };
-                                        iso._requestMapChange(Number(crossing.map_id), changeDir);
+                                        requestCrossing();
                                     });
                                 });
                                 // Fallback: a movement STARTING on an exit cell
@@ -10343,10 +10453,10 @@
                                             window.__agentLastNav = { action_id: args && args.__action_id || null,
                                                 at: Date.now(), stage: 'change_requested_at_edge',
                                                 from_map: here,
-                                                to_map: Number(crossing.map_id),
+                                                to_map: crossingMap,
                                                 direction: changeDir, cell: exitCell,
                                                 via: '_requestMapChange (step-off walk unconfirmed)' };
-                                            iso._requestMapChange(Number(crossing.map_id), changeDir);
+                                            requestCrossing();
                                         }
                                     } catch (eFb) {}
                                 }, 4000);
@@ -10355,11 +10465,11 @@
                                 return _agentResult(true, outcome);
                             }
                             if (typeof iso._requestMapChange === 'function') {
-                                iso._requestMapChange(Number(crossing.map_id), changeDir);
+                                requestCrossing();
                                 outcome.via = 'isoEngine._requestMapChange';
                                 window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(),
                                     stage: 'change_requested_at_edge', from_map: here,
-                                    to_map: Number(crossing.map_id),
+                                    to_map: crossingMap,
                                     direction: changeDir, cell: currentCell };
                                 return _agentResult(true, outcome);
                             }
@@ -10383,7 +10493,7 @@
                                 if (err) {
                                     window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(),
                                         stage: 'walk_failed', from_map: here,
-                                        to_map: Number(crossing.map_id),
+                                        to_map: crossingMap,
                                         direction: changeDir, cell: exitCell,
                                         error: String(err) };
                                     return;
@@ -10391,15 +10501,15 @@
                                 if (reached != null && Number(reached) !== Number(exitCell)) {
                                     window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(),
                                         stage: 'walk_stopped_short', from_map: here,
-                                        to_map: Number(crossing.map_id),
+                                        to_map: crossingMap,
                                         direction: changeDir, cell: exitCell,
                                         reached: reached };
                                     return;
                                 }
-                                iso._requestMapChange(Number(crossing.map_id), changeDir);
+                                requestCrossing();
                                 window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(),
                                     stage: 'change_requested', from_map: here,
-                                    to_map: Number(crossing.map_id),
+                                    to_map: crossingMap,
                                     direction: changeDir, cell: exitCell };
                             });
                         if (moved === 'no_path' || moved === 'unavailable') {
@@ -10410,7 +10520,7 @@
                         return _agentResult(true, outcome);
                     } catch (e) {
                         window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(), stage: 'map_change_failed',
-                            from_map: here, to_map: Number(crossing.map_id),
+                            from_map: here, to_map: crossingMap,
                             direction: changeDir, cell: exitCell, error: String(e) };
                         return _agentResult(false, outcome, 'map change failed: ' + e);
                     }
