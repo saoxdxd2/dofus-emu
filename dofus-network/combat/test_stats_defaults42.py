@@ -124,7 +124,13 @@ GENERATOR = DN / "tools" / "generate_encounters.py"
 # (same gate), so the legacy build carries none and this pin is again
 # UNCHANGED. A/B: mech pack minus the nine mech-gated keys hashes
 # 63d53a2c... bit-for-bit (file _legacy_hash method).
-LEGACY_SHA256 = "63d53a2c3832693d79349e68b39b08db9b7cf7689a2bf0c1eecc42bd0e7da9a5"
+# w52 integration re-baseline (w52-fix-bd client level pick): the
+# stored-order `_client_level_pick` (last-of-tie, replacing the old
+# first-tie `max`) reprices legacy spell rows, so `build(8, 5)` no
+# longer hashes 63d53a2c.... Derived on the merged tree: legacy
+# build hashes bb722cc5... and mech pack minus the nine mech-gated
+# keys hashes bb722cc5... bit-for-bit (file _legacy_hash method).
+LEGACY_SHA256 = "bb722cc5551dd4264fa095c7319a41ae65b22952d5080923afd7c81e3165da72"
 
 EXPECTED_REGIME = {
     "ap_max": 12.0,

@@ -435,8 +435,15 @@ BESTELEM_HEAL_TABLES = ("spell_best_damage", "spell_heal_elem",
 # keys join the same mech gate, so the legacy hash and this constant
 # are UNCHANGED; the A/B minus-set below drops all nine mech-gated
 # keys (mech pack minus nine hashes 63d53a2c... bit-for-bit).
+# w52 integration re-baseline (w52-fix-bd client level pick): the
+# same stored-order `_client_level_pick` repricing that moves
+# test_stats_defaults42 LEGACY_SHA256 moves this pin to bb722cc5....
+# Derived on the merged tree: `build(8, 5)` hashes bb722cc5... and
+# mech pack minus the nine mech-gated keys hashes bb722cc5...
+# bit-for-bit. The healshield legacy-heal pin above (900.0) is a
+# separate env-routing edit and coexists unchanged.
 BD_BASE_LEGACY_SHA256 = (
-    "63d53a2c3832693d79349e68b39b08db9b7cf7689a2bf0c1eecc42bd0e7da9a5")
+    "bb722cc5551dd4264fa095c7319a41ae65b22952d5080923afd7c81e3165da72")
 
 
 def _pack_hash(data) -> str:
@@ -480,22 +487,25 @@ class _BdStubTouch:
 class BdEmissionTests(unittest.TestCase):
     def test_bd_mirror_matches_live_components_on_graph_rows(self):
         # (spell_id, official required_level): Sacrier 5901 is the fix
-        # wave's witness (28.175 = crit-blended 26-29/30-34 at 15%);
-        # 6871 water-routed heal, 7467 pct heal, 3218 mixed best+elem,
-        # 5813 Cra earth-routed heal.
+        # wave's witness (34.175: stored index 3 of the [100,100,100,
+        # 100,150,200] tiers by the client pick, not the first-tie
+        # index 0's 28.175); 6871 water-routed heal, 7467 pct heal,
+        # 3218 mixed best+elem (index-3 value 6.05), 5813 Cra
+        # earth-routed heal. The mirror recompute below joins by the
+        # same `_client_level_pick` BD uses (stored order, last-of-tie
+        # among eligible), replacing the old first-tie `max` recompute.
         for sid, req in ((5901, 100), (6871, 19), (7467, 51),
                          (3218, 73), (5813, 51)):
             with self.subTest(spell_id=sid):
                 bd_vals = build_dataset._bd_bestelem_heal_components(sid, req)
                 entries = build_dataset._graph_bestelem_index()[sid]
-                elig = [e for e in entries if e[0] <= req]
-                lv = (max(elig, key=lambda e: e[0]) if elig
-                      else entries[0])[1]
+                lv = build_dataset._client_level_pick(
+                    entries, req, lambda e: e[0])[1]
                 elem, _instant, pct, bonus = _heal_routing_component(lv)
                 self.assertEqual(
                     (_best_component(lv), float(elem), pct, bonus), bd_vals)
         # The 5901 witness value, exact.
-        self.assertEqual(28.175,
+        self.assertEqual(34.175,
                          build_dataset._bd_bestelem_heal_components(5901, 100)[0])
 
     def test_mech_pack_carries_four_scalar_tables_with_witnesses(self):

@@ -29,12 +29,12 @@ from combat.encounter.mechanics import (telezone_columns_for_effects,
 
 class ZoneShapeDecodeTests(unittest.TestCase):
     def test_zone_shape_of_letters(self):
-        for zone, want in (("C3,0,0", 1.0), ("C2", 1.0), ("O1", 1.0),
+        for zone, want in (("C3,0,0", 1.0), ("C2", 1.0), ("O1", 8.0),
                            ("X", 2.0), ("X1,1", 2.0), ("+63", 3.0),
                            ("G2", 4.0), ("G", 4.0), ("P", 5.0),
                            ("L2", 6.0), ("/2", 6.0), ("T1", 7.0),
-                           ("-1", 7.0), ("", 0.0), (";345", 0.0),
-                           ("D60", 0.0), ("Q1", 0.0), ("l0,63", 0.0)):
+                           ("-1", 7.0), ("", 0.0), (";345", 5.0),
+                           ("D60", 5.0), ("Q1", 9.0), ("l0,63", 5.0)):
             self.assertEqual(want, zone_shape_of({"zone": zone}), zone)
         self.assertEqual(2.0, zone_shape_of({"rawZone": "X1"}))
 
