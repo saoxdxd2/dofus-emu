@@ -768,27 +768,59 @@ ZONE_TABLES = ("spell_zone_kind", "spell_zone_radius", "spell_zone_damage",
 # (la:499-500), so no shipped pack activates tackle yet. Effects 752-755
 # (BOOST/DEBOOST_DODGE/TACKLE) and agility-buff coupling are deferred (no
 # agility pool exists); dodgePA/PM (the 308/309 steal channel) is a
-# distinct stat pair and is never read here. STATE_CANNOT_TACKLE(95) /
-# CANNOT_BE_TACKLED(96) / ROOTED(6) gates are NOT modelled (env has no
-# state-flag semantics; REPORT 2.2 debt).
+# distinct stat pair and is never read here. STATE gates ARE modelled
+# from the single-slot `state_id` channel (effect 950, `spell_state_add`,
+# present only when that state is carried): tackler excluded on
+# CANNOT_TACKLE(95) / CHARACTER_ROOTED(6), mover exempt on
+# CANNOT_BE_TACKLED(96) / ROOTED(6) (script.js:66986,67000-01 state ids;
+# canBeTackler/canBeTackled :157103-12). The client's `canTackle` flag
+# has no env channel: unverified: canTackle fighter flag — resolve from a
+# fighter-stats capture (no consumer site exists to wire it to).
 #
 # FORMULA (client movement preview, script.js:157114-36, found):
-#   p_dodge = (max(evade,0)+2) / (max(block,0)+2) / 2      (can exceed 1)
+#   p_keep = (max(evade,0)+2) / (max(block,0)+2) / 2      (can exceed 1)
 #   per adjacent tackler, lossMP += round(availMP*(1-p))   (~~(x+.5))
 #                            lossAP += round(availAP*(1-p))   (only if p<1)
-# charged per walk step whose ORIGIN cell neighbours the tackler
-# (:157185-98); stepping into melee is free, ring moves are charged in
-# preview (server U-T1 unverified). Losses sum linearly over tacklers.
 #
-# SERVER ROLL MODEL: UNVERIFIED (U-T2). The client formula is an
-# *expectation*; whether the server applies it deterministically, rolls
-# binary per tackler, or rolls per step is unknown. v1 (this module)
-# charges the DETERMINISTIC EXPECTED LOSS per step -- matching the
-# preview expectation exactly -- and is flagged as a v1 deviation pending
-# the U-T2 raw-wire capture (fixed setup, MP in {1,3,6}, >=50 reps, decode
-# TackledMessage + PointsVariationMessage amounts). Do not read v1 numbers
-# as server-exact. Teleport/swap/carry/throw/slide are exempt (not walking
-# BFS, :157034-37 preview-consistent); only `_grid_exact_move` is charged.
+# SERVER RULE (LIVE-PROVEN, w52 serverprobe rounds 3-4: trials3 blk3/ev0
+# 8/8 strict departures + AP3 variant, trials4 blk4 x13; SERVERCHECKLIST
+# rows 1-2): the loss is charged DETERMINISTICALLY, ONCE, at the
+# voluntary-departure ORIGIN per adjacent tackler -- never per step
+# (the req=1 trial still paid the full origin-priced loss, excluding
+# per-step rolls; intermediate -2 MP / -5 AP amounts on rows 127/101
+# exclude binary rolls). With MP/AP the mover's CURRENT pools at
+# departure: MP_loss = floor(MP*(1-p)+0.5), AP_loss likewise (blk3/ev0:
+# MP3->2, AP6->5, AP3->2 exact). achieved_steps = min(requested,
+# MP-MP_loss); the MP debit booked is MP_loss + achieved_steps (rows
+# 127 loss + 129 use for the steps actually walked) and AP_loss is
+# deducted in full -- when requested == MP (every proven cell) that
+# debit is the whole bar ("charging all 3 MP", RESULTS2 E2). If
+# MP_loss >= MP the whole move is silently rejected with ZERO debit
+# (blk4 x13: no movement, no 101/127 rows). Tackle taxes VOLUNTARY
+# walks only: pushback/forced displacement (`_grid_slide`), teleport/
+# swap/carry/throw and invisibility-break paths never reach
+# `_grid_exact_move` and stay exempt (preview :157034-37 agree).
+#
+# Residual cells still unverified: mover evade>0 departures (R4-3c
+# BLOCKED-on-enemy-AI, N=0 true departures) and the round-half-up .5
+# boundary at pools other than the proven MP3/AP6/AP3 cells -- the
+# formula above is applied as written in those cells.
+#
+# MULTI-TACKLER (untested live -- R4-3b BLOCKED-on-geometry, N=0):
+# per-tackler losses are each priced on the ORIGIN pools above (client
+# preview sums ~~(avail*(1-p)) per tackler on the same avail,
+# :157131-32), accumulated in slot order, and the move is rejected when
+# the accumulated MP_loss reaches MP. unverified: multi-tackler
+# stacking (parallel-origin-sum vs sequential-repricing on the
+# remainder) — resolve with a 2-tackler adjacency departure capture,
+# N>=10, decode summed 101/127 deltas (SERVERCHECKLIST row 2b).
+#
+# MP REMAINDER: after a TACKLED departure the unspent remainder
+# (MP - MP_loss - achieved) is preserved in state -- the bookkeeping
+# below overrides the legacy whole-bar spend only on a tackled
+# departure or a tackle rejection, so untackled walks and tackle-free
+# boards stay bit-for-bit legacy (incl. the p>=1 free board, whose
+# whole-bar spend the legacy twin in test_tackle pins).
 TACKLE_STATE_KEYS = ("tackle_block", "tackle_evade")
 
 
@@ -1156,11 +1188,23 @@ def _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx,
                                            0, look_flat.shape[0] - 1))
         return jnp.where(inb, got, -1)
 
+    # Client cast-LoS rule (script.js:157261-74): a segment point blocks
+    # iff `(actorOnCell && notLastPoint) || !seesThrough(point)` -- ANY
+    # actor on the LAST point never blocks dynamically, not only the
+    # target slot. The last point is geometrically always the target
+    # cell (grid audit: 0/626080 pairs otherwise), so exempting the
+    # target CELL here is the client rule and also covers a second
+    # actor stacked/carried on the target cell, which the old
+    # target-slot-only exemption wrongly blocked.
+    target_cell_a = jnp.broadcast_to(cb_b, shape)
+
     def _occ(seg):
         return jnp.any(alive_a & (actor_idx != caster_a[..., None])
                        & (actor_idx != target_a[..., None])
                        & (cell_a == seg[..., None]) & (seg[..., None] >= 0)
-                       & (cell_a >= 0), axis=-1)
+                       & (cell_a >= 0)
+                       & (seg[..., None] != target_cell_a[..., None]),
+                       axis=-1)
 
     pos_x, pos_y = sx, sy
     blocked = jnp.zeros(shape, dtype=bool)
@@ -1208,51 +1252,98 @@ def _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx,
     return ~blocked
 
 
+# Distance-metric audit (grid audit REPORT s1/s3, w52): the arena BFS
+# matrix (`arena_dist_stack`, grid_arenas._distance_matrix) has two
+# consumers that must not be conflated. CAST consumers take the client
+# ring metric -- Manhattan, and for diagonal-gated spells ring index
+# |dx| -- computed from point coordinates, NEVER the BFS entry:
+#   * this fn `_grid_legality` (range band + alignment + LoS),
+#   * the snap-landing legal search in `_grid_exact_move`, which calls
+#     this fn, and the `range_ok` grid override at both step cast sites,
+#   * `action_masks` grid range interval (cast offer; over-admits as
+#     its comment states, step enforces).
+# MOVE consumers keep BFS pathfinding untouched:
+#   * the reachable-set BFS in `_grid_exact_move` (its unroll),
+#   * its scoring reference distance (`dist_ref`) and nearest-foe ref,
+#   * `_dest_mask` walk reachability (`dists <= mp`),
+#   * tackle adjacency (cardinal neighbours, Manhattan-1 == BFS-1).
+# The pairwise `dist` matrix (`_grid_recompute_dist`, spawn gather in
+# `initial_state`) stays BFS: it is the observation / hybrid-pairwise
+# quantity, and grid cast sites override it with this fn. Zone spawn
+# diamonds (`_zone_cast_apply` legacy branch) and aura membership
+# (`_aura_inside`) also still read BFS -- neither is cast-range
+# legality (zone/aura shape scope is a separate audit slice).
 def _grid_legality(ctx, arena, ca, cb, rmin, rmax, f, cell=None, alive=None,
                    caster_idx=None, target_idx=None, invis_to=None):
-    """Full grid cast legality for one (caster cell, target cell) pair set:
-    BFS range, static-LoS when the spell tests LoS, dynamic actor LoS on
-    top of it (only when occupancy is passed -- grid sites), and
-    line/diagonal alignment on point coordinates when the spell requires
-    it (both flags set = union, matching battle_solver's range ring)."""
-    gd = _grid_pair(ctx, arena, ca, cb).astype(jnp.float32)
-    shape = gd.shape
-    in_range = ((gd >= _grid_fit_batch(rmin, shape))
-                & (gd <= _grid_fit_batch(rmax, shape)))
-    xa = _POINTS_XP[jnp.clip(ca, 0, 559), 0]
-    ya = _POINTS_XP[jnp.clip(ca, 0, 559), 1]
-    xb = _POINTS_XP[jnp.clip(cb, 0, 559), 0]
-    yb = _POINTS_XP[jnp.clip(cb, 0, 559), 1]
+    """Full grid cast legality for one (caster cell, target cell) pair set.
+
+    Range is the CLIENT ring metric, not arena BFS (script.js:65889-92
+    `getSpellRange`, ring fns :65763-86): plain spells take Manhattan
+    rings rmin..rmax (`n`); line spells take orth rays whose ring index
+    is the Manhattan distance (`o`); diagonal spells take diagonal
+    rays whose ring index is |dx| (`a`, so Manhattan reach is
+    2*rmax and rmax=1 still has its four diagonal neighbours); both
+    flags set = union. Obstacles never enter range generation; LoS
+    (static matrix + dynamic actors, only when the spell tests it) is
+    the separate gate. Occupancy is passed only at grid sites."""
+    ca_b, cb_b = jnp.broadcast_arrays(jnp.asarray(ca), jnp.asarray(cb))
+    xa = _POINTS_XP[jnp.clip(ca_b, 0, 559), 0]
+    ya = _POINTS_XP[jnp.clip(ca_b, 0, 559), 1]
+    xb = _POINTS_XP[jnp.clip(cb_b, 0, 559), 0]
+    yb = _POINTS_XP[jnp.clip(cb_b, 0, 559), 1]
+    adx = jnp.abs(xa - xb)
+    ady = jnp.abs(ya - yb)
+    manh = adx + ady
+    shape = manh.shape
+    lo = _grid_fit_batch(rmin, shape)
+    hi = _grid_fit_batch(rmax, shape)
+    in_plain = (manh >= lo) & (manh <= hi)
+    in_diag_ring = (adx >= lo) & (adx <= hi)
     on_line = (xa == xb) | (ya == yb)
-    on_diag = jnp.abs(xa - xb) == jnp.abs(ya - yb)
+    on_diag = adx == ady
     req_line = _grid_fit_batch(f["cast_in_line"] > 0, shape)
     req_diag = _grid_fit_batch(f["cast_in_diagonal"] > 0, shape)
-    aligned = jnp.where(req_line & req_diag, on_line | on_diag,
-                        jnp.where(req_line, on_line,
-                                  jnp.where(req_diag, on_diag, True)))
-    los = _grid_pair(ctx, arena, ca, cb, stack_key="lstack", default=False)
+    in_range = jnp.where(req_line & req_diag,
+                         (on_line & in_plain) | (on_diag & in_diag_ring),
+                         jnp.where(req_line, on_line & in_plain,
+                                   jnp.where(req_diag,
+                                             on_diag & in_diag_ring,
+                                             in_plain)))
+    los = _grid_pair(ctx, arena, ca_b, cb_b, stack_key="lstack",
+                     default=False)
     if cell is not None and alive is not None and caster_idx is not None \
             and target_idx is not None:
-        dyn_ok = _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx,
-                                  invis_to=invis_to)
+        dyn_ok = _grid_dyn_los_ok(ca_b, cb_b, cell, alive, caster_idx,
+                                  target_idx, invis_to=invis_to)
     else:
         dyn_ok = jnp.ones(shape, dtype=bool)
     los_ok = jnp.where(_grid_fit_batch(f["test_los"] > 0, shape),
                        (los > 0) & dyn_ok, True)
-    return in_range & aligned & los_ok
+    return in_range & los_ok
 
 
 def _tackle_prep(ctx, cell, i, alive, team, carried_by, invis_rounds,
-                 tackle_block, tackle_evade, ap_now):
-    """Per-walk tackle inputs for mover slot `i`: the (1-p) loss fraction
-    per tackler slot, the [B, 560, N] tackler-adjacency of every cell, and
-    the mover's available AP seeding the AP channel. Gates are the client
-    canBeTackler/canBeTackled preview gates (:157103-18) as far as env
-    models them: tackler alive, enemy team, not carried, on a valid cell,
-    and -- only when an invisibility pool is carried in state under the
-    REPORT 1.5 name `invis_rounds` -- neither side invisible (states 1/2
-    excluded, mover-side and tackler-side alike); mover not carried.
-    `ap_now=None` seeds the AP channel at 0 (MP-only tackle)."""
+                 tackle_block, tackle_evade, ap_now, mp_now=None,
+                 actor_state=None):
+    """Once-at-origin-per-tackler tackle inputs for mover slot `i`
+    (server rule, see the TACKLE_STATE_KEYS block): each adjacent
+    eligible tackler prices MP/AP loss on the mover's CURRENT pools
+    (`mp_now`/`ap_now` at departure), accumulated in slot order; the
+    move is rejected when the accumulated MP loss reaches MP.
+
+    Gates are the client canBeTackler/canBeTackled preview gates
+    (:157103-12) as far as env models them: tackler alive, enemy team,
+    not carried, on a valid cell, cardinally adjacent (Manhattan-1 --
+    the client's neighbour cells; BFS-1 coincides on walkable
+    occupancy), and -- only when the matching pool is carried in state
+    -- neither side invisible (`invis_rounds`, mover-side and
+    tackler-side alike, so an invisible mover's walk / invisibility
+    break is exempt) and neither side carrying the state-slot gates
+    (`actor_state` = the effect-950 `state_id` channel: tackler
+    excluded on 95 CANNOT_TACKLE / 6 ROOTED, mover exempt on
+    96 CANNOT_BE_TACKLED / 6 ROOTED). `mp_now=None` seeds the MP
+    channel from a zero budget (no walk can depart); `ap_now=None`
+    seeds the AP channel at 0."""
     batch, n = cell.shape
     block = jnp.asarray(tackle_block, dtype=jnp.float32)
     evade_i = jnp.asarray(tackle_evade, dtype=jnp.float32)[:, i]
@@ -1264,19 +1355,45 @@ def _tackle_prep(ctx, cell, i, alive, team, carried_by, invis_rounds,
         eligible = eligible & (carried_by < 0)
     if invis_rounds is not None:
         eligible = eligible & ~(jnp.asarray(invis_rounds) > 0.0)
-    mover_ok = jnp.ones((batch,), dtype=bool)
+    origin = cell[:, i]
+    if actor_state is not None:
+        st = jnp.asarray(actor_state)
+        eligible = eligible & (st != 95.0) & (st != 6.0)
+    mover_ok = jnp.ones((batch,), dtype=bool) & (origin >= 0)
     if carried_by is not None:
         mover_ok = mover_ok & (carried_by[:, i] < 0)
     if invis_rounds is not None:
         mover_ok = mover_ok & ~(jnp.asarray(invis_rounds)[:, i] > 0.0)
-    frac = jnp.where(mover_ok[:, None] & eligible & (p < 1.0), 1.0 - p, 0.0)
-    cand = jnp.broadcast_to(jnp.arange(560)[None, :, None], (batch, 560, 1))
-    arena_b = jnp.broadcast_to(ctx["arena"][:, None, None], (batch, 560, 1))
-    adj_dist = _grid_pair(ctx, arena_b, cand, cell[:, None, :])  # [B, 560, N]
-    adj = (adj_dist == 1) & eligible[:, None, :]
+    if actor_state is not None:
+        mover_ok = mover_ok & (st[:, i] != 96.0) & (st[:, i] != 6.0)
+    oc = jnp.clip(origin, 0, 559)
+    cc = jnp.clip(cell, 0, 559)
+    adj = ((jnp.abs(_POINTS_XP[oc, 0][:, None] - _POINTS_XP[cc, 0])
+            + jnp.abs(_POINTS_XP[oc, 1][:, None] - _POINTS_XP[cc, 1])) == 1)
+    taxed = mover_ok[:, None] & eligible & adj & (p < 1.0)
+    mp0 = (jnp.zeros((batch,), dtype=jnp.float32) if mp_now is None
+           else jnp.maximum(jnp.asarray(mp_now, dtype=jnp.float32), 0.0))
     ap0 = (jnp.zeros((batch,), dtype=jnp.float32) if ap_now is None
-           else jnp.asarray(ap_now, dtype=jnp.float32))
-    return {"frac": frac.astype(jnp.float32), "adj": adj, "ap_now": ap0}
+           else jnp.maximum(jnp.asarray(ap_now, dtype=jnp.float32), 0.0))
+    # Per-tackler origin-priced losses (round-half-up via floor(x+0.5),
+    # client :157131-32), summed in slot order -- jnp.sum IS that
+    # accumulation; the multi-tackler stacking choice is unverified
+    # (see the TACKLE_STATE_KEYS block).
+    loss_mp_j = jnp.where(taxed, jnp.floor(mp0[:, None] * (1.0 - p) + 0.5),
+                          0.0)
+    loss_ap_j = jnp.where(taxed, jnp.floor(ap0[:, None] * (1.0 - p) + 0.5),
+                          0.0)
+    mp_loss = jnp.sum(loss_mp_j, axis=1)
+    ap_loss = jnp.sum(loss_ap_j, axis=1)
+    rejected = jnp.any(taxed, axis=1) & (mp_loss >= mp0) & (mp0 > 0.0)
+    eff_steps = jnp.where(
+        rejected, 0,
+        jnp.clip(jnp.floor(mp0 - mp_loss), 0, _GRID_MAX_STEPS)).astype(
+            jnp.int32)
+    return {"mp_loss": mp_loss.astype(jnp.float32),
+            "ap_loss": ap_loss.astype(jnp.float32),
+            "eff_steps": eff_steps, "rejected": rejected,
+            "ap_now": ap0, "mp_now": mp0}
 
 
 def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
@@ -1302,23 +1419,24 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
         maximises it -- with shortest path as the tie-break, so a pass or
         retreat still walks the full improving distance and a detour whose
         first step does not improve the arena distance is no longer a
-        freeze. Returns (cell matrix with slot i updated, AP loss [B]).
+        freeze. Returns (cell matrix with slot i updated, AP loss [B],
+        MP spend [B], MP-keep flag [B]).
 
     Tackle (`tackle` dict from `_tackle_prep`, grid boards carrying the
-    tackle stats only): the BFS becomes node-valued -- each cell carries
-    the MP/AP remaining on its discovering path, and leaving a cell that
-    neighbours tackler(s) charges the deterministic expected loss
-    (REPORT 2.3/2.5; server roll UNVERIFIED U-T2, see TACKLE_STATE_KEYS).
-    A cell is reached only when the charged remainder stays >= 0, so a
-    priced-out short path does not block a later clean detour discovering
-    the same cell. First (shortest-depth) discovery still wins per cell,
-    with same-depth proposals resolved by (rem_mp, rem_ap) lexicographic
-    -- the client `update()` preference approximated (REPORT 2.5); the
-    landing score keeps its legacy primary keys and breaks ties by
-    (MP lost, AP lost) ascending. The AP remainder shortfall of the
-    chosen landing is returned for the walk sites to deduct from the
-    mover's current AP before cast legality. `tackle=None` is the legacy
-    unit-cost BFS, untouched."""
+    tackle stats only; server rule LIVE-PROVEN, see the
+    TACKLE_STATE_KEYS block): the origin-priced losses shrink the BFS
+    budget to `eff_steps = MP - MP_loss` (0 on rejection, which also
+    zeroes both losses) -- movement reachability is still this same
+    unit-cost BFS, only the budget changes, so the legacy loop below
+    serves both channels bit-for-bit (`tackle=None` untouched). On an
+    actual departure the walk sites deduct AP_loss and book
+    MP spend = MP_loss + steps actually walked (server rows 127+129;
+    at requested == MP that is the whole bar), keeping any remainder;
+    on a rejection or a start-cell landing nothing is debited and the
+    MP-keep flag tells the caller to leave the bar alone. A dest-cell
+    landing beyond `eff_steps` keeps the legacy scored fallback within
+    the effective budget (the BFS retains no parent path to truncate
+    along -- deviation, dest+tackle only)."""
     arena = ctx["arena"]
     batch, n = cell.shape
     rows = jnp.arange(batch)
@@ -1349,69 +1467,23 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
     frontier = (cand == start_clip[:, None]) & (start >= 0)[:, None]
     nb_clip = jnp.clip(neigh, 0, 559)
     flat_idx = batch_idx[:, :, None] * 560 + nb_clip
-    if tackle is None:
-        for step_no in range(1, _GRID_MAX_STEPS + 1):
-            reach_nb = jnp.take(reach.reshape(-1), flat_idx, mode="clip")
-            occ_nb = jnp.take(occ.reshape(-1), flat_idx, mode="clip")
-            valid = (frontier[:, :, None] & (step_no <= budget_steps)[:, None, None]
-                     & (neigh >= 0) & ~occ_nb & (reach_nb >= 999))
-            hit = jnp.zeros((batch, 560), dtype=jnp.int32)
-            for k in range(4):
-                hit = at(hit)[batch_idx, nb_clip[:, :, k]].add(
-                    valid[:, :, k].astype(jnp.int32))
-            new_frontier = hit > 0
-            reach = jnp.where(new_frontier, step_no, reach)
-            frontier = new_frontier
-        rem_mp = rem_ap = None
-    else:
-        # Node-valued BFS (parents are gathered, never scattered: the
-        # arena neighbour graph is symmetric, so a cell's parents are its
-        # own `neigh` row, and same-depth proposals resolve over the k
-        # axis with plain max -- no duplicate-index scatter anywhere).
-        frac = tackle["frac"]                    # [B, N] (1-p) per tackler
-        adj = tackle["adj"]                      # [B, 560, N] tacklers/cell
-        ap_now = tackle["ap_now"]                # [B]
-        neg = jnp.float32(-1.0e9)
-        rem_mp = jnp.full((batch, 560), neg, dtype=jnp.float32)
-        rem_mp = at(rem_mp)[rows, start_clip].set(
-            jnp.where(start >= 0, budget_steps.astype(jnp.float32), neg))
-        rem_ap = jnp.full((batch, 560), neg, dtype=jnp.float32)
-        rem_ap = at(rem_ap)[rows, start_clip].set(
-            jnp.where(start >= 0, ap_now, neg))
-        for step_no in range(1, _GRID_MAX_STEPS + 1):
-            # Expected loss charged on DEPARTURE from each cell, priced on
-            # that cell's remaining points (client :157193-98), summed
-            # linearly over adjacent tacklers with per-tackler rounding.
-            loss_mp = jnp.sum(
-                adj * jnp.floor(jnp.maximum(rem_mp, 0.0)[:, :, None]
-                                * frac[:, None, :] + 0.5), axis=2)
-            loss_ap = jnp.sum(
-                adj * jnp.floor(jnp.maximum(rem_ap, 0.0)[:, :, None]
-                                * frac[:, None, :] + 0.5), axis=2)
-            # mode="clip" on every take in this loop: flat_idx is
-            # in-bounds by construction (nb_clip in [0,559] per batch row),
-            # and explicit clip is accepted by both backends -- np.take's
-            # default mode="raise" is rejected by jax Array.take when an
-            # operand is a jax array (e.g. loss_* from a train-loaded spec)
-            # while env.jnp is the numpy fallback backend.
-            par_mp = jnp.take(rem_mp.reshape(-1), flat_idx, mode="clip")
-            par_ap = jnp.take(rem_ap.reshape(-1), flat_idx, mode="clip")
-            cand_mp = par_mp - jnp.take(loss_mp.reshape(-1), flat_idx, mode="clip") - 1.0
-            cand_ap = par_ap - jnp.take(loss_ap.reshape(-1), flat_idx, mode="clip")
-            par_frontier = jnp.take(frontier.reshape(-1), flat_idx, mode="clip")
-            valid = (par_frontier & (neigh >= 0)
-                     & (step_no <= budget_steps)[:, None, None]
-                     & ~occ[:, :, None] & (reach >= 999)[:, :, None]
-                     & (cand_mp >= 0.0))
-            best_mp = jnp.max(jnp.where(valid, cand_mp, neg), axis=2)
-            best_ap = jnp.max(
-                jnp.where(valid & (cand_mp == best_mp[:, :, None]),
-                          cand_ap, neg), axis=2)
-            new_frontier = jnp.any(valid, axis=2)
-            reach = jnp.where(new_frontier, step_no, reach)
-            rem_mp = jnp.where(new_frontier, best_mp, rem_mp)
-            rem_ap = jnp.where(new_frontier, best_ap, rem_ap)
-            frontier = new_frontier
+    # One unit-cost BFS serves both channels: tackle only replaces the
+    # per-row budget with the post-loss effective steps (its loss is
+    # origin-priced and constant per mover, so no node-valued remainder
+    # tracking is needed -- every path to a cell pays the same loss).
+    eff_budget = (budget_steps if tackle is None else tackle["eff_steps"])
+    for step_no in range(1, _GRID_MAX_STEPS + 1):
+        reach_nb = jnp.take(reach.reshape(-1), flat_idx, mode="clip")
+        occ_nb = jnp.take(occ.reshape(-1), flat_idx, mode="clip")
+        valid = (frontier[:, :, None] & (step_no <= eff_budget)[:, None, None]
+                 & (neigh >= 0) & ~occ_nb & (reach_nb >= 999))
+        hit = jnp.zeros((batch, 560), dtype=jnp.int32)
+        for k in range(4):
+            hit = at(hit)[batch_idx, nb_clip[:, :, k]].add(
+                valid[:, :, k].astype(jnp.int32))
+        new_frontier = hit > 0
+        reach = jnp.where(new_frontier, step_no, reach)
+        frontier = new_frontier
     reachable = reach < 999
     arena_b = jnp.broadcast_to(arena[:, None], cand.shape)
     dist_ref = _grid_pair(ctx, arena_b, cand, ref_cell[:, None]).astype(jnp.int32)
@@ -1429,24 +1501,11 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
     score = jnp.where((snap & has_legal)[:, None],
                       jnp.where(legal_reach, snap_score, big),
                       jnp.where(reachable, greedy_score, big))
-    if tackle is None:
-        best = jnp.argmin(score, axis=1)
-    else:
-        # Legacy primary keys first; ties break by points actually lost
-        # along the discovering path (MP, then AP) -- the client
-        # `update()` preference for higher remainders (:157234-43).
-        pen_mp = jnp.where(reachable,
-                           budget_steps.astype(jnp.float32)[:, None] - rem_mp,
-                           0.0)
-        pen_ap = jnp.where(reachable, ap_now[:, None] - rem_ap, 0.0)
-        cand_m = score == jnp.min(score, axis=1, keepdims=True)
-        m_mp = jnp.min(jnp.where(cand_m, pen_mp, 1.0e18), axis=1,
-                       keepdims=True)
-        cand_m = cand_m & (pen_mp == m_mp)
-        m_ap = jnp.min(jnp.where(cand_m, pen_ap, 1.0e18), axis=1,
-                       keepdims=True)
-        cand_m = cand_m & (pen_ap == m_ap)
-        best = jnp.argmax(cand_m.astype(jnp.int32), axis=1)
+    # Score ties imply equal BFS depth on both branches (reach carries
+    # the dominant / tie-break term), and the tackle loss is constant
+    # per mover, so the old (rem_mp, rem_ap) tie-break collapses to the
+    # legacy argmin -- kept for both channels.
+    best = jnp.argmin(score, axis=1)
     chosen = cand[rows, best]
     if dest_cell is not None:
         # S5 dest landing: the NN's chosen cell wins whenever the BFS
@@ -1464,21 +1523,38 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
         applies = applies | ok
     if tackle is None:
         ap_loss = jnp.zeros((batch,), dtype=jnp.float32)
+        mp_spend = jnp.zeros((batch,), dtype=jnp.float32)
+        mp_keep = jnp.zeros((batch,), dtype=bool)
     else:
-        # AP shortfall of the path actually taken (0 on no-walk rows and
-        # on score-picked start landings, whose remainder is the seed).
+        # Tackle books only on an actual voluntary departure from the
+        # origin (landing != start, reached): AP_loss in full, MP spend
+        # = MP_loss + steps actually walked (`reach` depth of the
+        # landing -- server rows 127 loss + 129 use; the req=1 proven
+        # variant debits 2+1=3, trials3). A rejection, a start-cell
+        # (snap/hold) landing or an unreached dest books nothing. The
+        # MP-keep flag (tackled departure OR rejection) tells the walk
+        # sites to book `mp - mp_spend` instead of the legacy
+        # whole-bar spend, preserving any remainder; untackled
+        # departures keep the legacy spend bit-for-bit.
         final_cell = jnp.where(applies, chosen, start)
-        rem_ap_final = jnp.take_along_axis(
-            rem_ap, jnp.clip(final_cell, 0, 559)[:, None], axis=1)[:, 0]
-        ap_loss = jnp.where(applies & (final_cell >= 0),
-                            jnp.maximum(ap_now - rem_ap_final, 0.0), 0.0)
-    return at(cell)[:, i].set(jnp.where(applies, chosen, start)), ap_loss
+        steps_walked = jnp.take_along_axis(
+            reach, jnp.clip(final_cell, 0, 559)[:, None], axis=1)[:, 0]
+        departed = (applies & (final_cell >= 0) & (final_cell != start)
+                    & (steps_walked < 999))
+        tackled = departed & ((tackle["mp_loss"] + tackle["ap_loss"]) > 0.0)
+        ap_loss = jnp.where(departed, tackle["ap_loss"], 0.0)
+        mp_spend = jnp.where(departed,
+                             tackle["mp_loss"]
+                             + steps_walked.astype(jnp.float32), 0.0)
+        mp_keep = tackled | (applies & tackle["rejected"])
+    return (at(cell)[:, i].set(jnp.where(applies, chosen, start)),
+            ap_loss, mp_spend, mp_keep)
 
 
 def _grid_move(ctx, cell, dist, i, tgt, alive, team, direction, budget,
                act, real, use_ref, f, cfg, carried_by=None, dest_cell=None,
                tackle_block=None, tackle_evade=None, ap_now=None,
-               invis_rounds=None):
+               invis_rounds=None, actor_state=None):
     """One grid walk (wave-1 movement rule): cells move on the arena graph,
     then every grid row's pairwise matrix is re-gathered from cells -- no
     delta maintenance in grid mode. Destination-cell move actions are
@@ -1522,24 +1598,26 @@ def _grid_move(ctx, cell, dist, i, tgt, alive, team, direction, budget,
     if tackle_block is not None and tackle_evade is not None:
         tackle = _tackle_prep(ctx, cell, i, alive, team, carried_by,
                               invis_rounds, tackle_block, tackle_evade,
-                              ap_now)
-    moved, ap_loss = _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive,
-                                      applies, approach, steps, snap_legal,
-                                      f, f["rmin"], f["rmax"],
-                                      carried_by=carried_by,
-                                      dest_cell=dest_cell, dest_on=dest_on,
-                                      invis_rounds=invis_rounds, team=team,
-                                      tackle=tackle)
+                              ap_now, mp_now=budget,
+                              actor_state=actor_state)
+    moved, ap_loss, mp_spend, mp_keep = _grid_exact_move(
+        ctx, cell, i, ref_cell, ref_idx, alive, applies, approach, steps,
+        snap_legal, f, f["rmin"], f["rmax"], carried_by=carried_by,
+        dest_cell=dest_cell, dest_on=dest_on, invis_rounds=invis_rounds,
+        team=team, tackle=tackle)
     # `_grid_exact_move` already returned the start cell on rows where
     # neither the legacy gate nor a reached dest applied, so admitting
     # dest_on rows here cannot resurrect a scored walk.
     applies_out = applies if dest_on is None else (applies | dest_on)
     moved = jnp.where(applies_out[:, None], moved, cell)
     dist = _grid_recompute_dist(ctx, moved, dist, cfg)
-    # AP loss is already gated on the walk actually applying inside
-    # `_grid_exact_move`; zero it on rows this wrapper masked back out.
+    # AP loss / MP spend are already gated on the walk actually
+    # applying inside `_grid_exact_move`; zero them on rows this
+    # wrapper masked back out.
     ap_loss = jnp.where(applies_out, ap_loss, 0.0)
-    return moved, dist, ap_loss
+    mp_spend = jnp.where(applies_out, mp_spend, 0.0)
+    mp_keep = applies_out & mp_keep
+    return moved, dist, ap_loss, mp_spend, mp_keep
 
 
 def _collision_pay(caster_level, push_bonus, push_reduction, force, chain_index):
@@ -4386,6 +4464,13 @@ def _limit_ok(f, cast_turn, cast_target, cast_fight, cast_cd, rows, i, idx, tgt)
 
     A limit <= 0 is unlimited. The per-target count is keyed by the chosen
     target slot regardless of team, so ally/self/enemy casts all count.
+    Per-target scope is LIVE-PROVEN (serverprobe R4-7, trials4): the key
+    is per-(spell, target) within a turn (second cast on A rejected, same
+    turn cast on B free), resets per turn, and a cell-form cast counts
+    against the actor standing on that cell -- in env action space the
+    target cell is the occupant slot's cell (`tgt_cell = cell[tgt]`), so
+    keying on `tgt` is exactly the occupant keying. Per-turn / per-fight
+    / cooldown semantics are unchanged (0 = unlimited).
     """
     turn_ok = (f["max_cast_turn"] <= 0.0) | (cast_turn[rows, i, idx] < f["max_cast_turn"])
     fight_ok = (f["max_cast_fight"] <= 0.0) | (cast_fight[rows, i, idx] < f["max_cast_fight"])
@@ -5807,6 +5892,8 @@ def step(state: Dict[str, jax.Array],
         _dest_abs_i = (_dest_abs_from_raw(cell[:, i],
                                           dest_row_all[rows, i])
                        if (_dest_on_cfg and grid is not None) else None)
+        _tackle_mp_spend = jnp.zeros((batch,), dtype=jnp.float32)
+        _tackle_mp_keep = jnp.zeros((batch,), dtype=bool)
         if grid is not None:
             # Grid rows walk cells on the arena graph and re-gather dist;
             # fallback rows keep the pairwise delta path (delta above).
@@ -5815,18 +5902,22 @@ def step(state: Dict[str, jax.Array],
             # carried actor follows the carrier's new cell.
             _old_i_cell = cell[:, i]
             _walk_act = act & (carried_by[:, i] < 0)
-            new_cell, grid_dist, _tackle_ap_loss = _grid_move(
+            (new_cell, grid_dist, _tackle_ap_loss, _tackle_mp_spend,
+             _tackle_mp_keep) = _grid_move(
                 grid, cell, dist, i, tgt, alive, team, direction, budget,
                 _walk_act, real, use_ref, f, cfg, carried_by=carried_by,
                 dest_cell=_dest_abs_i, tackle_block=tackle_block,
                 tackle_evade=tackle_evade, ap_now=ap[:, i],
-                invis_rounds=invis_rounds)
+                invis_rounds=invis_rounds, actor_state=state_id)
             cell = jnp.where(grid["row_valid"][:, None], new_cell, cell)
             if has_tackle:
-                # Tackle AP shortfall of the walk just taken, deducted
-                # before cast legality below (MP side already shaped the
-                # reachable landings; the whole MP bar is still spent --
-                # see TACKLE_STATE_KEYS / REPORT 2.5).
+                # Tackle AP loss of the walk just taken, deducted before
+                # cast legality below. MP side: on a tackled departure
+                # or a rejection `_tackle_mp_keep` books spend =
+                # MP_loss + achieved steps (rejection: spend 0, bar
+                # untouched) at the spend site below; every other row
+                # keeps the legacy whole-bar spend bit-for-bit (see the
+                # TACKLE_STATE_KEYS block).
                 ap = at(ap)[:, i].set(jnp.where(
                     _walk_act, jnp.maximum(ap[:, i] - _tackle_ap_loss, 0.0),
                     ap[:, i]))
@@ -5939,7 +6030,18 @@ def step(state: Dict[str, jax.Array],
                                      act, dist_legacy, cfg)
         else:
             dist = _apply_move_delta(dist, i, delta, act, dist_legacy, cfg)
-        mp = at(mp)[:, i].set(jnp.where(act, 0.0, mp[:, i]))
+        # MP spend: legacy whole-bar, except tackled departures /
+        # tackle rejections (`_tackle_mp_keep`), which book
+        # MP_loss + achieved steps and preserve any remainder (a
+        # rejection books 0 -- whole move silently refused, bar and
+        # AP untouched). CAST (pairwise rows): range reads the board
+        # `dist` input (Manhattan on vector boards); line/diagonal/LoS
+        # have no geometry off-grid and stay step-enforced grid-only
+        # below -- see the metric audit above `_grid_legality`.
+        mp = at(mp)[:, i].set(jnp.where(
+            act, jnp.where(_tackle_mp_keep,
+                           jnp.maximum(mp[:, i] - _tackle_mp_spend, 0.0),
+                           0.0), mp[:, i]))
 
         # -- cast (repeat while AP allows), at the distance just landed on --
         tgt_team = _gather_target(team, tgt)
@@ -5948,8 +6050,8 @@ def step(state: Dict[str, jax.Array],
         in_range = (dist[rows, i, tgt] >= f["rmin"]) & (dist[rows, i, tgt] <= f["rmax"])
         range_ok = jnp.where(f["ally"] & dist_legacy, jnp.ones_like(in_range), in_range)
         if grid is not None:
-            # Grid rows judge range on arena BFS distance + alignment/LoS,
-            # never on the pairwise entry.
+            # Grid rows judge range on client Manhattan rings +
+            # alignment/LoS (`_grid_legality`), never the pairwise entry.
             tgt_cell = cell[rows, tgt]
             g_ok = _grid_legality(grid, grid["arena"], cell[:, i], tgt_cell,
                                   f["rmin"], f["rmax"], f, cell=cell,
@@ -8368,21 +8470,26 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         _dest_abs_i = (_dest_abs_from_raw(cell[:, i],
                                           dest_row_all[rows, i])
                        if (_dest_on_cfg and grid is not None) else None)
+        _tackle_mp_spend = jnp.zeros((batch,), dtype=jnp.float32)
+        _tackle_mp_keep = jnp.zeros((batch,), dtype=bool)
         if grid is not None:
             # Carried holders do not walk (team twin); a landed walk stamps
             # prev_cell with the pre-walk cell, carried actors follow.
             _old_i_cell = cell[:, i]
             _walk_act = act & do_walk & (carried_by[:, i] < 0)
-            new_cell, grid_dist, _tackle_ap_loss = _grid_move(
+            (new_cell, grid_dist, _tackle_ap_loss, _tackle_mp_spend,
+             _tackle_mp_keep) = _grid_move(
                 grid, cell, dist, i, tgt, alive, team, direction, budget,
                 _walk_act, _walk_act & ~is_pass,
                 use_ref, f, cfg, carried_by=carried_by,
                 dest_cell=_dest_abs_i, tackle_block=tackle_block,
                 tackle_evade=tackle_evade, ap_now=ap[:, i],
-                invis_rounds=invis_rounds)
+                invis_rounds=invis_rounds,
+                actor_state=(state_id if (has_state or has_timer_family)
+                             else None))
             cell = jnp.where(grid["row_valid"][:, None], new_cell, cell)
             if has_tackle:
-                # Tackle AP shortfall of the walk just taken, seq twin of
+                # Tackle AP loss of the walk just taken, seq twin of
                 # the team site: deducted before this micro-step's cast.
                 ap = at(ap)[:, i].set(jnp.where(
                     _walk_act, jnp.maximum(ap[:, i] - _tackle_ap_loss, 0.0),
@@ -8491,7 +8598,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         else:
             dist = _apply_move_delta(dist, i, delta, act & do_walk, dist_legacy, cfg)
         moved = at(moved)[:, i].set(jnp.where(do_walk, True, moved[:, i]))
-        mp = at(mp)[:, i].set(jnp.where(do_walk, 0.0, mp[:, i]))
+        # MP spend, seq twin of the team site: tackled departures /
+        # rejections book MP_loss + achieved (rejection: 0, bar kept);
+        # everything else keeps the legacy whole-bar spend.
+        mp = at(mp)[:, i].set(jnp.where(
+            do_walk, jnp.where(_tackle_mp_keep,
+                               jnp.maximum(mp[:, i] - _tackle_mp_spend, 0.0),
+                               0.0), mp[:, i]))
 
         tgt_team = _gather_target(team, tgt)
         same_side = tgt_team == team[:, i]
@@ -10694,14 +10807,23 @@ def action_masks(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
             _cast_cd = jnp.zeros((batch, n, _s_dim))
     _gctx = _grid_ctx(state)
     if _gctx is not None:
-        # Grid rows mask on raw arena BFS distance (999 unreachable -> no
-        # reachable interval); line/diagonal/LoS stay step-enforced this
-        # wave (movement can change alignment), so masks may over-admit
-        # aligned spells exactly like pairwise masks over-admit pre-walk.
-        _raw = _grid_pair_matrix(_gctx, _gctx["cell"])
+        # Grid rows mask on the CAST metric (client Manhattan rings,
+        # see the audit above `_grid_legality`): the interval below is
+        # over Manhattan distance, so it over-admits around walls --
+        # line/diagonal/LoS and BFS reachability stay step-enforced
+        # (movement can change alignment), exactly like pairwise masks
+        # over-admit pre-walk. MOVE reachability (`_dest_mask`) keeps
+        # arena BFS.
+        _cells = _gctx["cell"]
+        _clip = jnp.clip(_cells, 0, 559)
+        _raw = (jnp.abs(_POINTS_XP[_clip, 0][:, :, None]
+                        - _POINTS_XP[_clip, 0][:, None, :])
+                + jnp.abs(_POINTS_XP[_clip, 1][:, :, None]
+                          - _POINTS_XP[_clip, 1][:, None, :])).astype(
+                              jnp.float32)
         _valid = (_gctx["row_valid"][:, None, None]
-                  & (_gctx["cell"][:, :, None] >= 0)
-                  & (_gctx["cell"][:, None, :] >= 0))
+                  & (_cells[:, :, None] >= 0)
+                  & (_cells[:, None, :] >= 0))
         pair = jnp.where(_valid, _raw, pair)
 
     _rmax_grid = _rmax_eff_grid(state, tables, tables["spell_rmax"])
