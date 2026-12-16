@@ -11,8 +11,12 @@ the heal effect's element stat with `max(0, stat+bonus)`
 (:86832-55), plus flat healBonus when the base is positive and the
 1109 term `floor(pct * target_effective_max / 100)` (:86592, :86857).
 
-Presence-gated: no `spell_best_damage` / heal-route tables, no routing
--- legacy boards play bit-identical (1200 zero, fire-slot heals).
+Presence-gated: no `spell_best_damage`, no 1200 damage. No heal-route
+tables: the legacy flat heal routes on the spell's own `spell_element`
+through the same per-effect element-stat picker (w52-healshield) --
+INT-element rows (neutral/fire) and scalar-power boards read the old
+fire slot/value bit-identically, elemental rows scale on their own
+stat (audit52/heal (a)#2: spell 6871 water heal on CHA 200).
 """
 
 from __future__ import annotations
@@ -290,15 +294,20 @@ class HealRoutingEnvTests(unittest.TestCase):
                      tables, CFG)
         self.assertEqual(900.0, row(state, "hp")[0])
 
-    def test_legacy_no_tables_uses_fire_slot(self):
+    def test_legacy_no_tables_routes_by_spell_element(self):
         spells = [_slot(), _slot(heal=100.0, element=3, ally=True),
                   _slot(ally=True)]
         spec, tables = board(power=[HEAL_POW, ZERO5], hp=(500.0, 1000.0),
                              max_hp=(5000.0, 1000.0), spells=spells)
         state = step(initial_state(spec, tables, CFG), acts(1, 0),
                      tables, CFG)
-        # spell_element says water, but no route tables: fire slot 100.
-        self.assertEqual(700.0, row(state, "hp")[0])
+        # No route tables: the legacy heal routes on the spell's own
+        # element (w52-healshield; heal audit (a)#2 -- spell 6871's
+        # water heal scales on CHA, client 31 not the INT-only 10).
+        # HEAL_POW water slot 300, anchor slot0 0: stat = max(300-0, 0)
+        # = 300, floor(100 * 400/100) = 400 -> 500+400 = 900. (The old
+        # fire-slot read paid floor(100*200/100)=200 -> 700.)
+        self.assertEqual(900.0, row(state, "hp")[0])
 
 
 class TwinParityTests(unittest.TestCase):
