@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -1722,15 +1723,20 @@ def _is_utility_effects(effects) -> bool:
 
 
 # ------------------------------------------------------------------ mech tables
-# `mechanic_columns` reads raw-D2O `spelllevels` (camelCase keys, `diceNum`=N /
-# `diceSide`=d, `value`+NdS `roll_expectation`, a `MechanicVocabulary` from
-# `effects_fr`). `data/game_graph/spells.jsonl` carries the *same* effects in
-# repo convention: snake_case keys and `dice_num`/`dice_side` = roll MIN/MAX,
-# one shared vocabulary lives at `recon/static/raw/class_Effects.json`. Reading
-# it needs a small adapter, NOT a second classifier: kinds come from
-# `MechanicVocabulary`, and a roll's expectation on a min/max spell is
-# `value + (min + max)/2` (`dice_side == 0` means `max == min`, per
-# `spell_row_from_level`).
+# `mechanic_columns` (mechanics.py) reads raw-D2O `spelllevels` (camelCase
+# keys, a `MechanicVocabulary` from `effects_fr`); `data/game_graph/
+# spells.jsonl` carries the *same* effects in repo convention (snake_case
+# keys), and one shared vocabulary lives at
+# `recon/static/raw/class_Effects.json`. Reading it needs a small adapter,
+# NOT a second classifier: kinds come from `MechanicVocabulary`. Dice
+# reading is literal in BOTH conventions (client
+# `getMinMaxDamageFromRawEffect`, script.js:66221-66234):
+# `diceNum`/`diceSide` (`dice_num`/`dice_side`) are the roll MIN/MAX --
+# `max = diceSide ? diceSide : diceNum` -- NOT an NdS roll (spell 8's
+# earth row is 27-29, EV 28, never 27d29); sentinel rows price 0.
+# `_roll_mean` below keeps its separate value-inclusive reading
+# (`value + (min + max)/2`, `dice_side == 0` means `max == min`) for the
+# AP/MP/duration-cut families, unchanged.
 _AP_LOSS, _AP_GAIN = {"ap_loss"}, {"ap_gain"}
 _MP_LOSS, _MP_GAIN = {"mp_loss"}, {"mp_gain"}
 # AP/MP steal ids (`class_Effects` "Steals #1.. AP/MP", unsigned templates):
@@ -1980,7 +1986,8 @@ def mechanic_columns_jsonl(level_row: dict, vocab=None,
            "range_steal": 0.0, "range_lock": 0.0, "range_lock_spell": 0.0,
            "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
            "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
-           "zone_shape": 0.0,
+           "zone_shape": 0.0, "zone_min_size": 0.0, "zone_width": 0.0,
+           "zone_min_width": 0.0, "zone_los": 0.0,
            "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
            "zone_endturn": 0.0, "zone_duration": 0.0, "zone_elem": 0.0,
            "aura": 0.0,
@@ -2532,16 +2539,34 @@ def _apply_grid_align(row: dict, level_row: dict, mech: Optional[dict] = None) -
 def _pick_level(levels: Dict[int, dict], spell_id: int, ref_level: int) -> Optional[dict]:
     """The level `_rows_for_spell_ids` casts for `spell_id` at `ref_level`.
 
-    Highest `min_player_level` not above `ref_level`; the first candidate when
-    none is eligible, `None` when the spell has no level in the graph. Shared
-    with summon pricing so a summoned species' kit is levelled exactly the
-    way a fielded kit is -- one level-selection rule, not two.
+    The client's own stored-order rule (`Spell#setLevelByPlayerLevel`,
+    client/beautified/script.js:65359-65366, mirrored from
+    build_dataset `_client_level_pick` at 97a88fd): walk the spell's
+    levels in stored order; at the first level whose
+    `min_player_level` exceeds `ref_level`, take the PREVIOUS stored
+    level (`setLevel(i)` resolves to index `i - 1`, :65376); when no
+    level exceeds, take the last stored level. Stored order here is
+    the `levels` dict insertion order filtered by spell, which
+    `load_graph` builds in spells.jsonl `levels` list order -- client
+    order, never sorted (sorting breaks the non-monotonic spells
+    2429/2519/2532). On the monotonic breed tier patterns
+    (`[b, b, b, b, b+50, b+100]`) this is last-of-tie among eligible
+    levels, where the old first-tie `max` priced the wrong row.
+    First-exceeding at index 0 has no previous level (the client's
+    `setLevel(0)` is invalid there); build_dataset's pre-existing
+    fallback -- the first row -- is kept. `None` when the spell has
+    no level in the graph. Shared with summon pricing so a summoned
+    species' kit is levelled exactly the way a fielded kit is -- one
+    level-selection rule, not two (BD/live summon parity pins this).
     """
     cands = [lv for lv in levels.values() if lv["spell_id"] == spell_id]
     if not cands:
         return None
-    elig = [lv for lv in cands if (lv.get("min_player_level") or 0) <= ref_level]
-    return max(elig, key=lambda x: x.get("min_player_level") or 0) if elig else cands[0]
+    ref_level = int(ref_level or 0)
+    for i, lv in enumerate(cands):
+        if int(lv.get("min_player_level") or 0) > ref_level:
+            return cands[i - 1] if i else cands[0]
+    return cands[-1]
 
 
 def _summon_ids(level_row: dict, level_resolver=None) -> List[int]:
@@ -3457,6 +3482,28 @@ def grade_for_hp(grades: List[dict], hp: int) -> dict:
     return min(grades, key=lambda g: abs((g.get("life_points") or 0) - hp))
 
 
+def grade_for_claim(grades: List[dict], grade_no) -> dict:
+    """The exact grade row numbered `grade_no`, else `{}`.
+
+    A generator-claimed identity (`claimed_monster_id`/`claimed_grade`
+    on the fighter -- generate_encounters stamps the row it sampled)
+    beats hp re-resolution: `life_points` collides across grades of one
+    species (603 grades 4 and 5 both sit at 1700), so first-exact-hp
+    stamps a different grade's resists (w52 audit: 25 boss actors),
+    and same-name variants re-resolve to the wrong species entirely
+    (3988 by name lands on variant 4603: 4 more actors). The claimed
+    `(monster_id, grade)` row is the grade the board itself claims
+    (its `level`/`hp` columns are that row's), so emission follows it
+    verbatim instead of re-resolving.
+    """
+    if grade_no is None:
+        return {}
+    for g in grades or []:
+        if isinstance(g, dict) and g.get("grade") == grade_no:
+            return g
+    return {}
+
+
 class FightAdapter:
     def __init__(self, cfg: Config, mech_tables: bool = False, monsters_full_path=None):
         self.cfg = cfg
@@ -3523,6 +3570,37 @@ class FightAdapter:
         """
         return resolve_monster_id(name, hp, self.name_to_id,
                                   self.names_to_ids, self.monsters)
+
+    def _enemy_grade(self, actor):
+        """`(monster_id, grade)` for one enemy fighter.
+
+        A generator-claimed identity wins (`claimed_monster_id` +
+        `claimed_grade` on the fighter, stamped by
+        generate_encounters from the exact monsters.jsonl row it
+        sampled): that `(monster_id, grade)` row verbatim, so pack
+        resists/wisdom/dodges are the claimed grade's even when
+        `life_points` collides across grades or the display name is
+        shared by a variant species. A claimed species whose grade
+        number is absent/stale stays on the claimed species with the
+        nearest-hp grade. Unclaimed fighters (live captures) keep the
+        legacy name + closest-hp resolution.
+        """
+        claimed_mid = actor.get("claimed_monster_id")
+        if claimed_mid is not None:
+            try:
+                claimed_mid = int(claimed_mid)
+            except (TypeError, ValueError):
+                claimed_mid = None
+        if claimed_mid is not None and claimed_mid in self.monsters:
+            grades = (self.monsters.get(claimed_mid) or {}).get("grades") or []
+            row = grade_for_claim(grades, actor.get("claimed_grade"))
+            if row:
+                return claimed_mid, row
+            return claimed_mid, grade_for_hp(grades, actor.get("hp") or 0)
+        mid = self.resolve_actor(actor.get("name"), actor.get("hp") or 0)
+        mon = self.monsters.get(mid) if mid is not None else None
+        return mid, grade_for_hp((mon or {}).get("grades") or [],
+                                 actor.get("hp") or 0)
 
     def _rows_for_spell_ids(self, spell_ids: List[int], ref_level: int,
                             caster_ctx=None, caster_max_hp=None) -> List[dict]:
@@ -3908,7 +3986,14 @@ class FightAdapter:
             "generators derive it from these initiative values)",
             "enemy power = 10 (harvested permanent_damage_percent, every "
             "live_fights2 fighter)",
-            "enemy grade chosen by closest life_points to recorded start hp",
+            "enemy grade: claimed (monster_id, grade) row when the fighter "
+            "carries claimed_monster_id/claimed_grade, else closest "
+            "life_points to recorded start hp; wisdom/pa_dodge/pm_dodge "
+            "stamped verbatim from that grade row; tackle_block/"
+            "tackle_evade = raw tackleBlock/tackleEvade bases (evade "
+            "base 0 -- no shipped grade field) plus trunc(agility/10) "
+            "to both (script.js:61388), player slots verbatim from a "
+            "fighter-carried pair else 0 (grades ship no lock/dodge)",
             "actor level: fighter `level` (player also `my_stats.level`), "
             "else the enemy grade's level, else 1 (the documented "
             "last-resort fallback this build already uses for initiative); "
@@ -4015,12 +4100,11 @@ class FightAdapter:
                                      "rmax": float(sp.get("range") or 0), "damage": 0.0,
                                      "heal": 0.0, "element": 0, "ally": False})
                 return apply_pins(rows, pin_ids)
-            mid = self.resolve_actor(actor.get("name"), actor.get("hp") or 0)
+            mid, grade = self._enemy_grade(actor)
             mon = self.monsters.get(mid) if mid is not None else None
             if mon is None:
                 self.assumptions.append(f"enemy {actor.get('name')} not resolved in graph")
                 return []
-            grade = grade_for_hp(mon.get("grades") or [], actor.get("hp") or 0)
             kit = self.learned_kits.get(actor.get("name")) or (mon.get("spell_ids") or [])
             # Enemy crit bonuses: monster grades ship no critical_hit /
             # damage_critical field, so this is 0 on every shipped enemy
@@ -4524,20 +4608,42 @@ class FightAdapter:
         level = np.zeros((1, n), dtype=np.float32)
         push_bonus = np.zeros((1, n), dtype=np.float32)
         push_reduction = np.zeros((1, n), dtype=np.float32)
+        # w52 enemy grade stats (fetched-verbatim, never scaled): the
+        # resolved grade row's wisdom/pa_dodge/pm_dodge on enemy slots
+        # (the w42 carried keys BD stamps the same way in regime mode --
+        # the adapter stamped none, so GE regime packs zeroed every
+        # enemy), plus the tackle pair from the raw class_Monsters
+        # grade of the same (monster_id, grade), mirrored from
+        # build_dataset at 97a88fd: base tackleBlock (raw grades carry
+        # it; tackleEvade has no shipped grade field anywhere -- base
+        # 0) plus the client agility fold `trunc(agility/10)` added to
+        # BOTH stats (script.js:61388 ~~(e/10); display block
+        # :48390; harvested Purple Piwi grade 5 agility 50 /
+        # tackleBlock 0 ships tackle 5/5). Source picked: the grade
+        # dict first, then the raw backfill seam below (the same join
+        # initiative agility already uses) -- not capture fighters,
+        # whose carried pair has no species/grade key to join on.
+        # Player slot: a fighter-carried pair verbatim (no fold
+        # invented), else 0; GE regime overwrites it from lock/dodge.
+        wisdom = np.zeros((1, n), dtype=np.float32)
+        pa_dodge = np.zeros((1, n), dtype=np.float32)
+        pm_dodge = np.zeros((1, n), dtype=np.float32)
+        tackle_block = np.zeros((1, n), dtype=np.float32)
+        tackle_evade = np.zeros((1, n), dtype=np.float32)
         base_dist = 0
         grades_used = {}
 
-        def raw_grade_agility(mid, grade_no):
-            """Agility from the shipped Touch monster table, cached per adapter.
+        def raw_grade_row(mid, grade_no):
+            """Raw class_Monsters grade row, cached per adapter.
 
-            The game-graph grades drop `agility` (they keep `wisdom`); the raw
-            class_Monsters grades carry it and match the graph grades grade for
-            grade (verified over all 14203 grades: life_points and wisdom
-            agree), so `(monster_id, grade)` is an exact join, not a proxy.
-            Loaded lazily on first enemy use and only when the graph grade
-            itself carries no agility.
+            The game-graph grades drop `agility`/`tackleBlock` (they
+            keep `wisdom`); the raw Touch grades carry both and match
+            the graph grades grade for grade (verified over all 14203
+            grades: life_points and wisdom agree), so
+            `(monster_id, grade)` is an exact join, not a proxy.
+            Loaded lazily on first enemy use.
             """
-            cache = getattr(self, "_raw_grade_agility", None)
+            cache = getattr(self, "_raw_grade_rows", None)
             if cache is None:
                 cache = {}
                 raw_path = ROOT.parent / "recon" / "static" / "raw" / "class_Monsters.json"
@@ -4547,17 +4653,21 @@ class FightAdapter:
                         if not isinstance(row, dict):
                             continue
                         for g in (row.get("grades") or []):
-                            if isinstance(g, dict) and g.get("agility") is not None:
+                            if isinstance(g, dict):
                                 cache[(int(row.get("id") or g.get("monsterId") or -1),
-                                       int(g.get("grade") or -1))] = g.get("agility")
-                self._raw_grade_agility = cache
-            return cache.get((int(mid or -1), int(grade_no or -1)))
+                                       int(g.get("grade") or -1))] = g
+                self._raw_grade_rows = cache
+            return cache.get((int(mid or -1), int(grade_no or -1))) or {}
 
         for idx, actor in enumerate(actors):
             hp[0, idx] = actor.get("hp") or 0
             alive[0, idx] = (actor.get("hp") or 0) > 0
             ap_max[0, idx] = actor.get("ap") or 6
-            mp_max[0, idx] = actor.get("mp") or 3
+            # Fetched MP 0 is real (1,117/14,203 grades): a falsy
+            # `or 3` rewrote it to 3 (w52 audit, 3944/3972/4649). The
+            # 3 fallback now binds only when mp is absent/None.
+            mp_max[0, idx] = (actor.get("mp") if actor.get("mp") is not None
+                              else 3)
             if idx == 0:
                 max_hp[0, idx] = actor.get("hp") or 1
                 # Player initiative. The one harvested sample (live_fights2,
@@ -4591,10 +4701,16 @@ class FightAdapter:
                 _push = _push_ctx_from_actor(actor)
                 push_bonus[0, idx] = _push["push_bonus"]
                 push_reduction[0, idx] = _push["push_reduction"]
+                # Player tackle pair: fighter-carried values verbatim
+                # when present (no agility fold invented for players --
+                # BD sources no player agility either), else 0. GE
+                # regime packs overwrite this slot from lock/dodge.
+                for _arr, _key in ((tackle_block, "tackle_block"),
+                                   (tackle_evade, "tackle_evade")):
+                    if actor.get(_key) is not None:
+                        _arr[0, idx] = float(actor[_key])
             else:
-                mid = self.resolve_actor(actor.get("name"), actor.get("hp") or 0)
-                mon = self.monsters.get(mid) if mid is not None else None
-                grade = grade_for_hp((mon or {}).get("grades") or [], actor.get("hp") or 0)
+                mid, grade = self._enemy_grade(actor)
                 grades_used[actor.get("name")] = {"monster_id": mid, "grade": grade.get("grade"),
                                                   "level": grade.get("level")}
                 # Invariant: max_hp never below current hp, even when the
@@ -4604,6 +4720,46 @@ class FightAdapter:
                 res[0, idx] = [grade.get("neutral_res") or 0, grade.get("earth_res") or 0,
                                grade.get("fire_res") or 0, grade.get("water_res") or 0,
                                grade.get("air_res") or 0]
+                # w52 grade-verbatim stamps (no clamp/cap/scale; a
+                # fetched 0 or negative passes through): wisdom and
+                # the PA/MP dodges from the resolved grade row -- the
+                # claimed row for generator fighters, so this is the
+                # exact (monster_id, grade) the board claims.
+                for _arr, _gkey in ((wisdom, "wisdom"), (pa_dodge, "pa_dodge"),
+                                    (pm_dodge, "pm_dodge")):
+                    _val = grade.get(_gkey)
+                    _arr[0, idx] = float(_val) if _val is not None else 0.0
+                # Tackle pair (BD mirror, 97a88fd): bases from the
+                # grade dict (`tackleBlock`/`tackle_block`,
+                # `tackleEvade`/`tackle_evade`), else the raw row of
+                # the same (monster_id, grade); evade base stays 0
+                # when no source ships it (verified: 0 raw grades
+                # carry tackleEvade). Fold = trunc(agility/10) --
+                # trunc toward zero, agility -25 -> -2 -- added to
+                # BOTH. Unresolved/raw-missing reads honest 0 + fold 0.
+                _raw_row = raw_grade_row(mid, grade.get("grade"))
+                _agility = grade.get("agility")
+                if _agility is None:
+                    _agility = _raw_row.get("agility")
+                _block_base = grade.get("tackleBlock")
+                if _block_base is None:
+                    _block_base = grade.get("tackle_block")
+                if _block_base is None:
+                    _block_base = _raw_row.get("tackleBlock")
+                _evade_base = grade.get("tackleEvade")
+                if _evade_base is None:
+                    _evade_base = grade.get("tackle_evade")
+                if _evade_base is None:
+                    _evade_base = _raw_row.get("tackleEvade")
+                _fold = (math.trunc(float(_agility) / 10.0)
+                         if _agility is not None else 0.0)
+                tackle_block[0, idx] = float(_block_base or 0.0) + _fold
+                tackle_evade[0, idx] = float(_evade_base or 0.0) + _fold
+                # Claimed fighters ride the claimed row's MP verbatim
+                # (incl. fetched 0), never the falsy-or-3 rewrite above.
+                if (actor.get("claimed_monster_id") is not None
+                        and grade.get("movement_points") is not None):
+                    mp_max[0, idx] = float(grade["movement_points"])
                 # Enemy initiative is 4 x grade agility, exact on every
                 # harvested live_fights2 monster (Purple Piwi grade 2:
                 # agility 38, initiative 152; Blue Piwi grade 5: 50 -> 200).
@@ -4614,9 +4770,7 @@ class FightAdapter:
                 if actor.get("initiative") is not None:
                     initiative[0, idx] = float(actor["initiative"])
                 else:
-                    agility = grade.get("agility")
-                    if agility is None:
-                        agility = raw_grade_agility(mid, grade.get("grade"))
+                    agility = _agility
                     if agility is not None:
                         initiative[0, idx] = 4.0 * float(agility)
                     else:
@@ -4649,13 +4803,17 @@ class FightAdapter:
                     dist[0, i, j] = float(manhattan(actors[i]["cell"], actors[j]["cell"]))
                 else:
                     dist[0, i, j] = float(base_dist)
-        # Tackle presence0 (w49-tackleemit): this spec stamps no lock/dodge
-        # (capture fighters/my_stats carry no tackle fields and graph
-        # grades carry no lock/dodge), so NO tackle_block/tackle_evade keys
-        # are emitted here -- env's gate stays OFF on live boards rather
-        # than activating on invented 0/0 stats. generate_encounters'
-        # _write_default_regime derives the pair from its regime lock/dodge
-        # stamp on this spec for regime packs.
+        # Tackle (w52): the enemy branch above stamps both keys from
+        # the grade (raw tackle bases + trunc(agility/10) fold, the
+        # build_dataset 97a88fd mirror), so env's both-keys gate reads
+        # sourced values on live boards; unresolved/raw-missing slots
+        # read the honest 0 base (+0 fold with no agility). Player
+        # slot: fighter-carried pair verbatim else 0. No lock/dodge
+        # keys are emitted (no grade field ships them) -- that is the
+        # coordination note for generate_encounters'
+        # _write_default_regime, which derives its tackle pair from
+        # spec lock/dodge: it keeps pre-stamped enemy tackle values
+        # (both keys) and stamps only the player slot from the regime.
         spec = {
             "hp": hp, "max_hp": max_hp, "ap_max": ap_max, "mp_max": mp_max,
             "power": power, "res": res, "dist": dist,
@@ -4663,6 +4821,8 @@ class FightAdapter:
             "first_team": np.zeros((1,), dtype=np.int32),
             "level": level, "push_bonus": push_bonus,
             "push_reduction": push_reduction,
+            "wisdom": wisdom, "pa_dodge": pa_dodge, "pm_dodge": pm_dodge,
+            "tackle_block": tackle_block, "tackle_evade": tackle_evade,
         }
         # Boss identity, live style: resolve each enemy slot from its priced
         # kit + observable profile (`boss_spec_columns`, lazy
@@ -4675,10 +4835,7 @@ class FightAdapter:
         for idx, actor in enumerate(actors):
             if idx == 0:
                 continue
-            _mid = self.resolve_actor(actor.get("name"), actor.get("hp") or 0)
-            _mon = self.monsters.get(_mid) if _mid is not None else None
-            _grade = grade_for_hp((_mon or {}).get("grades") or [],
-                                  actor.get("hp") or 0)
+            _mid, _grade = self._enemy_grade(actor)
             # Published-fields-only profile (`_identity_profile`): with
             # no grade it is built from raw actor presence alone, never
             # from the sentinel-filled spec arrays above (actor hp as

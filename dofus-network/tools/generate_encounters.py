@@ -337,10 +337,17 @@ def _write_default_regime(spec, regime=None) -> None:
     on every element (power is the caller's tier-channel write, so
     --build archetype splits keep working). Carried only: every
     DEFAULT_REGIME_SPEC_KEYS entry on the player slot. Enemy slots
-    keep whatever the adapter wrote (zeros on the new keys --
-    grade-real elsewhere); this helper never touches them. Tackle
-    pair: copied from the stamped lock/dodge on EVERY slot below
-    (player regime row; adapter slots carry no lock/dodge, so 0.0).
+    keep whatever the adapter wrote (grade-real wisdom/pa_dodge/
+    pm_dodge and grade-sourced tackle pair since w52; zeros on the
+    other new keys); this helper never touches them. Tackle pair:
+    player slot
+    copied from the stamped lock/dodge below (adapter slots carry
+    no lock/dodge, so the legacy enemy copy is 0.0).
+    Enemy tackle exception (w52): the adapter stamps both tackle
+    keys from the grade (raw tackle bases + trunc(agility/10) fold --
+    no lock/dodge keys ride along), so pre-stamped enemy values
+    survive this write (the lock copy would zero them); a bare spec
+    with no pre-stamp keeps the legacy lock copy on every slot.
     """
     reg = dict(DEFAULT_REGIME) if regime is None else _resolve_regime(regime)
     spec["hp"][0, 0] = float(reg["hp"])
@@ -356,16 +363,22 @@ def _write_default_regime(spec, regime=None) -> None:
             spec[key] = arr
         arr[0, 0] = float(reg[key])
     # Tackle (env.initial_state presence-gates on BOTH keys): copy the
-    # spec lock/dodge just stamped. Player slot reads the regime lock/
-    # dodge (tier-scaled under slow descent); enemy slots keep whatever
-    # lock/dodge the adapter spec carried -- FightAdapter stamps none,
-    # so 0.0 there. No grade derivation (deferred formula follow-up).
+    # spec lock/dodge just stamped onto the player slot (tier-scaled
+    # under slow descent; declared sheet verbatim, no fold). Enemy
+    # slots: pre-stamped tackle_block/tackle_evade (FightAdapter's
+    # grade-sourced pair, w52 -- stamped WITHOUT lock/dodge keys)
+    # survive verbatim; copying lock/dodge there would zero the
+    # fetched values. An unstamped key keeps the legacy copy
+    # (adapter carries no lock/dodge, so 0.0 on enemy slots).
     for _tk, _lk in (("tackle_block", "lock"), ("tackle_evade", "dodge")):
-        _arr = spec.get(_tk)
-        if _arr is None:
-            _arr = np.zeros((1, n), dtype=np.float32)
-            spec[_tk] = _arr
-        _arr[0, :] = np.asarray(spec[_lk], dtype=np.float32)[0, :]
+        _pre = spec.get(_tk)
+        _arr = _pre if _pre is not None else np.zeros((1, n), dtype=np.float32)
+        _vals = np.array(np.asarray(spec[_lk], dtype=np.float32)[0, :],
+                         dtype=np.float32)
+        if _pre is not None and _vals.shape[0] > 1:
+            _vals[1:] = np.asarray(_pre, dtype=np.float32)[0, 1:]
+        _arr[0, :] = _vals
+        spec[_tk] = _arr
 
 
 def _class_elements(class_name: str):
@@ -1054,10 +1067,21 @@ def main() -> int:
                         ecell = cand
                         break
                 _ei = 2
+            # w52: the fighter carries the claimed (monster_id, grade)
+            # row it was sampled from -- the adapter stamps that exact
+            # grade's resists/wisdom/dodges/tackle instead of
+            # re-resolving by name+hp (first-exact-life / same-name
+            # variant drift). MP is verbatim: fetched 0 stays 0 (the
+            # falsy `or 3` rewrote 3944/3972/4649 to 3); 3 binds only
+            # when the grade field is absent.
             fighters.append({"id": -1, "name": mon.get("name_id"), "cell": ecell,
                              "hp": grade.get("life_points") or 100,
                              "ap": grade.get("action_points") or 6,
-                             "mp": grade.get("movement_points") or 3, "is_me": False})
+                             "mp": (grade.get("movement_points")
+                                    if grade.get("movement_points") is not None else 3),
+                             "is_me": False,
+                             "claimed_monster_id": int(row["monster_id"]),
+                             "claimed_grade": grade.get("grade")})
             levels = [boss_level, int(grade.get("level") or 0)]
             mids = [0, int(row["monster_id"])]
             bosses = [False, True]
@@ -1085,10 +1109,16 @@ def main() -> int:
                         if 2 <= manhattan(pcell, cand) <= 10:
                             mcell = cand
                             break
+                # Claimed (monster_id, grade) + verbatim MP: see the
+                # boss fighter above (w52).
                 fighters.append({"id": -len(fighters), "name": mate.get("name_id"),
                                  "cell": mcell, "hp": mg.get("life_points") or 100,
                                  "ap": mg.get("action_points") or 6,
-                                 "mp": mg.get("movement_points") or 3, "is_me": False})
+                                 "mp": (mg.get("movement_points")
+                                        if mg.get("movement_points") is not None else 3),
+                                 "is_me": False,
+                                 "claimed_monster_id": int(mate_id),
+                                 "claimed_grade": mg.get("grade")})
                 levels.append(int(mg.get("level") or 0))
                 mids.append(int(mate_id))
                 bosses.append(bool(mate.get("is_boss") or mate.get("is_mini_boss")))
@@ -1206,10 +1236,16 @@ def main() -> int:
                     if 2 <= d <= 10:
                         ecell = cand
                         break
+            # Claimed (monster_id, grade) + verbatim MP: see the boss
+            # fighter above (w52).
             fighters.append({"id": -len(fighters), "name": mon.get("name_id"),
                              "cell": ecell, "hp": grade.get("life_points") or 100,
                              "ap": grade.get("action_points") or 6,
-                             "mp": grade.get("movement_points") or 3, "is_me": False})
+                             "mp": (grade.get("movement_points")
+                                    if grade.get("movement_points") is not None else 3),
+                             "is_me": False,
+                             "claimed_monster_id": int(mid),
+                             "claimed_grade": grade.get("grade")})
             levels.append(grade.get("level") or 0)
             mids.append(mid)
             bosses.append(bool(mon.get("is_boss") or mon.get("is_mini_boss")))
