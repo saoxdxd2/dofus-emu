@@ -250,6 +250,40 @@ STEAL_ELEMENTS = {82: "neutral", 91: "water", 92: "earth", 93: "air", 94: "fire"
                   95: "neutral"}
 STEAL_EFFECTS = frozenset(STEAL_ELEMENTS)
 
+# MP-based damage + no-boost sets (w52-fix-pricing), extracted this session
+# from the client bundle `client/beautified/script.js:66863`
+# (`A.EFFECTS_IDS.MP_BASED_DAMAGE` / `A.NO_BOOST` assignments, constant ids
+# resolved against the TypeActions enum in the same bundle):
+#   MP_BASED_DAMAGE = {1012 neutral, 1013 air, 1014 water, 1015 fire,
+#                      1016 earth} -- `_computeDamage` multiplies the
+#                      post-resist Q by R = currentMP/maxMP (:87065,
+#                      applied :87160, truncated :87163).
+#   NO_BOOST = {144 lost-without-boost, 82 steal-without-boost,
+#               407 heal-no-boost} -- `_computeDamage` sets
+#              `ignoreCasterStats` for these (:87072), zeroing stat/
+#              statBonus/w/O/h (:87088 area); helper `d` (:86720) also
+#              zeroes combo. 407 is a HEAL row: the heal path checks the
+#              separate WITHOUT_BOOST={143} (:66863, :86845-54), so 407
+#              heals still scale and only {144, 82} gate damage pricing.
+#              1201 (LOST_NO_BOOST_FROM_BEST_ELEMENT) and 1208 (MP-based
+#              from best element) are set members of NEITHER table in the
+#              bundle and stay out -- the extracted sets, not the names,
+#              govern. Element indices below are env order
+#              (neutral/earth/fire/water/air, `ELEMENTS`).
+MP_BASED_ELEMENTS = {1012: 0, 1013: 4, 1014: 3, 1015: 2, 1016: 1}
+MP_BASED_EFFECTS = frozenset(MP_BASED_ELEMENTS)
+NO_BOOST_EFFECTS = frozenset({144, 82, 407})
+NO_BOOST_DAMAGE_EFFECTS = frozenset({144, 82})
+STEAL_NO_BOOST_EFFECT = 82
+
+# Effect 90 dispatch heal (script.js:86592): `% of caster CURRENT hp`
+# (`diceNum * T / 100`, T = caster lifePoints); the heal loop floors the
+# pct term per effect (:86857). Client preview flips a SELF target to
+# FIXED damage -- server behaviour unverified (SERVERCHECKLIST row 17);
+# env prices it as a heal per w52-fix-pricing (heal audit (g)#15).
+DISPATCH_HEAL_EFFECT = 90
+DISPATCH_HEAL_EFFECTS = frozenset({DISPATCH_HEAL_EFFECT})
+
 # Damage-reduction ids settled as `other` in NAMED_KIND above (recipient-side
 # reduction, not outgoing damage). Exported so adapters/tests can pin the set
 # without re-deriving it from sentences.
@@ -1064,6 +1098,119 @@ def splash_columns_for_effects(effects) -> Dict[str, float]:
         if amount <= 0:
             continue
         out["splash_pct"] += amount
+    return out
+
+
+def _row_lo_hi(effect) -> Tuple[float, float]:
+    """`(lo, hi)` dice bounds of one effect row in either key convention,
+    `hi = lo` when the side is 0 (the `_shield_base_roll` reading)."""
+    lo = effect.get("dice_num")
+    if lo is None:
+        lo = effect.get("diceNum") or 0
+    hi = effect.get("dice_side")
+    if hi is None:
+        hi = effect.get("diceSide") or 0
+    lo, hi = float(lo or 0), float(hi or 0)
+    return lo, (hi if hi > 0 else lo)
+
+
+def mp_based_columns_for_effects(effects) -> Dict[str, float]:
+    """MP-based damage EV + env element one cast carries (1012-1016).
+
+    Returns `{"mp_damage", "mp_damage_elem"}` -- the row keys the
+    adapters stage into the env's presence-gated `spell_mp_damage` /
+    `spell_mp_damage_elem` tables (env.MP_BASED_TABLES; builders wire
+    them in a later regen wave). Amount is the literal min/max EV
+    `(lo + hi) / 2` of `_price_damage_rows` (client
+    `getMinMaxDamageFromRawEffect`, script.js:66205-34; `value` only
+    when both bounds are 0), strongest tier per element then the
+    dominant element -- the `_price_damage_rows` pick verbatim, so a
+    future builder emitting these tables prices exactly like
+    `spell_damage_elem`. The element rides the EFFECT ID's own map
+    (`MP_BASED_ELEMENTS`), never a dominant-spell-element guess:
+    the shipped rows are one per level (1016: 191-210, 1012: 61-70).
+    Sentinel rows (lo >= 10000 or hi >= 100000) price nothing, like
+    `_damage_rows`. Crit lines are not blended (the normal line).
+    `spell_damage_elem` cannot carry this today (builders price
+    1012-1016 as other/0 -- damage audit (j)), hence the component
+    tables, mirroring `spell_best_damage` (env.BEST_ELEM_TABLES).
+    """
+    out = {"mp_damage": 0.0, "mp_damage_elem": 0.0}
+    by_elem: Dict[int, float] = {}
+    for effect in effects or []:
+        eid = effect.get("effectId")
+        if eid is None:
+            eid = effect.get("effect_id")
+        eid = int(eid or -1)
+        if eid not in MP_BASED_ELEMENTS:
+            continue
+        lo, hi = _row_lo_hi(effect)
+        if lo >= 10000 or hi >= 100000:
+            continue
+        amt = (lo + hi) / 2.0 if (lo or hi) else float(effect.get("value") or 0.0)
+        if amt <= 0:
+            continue
+        elem = MP_BASED_ELEMENTS[eid]
+        if amt > by_elem.get(elem, -1.0):
+            by_elem[elem] = amt
+    if by_elem:
+        elem = max(by_elem, key=lambda e: by_elem[e])
+        out["mp_damage"] = by_elem[elem]
+        out["mp_damage_elem"] = float(elem)
+    return out
+
+
+def no_boost_columns_for_effects(effects) -> Dict[str, float]:
+    """No-boost presence flags one cast carries (slots {144, 82, 407}).
+
+    Returns `{"no_boost", "steal_no_boost"}` in {0.0, 1.0} -- the row
+    keys staged into env's `spell_no_boost` / `spell_steal_no_boost`
+    tables (env.NO_BOOST_TABLES). `no_boost` gates the DAMAGE line
+    (144 lost-without-boost, and 82 whose steal damage rides the main
+    line like every steal); `steal_no_boost` gates only the steal
+    heal-back component (82 alone). 407 sets neither: it is a heal
+    row and the client heal path scales it (WITHOUT_BOOST={143}
+    only, script.js:86845-54; heal audit (b)#4) -- the damage-side
+    `NO_BOOST[P]` check (:87072) never sees it. Presence pricing
+    (the invis precedent): the flag is the row's presence, no roll.
+    """
+    out = {"no_boost": 0.0, "steal_no_boost": 0.0}
+    for effect in effects or []:
+        eid = effect.get("effectId")
+        if eid is None:
+            eid = effect.get("effect_id")
+        eid = int(eid or -1)
+        if eid in NO_BOOST_DAMAGE_EFFECTS:
+            out["no_boost"] = 1.0
+        if eid == STEAL_NO_BOOST_EFFECT:
+            out["steal_no_boost"] = 1.0
+    return out
+
+
+def dispatch_heal_columns_for_effects(effects) -> Dict[str, float]:
+    """Dispatch-heal percent points one cast carries (effect 90).
+
+    Returns `{"heal_dispatch_pct"}` in percent points of the CASTER's
+    current HP -- the row key staged into env's `spell_heal_dispatch_pct`
+    table (env.HEAL_DISPATCH_TABLES). The percent is `diceNum` verbatim
+    (script.js:86592 `e.diceNum * T / 100` -- NOT a min/max EV: shipped
+    rows are fixed side-0 percents, e.g. spell 2456's 200 and 50), and
+    multiple priced 90 rows SUM (the client loop adds each effect's
+    term, :86856-58; audit (g)#15: 200+50 at caster 1000 HP = 2500).
+    Sentinel rows (diceNum >= 10000) price nothing. Crit lines are not
+    blended (the normal line's percent).
+    """
+    out = {"heal_dispatch_pct": 0.0}
+    for effect in effects or []:
+        eid = effect.get("effectId")
+        if eid is None:
+            eid = effect.get("effect_id")
+        if int(eid or -1) != DISPATCH_HEAL_EFFECT:
+            continue
+        lo, _hi = _row_lo_hi(effect)
+        if lo >= 10000 or lo <= 0:
+            continue
+        out["heal_dispatch_pct"] += lo
     return out
 
 

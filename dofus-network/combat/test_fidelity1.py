@@ -163,8 +163,9 @@ class GridCollisionFormulaTests(unittest.TestCase):
         self.assertEqual(934.0, float(np.asarray(state["hp"])[0, 1]))
         self.assertEqual(50.0, float(np.asarray(state["shield"])[0, 1]),
                          "formula collision must bypass the shield pool")
-        # Erosion books the full formula amount (pre-shield nominal).
-        self.assertAlmostEqual(6.6, float(np.asarray(
+        # Erosion books the full formula amount (pre-shield nominal
+        # 66): floor(66*0.1) = 6 per hit (w52-fix-pricing floor).
+        self.assertAlmostEqual(6.0, float(np.asarray(
             state["erosion_total"])[0, 1]), places=5)
 
     def test_chain_push_halves_secondary_victim(self):
