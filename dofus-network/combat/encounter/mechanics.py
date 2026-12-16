@@ -525,17 +525,38 @@ class MechanicVocabulary:
         return self.kind.get(int(effect_id), "other")
 
 
-# `EffectInstanceDice` reuses `diceNum`/`diceSide` as payload for effects that do not roll: a
-# summon writes the monster id, a glyph writes a four-digit zone code. Real dice are <=100 sides.
+# Damage-roll reading (client `getMinMaxDamageFromRawEffect`, beautified
+# script.js:66221-66234): `diceNum`/`diceSide` are the literal roll
+# MIN/MAX -- `min = diceNum`, `max = diceSide ? diceSide : diceNum` -- NOT
+# an NdS roll (spell 8's earth row is 27-29, EV 28, never 27d29 = 405).
+# The buff variant (:66203-66220) additionally adds `value` to both
+# bounds; that reading is `_shield_base_roll` below and stays unchanged
+# (buff pricing is not this function's business). Sentinel/mechanic rows
+# (`lo >= 10000 or hi >= 100000`, the `_price_damage_rows` exclusion)
+# price 0. Both key conventions ride: raw D2O `diceNum`/`diceSide` and
+# jsonl `dice_num`/`dice_side`.
+# `EffectInstanceDice` reuses `diceNum`/`diceSide` as payload for effects
+# that do not roll: a summon writes the monster id, a glyph writes a
+# four-digit zone code, and the execute-spell effects below
+# (792/793/1160/2160/2953/1017) write `diceNum` = executed spell id,
+# `diceSide` = level rank. Those paths read the fields directly and
+# never price this amount (their kinds ignore it in `encode_level`), so
+# they are untouched.
 def roll_expectation(effect: Dict[str, Any]) -> Tuple[float, bool]:
-    dice = int(effect.get("diceNum") or 0)
-    sides = int(effect.get("diceSide") or 0)
-    base = float(effect.get("value") or 0)
-    if dice and 1 <= sides <= 100 and dice <= 100:
-        return base + dice * (sides + 1) / 2.0, True
-    if base:
-        return base, False
-    return 0.0, False
+    """`(amount, is_dice)` under the client damage reading above.
+
+    `is_dice` is honest: True iff a `lo > 0` roll priced the amount
+    (a sentinel row prices 0 and reads False). With no roll, the
+    client's fallback applies: `value` when positive, else 0
+    (script.js:66228-66233)."""
+    lo = _int_field(effect, "diceNum", "dice_num")
+    hi = _int_field(effect, "diceSide", "dice_side")
+    if lo >= 10000 or hi >= 100000:
+        return 0.0, False
+    if lo > 0:
+        return (lo + (hi if hi else lo)) / 2.0, True
+    value = float((effect or {}).get("value") or 0.0)
+    return (value, False) if value > 0 else (0.0, False)
 
 
 # Execute-spell effects (client preview paths, script.js setLevel(diceSide)):
@@ -1587,7 +1608,6 @@ TELEZONE_EFFECT_IDS = frozenset(
     | set(ZONE_KIND_BY_EFFECT) | AURA_EFFECTS)
 
 _ZONE_CELL = re.compile(r"^;(\d+)")
-_ZONE_SIZE = re.compile(r"\d+")
 
 
 def _zone_string(effect: Dict[str, Any]) -> str:
@@ -1600,54 +1620,196 @@ def _zone_string(effect: Dict[str, Any]) -> str:
     return ""
 
 
-def zone_radius_of(effect: Dict[str, Any]) -> float:
-    """Zone size token of one effect row, verbatim-first-integer.
+_ZONE_INT_TOKEN = re.compile(r"^\s*([+-]?\d+)")
 
-    The zone alphabet (`C3,0,0`, `X1,1`, `P`, `;345`, ...) is the
-    client's private notation with no published decode (see the module
-    header), so this inventories only what is unambiguous: a `;NNN`
-    specific-cell zone and the `P` point carry radius 0; a sized shape
-    carries its FIRST integer token verbatim (`C3,0,0` -> 3, `X1,1` ->
-    1, sentinels such as 60/61/63 carried as shipped -- inventing a
-    cap or a shape-size table would be a guessed decode); a bare shape
-    letter (`X`, `C`, `G`...) carries 1, the size-1 default every
-    shipped bare-shape row shares with its `X1`-spelled sibling; an
-    empty zone carries 0. Env decode of shape geometry is the
-    zone-apply wave's work, not this inventory's.
-    """
+# Client zone grammar. Sources (client/beautified/script.js): defaults
+# `AREA_SIZE=1, MIN_AREA_SIZE=0, EFFICIENCY=10, MAX_EFFICIENCY_APPLY=4,
+# WIDTH=1, MIN_WIDTH=0, LOS=false` (:2024-2032); `parseZone`
+# (:48510-48552) -- token 1 is `zoneSize`, token 2 is `zoneMinSize`
+# only for `hasMinSize` shapes (table :49427-49554, rows below), else
+# efficiency; `l` forces size/min 0 (:48522); `R` is special-cased
+# (:48523, tokens size,width,minSize,minWidth,efficiency,maxEfficiency,
+# LOS with JS `Boolean(token)` -- `Boolean("0")` is true); arity 4/5
+# always fill min/efficiency (/LOS at :48550). Shape fns
+# (:65763-65858) mapped in `getSpellEffectZone`'s table
+# (:65897-65991); `withoutCenter` shapes start at `zoneMinSize || 1`
+# (:66001); null/missing shapes fall back to the centre (:66013).
+_ZONE_HAS_MIN_SIZE = frozenset("XTCQ+#-UR")
+_ZONE_KNOWN_SHAPES = frozenset("XLTPDCOQVW+#*/-GIUaAR")  # EFFECT_SHAPES keys, :49427-49554
+_ZONE_BARE_SIZE_ONE = frozenset("XUTCGQ+V")  # parseZone arity-0 specials, :48526-48533
+
+
+def _zone_int_token(token: str) -> int:
+    """JS `parseInt(token, 10)` over shipped tokens (plain integers;
+    a non-numeric token reads 0 here instead of NaN -- no shipped zone
+    token is non-numeric)."""
+    match = _ZONE_INT_TOKEN.match(str(token or ""))
+    return int(match.group(1)) if match else 0
+
+
+def parse_zone(text: Any) -> Dict[str, Any]:
+    """Port of the client's `parseZone` (script.js:48510-48552) over one
+    zone string. Returns `shape/size/min_size/efficiency/
+    max_efficiency/width/min_width/los` (ints; `los` a bool).
+
+    Documented deviation: `;NNN...` specific-cell lists return
+    size/min 0 -- their tokens are cell ids, not sizes, and the client
+    preview ignores them (`z[";"]` is null, :65904, centre fallback
+    :66013), where a literal JS port would misread arity-1 cell ids as
+    sizes. Every other glyph follows the token grammar above,
+    including bare-glyph defaults (arity 0: the eight specials at
+    :48526-48533 and the AREA_SIZE default both read size 1)."""
+    zone = str(text or "")
+    shape = zone[:1]
+    tokens = zone[1:].split(",") if len(zone) > 1 else []
+    out: Dict[str, Any] = {
+        "shape": shape, "size": 1, "min_size": 0, "efficiency": 10,
+        "max_efficiency": 4, "width": 1, "min_width": 0, "los": False}
+    if shape == ";":
+        out.update(size=0, min_size=0)
+        return out
+    if shape == "l":
+        out.update(size=0, min_size=0, efficiency=0, max_efficiency=0)
+        return out
+    if shape == "R":
+        def _tok(i: int) -> Any:
+            return tokens[i] if i < len(tokens) and tokens[i] != "" else None
+        if _tok(0) is not None:
+            out["size"] = _zone_int_token(_tok(0))
+        if _tok(1) is not None:
+            out["width"] = _zone_int_token(_tok(1))
+        if _tok(2) is not None:
+            out["min_size"] = _zone_int_token(_tok(2))
+        if _tok(3) is not None:
+            out["min_width"] = _zone_int_token(_tok(3))
+        if _tok(4) is not None:
+            out["efficiency"] = _zone_int_token(_tok(4))
+        if _tok(5) is not None:
+            out["max_efficiency"] = _zone_int_token(_tok(5))
+        out["los"] = _tok(6) is not None
+        return out
+    if len(tokens) == 0:
+        if shape in _ZONE_BARE_SIZE_ONE:
+            out["size"] = 1
+        return out
+    if len(tokens) == 1:
+        out["size"] = _zone_int_token(tokens[0])
+        return out
+    if len(tokens) == 2:
+        out["size"] = _zone_int_token(tokens[0])
+        if shape not in _ZONE_KNOWN_SHAPES:
+            return out
+        if shape in _ZONE_HAS_MIN_SIZE:
+            out["min_size"] = _zone_int_token(tokens[1])
+        else:
+            out["efficiency"] = _zone_int_token(tokens[1])
+        return out
+    if len(tokens) == 3:
+        out["size"] = _zone_int_token(tokens[0])
+        if shape not in _ZONE_KNOWN_SHAPES:
+            return out
+        if shape in _ZONE_HAS_MIN_SIZE:
+            out["min_size"] = _zone_int_token(tokens[1])
+            out["efficiency"] = _zone_int_token(tokens[2])
+        else:
+            out["efficiency"] = _zone_int_token(tokens[1])
+            out["max_efficiency"] = _zone_int_token(tokens[2])
+        return out
+    if len(tokens) == 4:
+        out["size"] = _zone_int_token(tokens[0])
+        out["min_size"] = _zone_int_token(tokens[1])
+        out["efficiency"] = _zone_int_token(tokens[2])
+        out["max_efficiency"] = _zone_int_token(tokens[3])
+        return out
+    if len(tokens) == 5:
+        out["size"] = _zone_int_token(tokens[0])
+        out["min_size"] = _zone_int_token(tokens[1])
+        out["efficiency"] = _zone_int_token(tokens[2])
+        out["max_efficiency"] = _zone_int_token(tokens[3])
+        out["los"] = tokens[4] != ""
+        return out
+    # Arity > 5 has no JS switch case: defaults stand (shipped only on
+    # `;` cell lists, handled above).
+    return out
+
+
+def zone_radius_of(effect: Dict[str, Any]) -> float:
+    """Effective zone size of one effect row: `parseZone`'s `zoneSize`
+    (script.js:48510-48552) over the row's zone string -- token 1 for
+    sized shapes (`C3,0,0` -> 3, `X1,1` -> 1, sentinels such as
+    60/61/63 carried as shipped), the AREA_SIZE default 1 for bare
+    glyphs, 0 for `l` zones (:48522). Inventory guards carried from
+    the pre-grammar reading: an empty zone, a `;NNN` specific-cell
+    list (its tokens are cell ids, priced by `_teleport_ref_of`
+    instead), and the bare `P` point carry radius 0."""
     zone = _zone_string(effect).strip()
     if not zone or zone.startswith(";") or zone == "P":
         return 0.0
-    match = _ZONE_SIZE.search(zone[1:] if len(zone) > 1 else "")
-    if match:
-        return float(int(match.group(0)))
-    return 1.0 if zone[0].isalpha() and zone[0].isupper() else 0.0
+    return float(parse_zone(zone)["size"])
 
 
-# Zone shape codes (`zone_shape`, emitted as `spell_zone_shape`): the
-# zone-string FIRST LETTER decoded per the client's EFFECT_SHAPES table
-# (client/beautified/script.js `getSpellEffectZone`, module 496 shape
-# fns `n/o/a/s/u/f`): `C`/`O` circle (Manhattan disc, fn `n`/`p->n`),
-# `X` orth cross (fn `o`), `+` diagonal cross (fn `a`), `G` square
-# (fn `s`, Chebyshev-filled), `P` point (no shape entry -> centre
-# fallback), `L`/`/` forward line in the caster->centre direction
-# (fn `u`), `T`/`-` both-ways line along (dir_y, -dir_x) (fn `f`).
-# 0 = legacy diamond: empty zone, `;NNN` specific-cell, and every
-# letter with no env raster this wave (`Q * # V U W R D Z B I l` --
-# shipped mostly on test/rare spells; the env's pre-existing BFS
-# diamond then applies exactly as before). Min-size ring tokens
-# (`C3,0,0` second token) stay uncarried, as `zone_radius_of` already
-# carries only the first size token; `C`/`O` rasterize as full discs.
+def zone_min_size_of(effect: Dict[str, Any]) -> float:
+    """Raw `zoneMinSize` token of one effect row (see `parse_zone`):
+    token 2 for `hasMinSize` shapes (`C3,1` -> 1; script.js:49427-
+    49554), the arity-4/5 slot otherwise, 0 when the grammar carries
+    none (`l`, `;...`, bare glyphs, efficiency-token shapes). This is
+    the PARSED min; each shape fn consumes it per its own rule --
+    ring fns include the centre iff min == 0 (:65763-65852), `Q`/`#`
+    start at `max(min, 1)` (:66001), `W` never centres (:65826),
+    `O` rings at exactly size (:65839-41), `I` rings size..39
+    (:65843-45) -- which is why the shape code rides beside it."""
+    zone = _zone_string(effect).strip()
+    if not zone:
+        return 0.0
+    return float(parse_zone(zone)["min_size"])
+
+
+# Zone shape codes (`zone_shape`, emitted as `spell_zone_shape`):
+# codes 1-7 are the pre-existing env raster contracts (unchanged);
+# codes 8-16 are new glyphs the env raster wave consumes next (until
+# then the env fallthrough treats them as code 7 -- this wave ships
+# the decode only, see the w52 report). Per glyph, the client fn
+# (`getSpellEffectZone` table, script.js:65897-65991):
+#   1 `C`     fn `n` Manhattan rings min..size (:65763)
+#   2 `X`     fn `o` orth rays min..size (:65774)
+#   3 `+`     fn `a` diagonal rays min..size (:65781)
+#   4 `G`     fn `s` Chebyshev rings min..size (:65795)
+#   5 centre  null shapes `P A a D Z ; l` (+ key `0`) (:65898-65905)
+#             and `B`, absent from both client tables (searched
+#             :65897-65991 and :49427-49554) -> error+centre (:66013)
+#   6 `L`/`/` fn `u` forward ray along sign(centre-caster) (:65834)
+#   7 `T`/`-` fn `f` both-ways ray along (dir_y, -dir_x) (:65847)
+#   8 `O`     fn `p` = fn `n` at exactly size: the RING, no centre
+#             (:65839-41) -- was miscoded 1 (disc) before this wave
+#   9 `Q`     fn `o` orth rays, withoutCenter (:65966-70)
+#   10 `#`    fn `a` diagonal rays, withoutCenter (:65971-75)
+#   11 `*`    fn `r` orth+diagonal star (:65788)
+#   12 `V`    fn `c` forward cone widening perpendicular (:65805)
+#   13 `W`    fn `d` Chebyshev rings, centre never (:65826)
+#   14 `U`    fn `l` two diagonal points per ring behind the aim
+#             (:65815)
+#   15 `I`    fn `h` Manhattan rings size..39 (`w = 39`, :65888)
+#             (:65843-45)
+#   16 `R`    fn `m` rotated rectangle minWidth..width x
+#             minSize..size (:65854-57); consumes `zone_width` /
+#             `zone_min_width` beside size/min (:48523)
+# 0 = legacy: empty zone, and glyphs absent from both client tables
+# (no shipped glyph is absent except `B`, centre above) -- the env's
+# pre-existing BFS diamond applies exactly as before.
 ZONE_SHAPE_BY_LETTER = {
-    "C": 1.0, "O": 1.0, "X": 2.0, "+": 3.0, "G": 4.0, "P": 5.0,
+    "C": 1.0, "X": 2.0, "+": 3.0, "G": 4.0,
+    "P": 5.0, "A": 5.0, "a": 5.0, "D": 5.0, "Z": 5.0, ";": 5.0,
+    "l": 5.0, "B": 5.0, "0": 5.0,
     "L": 6.0, "/": 6.0, "T": 7.0, "-": 7.0,
+    "O": 8.0, "Q": 9.0, "#": 10.0, "*": 11.0, "V": 12.0, "W": 13.0,
+    "U": 14.0, "I": 15.0, "R": 16.0,
 }
 
 
 def zone_shape_of(effect: Dict[str, Any]) -> float:
     """Zone shape code of one effect row (see `ZONE_SHAPE_BY_LETTER`):
-    the zone string's first letter, 0.0 for empty/`;NNN`/undecoded
-    letters (the env legacy-diamond reading)."""
+    the zone string's first glyph, 0.0 for an empty zone or a glyph
+    with no client rule (the env legacy-diamond reading)."""
     zone = _zone_string(effect).strip()
     if not zone:
         return 0.0
@@ -1702,12 +1864,17 @@ def telezone_columns_for_effects(effects,
     """Teleport/swap/carry/throw/zone amounts one cast carries (normal
     effects, either key convention). See the TELEZONE block above for
     the code tables. One scalar teleport slot and one scalar zone slot
-    (last row wins for kind/ref/radius/spell, the state/lock precedent);
-    `zone_damage` and the signed `bomb_count` SUM over their rows."""
+    (last row wins for kind/ref/radius/min/width/spell, the state/lock
+    precedent); `zone_damage` and the signed `bomb_count` SUM over
+    their rows. `zone_min_size`/`zone_width`/`zone_min_width`/
+    `zone_los` carry the rest of the `parseZone` grammar verbatim
+    (widths default 1/0 off `R` rows, script.js:48523; `zone_los` is
+    the arity-5/`R`-token LOS flag, JS `Boolean(token)`)."""
     out: Dict[str, float] = {
         "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
         "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
-        "zone_shape": 0.0,
+        "zone_shape": 0.0, "zone_min_size": 0.0, "zone_width": 0.0,
+        "zone_min_width": 0.0, "zone_los": 0.0,
         "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
         "aura": 0.0, "zone_endturn": 0.0, "zone_duration": 0.0,
         "zone_elem": 0.0}
@@ -1729,6 +1896,11 @@ def telezone_columns_for_effects(effects,
             out["zone_kind"] = ZONE_KIND_BY_EFFECT[eid]
             out["zone_radius"] = zone_radius_of(effect)
             out["zone_shape"] = zone_shape_of(effect)
+            out["zone_min_size"] = zone_min_size_of(effect)
+            _parsed_zone = parse_zone(_zone_string(effect).strip())
+            out["zone_width"] = float(_parsed_zone["width"])
+            out["zone_min_width"] = float(_parsed_zone["min_width"])
+            out["zone_los"] = 1.0 if _parsed_zone["los"] else 0.0
             # Winning-row timing columns: 402 alone is the ENDTURN
             # family (401/1091 price 0.0), and duration is this row's
             # own `duration` verbatim -- -1 permanent survives, unlike
@@ -1784,10 +1956,13 @@ def buff_columns_for_effects(effects, caster_level=None,
     so `diceNum`/`diceSide` (raw) resp. `dice_num`/`dice_side` (jsonl) are
     roll MIN/MAX and the EV is `_shield_base_roll`'s `value + (lo+hi)/2`
     (`hi == lo` when the side is 0; sentinel rows `lo >= 10000` or
-    `hi >= 100000` price 0). `roll_expectation`'s NdS reading does not apply
-    to forceMinMax rows -- most shipped buffs are fixed amounts with side 0,
-    where NdS would price the common case at 0 (e.g. 111 dice 1/0 is +1 AP,
-    spell 261 level 1301).
+    `hi >= 100000` price 0) -- the client buff variant
+    (`getBuffMinMaxDamageFromRawEffect`, script.js:66203-66220), which
+    adds `value` to both bounds. `roll_expectation` is the sibling
+    *damage* reading (script.js:66221-66234, no `value` add) and does
+    not price these rows -- most shipped buffs are fixed amounts with
+    side 0, where a damage-style fallback would price the common case
+    at 0 (e.g. 111 dice 1/0 is +1 AP, spell 261 level 1301).
     """
     out: Dict[str, Any] = {
         "buff_ap": 0.0, "buff_mp": 0.0, "buff_power": 0.0, "buff_range": 0.0,
@@ -2017,10 +2192,14 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
     expanded = _expanded_effects(level, level_resolver)
     buff = buff_columns_for_effects(expanded, caster_level, caster_max_hp)
     for effect in expanded:
-        eid = int(effect.get("effectId") or -1)
+        # Either key convention (raw `effectId`/`diceNum` or jsonl
+        # `effect_id`/`dice_num`): the amount is `roll_expectation`'s
+        # literal client damage reading in both (see its header).
+        eid = _int_field(effect, "effectId", "effect_id", default=-1)
         kind = vocab[eid]
         amount, is_dice = roll_expectation(effect)
-        has_duration = int(effect.get("duration") or 0) != 0
+        duration_raw = _int_field(effect, "duration")
+        has_duration = duration_raw != 0
         if kind == "damage":
             damage += amount
             element = ELEMENT_DAMAGE.get(eid) or STEAL_ELEMENTS.get(eid)
@@ -2029,33 +2208,35 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
         elif kind == "heal":
             heal += amount
         elif kind == "summon":
-            summoned.append(int(effect.get("diceNum") or 0))
+            summoned.append(_int_field(effect, "diceNum", "dice_num"))
         elif kind in ("stat_up", "stat_down"):
             slot = 0 if kind == "stat_up" else 1
             stat[slot] += amount
             stat_chars[slot] = vocab.characteristic.get(eid, 0)
         kinds[KIND_INDEX[kind]] += 1.0
         if has_duration:
-            duration = max(duration, int(effect.get("duration") or 0))
-        if int(effect.get("delay") or 0):
+            duration = max(duration, duration_raw)
+        if _int_field(effect, "delay"):
             delayed += 1
-        masks.append(mask_code(effect.get("targetMask")))
+        masks.append(mask_code(effect.get("targetMask")
+                               or effect.get("target_mask")))
 
     dominant = max(range(len(elements)), key=lambda i: per_element[i]) if damage > 0 else 0
     # TB/TE tick and state identity, extracted from the raw effects with the
     # live-adapter partition/state semantics (see `triggered_state_columns`).
     # Carried on the record so `columns_from_record` can emit the tick/state
     # columns without re-walking effects; `damage`/`duration` keep their
-    # existing meanings here (NdS-valued, mechanic-max), and the tick's own
-    # armed duration travels separately as `triggered_duration`.
+    # existing meanings here (literal min/max EV per row, mechanic-max),
+    # and the tick's own armed duration travels separately as
+    # `triggered_duration`.
     _split, _tick_state = _triggered_state_and_partition(level, level_resolver)
     _tick = (_split[1] or _split[2]) if _split else None
     return {
         **_tick_state,
         "triggered_duration": float(_tick[2]) if _tick else 0.0,
-        "ap": float(level.get("apCost") or 0),
-        "rmin": float(level.get("minRange") or 0),
-        "rmax": float(level.get("range") or 0),
+        "ap": float(_int_field(level, "apCost", "ap_cost")),
+        "rmin": float(_int_field(level, "minRange", "min_range")),
+        "rmax": float(_int_field(level, "range", "max_range")),
         "damage": damage,
         "heal": heal,
         # Shield points on the recipient side (kind `other`, amount explicit):
@@ -2108,12 +2289,20 @@ def encode_level(level: Dict[str, Any], vocab: MechanicVocabulary,
         "initial_cooldown": int(level.get("initialCooldown") or 0),
         "stack": int(level.get("maxStack") or 0),
         "cooldown": int(level.get("globalCooldown") or 0) or int(level.get("minCastInterval") or 0),
-        "los": bool(level.get("castTestLos")),
-        "line": bool(level.get("castInLine")),
-        "diagonal": bool(level.get("castInDiagonal")),
-        "needs_free_cell": bool(level.get("needFreeCell")),
-        "needs_taken_cell": bool(level.get("needTakenCell")),
-        "critical": float(level.get("criticalHitProbability") or 0),
+        "los": bool(_int_field(level, "castTestLos", "cast_test_los",
+                               "need_los", "needLos")),
+        "line": bool(_int_field(level, "castInLine", "cast_in_line")),
+        "diagonal": bool(_int_field(level, "castInDiagonal",
+                                    "cast_in_diagonal")),
+        "needs_free_cell": bool(_int_field(level, "needFreeCell",
+                                           "need_free_cell",
+                                           "needs_free_cell")),
+        "needs_taken_cell": bool(_int_field(level, "needTakenCell",
+                                            "need_taken_cell",
+                                            "needs_taken_cell")),
+        "critical": float(_int_field(level, "criticalHitProbability",
+                                     "crit_probability",
+                                     "critical_hit_probability")),
         "failure": float(level.get("criticalFailureProbability") or 0),
         "states_required": list(level.get("statesRequired") or []),
         "states_forbidden": list(level.get("statesForbidden") or []),
@@ -2340,9 +2529,10 @@ ELEMENT_INDEX_LIST = ELEMENTS
 # the shipped vectors; if they ever drift, that test is where it shows.
 # Pricing note: partition prices use the live min/max expectation
 # `(lo + hi) / 2` with `hi = diceSide or lo` (a fixed roll), exactly like
-# `live_adapter.expected_damage` -- *not* `roll_expectation`'s NdS reading,
-# which remains the legacy pricing basis of `encode_level`/`touch_source`
-# for spells with no TB/TE partition (see `touch_source.slot`).
+# `live_adapter.expected_damage` AND `roll_expectation` -- one literal
+# client damage reading (script.js:66221-66234) now shared by
+# `encode_level` and the partition. (`touch_source`'s own instant loop
+# keeps its legacy NdS `_expected` outside mechanics; untouched here.)
 STATE_ADD_EFFECTS = frozenset({950})
 STATE_REMOVE_EFFECTS = frozenset({951})
 TRIGGERED_STATE_KEYS = ("triggered_start_of_turn", "triggered_end_of_turn",
@@ -2471,7 +2661,8 @@ def mechanic_columns(level: Dict[str, Any],
            "range_steal": 0.0, "range_lock": 0.0, "range_lock_spell": 0.0,
            "teleport_kind": 0.0, "teleport_ref": 0.0, "swap": 0.0,
            "carry": 0.0, "throw": 0.0, "zone_kind": 0.0, "zone_radius": 0.0,
-           "zone_shape": 0.0,
+           "zone_shape": 0.0, "zone_min_size": 0.0, "zone_width": 0.0,
+           "zone_min_width": 0.0, "zone_los": 0.0,
            "zone_damage": 0.0, "zone_spell": 0.0, "bomb_count": 0.0,
            "aura": 0.0, "zone_endturn": 0.0, "zone_duration": 0.0,
            "zone_elem": 0.0, "test_los": 0.0, "cast_in_line": 0.0,
@@ -2535,7 +2726,12 @@ def mechanic_columns(level: Dict[str, Any],
         kind = vocab.kind.get(eid) or classify_effect(
             {"id": eid, "descriptionId": "", "category": 0, "bonusType": 0,
              "characteristic": 0})
-        amount, _ = roll_expectation(effect)
+        # Push/pull/AP/MP amounts keep the value-inclusive literal roll
+        # (`_shield_base_roll`: `value + (lo+hi)/2`, sentinel rows 0) --
+        # the jsonl twin's `_roll_mean` parity in `live_adapter`. The
+        # pure damage reading (`roll_expectation`, no `value` add) is
+        # for damage/heal/stat amounts in `encode_level` only.
+        amount = _shield_base_roll(effect)
         duration = int(effect.get("duration") or 0)
         if duration:
             out["duration"] = max(out["duration"], float(duration))
@@ -2549,9 +2745,9 @@ def mechanic_columns(level: Dict[str, Any],
         # `dispelSpell`: `e === s.castingSpell.spell.id`). 781 arms roll
         # minimisation, 782 maximisation, for the row's own duration.
         if eid == DURATION_CUT_EFFECT:
-            sides = int(effect.get("diceSide") or 0)
+            sides = _int_field(effect, "diceSide", "dice_side")
             if sides:
-                cut_amount, _ = roll_expectation(effect)
+                cut_amount = _shield_base_roll(effect)
             else:
                 cut_amount = (float(effect.get("value") or 0)
                               + float(effect.get("diceNum") or 0))
@@ -2812,6 +3008,10 @@ def columns_from_record(rec: Dict[str, Any]) -> Dict[str, float]:
         "zone_kind": float(rec.get("zone_kind") or 0.0),
         "zone_radius": float(rec.get("zone_radius") or 0.0),
         "zone_shape": float(rec.get("zone_shape") or 0.0),
+        "zone_min_size": float(rec.get("zone_min_size") or 0.0),
+        "zone_width": float(rec.get("zone_width") or 0.0),
+        "zone_min_width": float(rec.get("zone_min_width") or 0.0),
+        "zone_los": float(rec.get("zone_los") or 0.0),
         "zone_damage": float(rec.get("zone_damage") or 0.0),
         "zone_spell": float(rec.get("zone_spell") or 0.0),
         "bomb_count": float(rec.get("bomb_count") or 0.0),
