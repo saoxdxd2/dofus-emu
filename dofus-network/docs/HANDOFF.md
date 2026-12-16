@@ -152,10 +152,11 @@ written down.
 | What to do next about combat | `docs/COMBAT_POLICY_PLAN.md` | six sections, written 2026-11-11 |
 | What to do next about anything else | `resume.md` §2.4 | |
 | Wire format of an action | `docs/PROTOCOL_NOTES.md` | written from captured traffic, never from the bundle |
+| Tackle/lock pricing and its open cells | `docs/MECHANICS_TACKLE.md` | evidence 2026-12-15; §4 residuals are open by design |
 | Rules of engagement | `rules.md`, `AGENTS.MD` | `rules.md` is project-specific and short; read it |
 | Daily history | `.workbuddy-ai/memory/YYYY-MM-DD.md` | append-only, one per working day |
 
-`docs/README.md` is the longer map of the twenty documents in `docs/`, with a row per file and a
+`docs/README.md` is the longer map of the twenty-five documents in `docs/`, with a row per file and a
 "still current?" column. It is the second read, not the first: it assumes the vocabulary in §3.
 It was brought up to date on 2026-11-11 (three documents had been added without a row, and its
 "sixteen documents" count said sixteen where there are twenty).
@@ -201,6 +202,7 @@ Every row has a date and a number, because "be careful" has never prevented anyt
 | **Never compare numbers across estimators.** | `dv_rank_v2` = −0.2659 unpaired and −0.2646 paired; the residual = +0.0229 unpaired and +0.0113 paired. Same policies, 2.7× apart. |
 | **Don't trust the wall clock.** A run killed at 3m37s was believed to be 7 minutes in and half-done. | Read `time`, not impression, before killing a job. |
 | **`git status` is always dirty here** (30+ modified files). That is the norm; do not "clean" it. | |
+| **Bridge `exits=[]` is the bridge nav graph, not the game.** A reached map (150736385) can report no exits/neighbours and refuse every nav form while the character is alive on it with monster groups present. | Round 4 stranded at cell537 HP220 and lost R4-5/R4-6 to it (`RESULTS4.md:96-106`). Full caveat: `MECHANICS_TACKLE.md` §5. |
 
 ---
 
@@ -208,6 +210,7 @@ Every row has a date and a number, because "be careful" has never prevented anyt
 
 | date | finding | the number | where it is recorded |
 |---|---|---|---|
+| 2026-12-15 | **Tackle server rule fitted; env comment stale.** Deterministic once-at-origin loss, block-3 cell 8/8, block-4 silent rejection N=13; `env.py:783-791` still says UNVERIFIED/per-step (code, flagged in the mechanics doc, not edited here) | blk3/ev0: MP_loss 2, AP_loss 5, achieved 1; blk4: zero debit | `MECHANICS_TACKLE.md` §1; evidence files §6 there |
 | 2026-11-11 | **The gate's red was mostly the instrument drifting from the code**, not broken code: a stale `urlopen` patch, a shim missing `_fight_summary`, a stale mirror, a drifted tagged count | 2,187 checks / 5 failed → 2,220 / 0 | §2 above; `scratch/gate_full_2026-11-11*.log` |
 | 2026-11-11 | **The duel benchmark could never have produced a non-null result** — it reported the pair difference instead of the sum | `p = 1.0` always | `ARCH_REASSESSMENT.md` §XIII |
 | 2026-11-11 | The absolute-value model's failure was an **estimand** error, fixed with conditional logit | regret 0.0250 → 0.0210 → 0.0189 | §XIII |
