@@ -839,9 +839,19 @@ HEAL_DISPATCH_TABLES = ("spell_heal_dispatch_pct",)
 # selects the raster: 1 circle (Manhattan disc), 2 cross (`X` orth
 # rays), 3 diagonal cross (`+`), 4 square (`G` Chebyshev),
 # 5 point (`P`), 6 forward line (`L`/`/`, caster->centre direction),
-# 7 both-ways line (`T`/`-`, along (dir_y, -dir_x)); 0/absent =
+# 7 both-ways line (`T`/`-`, along (dir_y, -dir_x)),
+# 8 ring (`O`, Manhattan ring == size), 9 orth no-centre (`Q`),
+# 10 diagonal no-centre (`#`), 11 star (`*`), 12 cone (`V`),
+# 13 Chebyshev no-centre (`W`), 14 behind-pair (`U`), 15 rings-to-39
+# (`I`), 16 rotated rect (`R`); 0/absent =
 # legacy diamond (arena BFS distance from the center cell <=
-# `spell_zone_radius`), bit-identical to the pre-shape packs. Radius
+# `spell_zone_radius`), bit-identical to the pre-shape packs. The
+# `spell_zone_min_size`/`spell_zone_width`/`spell_zone_min_width`/
+# `spell_zone_los` tables (presence-gated, absent reads 0/None) carry
+# the rest of the `parseZone` grammar: min-size bands rings/rays for
+# every code exactly as the client fns do (fallback 0 is the legacy
+# min-0 raster bit for bit), widths size the `R` rectangle, and the
+# LoS flag filters spawned cells to centre->cell LoS. Radius
 # is the first zone-string integer verbatim (`mechanics.zone_radius_of`),
 # sentinels included. Kind 3 (the mechanics lump 1009/1190/1191) is
 # the bomb mark: placement by this spawn, detonation by stepping on
@@ -852,7 +862,8 @@ HEAL_DISPATCH_TABLES = ("spell_heal_dispatch_pct",)
 ZONE_TABLES = ("spell_zone_kind", "spell_zone_radius", "spell_zone_damage",
                "spell_zone_spell", "spell_zone_endturn",
                "spell_zone_duration", "spell_zone_elem",
-               "spell_zone_shape")
+               "spell_zone_shape", "spell_zone_min_size", "spell_zone_width",
+               "spell_zone_min_width", "spell_zone_los")
 
 # Tackle (grid movement point loss; REPORT invisspec 2): per-actor fighter
 # stats `tackle_block` (on the tackler) / `tackle_evade` (on the mover),
@@ -1277,8 +1288,15 @@ def _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx,
     if invis_to is not None:
         alive_a = alive_a & ~invis_to.reshape((batch,) + tail + (n,))
     actor_idx = jnp.arange(n).reshape((1,) * len(shape) + (n,))
-    caster_a = _grid_fit_batch(caster_idx, shape)
-    target_a = _grid_fit_batch(target_idx, shape)
+
+    def _fit_dyn(v):
+        # Per-pair slot arrays (zone-LoS candidate axis) pass through;
+        # scalar/[B] slots keep the legacy fit.
+        a = jnp.asarray(v)
+        return a if a.shape == shape else _grid_fit_batch(a, shape)
+
+    caster_a = _fit_dyn(caster_idx)
+    target_a = _fit_dyn(target_idx)
     look_flat = _POINT_LOOKUP_XP.reshape(-1)
 
     def _lookup(px, py):
@@ -2835,46 +2853,108 @@ def _zone_trap_landings(hp, shield, zones, cell, landing_mask, team,
     return hp, shield, zones
 
 
-def _zone_shape_mask(grid, center, caster_cell, radius, shape_rows):
+def _zone_shape_mask(grid, center, caster_cell, radius, shape_rows,
+                     min_size=None, width=None, min_width=None,
+                     zone_los=None, los_cell=None, los_alive=None):
     """Geometric zone cells [B, 560] for one spawn, in lattice point
-    space (the client's `getSpellEffectZone` shape fns, module 496):
-    circle `C`/`O` = Manhattan disc, cross `X` = orth rays, `+` =
-    diagonal rays, square `G` = Chebyshev disc, point `P` = centre,
-    line `L`/`/` = forward ray along sign(centre - caster), `T`/`-`
-    = both-ways ray along (dir_y, -dir_x). `shape_rows` is the
-    per-batch `spell_zone_shape` code; code 0 (legacy) is NOT decided
-    here -- the caller keeps the arena-BFS diamond for it. Cells are
-    gated to walkable lattice cells per arena (client walkable flag);
-    unwalkable/off-lattice candidates never spawn. Shared by both
-    step twins via `_zone_cast_apply` (single implementation)."""
+    space (the client's `getSpellEffectZone` shape fns, module 496;
+    per-glyph loops script.js:65763-65858):
+    `C` Manhattan rings min..size (centre iff min == 0), `X`/`Q`
+    orth rays (`Q` never centres), `+`/`#` diagonal rays (`#` never
+    centres), `G` Chebyshev rings min..size, `P` centre, `L`/`/`
+    forward ray steps min..size along sign(centre - caster), `T`/`-`
+    both-ways steps min..size along (dir_y, -dir_x), `O` Manhattan
+    ring == size, `*` orth+diag star, `V` forward cone (step s
+    carries perpendicular offsets -s..s), `W` Chebyshev ring
+    points never centre and never corners, `U` two points per ring
+    behind the aim, `I` Manhattan
+    rings size..39, `R` rotated rectangle (forward steps
+    minSize..size x perpendicular minWidth..width, both signs).
+    `shape_rows` is the per-batch `spell_zone_shape` code;
+    `min_size`/`width`/`min_width` are the presence-gated
+    `parseZone` columns (None reads 0, the legacy min-0 raster bit
+    for bit); `zone_los` (None = table absent) filters to cells
+    with centre->cell LoS, the client's `g` (static sees segment
+    plus a living actor on an intermediate segment cell blocks,
+    target-cell occupancy never does). Code 0 is NOT decided here
+    -- the caller keeps the arena-BFS diamond for it. Cells are
+    gated to walkable lattice cells per arena (client walkable
+    flag); unwalkable/off-lattice candidates never spawn. Shared
+    by both step twins via `_zone_cast_apply` (single
+    implementation)."""
     cand = jnp.arange(_ZONE_CELLS)
     cen = jnp.clip(center, 0, _ZONE_CELLS - 1)
     cas = jnp.clip(caster_cell, 0, _ZONE_CELLS - 1)
+
+    def _row(v):
+        if v is None:
+            return jnp.zeros((cen.shape[0], 1), dtype=jnp.float32)
+        a = jnp.asarray(v)
+        return a[:, None] if a.ndim == 1 else a.reshape((cen.shape[0], 1))
+
     dx = _POINTS_XP[cand, 0][None, :] - _POINTS_XP[cen, 0][:, None]
     dy = _POINTS_XP[cand, 1][None, :] - _POINTS_XP[cen, 1][:, None]
     adx = jnp.abs(dx)
     ady = jnp.abs(dy)
+    manh = adx + ady
+    cheb = jnp.maximum(adx, ady)
     r = radius[:, None]
+    m = jnp.maximum(_row(min_size), 0.0)
+    lo1 = jnp.maximum(m, 1.0)
+    centre_ok = (m == 0)
+    wd = jnp.maximum(_row(width), 0.0)
+    mwd = jnp.maximum(_row(min_width), 0.0)
     dirx = jnp.sign(_POINTS_XP[cen, 0] - _POINTS_XP[cas, 0])[:, None]
     diry = jnp.sign(_POINTS_XP[cen, 1] - _POINTS_XP[cas, 1])[:, None]
     fwd = (dx * dirx + dy * diry)
     perp = jnp.abs(dx * diry - dy * dirx)
-    circle = (adx + ady) <= r
-    cross = ((dy == 0) & (adx <= r)) | ((dx == 0) & (ady <= r))
-    diag_cross = (adx == ady) & (adx <= r)
-    square = (jnp.maximum(adx, ady) <= r)
     point = (dx == 0) & (dy == 0)
+    orth = (dx == 0) | (dy == 0)
     has_dir = ((dirx != 0) | (diry != 0))
-    line = (((perp == 0) & (fwd >= 0) & (fwd <= r * jnp.maximum(
-        jnp.abs(dirx) + jnp.abs(diry), 1)) & has_dir) | point)
+    # Forward/perpendicular step counts along the (dir, perp) basis:
+    # a point at forward step s and perpendicular offset d has
+    # fwd == s*nrm and perp == |d|*nrm (nrm = |dirx|+|diry|), so the
+    # mod terms enforce the integer (s, d) lattice on diagonal dirs.
+    nrm = jnp.abs(dirx) + jnp.abs(diry)
+    nrm_safe = jnp.maximum(nrm, 1)
+    on_step = (jnp.mod(fwd, nrm_safe) == 0) & (jnp.mod(perp, nrm_safe) == 0)
+    manh_band = (manh >= lo1) & (manh <= r)
+    circle = (centre_ok & point) | manh_band
+    cross = orth & ((centre_ok & point) | manh_band)
+    diag_cross = (adx == ady) & ((centre_ok & point)
+                                 | ((adx >= lo1) & (adx <= r)))
+    square = (centre_ok & point) | ((cheb >= lo1) & (cheb <= r))
+    line = (((perp == 0) & has_dir & (fwd >= m * nrm) & (fwd <= r * nrm))
+            | (point & ~has_dir & (m <= r)))
     # `T` both-ways along (dir_y, -dir_x): zero dir (centre == caster)
     # degenerates to the centre, matching the client's sign vector.
     tdx = diry
     tdy = -dirx
     tfwd = jnp.abs(dx * tdx + dy * tdy)
     tperp = jnp.abs(dx * tdy - dy * tdx)
-    diag_line = (((tperp == 0) & (tfwd <= r * jnp.maximum(
-        jnp.abs(tdx) + jnp.abs(tdy), 1)) & has_dir) | point)
+    diag_line = (((tperp == 0) & has_dir & (tfwd >= m * nrm)
+                  & (tfwd <= r * nrm))
+                 | (point & ~has_dir & (m <= r)))
+    ring = (manh == r)
+    orth_nc = orth & manh_band
+    diag_nc = (adx == ady) & (adx >= lo1) & (adx <= r)
+    star = (centre_ok & point) | orth_nc | diag_nc
+    cone = ((has_dir & (fwd >= m * nrm) & (fwd <= r * nrm)
+             & (perp <= fwd) & on_step)
+            | (point & ~has_dir & (m <= r)))
+    # `W` fn `d` (:65826): Chebyshev rings WITHOUT the corners --
+    # orth points plus side points only, never (|dx| == |dy| > 0).
+    cheb_nc = (cheb >= lo1) & (cheb <= r) & (adx != ady)
+    back = -fwd
+    behind = (has_dir & (back >= lo1 * nrm) & (back <= r * nrm)
+              & (perp == back) & on_step)
+    behind_pair = (behind | (centre_ok & point)
+                   | (point & ~has_dir & ((m == 0) | (lo1 <= r))))
+    rings39 = ((r == 0) & point) | ((manh >= jnp.maximum(r, 1.0))
+                                    & (manh <= 39))
+    rect = ((has_dir & (fwd >= m * nrm) & (fwd <= r * nrm)
+             & (perp >= mwd * nrm) & (perp <= wd * nrm) & on_step)
+            | (point & ~has_dir & (m <= r) & (mwd <= wd)))
     shape = shape_rows[:, None]
     geom = jnp.where(shape == 1, circle,
                      jnp.where(shape == 2, cross,
@@ -2882,7 +2962,40 @@ def _zone_shape_mask(grid, center, caster_cell, radius, shape_rows):
                                          jnp.where(shape == 4, square,
                                                    jnp.where(shape == 5, point,
                                                              jnp.where(shape == 6, line,
-                                                                       diag_line))))))
+                                                                       jnp.where(shape == 7, diag_line,
+                                                                                 jnp.where(shape == 8, ring,
+                                                                                           jnp.where(shape == 9, orth_nc,
+                                                                                                     jnp.where(shape == 10, diag_nc,
+                                                                                                               jnp.where(shape == 11, star,
+                                                                                                                         jnp.where(shape == 12, cone,
+                                                                                                                                   jnp.where(shape == 13, cheb_nc,
+                                                                                                                                             jnp.where(shape == 14, behind_pair,
+                                                                                                                                                       jnp.where(shape == 15, rings39,
+                                                                                                 jnp.where(shape == 16, rect,
+                                                                                                           diag_line))))))))))))))))
+    if zone_los is not None:
+        los_on = _row(zone_los) > 0
+        static_ok = _grid_pair(
+            grid, grid["arena"][:, None], cen[:, None], cand[None, :],
+            stack_key="lstack", default=False).astype(bool)
+        los_ok = static_ok
+        if los_cell is not None and los_alive is not None:
+            _match = ((los_cell[:, None, :] == cand[None, :, None])
+                      & jnp.asarray(los_alive)[:, None, :]
+                      & (los_cell >= 0)[:, None, :])
+            cand_occ = jnp.where(
+                jnp.any(_match, axis=2),
+                jnp.argmax(_match.astype(jnp.int32), axis=2), -1)
+            _cmatch = ((los_cell == cen[:, None])
+                       & jnp.asarray(los_alive) & (los_cell >= 0))
+            cen_occ = jnp.where(
+                jnp.any(_cmatch, axis=1),
+                jnp.argmax(_cmatch.astype(jnp.int32), axis=1), -1)
+            dyn_ok = _grid_dyn_los_ok(
+                cen[:, None], cand[None, :], los_cell, los_alive,
+                cen_occ, cand_occ)
+            los_ok = static_ok & dyn_ok
+        geom = geom & jnp.where(los_on, los_ok, True)
     p = grid["wstack"].shape[0]
     walk = jnp.take(grid["wstack"].reshape(-1),
                     jnp.clip(grid["arena"], 0, p - 1)[:, None] * _ZONE_CELLS
@@ -2900,8 +3013,11 @@ def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
 
     Spawn: center is the target actor's cell as it stands now;
     shape code 0/absent-table keeps the legacy diamond of arena-BFS
-    distance <= zone radius bit for bit, codes 1..7 rasterize
-    geometrically via `_zone_shape_mask` (client EFFECT_SHAPES).
+    distance <= zone radius bit for bit, codes 1..16 rasterize
+    geometrically via `_zone_shape_mask` (client EFFECT_SHAPES,
+    min-size/width/LoS columns presence-gated with 0/None
+    fallbacks, so a board without the new columns keeps the
+    min-0 raster of codes 1..7 exactly).
     Multi-mark: the new mark takes the cell's first free placement
     slot (first slot with kind 0, so a hole left by a consumed mark
     is reused rather than overwriting a live mark; full cells drop
@@ -2956,8 +3072,13 @@ def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
               & (dists < 999))
     shape_rows = f["zone_shape"].astype(jnp.int32)
     shaped = (spawn_on[:, None]
-              & _zone_shape_mask(grid, center, cell[rows, i], radius,
-                                 shape_rows)
+              & _zone_shape_mask(
+                  grid, center, cell[rows, i], radius, shape_rows,
+                  min_size=f.get("zone_min_size"),
+                  width=f.get("zone_width"),
+                  min_width=f.get("zone_min_width"),
+                  zone_los=f.get("zone_los"),
+                  los_cell=cell, los_alive=(hp > 0.0))
               & (center[:, None] >= 0))
     in_shape = jnp.where((shape_rows != 0)[:, None], shaped, legacy)
     # Placement slots: the new mark takes the cell's first free
@@ -4071,6 +4192,11 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("zone_kind", "spell_zone_kind", 0.0),
             ("zone_radius", "spell_zone_radius", 0.0),
             ("zone_shape", "spell_zone_shape", 0.0),
+            # Zone grammar columns (w52 zonesenv): absent tables read
+            # 0, which is the legacy min-0/width-0 raster bit for bit.
+            ("zone_min_size", "spell_zone_min_size", 0.0),
+            ("zone_width", "spell_zone_width", 0.0),
+            ("zone_min_width", "spell_zone_min_width", 0.0),
             ("zone_damage", "spell_zone_damage", 0.0),
             ("zone_spell", "spell_zone_spell", 0.0),
             ("zone_endturn", "spell_zone_endturn", 0.0),
@@ -4105,6 +4231,11 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
     # `duration`); a carried 0 there falls back the same way at the arm site.
     out["buff_duration"] = (tables["spell_buff_duration"][b, i, idx]
                             if "spell_buff_duration" in tables else None)
+    # Zone LoS likewise None-when-absent: the raster site gates the
+    # (static + dynamic) centre->cell LoS filter on it, so boards
+    # without spell_zone_los pay nothing and rasterise as today.
+    out["zone_los"] = (tables["spell_zone_los"][b, i, idx]
+                       if "spell_zone_los" in tables else None)
     # Kill-gate creature vector [B, K] (KILL_GATE_TABLES): gathered only
     # when the corpus carries it, else None -- the `is not None` check at
     # the kill sites mirrors `has_killgate` (tables), the Python branch
