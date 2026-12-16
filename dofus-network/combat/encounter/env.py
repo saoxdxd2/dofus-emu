@@ -4738,6 +4738,26 @@ def erosion_rate(bonus):
     return jnp.maximum((10.0 + bonus) / 100.0, 0.0)
 
 
+def _erode_amount(bonus, loss):
+    """One hit's booked erosion: `floor(loss * (10+bonus)/100)`.
+
+    ULP guard (w52-fix-erosionulp): compute `loss * (10+bonus) / 100`
+    -- percent points BEFORE the division -- plus a 1e-4 guard inside
+    the floor, never `floor(erosion_rate(bonus) * loss)`. In compiled
+    float32 (jit/lax.scan training rollouts) XLA reassociates
+    `rate * loss` to just below integer boundaries the eager path
+    lands exactly on: 10 * 0.1 compiles to 0.99999994 (floor 0, not
+    1) and 50 * 0.8 to 39.999996 (floor 39, not 40). The direct form
+    is exact for integer-valued products (100/100 = 1, 4000/100 = 40
+    in float32 under both eager and compiled evaluation), and the
+    1e-4 guard absorbs any remaining sub-1e-4 float32 deficit at a
+    boundary without moving non-boundary products (the row-10
+    witnesses 47->4, 19->1, 56->5, 49->4 sit >= 0.1 below their next
+    integer). The pct floor at 0 matches `erosion_rate`."""
+    pct = jnp.maximum(10.0 + bonus, 0.0)
+    return jnp.floor(jnp.maximum(loss, 0.0) * pct / 100.0 + 1e-4)
+
+
 def _eff_max(max_hp, eroded):
     """Effective HP ceiling for a fighter: base max minus the permanent
     erosion accumulated this fight (`erosionLifePoints = baseMax -
@@ -4771,10 +4791,12 @@ def _erode_at(eroded, bonus, rows, tgt, loss):
     the float twin the server truncates per hit). The w49
     base-resist repricing at the direct cast sites is removed with
     it: those sites now hand in the effective-resist nominal (the
-    same `hit` the payout booked, less pool absorb)."""
-    rate = erosion_rate(bonus[rows, tgt])
+    same `hit` the payout booked, less pool absorb). The amount
+    comes from `_erode_amount` (w52-fix-erosionulp ULP guard:
+    percent points before /100, +1e-4 inside the floor) so a
+    true-boundary product books correctly in compiled code too."""
     return at(eroded)[rows, tgt].add(
-        jnp.floor(rate * jnp.maximum(loss, 0.0)))
+        _erode_amount(bonus[rows, tgt], loss))
 
 
 def _erode_vec(eroded, bonus, loss):
@@ -4783,8 +4805,9 @@ def _erode_vec(eroded, bonus, loss):
     Same booking point: nominal post-resist, pre-shield damage --
     zone-segment callers pass HP loss PLUS shield spent in the
     segment to reconstruct it (w49-fidelity1). Per-hit floor like
-    `_erode_at` (w52-fix-pricing; SERVERCHECKLIST row 10)."""
-    return eroded + jnp.floor(erosion_rate(bonus) * jnp.maximum(loss, 0.0))
+    `_erode_at` (w52-fix-pricing; SERVERCHECKLIST row 10) via the
+    shared `_erode_amount` ULP guard (w52-fix-erosionulp)."""
+    return eroded + _erode_amount(bonus, loss)
 
 
 def _cap_at_eff(hp, max_hp, eroded, rows, tgt):
