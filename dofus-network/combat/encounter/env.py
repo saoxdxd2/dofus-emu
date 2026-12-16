@@ -289,18 +289,39 @@ STATE_TABLES = ("spell_state_add", "spell_state_remove", "spell_state_duration")
 # the fight plays bit-for-bit as before. The client's shieldPoints stat
 # ADDS on grant (script.js:61382 `o[stat] = max(o + e, 0)`, server-set
 # absolute thereafter at :62065) and absorbs damage before HP until
-# depleted. Expiry (w49-fidelity1): when a duration source is carried
-# (`spell_buff_duration`, else `spell_duration`), grants arm one
-# `shield_rounds` timer beside the pool (buff-pool semantics: max-rounds
-# refresh, -1 permanent) ticked at the holder's acted boundary like the
-# buff pools; expiry zeroes the remaining pool (the client subtracts the
-# expired grant's amount, script.js:61439-40 -- one scalar pool cannot
-# track per-grant remainders, so a timed expiry also spends shield from
-# other grants, the documented single-slot limitation). A grant whose
-# resolved duration records 0 (unrecorded) pins the timer permanent, and
-# boards with no duration source get no `shield_rounds` state at all:
-# both keep the pre-expiry never-expire behaviour bit for bit.
+# depleted. Expiry (w52-healshield, superseding the w49-fidelity1
+# single timer): when a duration source is carried
+# (`spell_buff_duration`, else `spell_duration`), every grant is also
+# recorded in padded per-fighter grant slots (`shield_grants` /
+# `shield_grant_rounds` / `shield_grant_src`, [B, N, G]) and ticks at
+# the SOURCE's turn start (client: buffs decrement at the source's
+# turn start, script.js:60086 + :60753-64 SOURCE mode, holder only as
+# the dead/missing-source fallback there; the `_pool_boundary` /
+# `_pool_boundary_seq` anchors the buff pools already use). Expiry
+# subtracts the expired grant's OWN original delta from the pool,
+# clamped >= 0 (client `disable()` -> `decrementStats(getDelta())`
+# script.js:61361-64 + :61439-40, `Math.max(o+e, 0)` :61383-85), so a
+# later grant from another source survives an earlier grant's expiry;
+# absorption does not amortise grant deltas (the client subtracts the
+# original `diceNum` delta, :61343). The scalar `shield_rounds` timer
+# is still armed/ticked beside the grants as a legacy mirror (holder
+# acted boundary, max-refresh, -1 permanent) for resumed-state
+# compatibility -- when grant state is carried it no longer drives
+# expiry, and a resumed pre-grant state (rounds carried, no grant
+# slots) keeps the old whole-pool tick bit for bit. Cap: G is bounded
+# by a table scan at build -- G = the `spell_shield` table's spell-slot
+# count S -- so at most S tracked grants per fighter; overflow evicts
+# the earliest-expiring finite grant (its delta is then never
+# subtracted). Splash/aura shield inflows add to the scalar pool with
+# no grant record (no duration source exists for them here), so they
+# never expire on their own and a grant expiry may eat into them via
+# the >= 0 clamp. A grant whose resolved duration records 0
+# (unrecorded) pins permanent (-1), and boards with no duration source
+# get no `shield_rounds`/grant state at all: both keep the pre-expiry
+# never-expire behaviour bit for bit.
 SHIELD_TABLES = ("spell_shield",)
+SHIELD_GRANT_STATE_KEYS = ("shield_grants", "shield_grant_rounds",
+                           "shield_grant_src")
 # Effect 776 (ACTION_CHARACTER_BOOST_PERMANENT_DAMAGE_PERCENT): a spell
 # carrying `spell_erosion_pct` (percent points, e.g. 15.0) arms that bonus
 # on its target for `spell_erosion_duration` of the target's own turns
@@ -374,13 +395,42 @@ SPLASH_TABLES = ("spell_splash_pct",)
 # readiness field is a spell-damage trigger, and shipped triggered
 # parry rows are instant-cast rows (2965, 1064). The pool ticks and
 # expires on the holder's acted boundary like the buff pools; death
-# clears it. Instant (`I`) rows arm a mask-0 pool that never fires --
-# the env carries no dodgePA/PM roll for AP/MP loss (1079/1080 price
-# guaranteed here too), so their dodge modifier is documented inert.
+# clears it.
+#
+# INSTANT (`I`) ROWS (w52-healshield): mechanics prices `I` to mask 0
+# (the overwhelmingly common 160/161 case -- audit52/apmp #2), and the
+# client treats those rows as ordinary buffs onto the ONE global
+# dodgePA/dodgePM characteristic (script.js:49410 stat map,
+# :61383-85 clamped additions, :61439-40 per-buff expiry). They now
+# fold into standing carriage beside the triggered pool: an armed
+# mask-0 row adds its signed deltas to `parry_stand_ap` /
+# `parry_stand_mp` with one `parry_stand_rounds` timer (buff-pool
+# max-refresh semantics, holder-acted tick and death clear exactly
+# like the triggered pool) and never touches the triggered pool or
+# its mask -- an instant arm after a triggered arm no longer
+# overwrites the readiness mask to 0 and disarms it (the old
+# single-slot overwrite). Env cannot distinguish `I` from the other
+# mask-0 readiness tokens (`m`, empty -- mechanics.py:358-383), so
+# every mask-0 parry row takes the standing route. Base/global parry
+# is folded at `initial_state` where the spec carries it:
+# `parry_base_ap` = `pa_dodge` + floor((wisdom + wisdom*level/100)/10)
+# (and the `pm_dodge` twin), the client grade-display fold
+# (script.js:48391; wisdom/level default 0 where the spec omits them).
+# The effective standing stat is base + stand.
+#
+# CONSUMPTION STAYS AS-IS (w52-healshield): neither the standing
+# carriage nor the base fold is consumed anywhere -- `ap_delta` /
+# `mp_delta` still apply in full on a landed cast (the 308/309
+# dodge-point-loss roll formula is NEEDS-LIVE, SERVERCHECKLIST #3;
+# the client carries no roll -- audit52/apmp #1 -- so no roll is
+# invented here). Carried-only, exactly like the spec `ap_parry` /
+# `ap_reduction` keys before it.
 PARRY_TABLES = ("spell_parry_ap", "spell_parry_mp", "spell_parry_duration",
                 "spell_parry_trigger_mask")
 PARRY_STATE_KEYS = ("parry_ap", "parry_mp", "parry_rounds",
-                    "parry_duration", "parry_trigger_mask")
+                    "parry_duration", "parry_trigger_mask",
+                    "parry_stand_ap", "parry_stand_mp",
+                    "parry_stand_rounds")
 # Invisibility (effect 150, w49-invisimpl per invisspec REPORT.md §1.5):
 # a dedicated rounds pool beside the erosion scalar pool, NOT the
 # effect-950 `state_id` slot (single/id-overwriting, holder-ticked) and
@@ -720,7 +770,16 @@ BEST_ELEM_TABLES = ("spell_best_damage",)
 #     priced onto the row by the builder (`heals` ctx stat; build packs
 #     carry no healBonus spec key -- see live_adapter), added only when
 #     the flat base is positive, exactly as script.js:86856.
-# Absent family = legacy single fire-slot heal (`_heal_power`) bit-identical.
+# Absent family = legacy heal (w52-healshield): the flat heal routes
+# through `_heal_routed_power` on the spell's OWN `spell_element`
+# column (the only per-spell element a legacy board carries; spell
+# 6871's water heal sits on a water-damage row) instead of the old
+# fire-slot-only `_heal_power` read. Boards whose heals ride
+# INT-element rows (neutral/fire `spell_element`) and scalar-power
+# boards read exactly the legacy slot/value, so they stay
+# bit-identical; a mixed damage/heal spell whose heal element differs
+# from its damage element still needs the routed table to price
+# right (builder-side, later wave).
 HEAL_ROUTE_TABLES = ("spell_heal_elem", "spell_heal_pct", "spell_heal_bonus")
 # Sentinel heal_elem codes (outside the 0..4 element order).
 _HEAL_ELEM_BEST = 5
@@ -3066,8 +3125,10 @@ def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
     Enemy-of-source victims take the damage vector priced
     source-power vs victim-resist for the aura element (floor,
     shield-absorbed once, Contrat x1.05 where gated); allied victims
-    take the heal vector priced on the source's INT-only heal stat
-    (the `_heal_stat_row` derivation: fire slot minus slot 0, scalar
+    take the heal vector priced on the source's heal-element stat
+    (w52-healshield: the aura's own element slot minus slot 0 via the
+    `_heal_routed_power` read -- neutral auras take the fire/int
+    default of the client heal switch, script.js:86843-55; scalar
     rows read themselves) plus the regime flat heal bonus once per
     positive pair on vec boards (`heals_flat`, the direct-heal rule),
     as shield points when a shield pool exists (the 1040 shield
@@ -3108,11 +3169,19 @@ def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
     elem_c = jnp.clip(elem, 0, 4)
     pwr_d = _zone_power(power_eff, src_idx, elem_c)
     if power_eff.ndim == 3:
-        # Per-source `_heal_stat_row` (w49-foldfix2): heals scale on the
-        # INT element stat alone (fire slot minus the slot-0 power
-        # anchor), never on the folded fire slot incl. %power.
-        pwr_h = jnp.maximum(power_eff[:, :, _HEAL_POWER_INDEX]
-                            - power_eff[:, :, 0], 0.0)
+        # Element-routed heal stat (w52-healshield; w49-foldfix2 anchor
+        # rule kept): per-source slot at the aura's OWN element
+        # (neutral -> fire/int default, client heal switch
+        # script.js:86843-55), minus the slot-0 power anchor, clamped
+        # -- the `_heal_routed_power` read over the source axis, never
+        # the folded slot incl. %power. A best-element (3013) aura
+        # heal block reaches here already collapsed to the aura's one
+        # stored element (elem_c clips 0..4 at :3108); the argmax pick
+        # itself is builder-side (later wave).
+        _eh = jnp.where(elem_c == 0, _HEAL_POWER_INDEX, elem_c)
+        pwr_h = jnp.maximum(
+            jnp.take_along_axis(power_eff, _eh[:, :, None], axis=2)[:, :, 0]
+            - power_eff[:, :, 0], 0.0)
     else:
         pwr_h = _zone_power(power_eff, src_idx,
                             jnp.full_like(elem_c, _HEAL_POWER_INDEX))
@@ -3487,6 +3556,18 @@ def initial_state(spec: Dict[str, jax.Array],
         state["shield"] = jnp.zeros((batch, cfg.n_actors))
         if "spell_buff_duration" in tables or "spell_duration" in tables:
             state["shield_rounds"] = jnp.zeros((batch, cfg.n_actors))
+            # Per-grant expiry slots (see SHIELD_TABLES): G bounded by
+            # the table scan -- the `spell_shield` table's spell-slot
+            # count S -- so a board's grant state shape is fixed at
+            # build from its own tables.
+            _sg = (int(tables["spell_shield"].shape[2])
+                   if tables["spell_shield"].ndim >= 3 else 1)
+            _sg = max(_sg, 1)
+            state["shield_grants"] = jnp.zeros((batch, cfg.n_actors, _sg))
+            state["shield_grant_rounds"] = jnp.zeros(
+                (batch, cfg.n_actors, _sg))
+            state["shield_grant_src"] = jnp.full(
+                (batch, cfg.n_actors, _sg), -1.0, dtype=jnp.float32)
     if "spell_invis_duration" in tables or (
             "spell_state_add" in tables
             and bool(jnp.any(tables["spell_state_add"] == 150.0))):
@@ -3568,6 +3649,33 @@ def initial_state(spec: Dict[str, jax.Array],
         state["parry_rounds"] = jnp.zeros((batch, cfg.n_actors))
         state["parry_duration"] = jnp.zeros((batch, cfg.n_actors))
         state["parry_trigger_mask"] = jnp.zeros((batch, cfg.n_actors))
+        # Standing carriage for instant (`I`, mask-0) parry rows (see
+        # PARRY_TABLES): summed signed deltas + one holder-ticked timer
+        # beside the triggered pool, created under the same gate.
+        state["parry_stand_ap"] = jnp.zeros((batch, cfg.n_actors))
+        state["parry_stand_mp"] = jnp.zeros((batch, cfg.n_actors))
+        state["parry_stand_rounds"] = jnp.zeros((batch, cfg.n_actors))
+    if "pa_dodge" in spec or "pm_dodge" in spec:
+        # Base/global parry fold (see PARRY_TABLES): the client grade
+        # display adds floor((wisdom + wisdom*level/100)/10) to both
+        # paDodge and pmDodge (script.js:48391) -- folded here at build
+        # where the spec carries the grade stats. Carried-only: no
+        # consumer reads it (ap/mp deltas still land in full).
+        _wis = (jnp.asarray(spec["wisdom"], dtype=jnp.float32)
+                if "wisdom" in spec
+                else jnp.zeros((batch, cfg.n_actors)))
+        _lvl = (jnp.asarray(spec["level"], dtype=jnp.float32)
+                if "level" in spec
+                else jnp.zeros((batch, cfg.n_actors)))
+        _fold = jnp.floor((_wis + _wis * _lvl / 100.0) / 10.0)
+        _pa = (jnp.asarray(spec["pa_dodge"], dtype=jnp.float32)
+               if "pa_dodge" in spec
+               else jnp.zeros((batch, cfg.n_actors)))
+        _pm = (jnp.asarray(spec["pm_dodge"], dtype=jnp.float32)
+               if "pm_dodge" in spec
+               else jnp.zeros((batch, cfg.n_actors)))
+        state["parry_base_ap"] = _pa + _fold
+        state["parry_base_mp"] = _pm + _fold
     if getattr(cfg, "contrat", True) and "spell_ids" in tables:
         # Contrat state (see the CONTRAT_* block): presence-gated on the
         # spell-id carriage a 8731 cast is recognised through, so a
@@ -4127,6 +4235,88 @@ def _pool_tick(rounds, pool, boundary):
     return new_rounds, jnp.where(expired, 0.0, pool)
 
 
+def _shield_grant_arm(amounts, rounds, srcs, rows, recip, src_actor,
+                      amount, dur, gained):
+    """Record one shield grant in the recipient's padded grant slots
+    (see SHIELD_TABLES): `amounts`/`rounds`/`srcs` are [B, N, G], the
+    grant lands in the first empty slot (rounds == 0 and amount == 0),
+    or -- when all G slots are live -- evicts the earliest-expiring
+    finite slot (permanent -1 slots key last; all-permanent evicts
+    slot 0). `dur` resolves like the scalar mirror beside it: negative
+    (permanent) or 0 (unrecorded) stores -1, positive floors at 1.
+    `src_actor` is the caster's python slot. Returns the three
+    mutated arrays."""
+    g = amounts.shape[2]
+    amt_r = jnp.take_along_axis(amounts, recip[:, None, None], axis=1)[:, 0]
+    rnd_r = jnp.take_along_axis(rounds, recip[:, None, None], axis=1)[:, 0]
+    src_r = jnp.take_along_axis(srcs, recip[:, None, None], axis=1)[:, 0]
+    slot_ar = jnp.arange(g)[None, :]
+    empty = (rnd_r == 0.0) & (amt_r == 0.0)
+    free = jnp.min(jnp.where(empty, slot_ar, g), axis=1)
+    evict = jnp.argmin(jnp.where(rnd_r < 0.0, 1e9, rnd_r), axis=1)
+    slot = jnp.where(free < g, free, evict)
+    write = (slot_ar == slot[:, None]) & gained[:, None]
+    new_rnd = jnp.where(dur < 0.0, -1.0,
+                        jnp.where(dur == 0.0, -1.0, jnp.maximum(dur, 1.0)))
+    amt_r = jnp.where(write, amount[:, None], amt_r)
+    rnd_r = jnp.where(write, new_rnd[:, None], rnd_r)
+    src_r = jnp.where(write, jnp.full_like(src_r, float(src_actor)), src_r)
+    return (at(amounts)[rows, recip].set(amt_r),
+            at(rounds)[rows, recip].set(rnd_r),
+            at(srcs)[rows, recip].set(src_r))
+
+
+def _shield_grant_boundary_team(srcs, team, alive, event_team, running):
+    """Per-grant source turn-start boundary [B, N, G] for the TEAM
+    step (see `_pool_boundary`): a grant ticks when its SOURCE
+    actor's team turn starts (the flip into that team); dead /
+    missing / unrecorded sources (-1, script.js:60764) fall back to
+    the HOLDER's team turn start."""
+    b, n, _g = srcs.shape
+    sidx = jnp.clip(srcs, 0, n - 1).astype(jnp.int32)
+    src_alive = jnp.take_along_axis(
+        jnp.broadcast_to(alive[:, None, :], (b, n, n)), sidx, axis=2)
+    src_ok = (srcs >= 0.0) & (srcs < float(n)) & src_alive
+    src_team = jnp.take_along_axis(
+        jnp.broadcast_to(team[:, None, :], (b, n, n)), sidx, axis=2)
+    src_start = running[:, None, None] & (src_team == event_team[:, None, None])
+    holder_start = running[:, None, None] & (team == event_team[:, None])[:, :, None]
+    return jnp.where(src_ok, src_start, holder_start)
+
+
+def _shield_grant_tick(amounts, rounds, srcs, shield, boundary):
+    """Spend one source turn-start tick on every grant slot and
+    subtract each expired grant's own delta from the scalar pool,
+    clamped >= 0 (script.js:61361-64, :61383-85). Permanent -1
+    rounds never move. Returns (amounts, rounds, srcs, shield)."""
+    new_rounds = jnp.where(boundary & (rounds > 0.0), rounds - 1.0, rounds)
+    expired = boundary & (rounds >= 0.0) & (new_rounds <= 0.0)
+    delta = jnp.sum(jnp.where(expired, amounts, 0.0), axis=2)
+    shield = jnp.maximum(shield - delta, 0.0)
+    amounts = jnp.where(expired, 0.0, amounts)
+    rounds = jnp.where(expired, 0.0, new_rounds)
+    srcs = jnp.where(expired, -1.0, srcs)
+    return amounts, rounds, srcs, shield
+
+
+def _shield_grant_tick_seq(amounts, rounds, srcs, shield, alive, dest,
+                           event):
+    """Seq twin of the team grant tick (see `_pool_boundary_seq`):
+    a grant ticks at its SOURCE actor's turn-start transition
+    (`event` = advance|flip onto `dest`); dead/missing/unrecorded
+    sources fall back to the HOLDER's turn start (script.js:60764)."""
+    b, n, _g = srcs.shape
+    sidx = jnp.clip(srcs, 0, n - 1).astype(jnp.int32)
+    src_alive = jnp.take_along_axis(
+        jnp.broadcast_to(alive[:, None, :], (b, n, n)), sidx, axis=2)
+    src_ok = (srcs >= 0.0) & (srcs < float(n)) & src_alive
+    src_start = event[:, None, None] & (dest[:, None, None] == sidx)
+    holder = jnp.arange(n)[None, :, None]
+    holder_start = event[:, None, None] & (holder == dest[:, None, None])
+    boundary = jnp.where(src_ok, src_start, holder_start)
+    return _shield_grant_tick(amounts, rounds, srcs, shield, boundary)
+
+
 def _parry_on_hit(ap, mp, ap_mod, mp_mod, mod_rounds,
                   parry_ap, parry_mp, parry_rounds, parry_duration,
                   parry_mask,
@@ -4174,24 +4364,39 @@ def _parry_on_hit(ap, mp, ap_mod, mp_mod, mod_rounds,
 
 def _parry_arm(parry_ap, parry_mp, parry_rounds, parry_duration,
                parry_mask,
+               stand_ap, stand_mp, stand_rounds,
                rows, tgt, legal, f_ap, f_mp, f_dur, f_mask):
-    """Arm/refresh the target's parry pool from one legal cast (see
-    PARRY_TABLES): signed deltas ADD (the buff-pool rule), rounds
-    refresh by max with -1 permanent sticky, and the readiness mask
-    is overwritten by the arming row's mask (one slot, the state
-    precedent -- the newest parry source defines readiness). Runs
+    """Arm/refresh the target's parry carriage from one legal cast
+    (see PARRY_TABLES): rows split on their priced readiness mask.
+    Triggered rows (mask != 0) keep the reactive pool exactly as
+    before: signed deltas ADD (the buff-pool rule), rounds refresh
+    by max with -1 permanent sticky, and the readiness mask is
+    overwritten by the arming triggered row's mask (one slot, the
+    state precedent -- the newest triggered source defines
+    readiness). Instant rows (mask == 0, the `I` case) fold into the
+    standing carriage instead: signed deltas ADD to
+    `stand_ap`/`stand_mp` under one max-refresh timer, and never
+    touch the pool or its mask, so an instant arm cannot disarm a
+    live triggered readiness by overwriting its mask to 0. Runs
     after the cast's own hit, so a damage+parry cast never fires on
-    the pool it just armed. Returns the five mutated arrays."""
+    the pool it just armed. Returns the eight mutated arrays."""
     armed = legal & ((f_ap != 0.0) | (f_mp != 0.0))
-    parry_ap = at(parry_ap)[rows, tgt].add(jnp.where(armed, f_ap, 0.0))
-    parry_mp = at(parry_mp)[rows, tgt].add(jnp.where(armed, f_mp, 0.0))
+    triggered = armed & (f_mask != 0.0)
+    instant = armed & (f_mask == 0.0)
+    parry_ap = at(parry_ap)[rows, tgt].add(jnp.where(triggered, f_ap, 0.0))
+    parry_mp = at(parry_mp)[rows, tgt].add(jnp.where(triggered, f_mp, 0.0))
     parry_rounds = at(parry_rounds)[rows, tgt].set(
-        _pool_rounds_after(parry_rounds[rows, tgt], armed, f_dur))
+        _pool_rounds_after(parry_rounds[rows, tgt], triggered, f_dur))
     parry_duration = at(parry_duration)[rows, tgt].set(
-        jnp.where(armed, f_dur, parry_duration[rows, tgt]))
+        jnp.where(triggered, f_dur, parry_duration[rows, tgt]))
     parry_mask = at(parry_mask)[rows, tgt].set(
-        jnp.where(armed, f_mask, parry_mask[rows, tgt]))
-    return parry_ap, parry_mp, parry_rounds, parry_duration, parry_mask
+        jnp.where(triggered, f_mask, parry_mask[rows, tgt]))
+    stand_ap = at(stand_ap)[rows, tgt].add(jnp.where(instant, f_ap, 0.0))
+    stand_mp = at(stand_mp)[rows, tgt].add(jnp.where(instant, f_mp, 0.0))
+    stand_rounds = at(stand_rounds)[rows, tgt].set(
+        _pool_rounds_after(stand_rounds[rows, tgt], instant, f_dur))
+    return (parry_ap, parry_mp, parry_rounds, parry_duration, parry_mask,
+            stand_ap, stand_mp, stand_rounds)
 
 
 def _contrat_mult(contrat_source, contrat_rounds, team, rows, tgt, i):
@@ -4696,9 +4901,12 @@ def _power_for(power: jax.Array, i: int, element: jax.Array) -> jax.Array:
 
 
 def _heal_stat_row(power_row: jax.Array) -> jax.Array:
-    """One actor row's heal-scaling element stat (%): scalar rows read
-    themselves (legacy heal unchanged); per-element rows read the
-    fire/intelligence slot minus slot 0. Slot 0 anchors the scalar power
+    """One actor row's INT heal stat (%): scalar rows read themselves;
+    per-element rows read the fire/intelligence slot minus slot 0.
+    Retained for the heuristic mirror (heuristic.py) and INT-row
+    bit-identity reference: the env cast sites now route legacy heals
+    by element through `_heal_routed_power` (w52-healshield), of which
+    this is the fire-slot special case. Slot 0 anchors the scalar power
     base on folded rows (150) and is 0 on budget-split rows, so the
     difference is the fire element stat alone -- heals scale on the
     element stat, not on %power (client `_getComputedHealDamages`:
@@ -5076,7 +5284,11 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
     char_flat_vec = (0.0 if flat_red is None
                      else _gather_target(flat_red, tgt))
     dmg_power = _power_row_pick(power_i, f["element"])
-    heal_power = _heal_stat_row(power_i)
+    # Legacy heal routes on the spell's own element (w52-healshield,
+    # like the cast sites below); overwritten by the routed heal when
+    # `spell_heal_elem` is carried. INT-element rows (neutral/fire)
+    # read the same fire slot as the old `_heal_stat_row`.
+    heal_power = _heal_routed_power(power_i, f["element"])
     # NO_BOOST (w52-fix-pricing): a flagged cast ignores caster stats on
     # its MAIN damage line -- power zeroed here (scalar + vec below)
     # and the regime fixed flat zeroed where it is added (client
@@ -5679,6 +5891,22 @@ def step(state: Dict[str, jax.Array],
     if has_shield_expiry:
         shield_rounds = state.get(
             "shield_rounds", jnp.full((batch, cfg.n_actors), -1.0))
+    # Per-grant shield expiry (w52-healshield; see SHIELD_TABLES):
+    # active only when grant state is actually carried (created by
+    # `initial_state` under the same duration gate, or hand-carried).
+    # A resumed pre-grant state keeps the whole-pool mirror tick bit
+    # for bit.
+    has_shield_grants = has_shield and "shield_grants" in state
+    if has_shield_grants:
+        shield_grants = state["shield_grants"]
+        shield_grant_rounds = state.get(
+            "shield_grant_rounds", jnp.zeros_like(shield_grants))
+        shield_grant_src = state.get(
+            "shield_grant_src", jnp.full(shield_grants.shape, -1.0))
+        if not has_shield_expiry:
+            has_shield_expiry = True
+            shield_rounds = state.get(
+                "shield_rounds", jnp.full((batch, cfg.n_actors), -1.0))
     # Client collision formula inputs (fidelity1): presence-gated on
     # the `level` state initial_state carried from the spec.
     has_level = "level" in state
@@ -5719,6 +5947,16 @@ def step(state: Dict[str, jax.Array],
             "parry_duration", jnp.zeros((batch, cfg.n_actors)))
         parry_mask = state.get(
             "parry_trigger_mask", jnp.zeros((batch, cfg.n_actors)))
+        # Standing instant-parry carriage (w52-healshield; see
+        # PARRY_TABLES): default-filled beside the pools. The base
+        # fold (`parry_base_ap/mp`, seeded from spec at build) is not
+        # read here -- it rides the `{**state}` passthrough untouched.
+        parry_stand_ap = state.get(
+            "parry_stand_ap", jnp.zeros((batch, cfg.n_actors)))
+        parry_stand_mp = state.get(
+            "parry_stand_mp", jnp.zeros((batch, cfg.n_actors)))
+        parry_stand_rounds = state.get(
+            "parry_stand_rounds", jnp.zeros((batch, cfg.n_actors)))
     has_contrat = bool(getattr(cfg, "contrat", True)) and (
         "spell_ids" in tables
         or any(key in state for key in CONTRAT_STATE_KEYS))
@@ -6241,13 +6479,19 @@ def step(state: Dict[str, jax.Array],
         # (neutral -> earth), heals the fire/intelligence slot. On a scalar
         # board both pickers return the legacy scalar, unchanged.
         spell_power = _power_for(power_eff, i, f["element"])
-        heal_power = _heal_power(power_eff, i)
-        if has_heal_route and f.get("heal_elem") is not None:
+        if f.get("heal_elem") is not None:
             # Routed heals scale on the heal element's slot (best/no-boost
             # sentinels included); reassigning `heal_power` routes the
-            # HoT arm ticks below through the same slot. Legacy boards
-            # (no tables) keep the fire-slot read untouched.
+            # HoT arm ticks below through the same slot.
             heal_power = _heal_routed_power(power_eff[:, i], f["heal_elem"])
+        else:
+            # Legacy element-routed heal (w52-healshield): no
+            # `spell_heal_elem` table -- route by the spell's own
+            # element column through the same picker (spell 6871's
+            # water heal scales on CHA; INT rows neutral/fire read the
+            # legacy fire slot, scalar rows read themselves, both
+            # bit-identical).
+            heal_power = _heal_routed_power(power_eff[:, i], f["element"])
         # NO_BOOST (w52-fix-pricing): a flagged cast prices its MAIN
         # damage line at power 0 with the regime fixed flat zeroed
         # (client :87072/:87088 + `d` :86720; see NO_BOOST_TABLES).
@@ -6475,7 +6719,10 @@ def step(state: Dict[str, jax.Array],
                 self_damage_base = _price_damage(
                     f["self_damage"], tgt_elem0_power,
                     self_resist_base, self_flat, self_player)
-            tgt_heal_power = _heal_stat_row(tgt_power)
+            # Element-routed like the direct heal (w52-healshield):
+            # the inverted self-heal scales on the exec caster's stat
+            # for this spell's element column (INT rows unchanged).
+            tgt_heal_power = _heal_routed_power(tgt_power, f["element"])
             self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_heal_power) / 100.0)
             if has_heals_flat:
                 self_heal = self_heal + jnp.where(
@@ -6832,6 +7079,14 @@ def step(state: Dict[str, jax.Array],
                                   _pool_rounds_after(shield_rounds[rows, recip],
                                                      gained & (_sdur != 0.0),
                                                      _sdur)))
+                    if has_shield_grants:
+                        # Per-grant record (w52-healshield): source is
+                        # the caster `i` whichever side receives.
+                        (shield_grants, shield_grant_rounds,
+                         shield_grant_src) = _shield_grant_arm(
+                             shield_grants, shield_grant_rounds,
+                             shield_grant_src,
+                             rows, recip, i, f["shield"], _sdur, gained)
             if has_erosion and has_erosion_tables:
                 # Effect 776 arms on the cast TARGET (the fighter whose
                 # incoming-erosion rate rises; shipped rows are victim-
@@ -6909,9 +7164,11 @@ def step(state: Dict[str, jax.Array],
                          else f["duration"])
                 _pdur = jnp.where(_pdur == 0.0, f["duration"], _pdur)
                 (parry_ap, parry_mp, parry_rounds, parry_duration,
-                 parry_mask) = _parry_arm(
+                 parry_mask, parry_stand_ap, parry_stand_mp,
+                 parry_stand_rounds) = _parry_arm(
                     parry_ap, parry_mp, parry_rounds, parry_duration,
-                    parry_mask,
+                    parry_mask, parry_stand_ap, parry_stand_mp,
+                    parry_stand_rounds,
                     rows, tgt, legal, f["parry_ap"], f["parry_mp"],
                     _pdur, f["parry_trigger_mask"])
             if has_invis:
@@ -7957,6 +8214,14 @@ def step(state: Dict[str, jax.Array],
         # Death clears the expiry timer beside the pool (revive rules
         # must not resurrect shield timing, fidelity1).
         shield_rounds = jnp.where(alive, shield_rounds, 0.0)
+    if has_shield_grants:
+        # Death clears the grant records beside the pool
+        # (w52-healshield; a revive must not resurrect shield timing).
+        shield_grants = jnp.where(alive[:, :, None], shield_grants, 0.0)
+        shield_grant_rounds = jnp.where(
+            alive[:, :, None], shield_grant_rounds, 0.0)
+        shield_grant_src = jnp.where(
+            alive[:, :, None], shield_grant_src, -1.0)
     if has_summons:
         # Summons die with the summoner (w49-summonowner): the dead owner's
         # whole pool -- hp, damage, bodies -- is zeroed beside shield. This
@@ -7983,6 +8248,12 @@ def step(state: Dict[str, jax.Array],
         parry_rounds = jnp.where(alive, parry_rounds, 0.0)
         parry_duration = jnp.where(alive, parry_duration, 0.0)
         parry_mask = jnp.where(alive, parry_mask, 0.0)
+        # Standing instant-parry carriage clears beside the pool; the
+        # spec-seeded base fold is a characteristic, not a buff, and
+        # survives (rides the state passthrough).
+        parry_stand_ap = jnp.where(alive, parry_stand_ap, 0.0)
+        parry_stand_mp = jnp.where(alive, parry_stand_mp, 0.0)
+        parry_stand_rounds = jnp.where(alive, parry_stand_rounds, 0.0)
     if has_invis:
         # Death clears invisibility beside the pools (revive does not
         # restore it -- invisspec §1.5.6).
@@ -8124,10 +8395,24 @@ def step(state: Dict[str, jax.Array],
             erosion_actor_src = jnp.where(erosion_rounds == 0.0, -1.0,
                                           erosion_actor_src)
     if has_shield_expiry:
-        # Shield expiry on the same acted boundary (fidelity1): the
-        # tick zeroes the remaining pool when the timer spends out
-        # (-1 permanent never moves, like every pool family).
-        shield_rounds, shield = _pool_tick(shield_rounds, shield, acted)
+        # Shield expiry (fidelity1 timer; w52-healshield grants): with
+        # grant state carried, the scalar timer ticks holder-acted as
+        # the legacy mirror only (no pool effect) and the grants drive
+        # expiry at the SOURCE's turn start -- this flip into
+        # `next_acting` -- subtracting each expired grant's own delta
+        # (script.js:60753-64, :61361-64). Without grant state the old
+        # whole-pool tick runs bit for bit (-1 permanent never moves).
+        if has_shield_grants:
+            shield_rounds, _ = _pool_tick(shield_rounds, shield, acted)
+            (shield_grants, shield_grant_rounds, shield_grant_src,
+             shield) = _shield_grant_tick(
+                 shield_grants, shield_grant_rounds, shield_grant_src,
+                 shield,
+                 _shield_grant_boundary_team(
+                     shield_grant_src, team, alive, next_acting,
+                     ~state["done"]))
+        else:
+            shield_rounds, shield = _pool_tick(shield_rounds, shield, acted)
     if has_charge:
         # The charge slot ticks at the same acted boundary (see
         # TRIGGER_TABLES); expiry drops the ref beside the points.
@@ -8142,6 +8427,14 @@ def step(state: Dict[str, jax.Array],
         _, parry_mp = _pool_tick(parry_rounds, parry_mp, acted)
         parry_rounds = _pr_nr
         parry_mask = jnp.where(parry_rounds == 0.0, 0.0, parry_mask)
+        # Standing instant-parry carriage ticks beside the pool on the
+        # same holder boundary (w52-healshield; expiry zeroes the
+        # summed standing deltas, never the spec base fold).
+        _ps_nr, parry_stand_ap = _pool_tick(
+            parry_stand_rounds, parry_stand_ap, acted)
+        _, parry_stand_mp = _pool_tick(
+            parry_stand_rounds, parry_stand_mp, acted)
+        parry_stand_rounds = _ps_nr
     if has_invis:
         # Invisibility ticks on its holder's acted boundary exactly
         # like the 776 bonus above (U-I6: the client buff tick is
@@ -8220,6 +8513,10 @@ def step(state: Dict[str, jax.Array],
         out["shield"] = shield
     if has_shield_expiry:
         out["shield_rounds"] = shield_rounds
+    if has_shield_grants:
+        out["shield_grants"] = shield_grants
+        out["shield_grant_rounds"] = shield_grant_rounds
+        out["shield_grant_src"] = shield_grant_src
     if has_erosion:
         out["erosion_total"] = eroded
         out["erosion_bonus"] = erosion_bonus
@@ -8231,6 +8528,9 @@ def step(state: Dict[str, jax.Array],
         out["parry_rounds"] = parry_rounds
         out["parry_duration"] = parry_duration
         out["parry_trigger_mask"] = parry_mask
+        out["parry_stand_ap"] = parry_stand_ap
+        out["parry_stand_mp"] = parry_stand_mp
+        out["parry_stand_rounds"] = parry_stand_rounds
     if has_invis:
         out["invis_rounds"] = invis_rounds
         out["invis_level"] = invis_level
@@ -8434,6 +8734,19 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         or "spell_duration" in tables)
     if has_shield_expiry:
         shield_rounds = state.get("shield_rounds", jnp.full((batch, n), -1.0))
+    # Per-grant shield expiry, seq twin of the team entry block
+    # (w52-healshield): active only when grant state is carried.
+    has_shield_grants = has_shield and "shield_grants" in state
+    if has_shield_grants:
+        shield_grants = state["shield_grants"]
+        shield_grant_rounds = state.get(
+            "shield_grant_rounds", jnp.zeros_like(shield_grants))
+        shield_grant_src = state.get(
+            "shield_grant_src", jnp.full(shield_grants.shape, -1.0))
+        if not has_shield_expiry:
+            has_shield_expiry = True
+            shield_rounds = state.get(
+                "shield_rounds", jnp.full((batch, n), -1.0))
     # Client collision formula inputs, seq twin (presence-gated level).
     has_level = "level" in state
     if has_level:
@@ -8470,6 +8783,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         parry_rounds = state.get("parry_rounds", jnp.zeros((batch, n)))
         parry_duration = state.get("parry_duration", jnp.zeros((batch, n)))
         parry_mask = state.get("parry_trigger_mask", jnp.zeros((batch, n)))
+        # Standing instant-parry carriage, seq twin of the team entry
+        # block (w52-healshield).
+        parry_stand_ap = state.get(
+            "parry_stand_ap", jnp.zeros((batch, n)))
+        parry_stand_mp = state.get(
+            "parry_stand_mp", jnp.zeros((batch, n)))
+        parry_stand_rounds = state.get(
+            "parry_stand_rounds", jnp.zeros((batch, n)))
     has_contrat = bool(getattr(cfg, "contrat", True)) and (
         "spell_ids" in tables
         or any(key in state for key in CONTRAT_STATE_KEYS))
@@ -8852,11 +9173,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # Same per-element picks as the legacy body: spell element for
         # damage/ticks (neutral -> earth), fire slot for heals.
         spell_power = _power_for(power_eff, i, f["element"])
-        heal_power = _heal_power(power_eff, i)
-        if has_heal_route and f.get("heal_elem") is not None:
+        if f.get("heal_elem") is not None:
             # Seq twin of the team body's routed-heal slot pick (HoT arms
             # below read the same reassigned `heal_power`).
             heal_power = _heal_routed_power(power_eff[:, i], f["heal_elem"])
+        else:
+            # Legacy element-routed heal, seq twin (w52-healshield):
+            # route by the spell's own element column (see team site).
+            heal_power = _heal_routed_power(power_eff[:, i], f["element"])
         # NO_BOOST (w52-fix-pricing): a flagged cast prices its MAIN
         # damage line at power 0 with the regime fixed flat zeroed
         # (client :87072/:87088 + `d` :86720; see NO_BOOST_TABLES).
@@ -9067,7 +9391,8 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 self_damage_base = _price_damage(
                     f["self_damage"], tgt_elem0_power,
                     self_resist_base, self_flat, self_player)
-            tgt_heal_power = _heal_stat_row(tgt_power)
+            # Element-routed self-heal, seq twin (w52-healshield).
+            tgt_heal_power = _heal_routed_power(tgt_power, f["element"])
             self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_heal_power) / 100.0)
             if has_heals_flat:
                 self_heal = self_heal + jnp.where(
@@ -9308,6 +9633,13 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                               _pool_rounds_after(shield_rounds[rows, recip],
                                                  gained & (_sdur != 0.0),
                                                  _sdur)))
+                if has_shield_grants:
+                    # Per-grant record, seq twin (w52-healshield).
+                    (shield_grants, shield_grant_rounds,
+                     shield_grant_src) = _shield_grant_arm(
+                         shield_grants, shield_grant_rounds,
+                         shield_grant_src,
+                         rows, recip, i, f["shield"], _sdur, gained)
         if has_erosion and has_erosion_tables:
             # Seq twin of the team 776 arm: percent points ADD on the
             # target, max-rounds refresh, after this cast's own hit.
@@ -9369,9 +9701,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                      else f["duration"])
             _pdur = jnp.where(_pdur == 0.0, f["duration"], _pdur)
             (parry_ap, parry_mp, parry_rounds, parry_duration,
-             parry_mask) = _parry_arm(
+             parry_mask, parry_stand_ap, parry_stand_mp,
+             parry_stand_rounds) = _parry_arm(
                 parry_ap, parry_mp, parry_rounds, parry_duration,
-                parry_mask,
+                parry_mask, parry_stand_ap, parry_stand_mp,
+                parry_stand_rounds,
                 rows, tgt, legal, f["parry_ap"], f["parry_mp"],
                 _pdur, f["parry_trigger_mask"])
         if has_invis:
@@ -10327,6 +10661,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # Death clears the expiry timer beside the pool (revive rules
         # must not resurrect shield timing, fidelity1).
         shield_rounds = jnp.where(alive, shield_rounds, 0.0)
+    if has_shield_grants:
+        # Death clears the grant records beside the pool
+        # (w52-healshield; a revive must not resurrect shield timing).
+        shield_grants = jnp.where(alive[:, :, None], shield_grants, 0.0)
+        shield_grant_rounds = jnp.where(
+            alive[:, :, None], shield_grant_rounds, 0.0)
+        shield_grant_src = jnp.where(
+            alive[:, :, None], shield_grant_src, -1.0)
     if has_summons:
         # Summons die with the summoner (w49-summonowner): the dead owner's
         # whole pool -- hp, damage, bodies -- is zeroed beside shield. This
@@ -10353,6 +10695,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         parry_rounds = jnp.where(alive, parry_rounds, 0.0)
         parry_duration = jnp.where(alive, parry_duration, 0.0)
         parry_mask = jnp.where(alive, parry_mask, 0.0)
+        # Standing instant-parry carriage clears beside the pool; the
+        # spec-seeded base fold is a characteristic, not a buff, and
+        # survives (rides the state passthrough).
+        parry_stand_ap = jnp.where(alive, parry_stand_ap, 0.0)
+        parry_stand_mp = jnp.where(alive, parry_stand_mp, 0.0)
+        parry_stand_rounds = jnp.where(alive, parry_stand_rounds, 0.0)
     if has_invis:
         # Death clears invisibility beside the pools (revive does not
         # restore it -- invisspec §1.5.6).
@@ -10420,9 +10768,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     ap_mod = jnp.where(expired, 0.0, ap_mod)
     mp_mod = jnp.where(expired, 0.0, mp_mod)
     if has_shield_expiry:
-        # Shield expiry at the flip that closes the holder's turn,
-        # seq twin of the team acted tick (fidelity1).
-        shield_rounds, shield = _pool_tick(shield_rounds, shield, _pb)
+        # Shield expiry mirror tick at the flip that closes the
+        # holder's turn, seq twin of the team block (fidelity1 timer;
+        # w52-healshield: with grant state carried the mirror tick
+        # drives no pool -- grants tick at source turn starts below,
+        # beside the other source-anchored pools).
+        shield_rounds, _mirr_pool = _pool_tick(shield_rounds, shield, _pb)
+        if not has_shield_grants:
+            shield = _mirr_pool
     if has_charge:
         # Seq twin of the team charge tick (see there).
         charge_rounds, charge_mod = _pool_tick(charge_rounds, charge_mod, _pb)
@@ -10434,6 +10787,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         _, parry_mp = _pool_tick(parry_rounds, parry_mp, _pb)
         parry_rounds = _pr_nr
         parry_mask = jnp.where(parry_rounds == 0.0, 0.0, parry_mask)
+        # Standing instant-parry carriage, seq twin (w52-healshield).
+        _ps_nr, parry_stand_ap = _pool_tick(
+            parry_stand_rounds, parry_stand_ap, _pb)
+        _, parry_stand_mp = _pool_tick(
+            parry_stand_rounds, parry_stand_mp, _pb)
+        parry_stand_rounds = _ps_nr
     if has_invis:
         # Seq twin of the team acted-boundary invisibility tick.
         invis_rounds, invis_level = _pool_tick(invis_rounds, invis_level, _pb)
@@ -10538,6 +10897,16 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _pool_boundary_seq(alive, erosion_actor_src, new_turn_pos, _evt))
             erosion_actor_src = jnp.where(erosion_rounds == 0.0, -1.0,
                                           erosion_actor_src)
+    if has_shield_grants:
+        # Per-grant shield expiry at the SOURCE's turn start, seq
+        # twin of the team grant tick (w52-healshield): runs beside
+        # the other source-anchored pools on this micro-step's
+        # turn-start event, independent of the pools/erosion gate so
+        # a shield-only board still ticks.
+        (shield_grants, shield_grant_rounds, shield_grant_src,
+         shield) = _shield_grant_tick_seq(
+             shield_grants, shield_grant_rounds, shield_grant_src,
+             shield, alive, new_turn_pos, advance | flip)
     next_round = state["round"] + (flip & (acting == 1)).astype(jnp.int32)
     team_alive = jnp.stack([
         jnp.any(alive & (team == t), axis=1) for t in range(2)], axis=1)
@@ -10581,6 +10950,10 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["shield"] = shield
     if has_shield_expiry:
         out["shield_rounds"] = shield_rounds
+    if has_shield_grants:
+        out["shield_grants"] = shield_grants
+        out["shield_grant_rounds"] = shield_grant_rounds
+        out["shield_grant_src"] = shield_grant_src
     if has_erosion:
         out["erosion_total"] = eroded
         out["erosion_bonus"] = erosion_bonus
@@ -10592,6 +10965,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["parry_rounds"] = parry_rounds
         out["parry_duration"] = parry_duration
         out["parry_trigger_mask"] = parry_mask
+        out["parry_stand_ap"] = parry_stand_ap
+        out["parry_stand_mp"] = parry_stand_mp
+        out["parry_stand_rounds"] = parry_stand_rounds
     if has_invis:
         out["invis_rounds"] = invis_rounds
         out["invis_level"] = invis_level

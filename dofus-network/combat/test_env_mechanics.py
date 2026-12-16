@@ -2173,14 +2173,17 @@ class PerElementPowerTests(unittest.TestCase):
                      tables, PE_CFG)
         self.assertEqual(180.0, float(np.asarray(state["hp"])[0, 1]))
 
-    def test_heal_reads_the_fire_slot_regardless_of_spell_element(self):
-        # A water-element heal row: element-reading would use slot 3 (x1.0 ->
-        # 110); heals scale on intelligence, the fire slot (x1.5 -> 115).
+    def test_heal_reads_its_spell_element_slot(self):
+        # Legacy element-routed heal (w52-healshield; heal audit (a)#2,
+        # spell 6871 water heal on CHA): a water-element heal row
+        # scales on the water slot. PE_VEC slot3=0, slot0=0: stat =
+        # max(0-0, 0) = 0 -> floor(10 * 100/100) = 10 -> 110. (The old
+        # fire-slot read paid max(50-0,0)=50 -> 15 -> 115.)
         spec, tables = pe_board(pe_vec(), element=3, damage=0.0, heal=10.0,
                                 ally=True, player_hp=100.0)
         state = step(initial_state(spec, tables, PE_CFG),
                      pe_act(spell=0, target=0), tables, PE_CFG)
-        self.assertEqual(115.0, float(np.asarray(state["hp"])[0, 0]))
+        self.assertEqual(110.0, float(np.asarray(state["hp"])[0, 0]))
 
     def test_ticks_scale_by_the_tick_rows_element(self):
         for column, rounds_key, damage_key, rounds_after_cast in (
@@ -2212,7 +2215,10 @@ class PerElementPowerTests(unittest.TestCase):
                                 ally=True, player_hp=100.0, rules=True)
         state = step(initial_state(spec, tables, PE_CFG),
                      pe_act(spell=0, target=0), tables, PE_CFG)
-        self.assertEqual(115.0, float(np.asarray(state["hp"])[0, 0]))
+        # Rule-path legacy heal routes on the spell element like the
+        # direct site (w52-healshield): earth slot 100, anchor 0 ->
+        # floor(10 * 200/100) = 20 -> 120 (old fire read: 115).
+        self.assertEqual(120.0, float(np.asarray(state["hp"])[0, 0]))
 
     def test_sequential_step_picks_the_same_slots(self):
         cfg = replace(PE_CFG, sequential_casts=True)
