@@ -1,0 +1,43 @@
+# dofus-touch-farm
+
+> Dofus Touch farm/agent/combat stack: a C# desktop host runs N game client
+> windows, a Python agent plans and drives them over a loopback directive
+> bridge, and a vectorised Markov fight environment with a self-play PPO
+> trainer powers the combat core. Agent-facing documentation index; every
+> link is a doc in this repo.
+
+## Operating docs (AGENTS.md)
+
+- [AGENTS.md](AGENTS.md): repo-root operating doc — setup, ls-verified commands, flock discipline, cross-tree hard invariants
+- [dofus-network/agent/AGENTS.md](dofus-network/agent/AGENTS.md): agent layer — ports, regression.py offline gate, routing rules, CPU-only runtime constraint
+- [dofus-network/combat/AGENTS.md](dofus-network/combat/AGENTS.md): combat package — env invariants, LEGACY_SHA256 pins, round cap 60, test commands
+- [dofus-network/tools/AGENTS.md](dofus-network/tools/AGENTS.md): tools tree — heavy-test flock discipline, gate.sh, sync/publish, Kaggle slot rules
+
+## Agent
+
+- [docs/agent/commands.md](docs/agent/commands.md): parse_command text-to-intent contract, GoalCompiler structural falsification, EncoderPolicy multi-task heads
+- [docs/agent/planner.md](docs/agent/planner.md): QuestPlanner policy stack — travel budgeting ("twice is the bound"), plan stack, route retirement
+- [docs/agent/quests-nav.md](docs/agent/quests-nav.md): page-side quest/nav surface — quest.advance lifecycle, nav.goto targets, claim gates
+
+## Farm
+
+- [docs/farm/bridge.md](docs/farm/bridge.md): directive bridge — envelope shape, 65-handler inventory, seeded login, raw_send policy
+- [docs/farm/host.md](docs/farm/host.md): desktop host — client windows, client-bundle upkeep, guest seeding, Linux/Windows entry paths
+
+## Combat
+
+- [docs/combat/env.md](docs/combat/env.md): the vectorised fight Markov env — Config, step/observe, action masks
+- [docs/combat/mechanics.md](docs/combat/mechanics.md): spell-effect vocabulary — kind/stat/when/where feature records from client fields
+- [docs/combat/model.md](docs/combat/model.md): policy networks — legacy MLP + token transformer with byte-compatible head shapes
+- [docs/combat/pricing.md](docs/combat/pricing.md): damage pricing — the client's six-stage pipeline reproduced in the env
+- [docs/combat/train.md](docs/combat/train.md): self-play PPO trainer — rollouts, PBRS GAE, calibrated win probability target
+
+## Data & protocol
+
+- [docs/data/corpora.md](docs/data/corpora.md): SFT/decision/command training corpora — producers and on-disk counts
+- [docs/data/game-graph.md](docs/data/game-graph.md): extracted game knowledge graph — producer tool and source-of-truth tables
+- [docs/protocol/wire.md](docs/protocol/wire.md): Dofus Touch 1.75 framing and message contract
+
+## Pipeline
+
+- [docs/tools/pipeline.md](docs/tools/pipeline.md): encounter pipeline end-to-end — generate, bundle, launch, harvest, relaunch (real argparse surfaces)
