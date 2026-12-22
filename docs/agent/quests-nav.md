@@ -40,9 +40,9 @@ executor (directive backend)
 
 quest.advance:
   dialog already open?
-    args.close && !isInDialog → success {stage: "dialog_closed"}   # :12317
+    args.close && !isInDialog → success {stage: "dialog_closed"}   # :12316
     args.accept === true → dialog must be offering exactly this quest id
-      → QuestStartRequestMessage (5 s in-flight window, :12356)
+      → QuestStartRequestMessage (5 s in-flight window, :12358)
     else → NpcDialogReplyMessage{replyId} via gui.npcDialogUi._uiReplyHandler
   claim step → _questClaimCheck(qid, oid) → QuestObjectiveValidationMessage
 
@@ -91,10 +91,10 @@ names the Sentinel URL.
 - **Quest accept reaches the wire only for the offered id.** `quest.advance
   {accept: true}` runs *before* the reply path (which always sends something);
   a stale or invented quest id is refused with `quest_not_offered` and the
-  offered id reported (`:12329-12352`). A second accept inside the 5 s
+  offered id reported (`:12334-12356`). A second accept inside the 5 s
   in-flight window is blocked — the shape of the 287-refusal loop.
 - **Closing a dialog that is already gone is success**, not a failure
-  (`:12317-12324`); retrying it lost three steps per close (live 2026-10-29).
+  (`:12316-12323`); retrying it lost three steps per close (live 2026-10-29).
 - **nav.goto takes exactly one target.** `cell` walks on this map; `npc_id`
   stops adjacent (`_movePlayerOnMap(cell, true, …)` — `false` would path onto
   the occupied cell); `direction` leaves by that edge; `map_id` crosses only if
