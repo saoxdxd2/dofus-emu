@@ -434,7 +434,7 @@ class LadderEntryReplayTest(unittest.TestCase):
                 out_p.write_bytes(b"boss-bytes")
                 rep_p.write_text(json.dumps(
                     {"mobs_beaten": 0, "mobs_total": 1, "all_mobs_beaten": False,
-                     "per_mob": {}, "rows": [], "best_iter": 0, "rules": {}}))
+                     "per_mob": {}, "rows": [], "best_iter": 0, "rules": {}}), encoding="utf-8")
                 return 0
             cls_name, tier = tier_by_data[rec["data"]]
             ckey = (cls_name, tier)
@@ -457,7 +457,7 @@ class LadderEntryReplayTest(unittest.TestCase):
                 "all_mobs_beaten": mobs >= 235, "per_mob": per_mob,
                 "rows": [{"iter": 20, "eval_heuristic_player_win": eval_pw,
                           "eval_heuristic_player_win_group1": g1}],
-                "best_iter": 20}))
+                "best_iter": 20}), encoding="utf-8")
             return 0
 
         fake_mod = types.ModuleType("combat.encounter.train")
@@ -499,7 +499,7 @@ class LadderEntryReplayTest(unittest.TestCase):
                 if v is not None:
                     os.environ[k] = v
         summary = json.loads(
-            (root / "out" / "encounter_training_summary.json").read_text())
+            (root / "out" / "encounter_training_summary.json").read_text(encoding="utf-8"))
         return {"rc": rc, "state": state, "summary": summary,
                 "stdout": buf.getvalue(), "root": root}
 
@@ -771,7 +771,7 @@ class TrainOversampleIntegrationTest(unittest.TestCase):
             weights = Path(tmp) / "weights.json"
             weights.write_text(json.dumps({
                 "777": {"beaten": False, "win_rate": 0.0, "boards": 8},
-                "888": {"beaten": True, "win_rate": 0.9, "boards": 248}}))
+                "888": {"beaten": True, "win_rate": 0.9, "boards": 248}}), encoding="utf-8")
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 train.train(self._args(tmp, corpus, weights, iters=1))
@@ -792,7 +792,7 @@ class TrainOversampleIntegrationTest(unittest.TestCase):
             self.assertEqual(st["seed"], 7)
             # 8 boards x 12 / (8x12 + 248x1) = 96/344 (< 30%: no scaling).
             self.assertAlmostEqual(st["boosted_mass_share"], 96 / 344)
-            report = json.loads((Path(tmp) / "report.json").read_text())
+            report = json.loads((Path(tmp) / "report.json").read_text(encoding="utf-8"))
             self.assertEqual(report["oversample"]["n_boosted_boards"], 8)
             # Eval untouched: denominators are the full corpus boards.
             self.assertEqual(report["per_mob"]["777"]["boards"], 8)
@@ -809,12 +809,12 @@ class TrainOversampleIntegrationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             corpus = self._corpus(tmp)
             weights = Path(tmp) / "weights.json"
-            weights.write_text("{not json")
+            weights.write_text("{not json", encoding="utf-8")
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 train.train(self._args(tmp, corpus, weights, iters=0))
             self.assertIn("uniform training corpus", buf.getvalue())
-            report = json.loads((Path(tmp) / "report.json").read_text())
+            report = json.loads((Path(tmp) / "report.json").read_text(encoding="utf-8"))
             self.assertNotIn("oversample", report)
 
 

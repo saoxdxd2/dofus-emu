@@ -183,8 +183,11 @@ class NoBareLoopbackUrlopenTests(unittest.TestCase):
         for path in REPO_ROOT.rglob("*.py"):
             if any(part in SKIP_DIRS for part in path.parts):
                 continue
+            source = path.read_text(encoding="utf-8", errors="replace")
+            if "urlopen" not in source:
+                continue
             try:
-                tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+                tree = ast.parse(source)
             except SyntaxError:            # a deliberately broken fixture, not ours
                 continue
             for node in ast.walk(tree):

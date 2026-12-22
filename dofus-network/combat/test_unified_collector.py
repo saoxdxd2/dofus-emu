@@ -1372,7 +1372,7 @@ def _s3_run_train(tmp, extra, iters):
     with mock.patch.object(train, "make_rollout", wrap), \
             contextlib.redirect_stdout(io.StringIO()):
         train.train(args)
-    report = json.loads((Path(tmp) / "report.json").read_text())
+    report = json.loads((Path(tmp) / "report.json").read_text(encoding="utf-8"))
     return report["rows"], captured
 
 

@@ -10396,7 +10396,13 @@ def _step_sequential_absorb_forced_pass(state, actions, tables, cfg, key=None):
 
     init = (first, converged, flips.astype(jnp.int32), saved_done,
             saved_winner, jnp.zeros((), dtype=jnp.int32))
-    (out, conv, _fl, sd, sw, _cnt) = jax.lax.while_loop(_cond, _body, init)
+    if jax is not None:
+        (out, conv, _fl, sd, sw, _cnt) = jax.lax.while_loop(_cond, _body, init)
+    else:
+        carry = init
+        while bool(_cond(carry)):
+            carry = _body(carry)
+        (out, conv, _fl, sd, sw, _cnt) = carry
     out = dict(out)
     out["done"] = jnp.where(conv, sd, out["done"])
     out["winner"] = jnp.where(conv, sw, out["winner"])

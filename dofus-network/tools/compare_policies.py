@@ -347,7 +347,7 @@ def main():
                 continue
             report["arms"][arm][f"paired:{name}-minus-{reference}"] = paired(
                 results[name], results[reference])
-    Path(args.out).write_text(json.dumps(report, indent=1))
+    Path(args.out).write_text(json.dumps(report, indent=1), encoding="utf-8")
     print(f"wrote {args.out}")
 
 

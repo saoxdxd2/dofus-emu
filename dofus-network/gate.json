@@ -1,0 +1,18 @@
+{
+  "jobs": 0,
+  "timeout": 120,
+  "combat_timeout": 240,
+  "max_timeout": 600,
+  "regression_timeout": 900,
+  "node_timeout": 60,
+  "node": true,
+  "docs": true,
+  "history": true,
+  "training": [],
+  "advisory": [],
+  "heavy": [],
+  "skip": [],
+  "slow": [],
+  "node_advisory": [],
+  "env": {}
+}

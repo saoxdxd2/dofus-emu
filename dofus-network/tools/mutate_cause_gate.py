@@ -2640,11 +2640,9 @@ MUTATIONS = [
     ("encounter: the enemy stops carrying its level as initiative", PVAL,
      '        initiative[index, offset] = float(fighter.level)',
      '        initiative[index, offset] = 0.0'),
-    ("encounter: the boss power branch collapses", PVAL,
-     '        power[index, offset] = (10.0 + (1.5 if fighter.is_boss else 1.0)\n'
-     '                                * float(fighter.level))',
-     '        power[index, offset] = (10.0 + 1.0\n'
-     '                                * float(fighter.level))'),
+    ("encounter: the enemy power stops being the harvested value", PVAL,
+     '        power[index, offset] = 10.0',
+     '        power[index, offset] = 0.0'),
     ("encounter: the enemy spell rows never reach the tables", PVAL,
      '        fill_rows(offset, rows)',
      '        pass'),

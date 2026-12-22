@@ -214,6 +214,13 @@ def timing_interpreter() -> tuple[str, str]:
 
 def test_combat_suites() -> None:
     section("Combat suites (delegated, so '892 checks' includes them)")
+    if os.environ.get("DOFUS_GATE_PY_TIER") == "1":
+        # tools/gate.py already runs the non-training Python suites in parallel
+        # (and skips training suites unless --training), so the same 26 checks are
+        # not repeated serially inside the harness.
+        check("the combat suites are run by the gate Python tier", True,
+              "delegated to tools/gate.py")
+        return
     for module in ("combat.test_battle_solver", "combat.test_two_ply_world_model",
                    "combat.test_grid_model",
                    # The encoder itself, which was missing from this list until

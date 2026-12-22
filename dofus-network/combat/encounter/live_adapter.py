@@ -378,7 +378,19 @@ def _load_names_to_ids(monsters, path=None) -> Dict[str, List[int]]:
     return {name: sorted(ids) for name, ids in buckets.items()}
 
 
+_LOAD_GRAPH_CACHE: Dict[tuple, tuple] = {}
+
+
 def load_graph(monsters_full_path=None):
+    mf_path = Path(monsters_full_path) if monsters_full_path is not None else MONSTERS_FULL_PATH
+    try:
+        mf_mtime = mf_path.stat().st_mtime_ns
+    except OSError:
+        mf_mtime = -1
+    cache_key = (str(GG), str(DSV2), str(mf_path), mf_mtime)
+    cached = _LOAD_GRAPH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     levels: Dict[int, dict] = {}
     spell_of_level: Dict[int, int] = {}
     for line in (GG / "spells.jsonl").read_text(encoding="utf-8").splitlines():
@@ -417,15 +429,20 @@ def load_graph(monsters_full_path=None):
                     int(lv["level_id"]), True)
             levels[lv["level_id"]] = {**lv, "spell_id": sp["spell_id"]}
             spell_of_level[lv["level_id"]] = sp["spell_id"]
-    monsters = {json.loads(l)["monster_id"]: json.loads(l)
-                for l in (GG / "monsters.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()}
+    monsters = {}
+    for l in (GG / "monsters.jsonl").read_text(encoding="utf-8").splitlines():
+        if l.strip():
+            m = json.loads(l)
+            monsters[m["monster_id"]] = m
     name_to_id = {}
     for l in (DSV2 / "entities_monsters.jsonl").read_text(encoding="utf-8").splitlines():
         if l.strip():
             r = json.loads(l)
             name_to_id[r["name"]] = r["id"]
     names_to_ids = _load_names_to_ids(monsters, monsters_full_path)
-    return levels, monsters, name_to_id, names_to_ids
+    result = (levels, monsters, name_to_id, names_to_ids)
+    _LOAD_GRAPH_CACHE[cache_key] = result
+    return result
 
 
 def resolve_monster_id(name, hp, name_to_id, names_to_ids, monsters) -> Optional[int]:
@@ -3457,6 +3474,29 @@ def grade_for_hp(grades: List[dict], hp: int) -> dict:
     return min(grades, key=lambda g: abs((g.get("life_points") or 0) - hp))
 
 
+def grade_for_claim(grades: List[dict], grade_no) -> dict:
+    """The exact grade row numbered `grade_no`, else `{}`.
+
+    A generator-claimed identity (`claimed_monster_id`/`claimed_grade`
+    on the fighter -- generate_encounters stamps the row it sampled)
+    beats hp re-resolution: `life_points` collides across grades of one
+    species (603 grades 4 and 5 both sit at 1700), so first-exact-hp
+    stamps a different grade's resists (w52 audit: 25 boss actors;
+    w53 re-land, the boss-pack res drift in the pack-fidelity suite),
+    and same-name variants re-resolve to the wrong species entirely
+    (3988 by name lands on variant 4603: 4 more actors). The claimed
+    `(monster_id, grade)` row is the grade the board itself claims
+    (its `level`/`hp` columns are that row's), so emission follows it
+    verbatim instead of re-resolving.
+    """
+    if grade_no is None:
+        return {}
+    for g in grades or []:
+        if isinstance(g, dict) and g.get("grade") == grade_no:
+            return g
+    return {}
+
+
 class FightAdapter:
     def __init__(self, cfg: Config, mech_tables: bool = False, monsters_full_path=None):
         self.cfg = cfg
@@ -3523,6 +3563,37 @@ class FightAdapter:
         """
         return resolve_monster_id(name, hp, self.name_to_id,
                                   self.names_to_ids, self.monsters)
+
+    def _enemy_grade(self, actor):
+        """`(monster_id, grade)` for one enemy fighter.
+
+        A generator-claimed identity wins (`claimed_monster_id` +
+        `claimed_grade` on the fighter, stamped by
+        generate_encounters from the exact monsters.jsonl row it
+        sampled): that `(monster_id, grade)` row verbatim, so pack
+        resists/wisdom/dodges are the claimed grade's even when
+        `life_points` collides across grades or the display name is
+        shared by a variant species. A claimed species whose grade
+        number is absent/stale stays on the claimed species with the
+        nearest-hp grade. Unclaimed fighters (live captures) keep the
+        legacy name + closest-hp resolution.
+        """
+        claimed_mid = actor.get("claimed_monster_id")
+        if claimed_mid is not None:
+            try:
+                claimed_mid = int(claimed_mid)
+            except (TypeError, ValueError):
+                claimed_mid = None
+        if claimed_mid is not None and claimed_mid in self.monsters:
+            grades = (self.monsters.get(claimed_mid) or {}).get("grades") or []
+            row = grade_for_claim(grades, actor.get("claimed_grade"))
+            if row:
+                return claimed_mid, row
+            return claimed_mid, grade_for_hp(grades, actor.get("hp") or 0)
+        mid = self.resolve_actor(actor.get("name"), actor.get("hp") or 0)
+        mon = self.monsters.get(mid) if mid is not None else None
+        return mid, grade_for_hp((mon or {}).get("grades") or [],
+                                 actor.get("hp") or 0)
 
     def _rows_for_spell_ids(self, spell_ids: List[int], ref_level: int,
                             caster_ctx=None, caster_max_hp=None) -> List[dict]:
@@ -3908,7 +3979,11 @@ class FightAdapter:
             "generators derive it from these initiative values)",
             "enemy power = 10 (harvested permanent_damage_percent, every "
             "live_fights2 fighter)",
-            "enemy grade chosen by closest life_points to recorded start hp",
+            "enemy grade: claimed (monster_id, grade) row when the fighter "
+            "carries claimed_monster_id/claimed_grade, else closest "
+            "life_points to recorded start hp; wisdom/pa_dodge/pm_dodge "
+            "stamped verbatim from that grade row; fetched MP 0 stays 0 "
+            "(the falsy or-3 rewrite binds only on absent/None mp)",
             "actor level: fighter `level` (player also `my_stats.level`), "
             "else the enemy grade's level, else 1 (the documented "
             "last-resort fallback this build already uses for initiative); "
@@ -4015,12 +4090,11 @@ class FightAdapter:
                                      "rmax": float(sp.get("range") or 0), "damage": 0.0,
                                      "heal": 0.0, "element": 0, "ally": False})
                 return apply_pins(rows, pin_ids)
-            mid = self.resolve_actor(actor.get("name"), actor.get("hp") or 0)
+            mid, grade = self._enemy_grade(actor)
             mon = self.monsters.get(mid) if mid is not None else None
             if mon is None:
                 self.assumptions.append(f"enemy {actor.get('name')} not resolved in graph")
                 return []
-            grade = grade_for_hp(mon.get("grades") or [], actor.get("hp") or 0)
             kit = self.learned_kits.get(actor.get("name")) or (mon.get("spell_ids") or [])
             # Enemy crit bonuses: monster grades ship no critical_hit /
             # damage_critical field, so this is 0 on every shipped enemy
@@ -4524,6 +4598,16 @@ class FightAdapter:
         level = np.zeros((1, n), dtype=np.float32)
         push_bonus = np.zeros((1, n), dtype=np.float32)
         push_reduction = np.zeros((1, n), dtype=np.float32)
+        # w53 enemy grade stats (fetched-verbatim, never scaled): the
+        # resolved grade row's wisdom/pa_dodge/pm_dodge on enemy slots
+        # (build_dataset regime mode stamps the same carried keys from
+        # the grade; the adapter stamped none, so GE regime packs zeroed
+        # every enemy -- w52 audit, w53 re-land). Player slot stays 0
+        # here; generate_encounters' _write_default_regime pins the
+        # regime value on slot 0.
+        wisdom = np.zeros((1, n), dtype=np.float32)
+        pa_dodge = np.zeros((1, n), dtype=np.float32)
+        pm_dodge = np.zeros((1, n), dtype=np.float32)
         base_dist = 0
         grades_used = {}
 
@@ -4557,7 +4641,13 @@ class FightAdapter:
             hp[0, idx] = actor.get("hp") or 0
             alive[0, idx] = (actor.get("hp") or 0) > 0
             ap_max[0, idx] = actor.get("ap") or 6
-            mp_max[0, idx] = actor.get("mp") or 3
+            # Fetched MP 0 is real (1,117/14,203 grades): a falsy
+            # `or 3` rewrote it to 3 (w52 audit, 3944/3972/4649;
+            # w53 re-land, the boss-pack mp_max drift in the
+            # pack-fidelity suite). The 3 fallback now binds only
+            # when mp is absent/None.
+            mp_max[0, idx] = (actor.get("mp") if actor.get("mp") is not None
+                              else 3)
             if idx == 0:
                 max_hp[0, idx] = actor.get("hp") or 1
                 # Player initiative. The one harvested sample (live_fights2,
@@ -4592,9 +4682,7 @@ class FightAdapter:
                 push_bonus[0, idx] = _push["push_bonus"]
                 push_reduction[0, idx] = _push["push_reduction"]
             else:
-                mid = self.resolve_actor(actor.get("name"), actor.get("hp") or 0)
-                mon = self.monsters.get(mid) if mid is not None else None
-                grade = grade_for_hp((mon or {}).get("grades") or [], actor.get("hp") or 0)
+                mid, grade = self._enemy_grade(actor)
                 grades_used[actor.get("name")] = {"monster_id": mid, "grade": grade.get("grade"),
                                                   "level": grade.get("level")}
                 # Invariant: max_hp never below current hp, even when the
@@ -4604,6 +4692,20 @@ class FightAdapter:
                 res[0, idx] = [grade.get("neutral_res") or 0, grade.get("earth_res") or 0,
                                grade.get("fire_res") or 0, grade.get("water_res") or 0,
                                grade.get("air_res") or 0]
+                # w53 grade-verbatim stamps (no clamp/cap/scale; a
+                # fetched 0 or negative passes through): wisdom and
+                # the PA/MP dodges from the resolved grade row -- the
+                # claimed row for generator fighters, so this is the
+                # exact (monster_id, grade) the board claims.
+                for _arr, _gkey in ((wisdom, "wisdom"), (pa_dodge, "pa_dodge"),
+                                    (pm_dodge, "pm_dodge")):
+                    _val = grade.get(_gkey)
+                    _arr[0, idx] = float(_val) if _val is not None else 0.0
+                # Claimed fighters ride the claimed row's MP verbatim
+                # (incl. fetched 0), never the falsy-or-3 rewrite above.
+                if (actor.get("claimed_monster_id") is not None
+                        and grade.get("movement_points") is not None):
+                    mp_max[0, idx] = float(grade["movement_points"])
                 # Enemy initiative is 4 x grade agility, exact on every
                 # harvested live_fights2 monster (Purple Piwi grade 2:
                 # agility 38, initiative 152; Blue Piwi grade 5: 50 -> 200).
@@ -4663,6 +4765,7 @@ class FightAdapter:
             "first_team": np.zeros((1,), dtype=np.int32),
             "level": level, "push_bonus": push_bonus,
             "push_reduction": push_reduction,
+            "wisdom": wisdom, "pa_dodge": pa_dodge, "pm_dodge": pm_dodge,
         }
         # Boss identity, live style: resolve each enemy slot from its priced
         # kit + observable profile (`boss_spec_columns`, lazy
@@ -4675,10 +4778,7 @@ class FightAdapter:
         for idx, actor in enumerate(actors):
             if idx == 0:
                 continue
-            _mid = self.resolve_actor(actor.get("name"), actor.get("hp") or 0)
-            _mon = self.monsters.get(_mid) if _mid is not None else None
-            _grade = grade_for_hp((_mon or {}).get("grades") or [],
-                                  actor.get("hp") or 0)
+            _mid, _grade = self._enemy_grade(actor)
             # Published-fields-only profile (`_identity_profile`): with
             # no grade it is built from raw actor presence alone, never
             # from the sentinel-filled spec arrays above (actor hp as

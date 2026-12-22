@@ -26,7 +26,7 @@
     }
     i(1), i(2), i(3), i(4), i(5), i(6);
     var a = i(7);
-    window.developmentMode = !1, window.buildVersion = "1.75.2", window.envName = "", console.log("Production variant is active");
+    window.developmentMode = !1, window.buildVersion = "1.75.3", window.envName = "", console.log("Production variant is active");
     for (var r = window.location.search.slice(1).split(";"), s = 0, c = r.length; s < c; s += 1) {
         var l = r[s],
             d = l.split("=");
@@ -70250,9 +70250,13 @@
             a.displayAnimatedButton(t, !1)
         })
     }, c.prototype.enableTutorialRestrictedFeatures = function(e) {
-        this._setButtonsOrder(R.getIcons()), this.enableDragButton(!1), window.gui.uiLocker.lockAllFeaturesExcept(e, "tutorial", p("tablet.tutorial.uiLocker.default")), this._clearNotificationIconsStyle(["plusIcon"])
+        var t = window.gui.playerData.labyrinthData.isInTheLabyrinth(),
+            i = t ? D.getIcons() : R.getIcons();
+        this._setButtonsOrder(i), this.enableDragButton(!1), window.gui.uiLocker.lockAllFeaturesExcept(e, "tutorial", p("tablet.tutorial.uiLocker.default")), this._clearNotificationIconsStyle(["plusIcon"])
     }, c.prototype.disableTutorialRestrictedFeatures = function() {
-        this._setButtonsOrder(this._iconOrder), this.enableDragButton(!0), window.gui.uiLocker.unlockAllFeatures("tutorial"), this._showNotificationIcons(["plusIcon"])
+        var e = window.gui.playerData.labyrinthData.isInTheLabyrinth(),
+            t = e ? D.getIcons() : R.getIcons();
+        this._setButtonsOrder(t), this.enableDragButton(!0), window.gui.uiLocker.unlockAllFeatures("tutorial"), this._showNotificationIcons(["plusIcon"])
     }, c.prototype._listenToInternalEvents = function() {
         var e = this,
             t = window.gui;
@@ -71453,11 +71457,10 @@
     }, n[i.LABYRINTH] = {
         icon: 46,
         color: "blue"
-    }, t.notificationImageInfo = n
+    }, t.notificationImageInfo = n;
 }, function(e, t, i) {
     function n() {
-        this.inDialog = !1, this.npcData = null, this.npcActorId = null, this.uiReplyHandler = this._uiReplyHandler.bind(this),
-            this._setListeners()
+        this.inDialog = !1, this.npcData = null, this.npcActorId = null, this.uiReplyHandler = this._uiReplyHandler.bind(this), this._setListeners()
     }
 
     function o(e, t) {
@@ -72481,7 +72484,7 @@
         if (o.length !== a.length)
             for (i = 0; i < a.length; i++) {
                 var d = a[i];
-                o.indexOf(d) === -1 && (n = d.memberData, console.warn("Owner " + d.memberData.ownerId + " for " + n.companionId + " does not exist"), o.push(d));
+                o.indexOf(d) === -1 && (n = d.memberData, console.warn("Owner " + d.memberData.ownerId + " for " + n.companionId + " does not exist"), o.push(d))
             }
         return o
     }
@@ -73202,7 +73205,7 @@
                 spellStatus: c.UNAVAILABLE,
                 isInitialSpell: !1
             }, a[t].spellLevel = n.level, a[t].position = n.position), i.addSpells(a, function(e) {
-                return e ? console.error("CharactersData::replaceMainCharacterInitialSpell addSpells error", e) : void o.emit("spellList")
+                return e ? console.error("CharactersData::replaceMainCharacterInitialSpell addSpells error", e) : void o.emit("spellList");
             })
         }
     }, n.prototype.initialize = function(e) {
@@ -75106,7 +75109,7 @@
             var a = this._pastParties[e];
             if (!a) return;
             if (a._purgeExpiredPastMembers(), i = a._members[t] || a._pastMembers[t], !i) return;
-            if (n = a._partyType, this._getPartyFromType(n)) return
+            if (n = a._partyType, this._getPartyFromType(n)) return;
         }
         var r = n === _ ? "PartyInvitationArenaRequestMessage" : "PartyInvitationRequestMessage";
         window.dofus.sendMessage(r, {
@@ -78207,8 +78210,7 @@
     }
 
     function I(e) {
-        B(), window.gui.openSimplePopup(Q("tablet.shop.buySuccess"), Q("ui.common.informations")),
-            e.data.currency === G.GOULTINE && ee.send("moneyGoultinesAmountRequest");
+        B(), window.gui.openSimplePopup(Q("tablet.shop.buySuccess"), Q("ui.common.informations")), e.data.currency === G.GOULTINE && ee.send("moneyGoultinesAmountRequest");
         var t = e.data.purchase[0],
             i = {
                 account_id: window.gui.playerData.identification.accountId,
@@ -81337,8 +81339,8 @@
     }, s(o, n), o.prototype.updateStats = function(e) {
         n.prototype.updateStats.call(this, e), d(e.victory_by_season) || (this.global.victoryCount = e.victory_by_season), d(e.defeat_by_season) || (this.global.defeatCount = e.defeat_by_season), d(e.victoryCount) || (this.global.victoryCount = e.victoryCount), d(e.arenaFightcount) || (this.global.arenaFightCount = e.arenaFightcount), d(e.hasClaimedDailyReward) || (this.global.hasClaimedDailyReward = e.hasClaimedDailyReward), d(e.bestDailyRank) || (this.global.bestDailyRank = e.bestDailyRank), d(e.bestRank) || (this.global.bestRank = e.bestRank)
     }, o.prototype.updateFilteredStats = function(e) {
-        n.prototype.updateFilteredStats.call(this, e), d(e.victory_by_season) || (this.filtered.victoryCount = e.victory_by_season), d(e.defeat_by_season) || (this.filtered.defeatCount = e.defeat_by_season),
-            d(e.victoryCount) || (this.filtered.victoryCount = e.victoryCount), d(e.arenaFightcount) || (this.filtered.arenaFightCount = e.arenaFightcount), d(e.hasClaimedDailyReward) || (this.filtered.hasClaimedDailyReward = e.hasClaimedDailyReward), d(e.bestDailyRank) || (this.filtered.bestDailyRank = e.bestDailyRank), d(e.bestRank) || (this.filtered.bestRank = e.bestRank)
+        n.prototype.updateFilteredStats.call(this, e),
+            d(e.victory_by_season) || (this.filtered.victoryCount = e.victory_by_season), d(e.defeat_by_season) || (this.filtered.defeatCount = e.defeat_by_season), d(e.victoryCount) || (this.filtered.victoryCount = e.victoryCount), d(e.arenaFightcount) || (this.filtered.arenaFightCount = e.arenaFightcount), d(e.hasClaimedDailyReward) || (this.filtered.hasClaimedDailyReward = e.hasClaimedDailyReward), d(e.bestDailyRank) || (this.filtered.bestDailyRank = e.bestDailyRank), d(e.bestRank) || (this.filtered.bestRank = e.bestRank)
     }, s(a, r), e.exports = a, a.prototype.reset = function() {
         this.stats = {}, this.stats[this.LADDER_TYPES.FIGHT_1V1] = new o, this.stats[this.LADDER_TYPES.FIGHT_3V3] = new o, this.stats[this.LADDER_TYPES.XP] = new n, this.stats[this.LADDER_TYPES.ACHIEVEMENT] = new n
     }, a.prototype.disconnect = function() {
@@ -83450,7 +83452,8 @@
         }), this.lockDrawer(!e)
     }, n.prototype.computeBestSize = function(e, t) {
         var i;
-        return "narrow" === t ? (i = u.ICONBAR_TAB_WIDTH + u.ICONBAR_CORNER_WIDTH, this._iconsVisiblePerLine = ~~((e - i) / B), this._iconsVisiblePerLine * B + i) : (i = u.ICONBAR_TAB_HEIGHT, this._iconsVisiblePerColumn = ~~((e - i) / B), this._iconsVisiblePerColumn * B + i)
+        return "narrow" === t ? (i = u.ICONBAR_TAB_WIDTH + u.ICONBAR_CORNER_WIDTH, this._iconsVisiblePerLine = ~~((e - i) / B), this._iconsVisiblePerLine * B + i) : (i = u.ICONBAR_TAB_HEIGHT, this._iconsVisiblePerColumn = ~~((e - i) / B),
+            this._iconsVisiblePerColumn * B + i)
     }, n.prototype._setPlaceHolder = function(e, t) {
         for (var i = this._panels[e], n = i.slotList, o = 0, a = t.length; o < a; o += 1) {
             var r = t[o];
@@ -85330,49 +85333,49 @@
         var o = this,
             r = e.fightManager;
         r.on("gameFightTurnEnd", function(e) {
-                var t = this.getFighter(e);
-                t && t.data.alive && o.unsetTurnOf(t)
-            }), r.on("FightersListUpdated", function() {
-                o.refreshTimeline()
-            }), r.on("UpdatePreFightersList", function() {
-                o.refreshTimeline()
-            }), e.on("GameFightStartMessage", function() {
-                o.timerDuration = null, o._stopTimer()
-            }), r.on("GameFightTurnStart", function(e, t) {
-                var i = this.getFighter(e);
-                i && i.data.alive && o.setTurnOf(i, t)
-            }), e.on("gameOptionChanged", function(e) {
-                "showSummonWithoutTurn" !== e.gameOptionId && "displayEndOfTurnRight" !== e.gameOptionId || o.refreshTimeline()
-            }), r.on(p.FIGHTER_DEATH, i), r.on(p.FIGHTER_LEAVE, i), r.on("FoldAll", function() {}), r.on("BuffAdd", function(e, t) {
-                n(t), o._refreshAfterResize()
-            }), r.on("BuffDispell", function(e) {
-                n(e)
-            }), r.on("BuffRemove", function(e, t) {
-                n(t), o._refreshAfterResize()
-            }), r.on("BuffUpdate", function(e, t) {
-                n(t)
-            }),
-            r.on("TurnCountUpdated", function(e) {
-                o.turnCountLabel.setText(u("ui.fight.turnNumber", e + 1))
-            }), r.on("OrderFightersSwitched", function() {
-                o.onOrderFightersSwitched()
-            }), r.on("fightEnterPreparation", function(e) {
-                o.timerDuration = null, o._startTimer(e.fightStartTime)
-            }), a.on("hideDeadFighters", function() {
-                o.refreshTimeline()
-            }), a.on("orderFighters", function(e) {
-                var t = r.getAvailableFighters();
-                for (var i in t) t[i].picto.fighterNumber.toggleDisplay(e);
-                o.refreshTimeline(), e || window.actorManager.allTurnNumbersOff()
-            }), e.on("resize", function(e) {
-                O = Math.floor(.7 * e.mapWidth)
-            }), this.on("collapse", function(e) {
-                this.isCollapsed = e, this._refreshAfterResize()
-            }), this.on("dragEnd", function() {
-                this.fighterListScroller.refresh(), this._checkForWarningPosition()
-            }), this.on("slideEnd", function() {
-                this._checkForWarningPosition()
-            })
+            var t = this.getFighter(e);
+            t && t.data.alive && o.unsetTurnOf(t)
+        }), r.on("FightersListUpdated", function() {
+            o.refreshTimeline()
+        }), r.on("UpdatePreFightersList", function() {
+            o.refreshTimeline()
+        }), e.on("GameFightStartMessage", function() {
+            o.timerDuration = null, o._stopTimer()
+        }), r.on("GameFightTurnStart", function(e, t) {
+            var i = this.getFighter(e);
+            i && i.data.alive && o.setTurnOf(i, t)
+        }), e.on("gameOptionChanged", function(e) {
+            "showSummonWithoutTurn" !== e.gameOptionId && "displayEndOfTurnRight" !== e.gameOptionId || o.refreshTimeline()
+        }), r.on(p.FIGHTER_DEATH, i), r.on(p.FIGHTER_LEAVE, i), r.on("FoldAll", function() {}), r.on("BuffAdd", function(e, t) {
+            n(t),
+                o._refreshAfterResize()
+        }), r.on("BuffDispell", function(e) {
+            n(e)
+        }), r.on("BuffRemove", function(e, t) {
+            n(t), o._refreshAfterResize()
+        }), r.on("BuffUpdate", function(e, t) {
+            n(t)
+        }), r.on("TurnCountUpdated", function(e) {
+            o.turnCountLabel.setText(u("ui.fight.turnNumber", e + 1))
+        }), r.on("OrderFightersSwitched", function() {
+            o.onOrderFightersSwitched()
+        }), r.on("fightEnterPreparation", function(e) {
+            o.timerDuration = null, o._startTimer(e.fightStartTime)
+        }), a.on("hideDeadFighters", function() {
+            o.refreshTimeline()
+        }), a.on("orderFighters", function(e) {
+            var t = r.getAvailableFighters();
+            for (var i in t) t[i].picto.fighterNumber.toggleDisplay(e);
+            o.refreshTimeline(), e || window.actorManager.allTurnNumbersOff()
+        }), e.on("resize", function(e) {
+            O = Math.floor(.7 * e.mapWidth)
+        }), this.on("collapse", function(e) {
+            this.isCollapsed = e, this._refreshAfterResize()
+        }), this.on("dragEnd", function() {
+            this.fighterListScroller.refresh(), this._checkForWarningPosition()
+        }), this.on("slideEnd", function() {
+            this._checkForWarningPosition()
+        })
     }, n.prototype._createContent = function() {
         s(this, {
             isCollapsable: !0,
@@ -87135,8 +87138,8 @@
             this._expandToFitLine(i);
             var n = t * this._lineByteSize / 4,
                 a = o(i, this._lineWidth);
-            this._positions[n + 0] = a.point1.x, this._positions[n + 1] = a.point1.y, this._positions[n + 2] = a.normal2.x, this._positions[n + 3] = a.normal2.y, this._positions[n + 5] = a.point2.x, this._positions[n + 6] = a.point2.y, this._positions[n + 7] = a.normal2.x, this._positions[n + 8] = a.normal2.y, this._positions[n + 10] = a.point3.x, this._positions[n + 11] = a.point3.y, this._positions[n + 12] = a.normal1.x, this._positions[n + 13] = a.normal1.y, this._positions[n + 15] = a.point3.x, this._positions[n + 16] = a.point3.y, this._positions[n + 17] = a.normal1.x, this._positions[n + 18] = a.normal1.y, this._positions[n + 20] = a.point2.x, this._positions[n + 21] = a.point2.y, this._positions[n + 22] = a.normal2.x, this._positions[n + 23] = a.normal2.y, this._positions[n + 25] = a.point4.x, this._positions[n + 26] = a.point4.y,
-                this._positions[n + 27] = a.normal1.x, this._positions[n + 28] = a.normal1.y
+            this._positions[n + 0] = a.point1.x, this._positions[n + 1] = a.point1.y, this._positions[n + 2] = a.normal2.x, this._positions[n + 3] = a.normal2.y, this._positions[n + 5] = a.point2.x, this._positions[n + 6] = a.point2.y, this._positions[n + 7] = a.normal2.x, this._positions[n + 8] = a.normal2.y, this._positions[n + 10] = a.point3.x, this._positions[n + 11] = a.point3.y, this._positions[n + 12] = a.normal1.x, this._positions[n + 13] = a.normal1.y, this._positions[n + 15] = a.point3.x, this._positions[n + 16] = a.point3.y, this._positions[n + 17] = a.normal1.x, this._positions[n + 18] = a.normal1.y, this._positions[n + 20] = a.point2.x,
+                this._positions[n + 21] = a.point2.y, this._positions[n + 22] = a.normal2.x, this._positions[n + 23] = a.normal2.y, this._positions[n + 25] = a.point4.x, this._positions[n + 26] = a.point4.y, this._positions[n + 27] = a.normal1.x, this._positions[n + 28] = a.normal1.y
         }
         this.renderer.releaseBuffer(this.id), this.forceRefresh()
     }, n.prototype.draw = function() {
@@ -92008,7 +92011,7 @@
             }), N.saveSetButton.on("tap", function() {
                 this.disable(), N._saveSet()
             }), N.optionsButton.on("tap", function() {
-                N._confirmOptionsPopup();
+                N._confirmOptionsPopup()
             })
         }
 
@@ -92920,8 +92923,7 @@
                 return n = n === q ? P : parseInt(n, 10), x.preloadAreas([n])
             }
             if ("autotest" === i[0] && o.run) return i.shift(), o.run(i.join(" "));
-            if ("gridcolor" === i[0]) return i.shift(), 4 !== i.length ? this.logMessage("4 arguments required: gridcolor [red] [green] [blue] [alpha]", "Debug") : i[0] > 1 ? this.logMessage("Red   component has to be in range [0, 1]", "Debug") : i[1] > 1 ? this.logMessage("Green component has to be in range [0, 1]", "Debug") : i[2] > 1 ? this.logMessage("Blue  component has to be in range [0, 1]", "Debug") : i[3] > 1 ? this.logMessage("Alpha has to be in range [0, 1]", "Debug") : (window.isoEngine.background.setGridColor(i),
-                this.logMessage("Grid color changed!", "Debug"));
+            if ("gridcolor" === i[0]) return i.shift(), 4 !== i.length ? this.logMessage("4 arguments required: gridcolor [red] [green] [blue] [alpha]", "Debug") : i[0] > 1 ? this.logMessage("Red   component has to be in range [0, 1]", "Debug") : i[1] > 1 ? this.logMessage("Green component has to be in range [0, 1]", "Debug") : i[2] > 1 ? this.logMessage("Blue  component has to be in range [0, 1]", "Debug") : i[3] > 1 ? this.logMessage("Alpha has to be in range [0, 1]", "Debug") : (window.isoEngine.background.setGridColor(i), this.logMessage("Grid color changed!", "Debug"));
             if ("haapi" === i[0]) {
                 var a = E.getHaapiConfig();
                 return a ? this.logMessage(a.getHostname(), "Debug") : (N.error(new Error("Config is missing.")), this.logMessage("Error: config error", "Error"))
@@ -93925,7 +93927,8 @@
                 header: o("ui.koliseum.defeat"),
                 sort: !1
             }].map(function(e) {
-                return e.header = m._customHeadersNames[e.id] || e.header, e
+                return e.header = m._customHeadersNames[e.id] || e.header,
+                    e
             }).filter(function(e) {
                 return m._displayedHeaders.indexOf(e.id) !== -1
             }),
@@ -93971,8 +93974,7 @@
                 details: [{
                     description: o("ui.koliseum.ladderFilterServer"),
                     onChange: function(e) {
-                        m._currentPage = 0,
-                            m.pageCount = 0, m._ladder.resetPagination(), m._selectedServer = e, m._requestingLadderData(), m._requestingPlayerData()
+                        m._currentPage = 0, m.pageCount = 0, m._ladder.resetPagination(), m._selectedServer = e, m._requestingLadderData(), m._requestingPlayerData()
                     }
                 }, {
                     description: o("ui.koliseum.ladderFilterBreed"),
@@ -96007,136 +96009,135 @@
         g = 100,
         b = 2;
     e.exports = n, n.prototype.reset = function() {
-            this.delayedSetup = 0, this._stopTicker(), this.refreshInterval = null, this.lastRenderedScrollY = -1, this.scrollStartTime = 0, this.isScrolling = !1, this.isRefreshComplete = !0, this.numMounts = 0, this.mountMap = {}, this.selectedTiles = {}, this.numSelected = 0, this.isLocked = !1, this.needsScrollerRefresh = !1, this.needRefilter = !1, this.hasNoFilter = !0, this.hasNoSorter = !0, this.tilesPerPage = 0, this.allTiles = [], this.allVisibleTiles = [], this.box && (this.box.clearContent(), this.scroller.goToTop())
-        }, n.prototype.createBox = function(e) {
-            var t = this.scroller = e.appendChild(new d(null, {
-                maxSpeed: f,
-                bounce: !0
-            }));
-            t.room = this, t.setStyle("maxHeight", e.rootElement.clientHeight + "px"), t.on("scrollStart", o), t.on("scrollEnd", a), t.on("scrollCancel", r);
-            var i = t.content.createChild("div", {
-                className: ["roomBox", this.id]
-            });
-            return this.box = i.createChild("div", {
-                className: "tileRoom"
-            }), this.scrollGrip = i.createChild("div", {
-                className: "scrollGrip"
-            }), t
-        }, n.prototype.getTile = function(e) {
-            return this.box.getChild(e)
-        }, n.prototype.setMountSelected = function(e, t) {
-            var i = this.getTile(e);
-            return i ? (t ? i.selected || (this.selectedTiles[e] = i, this.numSelected++) : i.selected && (delete this.selectedTiles[e], this.numSelected--), i.setTileSelected(t), i) : console.error("Invalid tileId:", e)
-        }, n.prototype.setHightlightedMount = function(e) {
-            var t = this.setMountSelected(e, !0);
-            t.highlightTile()
-        }, n.prototype.selectAll = function() {
-            for (var e = this.allVisibleTiles, t = 0; t < e.length; t++) {
-                var i = e[t];
-                i.selected || (this.selectedTiles[i.id] = i, i.setTileSelected(!0))
-            }
-            this.numSelected = e.length
-        }, n.prototype.unselectAll = function() {
-            for (var e in this.selectedTiles) {
-                var t = this.selectedTiles[e];
-                t.setTileSelected(!1)
-            }
-            this.selectedTiles = {}, this.numSelected = 0
-        }, n.prototype.getSelection = function() {
-            return Object.keys(this.selectedTiles)
-        }, n.prototype.getNumSelected = function() {
-            return this.numSelected
-        }, n.prototype.getNumHiddenMounts = function() {
-            return this.allTiles.length - this.allVisibleTiles.length
-        }, n.prototype.addMount = function(e) {
-            this.mountMap[e.id] = e, this.numMounts++;
-            var t = new l(e, this);
-            this.box.appendChild(t), this.allTiles.push(t), this.hasNoSorter && this.allVisibleTiles.push(t), this.needsScrollerRefresh = !0
-        }, n.prototype.removeMount = function(e) {
-            var t = this.mountMap[e];
-            if (!t) return console.warn("removeMount: invalid ID:", e);
-            var i = this.box.getChild(e);
-            delete this.mountMap[e], this.numMounts--, i.selected && (delete this.selectedTiles[e], this.numSelected--);
-            var n = this.allTiles.indexOf(i);
-            this.allTiles.splice(n, 1);
-            var o = this.allVisibleTiles;
-            n = o.indexOf(i), o.splice(n, 1);
-            for (var a = o.length - 1; a >= n; a--) {
-                var r = o[a];
-                if (r) r.markForReorder();
-                else {
-                    var s = "rm: Cannot find the title at position " + a + " inside range " + o.length - 1 + " to " + n;
-                    s += " and max length of " + o.length, console.error(new Error(s))
-                }
-            }
-            i.hideTile(), this.box.removeChild(e), this.needsScrollerRefresh = !0
-        },
-        n.prototype._sortByProperty = function(e, t) {
-            function i(t, i) {
-                var o = t.mountData,
-                    a = i.mountData,
-                    r = o[e],
-                    s = a[e];
-                return o.receivedData && void 0 !== o.receivedData[e] && null !== o.receivedData[e] && (r = o.receivedData[e]), a.receivedData && void 0 !== a.receivedData[e] && null !== a.receivedData[e] && (s = a.receivedData[e]), r > s ? n : r < s ? -n : o.id > a.id ? n : o.id < a.id ? -n : 0
-            }
-            this.hasNoSorter = !1;
-            var n = t ? -1 : 1;
-            this._hideAllTiles(), this.needRefilter = !0, this.allTiles.sort(i);
-            for (var o = this.allTiles, a = 0; a < o.length; a++) this.box.appendChild(o[a])
-        }, n.prototype._filter = function(e) {
-            var t = e.isEmpty();
-            if (!t || !this.hasNoFilter || this.needRefilter) {
-                this.needsScrollerRefresh = !0, this.hasNoFilter = t, this.needRefilter = !1, this._hideAllTiles(), this.allVisibleTiles = [];
-                for (var i = this.allTiles, n = 0; n < i.length; n++) {
-                    var o = i[n],
-                        a = o.mountData;
-                    a.receivedData && (a = a.receivedData), e.isMatch(a) && (this.allVisibleTiles.push(o), o.showTile())
-                }
-            }
-        }, n.prototype.toggleDisplay = function(e) {
-            this.scroller.toggleDisplay(e)
-        }, n.prototype.lockRoom = function() {
-            this.isLocked = !0, this.scroller.hide(), this._hideAllTiles()
-        }, n.prototype.refreshDisplay = function(e, t, i) {
-            return this.isLocked && (this.isLocked = !1, this._showAllTiles()), this.scroller.show(), t && this._sortByProperty(t, i), this._filter(e), this.tilesPerPage ? (this.needsScrollerRefresh && (this.scroller.refresh(), this.needsScrollerRefresh = !1), void this._refreshView(!0)) : this._setupLayout()
-        }, n.prototype._setupLayout = function() {
-            if (this.allVisibleTiles.length) {
-                var e = this.scroller.getParent().rootElement,
-                    t = e.clientWidth,
-                    i = e.clientHeight,
-                    n = this.allVisibleTiles[0];
-                n.setStyle("opacity", 0);
-                var o = n.rootElement.clientWidth,
-                    a = this.columnWidth = o + 2 * u;
-                this.rowHeight = n.rootElement.clientHeight + 2 * u, n.setStyle("opacity", null);
-                var r = Math.floor(t / a),
-                    s = t - r * a - h;
-                s < p && r > 1 && (r--, s += a), this.numColumns = r;
-                var c = Math.ceil(i / this.rowHeight) + 1;
-                this.tilesPerPage = c * this.numColumns, this.extraTilesTopOrBottom = this.tilesPerPage, l.prepareTilePool(this, Math.min(this.numMounts, this.tilesPerPage + 2 * this.extraTilesTopOrBottom)), this.scrollGrip.setStyle("width", s + "px"), this.scroller.refresh(), this._refreshView(!0)
-            }
-        }, n.prototype._stopTicker = function() {
-            window.clearInterval(this.refreshInterval), this.refreshInterval = null
-        }, n.prototype._refreshView = function(e) {
-            var t = Math.min(0, this.scroller.iScroll.y);
-            if (!(this.isRefreshComplete && !e && Math.abs(t - this.lastRenderedScrollY) < this.rowHeight)) {
-                var i = t - this.lastRenderedScrollY > 0;
-                this.isRefreshComplete = !1;
-                var n = this.allVisibleTiles,
-                    o = n.length,
-                    a = Math.floor(-t / this.rowHeight) * this.numColumns;
-                if (isNaN(a)) return void(this.isRefreshComplete = !0);
-                for (var r = a, s = Math.min(a + this.tilesPerPage, o), l = this.extraTilesTopOrBottom, d = Math.max(0, a - l), u = Math.min(a + this.tilesPerPage + l, o), p = 0; p < o; p++) p >= d && p < u || n[p].prepareToGoOffScreen();
-                var h = e ? 1 / 0 : this.numColumns * b,
-                    f = c(1, n, r, s, i, h);
-                h -= f, f && !e || (f = c(2, n, r, s, i, h)), e && (f += c(1, n, d, u)), 0 === f && (this.isRefreshComplete = !0, this.lastRenderedScrollY = t)
-            }
-        }, n.prototype._hideAllTiles = function() {
-            for (var e = this.allVisibleTiles, t = 0; t < e.length; t++) e[t].hideTile();
-            l.hidePoolTiles(this)
-        }, n.prototype._showAllTiles = function() {
-            for (var e = this.allVisibleTiles, t = 0; t < e.length; t++) e[t].showTile()
+        this.delayedSetup = 0, this._stopTicker(), this.refreshInterval = null, this.lastRenderedScrollY = -1, this.scrollStartTime = 0, this.isScrolling = !1, this.isRefreshComplete = !0, this.numMounts = 0, this.mountMap = {}, this.selectedTiles = {}, this.numSelected = 0, this.isLocked = !1, this.needsScrollerRefresh = !1, this.needRefilter = !1, this.hasNoFilter = !0, this.hasNoSorter = !0, this.tilesPerPage = 0, this.allTiles = [], this.allVisibleTiles = [], this.box && (this.box.clearContent(), this.scroller.goToTop())
+    }, n.prototype.createBox = function(e) {
+        var t = this.scroller = e.appendChild(new d(null, {
+            maxSpeed: f,
+            bounce: !0
+        }));
+        t.room = this, t.setStyle("maxHeight", e.rootElement.clientHeight + "px"), t.on("scrollStart", o), t.on("scrollEnd", a), t.on("scrollCancel", r);
+        var i = t.content.createChild("div", {
+            className: ["roomBox", this.id]
+        });
+        return this.box = i.createChild("div", {
+            className: "tileRoom"
+        }), this.scrollGrip = i.createChild("div", {
+            className: "scrollGrip"
+        }), t
+    }, n.prototype.getTile = function(e) {
+        return this.box.getChild(e)
+    }, n.prototype.setMountSelected = function(e, t) {
+        var i = this.getTile(e);
+        return i ? (t ? i.selected || (this.selectedTiles[e] = i, this.numSelected++) : i.selected && (delete this.selectedTiles[e], this.numSelected--), i.setTileSelected(t), i) : console.error("Invalid tileId:", e)
+    }, n.prototype.setHightlightedMount = function(e) {
+        var t = this.setMountSelected(e, !0);
+        t.highlightTile()
+    }, n.prototype.selectAll = function() {
+        for (var e = this.allVisibleTiles, t = 0; t < e.length; t++) {
+            var i = e[t];
+            i.selected || (this.selectedTiles[i.id] = i, i.setTileSelected(!0))
         }
+        this.numSelected = e.length
+    }, n.prototype.unselectAll = function() {
+        for (var e in this.selectedTiles) {
+            var t = this.selectedTiles[e];
+            t.setTileSelected(!1)
+        }
+        this.selectedTiles = {}, this.numSelected = 0
+    }, n.prototype.getSelection = function() {
+        return Object.keys(this.selectedTiles)
+    }, n.prototype.getNumSelected = function() {
+        return this.numSelected
+    }, n.prototype.getNumHiddenMounts = function() {
+        return this.allTiles.length - this.allVisibleTiles.length
+    }, n.prototype.addMount = function(e) {
+        this.mountMap[e.id] = e, this.numMounts++;
+        var t = new l(e, this);
+        this.box.appendChild(t), this.allTiles.push(t), this.hasNoSorter && this.allVisibleTiles.push(t), this.needsScrollerRefresh = !0
+    }, n.prototype.removeMount = function(e) {
+        var t = this.mountMap[e];
+        if (!t) return console.warn("removeMount: invalid ID:", e);
+        var i = this.box.getChild(e);
+        delete this.mountMap[e], this.numMounts--, i.selected && (delete this.selectedTiles[e], this.numSelected--);
+        var n = this.allTiles.indexOf(i);
+        this.allTiles.splice(n, 1);
+        var o = this.allVisibleTiles;
+        n = o.indexOf(i), o.splice(n, 1);
+        for (var a = o.length - 1; a >= n; a--) {
+            var r = o[a];
+            if (r) r.markForReorder();
+            else {
+                var s = "rm: Cannot find the title at position " + a + " inside range " + o.length - 1 + " to " + n;
+                s += " and max length of " + o.length, console.error(new Error(s))
+            }
+        }
+        i.hideTile(), this.box.removeChild(e), this.needsScrollerRefresh = !0
+    }, n.prototype._sortByProperty = function(e, t) {
+        function i(t, i) {
+            var o = t.mountData,
+                a = i.mountData,
+                r = o[e],
+                s = a[e];
+            return o.receivedData && void 0 !== o.receivedData[e] && null !== o.receivedData[e] && (r = o.receivedData[e]), a.receivedData && void 0 !== a.receivedData[e] && null !== a.receivedData[e] && (s = a.receivedData[e]), r > s ? n : r < s ? -n : o.id > a.id ? n : o.id < a.id ? -n : 0
+        }
+        this.hasNoSorter = !1;
+        var n = t ? -1 : 1;
+        this._hideAllTiles(), this.needRefilter = !0, this.allTiles.sort(i);
+        for (var o = this.allTiles, a = 0; a < o.length; a++) this.box.appendChild(o[a])
+    }, n.prototype._filter = function(e) {
+        var t = e.isEmpty();
+        if (!t || !this.hasNoFilter || this.needRefilter) {
+            this.needsScrollerRefresh = !0, this.hasNoFilter = t, this.needRefilter = !1, this._hideAllTiles(), this.allVisibleTiles = [];
+            for (var i = this.allTiles, n = 0; n < i.length; n++) {
+                var o = i[n],
+                    a = o.mountData;
+                a.receivedData && (a = a.receivedData), e.isMatch(a) && (this.allVisibleTiles.push(o), o.showTile())
+            }
+        }
+    }, n.prototype.toggleDisplay = function(e) {
+        this.scroller.toggleDisplay(e)
+    }, n.prototype.lockRoom = function() {
+        this.isLocked = !0, this.scroller.hide(), this._hideAllTiles()
+    }, n.prototype.refreshDisplay = function(e, t, i) {
+        return this.isLocked && (this.isLocked = !1, this._showAllTiles()), this.scroller.show(), t && this._sortByProperty(t, i), this._filter(e), this.tilesPerPage ? (this.needsScrollerRefresh && (this.scroller.refresh(), this.needsScrollerRefresh = !1), void this._refreshView(!0)) : this._setupLayout()
+    }, n.prototype._setupLayout = function() {
+        if (this.allVisibleTiles.length) {
+            var e = this.scroller.getParent().rootElement,
+                t = e.clientWidth,
+                i = e.clientHeight,
+                n = this.allVisibleTiles[0];
+            n.setStyle("opacity", 0);
+            var o = n.rootElement.clientWidth,
+                a = this.columnWidth = o + 2 * u;
+            this.rowHeight = n.rootElement.clientHeight + 2 * u, n.setStyle("opacity", null);
+            var r = Math.floor(t / a),
+                s = t - r * a - h;
+            s < p && r > 1 && (r--, s += a), this.numColumns = r;
+            var c = Math.ceil(i / this.rowHeight) + 1;
+            this.tilesPerPage = c * this.numColumns, this.extraTilesTopOrBottom = this.tilesPerPage, l.prepareTilePool(this, Math.min(this.numMounts, this.tilesPerPage + 2 * this.extraTilesTopOrBottom)), this.scrollGrip.setStyle("width", s + "px"), this.scroller.refresh(), this._refreshView(!0)
+        }
+    }, n.prototype._stopTicker = function() {
+        window.clearInterval(this.refreshInterval), this.refreshInterval = null
+    }, n.prototype._refreshView = function(e) {
+        var t = Math.min(0, this.scroller.iScroll.y);
+        if (!(this.isRefreshComplete && !e && Math.abs(t - this.lastRenderedScrollY) < this.rowHeight)) {
+            var i = t - this.lastRenderedScrollY > 0;
+            this.isRefreshComplete = !1;
+            var n = this.allVisibleTiles,
+                o = n.length,
+                a = Math.floor(-t / this.rowHeight) * this.numColumns;
+            if (isNaN(a)) return void(this.isRefreshComplete = !0);
+            for (var r = a, s = Math.min(a + this.tilesPerPage, o), l = this.extraTilesTopOrBottom, d = Math.max(0, a - l), u = Math.min(a + this.tilesPerPage + l, o), p = 0; p < o; p++) p >= d && p < u || n[p].prepareToGoOffScreen();
+            var h = e ? 1 / 0 : this.numColumns * b,
+                f = c(1, n, r, s, i, h);
+            h -= f, f && !e || (f = c(2, n, r, s, i, h)), e && (f += c(1, n, d, u)), 0 === f && (this.isRefreshComplete = !0, this.lastRenderedScrollY = t)
+        }
+    }, n.prototype._hideAllTiles = function() {
+        for (var e = this.allVisibleTiles, t = 0; t < e.length; t++) e[t].hideTile();
+        l.hidePoolTiles(this)
+    }, n.prototype._showAllTiles = function() {
+        for (var e = this.allVisibleTiles, t = 0; t < e.length; t++) e[t].showTile()
+    }
 }, function(e, t) {}, function(e, t, i) {
     function n(e) {
         r.call(this, "div", {
@@ -96959,7 +96960,7 @@
             className: ["consoleButton"],
             hidden: !0
         }, function() {
-            c["switch"]("adminConsole")
+            c["switch"]("adminConsole");
         })), this.on("open", function(e) {
             if (n.selectedRow = null, e = e.length ? e : null, n._consoleButton.toggleDisplay(window.gui.playerData.hasRight(b.SHOW_ADMIN_CONSOLE_BUTTON)), this.charactersList = e || this.charactersList, !this.charactersList) return console.error("CharacterSelectionWindow opened without character list info");
             n.updateCharacterList(this.charactersList), S.enable(), n.btnCreate.enable(), I.enable(), this.charactersTable.scroller.updateShadows(), n.characterDisplay.refresh();
@@ -101369,8 +101370,7 @@
         this.btnClose.on("tap", function() {
             e.close()
         }), this.btnHome.on("tap", function() {
-            e._currentIndex = -1,
-                e._updateButtons(), e._updateBook(), d("BACK_TO_BEGINNING_DOCUMENT")
+            e._currentIndex = -1, e._updateButtons(), e._updateBook(), d("BACK_TO_BEGINNING_DOCUMENT")
         }), this.btnPrevious.on("tap", function() {
             e._currentIndex -= 2, e._updateButtons(), e._updateBook(), d("TURN_PAGE_DOCUMENT_1")
         }), this.btnNext.on("tap", function() {
@@ -102370,7 +102370,8 @@
         if (this.image.setStyle("backgroundImage", "none"), l.preloadImage(o, function(e) {
                 t.image.setStyle("backgroundImage", e)
             }), "house" === e.type) {
-            this.mountsContainer.hide(), this.breedingContainer.hide(), this.roomsContainer.show(), this.chestContainer.show(), this.nameTxt = e.name, this.name.setText(e.name), this.roomCount.setText(e.rooms), this.chestCount.setText(e.chests);
+            this.mountsContainer.hide(), this.breedingContainer.hide(), this.roomsContainer.show(), this.chestContainer.show(), this.nameTxt = e.name, this.name.setText(e.name), this.roomCount.setText(e.rooms),
+                this.chestCount.setText(e.chests);
             var a;
             return a = e.skillsCount > 0 ? r("ui.estate.houseSkills", e.skillsCount) : r("ui.estate.noSkill"), this.skills.setText(a), void this.skills.show()
         }
@@ -103614,7 +103615,7 @@
     }, n.prototype.getTabTarget = function(e) {
         return this.tabs.getTabTarget(e)
     }, n.prototype.getTab = function(e) {
-        return this.tabs.getTab(e)
+        return this.tabs.getTab(e);
     }, n.prototype.getOpenedTabId = function() {
         return this.tabs.getCurrentTabId()
     }, n.prototype._initWindowKPI = function() {}, n.prototype._sendWindowKPI = function() {}, n.prototype._resetWindowKPI = function(e) {
@@ -103625,7 +103626,7 @@
                 t = window.gui.playerData;
             this._openedTimestampTabs = {}, this._scBalanceWhenOpenTabs = {}, this._hcBalanceWhenOpenTabs = {}, this.tabs.tabsOrderIds.forEach(function(i) {
                 e.tabs.tabsMap[i].target.on("open", function() {
-                    e._openedTimestampTabs[i] = c.now(), e._scBalanceWhenOpenTabs[i] = t.inventory.kamas, e._hcBalanceWhenOpenTabs[i] = t.inventory.goultines;
+                    e._openedTimestampTabs[i] = c.now(), e._scBalanceWhenOpenTabs[i] = t.inventory.kamas, e._hcBalanceWhenOpenTabs[i] = t.inventory.goultines
                 }), e.tabs.tabsMap[i].target.on("close", function() {
                     e.prepareKPI(i, e._openedTimestampTabs[i], e._scBalanceWhenOpenTabs[i], e._hcBalanceWhenOpenTabs[i]), e._resetWindowKPI(i)
                 })
@@ -104650,7 +104651,8 @@
                                 _ = u.spellsReward,
                                 M = u.titlesReward,
                                 A = u.emotesReward;
-                            l += h.length + b.length + _.length + M.length + A.length, r(n, c[0], b, "gfx/ornaments", "iconId", [], s), r(n, c[1], h, "gfx/items", "iconId", u.itemsQuantityReward, s), r(n, c[2], _, "gfx/spells", "iconId", [], s), r(n, c[3], M, "gfx/illusUi/genericTitleIcon.png", null, [], s), r(n, c[4], A, "gfx/emotes", "id", [], s)
+                            l += h.length + b.length + _.length + M.length + A.length,
+                                r(n, c[0], b, "gfx/ornaments", "iconId", [], s), r(n, c[1], h, "gfx/items", "iconId", u.itemsQuantityReward, s), r(n, c[2], _, "gfx/spells", "iconId", [], s), r(n, c[3], M, "gfx/illusUi/genericTitleIcon.png", null, [], s), r(n, c[4], A, "gfx/emotes", "id", [], s)
                         }
                     } else console.error("Unable to find reward id " + d + " in AchievementRewards DB for Achievement " + n)
                 }
@@ -105668,9 +105670,10 @@
 
     function o(e) {
         this.className = e.className || "mapLocationBtn", this.text = e.text || "", a.call(this, {
-            className: this.className,
-            text: this.text
-        }), this.updateParams(e), this.on("tap", this._tapHandler)
+                className: this.className,
+                text: this.text
+            }),
+            this.updateParams(e), this.on("tap", this._tapHandler)
     }
     i(1142);
     var a = i(87),
@@ -106562,7 +106565,8 @@
         this.stepSelector.clearContent(), this.stepSelector.index = 0;
         for (var t = e.dbQuest.stepIds, i = 0, n = t.length; i < n; i += 1) {
             var o = t[i];
-            this.stepSelector.addOption(m("ui.grimoire.quest.step") + " " + (i + 1), o), e.stepId === o && (this.stepSelector.index = i)
+            this.stepSelector.addOption(m("ui.grimoire.quest.step") + " " + (i + 1), o),
+                e.stepId === o && (this.stepSelector.index = i)
         }
         this.stepSelector.select(e.stepId), this.stepSelector.show()
     }, n.prototype._getQuestCategoryElement = function(e) {
@@ -107590,17 +107594,16 @@
             className: "recipesPlaceholderText",
             text: u("ui.craft.noCraftAvailable")
         }), this.recipesList = this.recipesWrapper.content, this.isInCraft && (this._checkboxWrapper = this.createChild("div", {
-                className: "checkboxWrapper"
-            }), this._showCraftableCheckbox = this._checkboxWrapper.appendChild(new p(u("ui.craft.possibleRecipes"), {
-                defaultValue: !0
-            })), this._showCraftableCheckbox.addClassNames("possibleRecipeCheckbox"), this._showCraftableCheckbox.on("change", function(e) {
-                i.filterCraftable(e)
-            }), this._showEquippedCheckbox = this._checkboxWrapper.appendChild(new p(u("ui.craft.equippedItemFilter"), {
-                defaultValue: !1
-            })), this._showEquippedCheckbox.addClassNames("possibleRecipeCheckbox"),
-            this._showEquippedCheckbox.on("change", function(e) {
-                i.setFilterEquipped(e)
-            })), this.pagination = this.appendChild(new _), this.pagination.on("previous", function() {
+            className: "checkboxWrapper"
+        }), this._showCraftableCheckbox = this._checkboxWrapper.appendChild(new p(u("ui.craft.possibleRecipes"), {
+            defaultValue: !0
+        })), this._showCraftableCheckbox.addClassNames("possibleRecipeCheckbox"), this._showCraftableCheckbox.on("change", function(e) {
+            i.filterCraftable(e)
+        }), this._showEquippedCheckbox = this._checkboxWrapper.appendChild(new p(u("ui.craft.equippedItemFilter"), {
+            defaultValue: !1
+        })), this._showEquippedCheckbox.addClassNames("possibleRecipeCheckbox"), this._showEquippedCheckbox.on("change", function(e) {
+            i.setFilterEquipped(e)
+        })), this.pagination = this.appendChild(new _), this.pagination.on("previous", function() {
             i._displayPage(i._currentPage - 1)
         }), this.pagination.on("next", function() {
             i._displayPage(i._currentPage + 1)
@@ -108639,7 +108642,8 @@
         var i = e.getTierById(this._currentDisplayedTier);
         this._lineageTier.setText(i ? e.getMaturityName(i.maturityId) : "")
     }, n.prototype._refreshTiers = function() {
-        for (var e = this._lineageData.getTierIndex(), t = 0; t < this._tierStones.length; t++) this._tierStones[t].toggleClassName("on", t === e), t === e && (this._realTier = this._tierStones[t].id, this._currentDisplayedTier = this._tierStones[t].id)
+        for (var e = this._lineageData.getTierIndex(), t = 0; t < this._tierStones.length; t++) this._tierStones[t].toggleClassName("on", t === e),
+            t === e && (this._realTier = this._tierStones[t].id, this._currentDisplayedTier = this._tierStones[t].id)
     }, n.prototype._refreshGauge = function() {
         var e = window.gui.playerData.characterBaseInformations.level,
             t = p.getGaugeWidth(e, this._lineageData.getTiers());
@@ -108649,8 +108653,7 @@
             t = this.rootElement.clientHeight;
         if (this._art && e && t) {
             var i = p.getArtBox(e, t);
-            this._art.setStyle("webkitTransform", "translate(" + i.x + "px," + i.y + "px) scale(" + i.scale + ")"), p.placeOnArt(this._spellPanel, p.SPELL_PANEL, i), this._spellPanel.refreshScroll(), p.placeOnArt(this._chooseButton, p.CHOOSE_BUTTON, i),
-                p.placeOnArt(this._unlockButton, p.CHOOSE_BUTTON, i), p.placeOnArt(this._unlockHint, p.UNLOCK_HINT, i)
+            this._art.setStyle("webkitTransform", "translate(" + i.x + "px," + i.y + "px) scale(" + i.scale + ")"), p.placeOnArt(this._spellPanel, p.SPELL_PANEL, i), this._spellPanel.refreshScroll(), p.placeOnArt(this._chooseButton, p.CHOOSE_BUTTON, i), p.placeOnArt(this._unlockButton, p.CHOOSE_BUTTON, i), p.placeOnArt(this._unlockHint, p.UNLOCK_HINT, i)
         }
     }, n.prototype.getDofusStonesDom = function(e) {
         var t = this._lineageData.getLineageTypeId(e);
@@ -109725,7 +109728,8 @@
             className: "longTextBtn"
         }), s(this._displayDiv);
         var i = this._tapHandler.bind(this);
-        this._displayDiv.on("tap", i), this._displayDiv.on("longTap", i)
+        this._displayDiv.on("tap", i),
+            this._displayDiv.on("longTap", i)
     }
 
     function o() {
@@ -110747,37 +110751,38 @@
                 className: "rightCol"
             });
             this.selectorContainer = a.createChild("div", {
-                className: "selectorContainer"
-            }), this.selectorContainer.createChild("div", {
-                className: "tableTitle",
-                text: f("ui.set.bonus")
-            }), this.bonusSelector = this.selectorContainer.appendChild(new d), this.bonusSelector.on("change", function(e) {
-                i.isLabyrinthMode ? (i._currentLabyrinthValue = e, i._updateBonusTableLabyrinth(e)) : i._updateBonusTable(e, i.combineBonusesCheckbox.isActivate())
-            }), this.combineBonusesCheckbox = this.selectorContainer.appendChild(new r(f("ui.set.addObjectBonus"))), this.combineBonusesCheckbox.on("change", function(n) {
-                n ? t() : e();
-                var o = i.selectedItemIds.length;
-                i.bonusSelector.select(n ? o : A), i.bonusSelector.toggleOption(o, n), i.bonusSelector.setEnable(!n), i.bonusSelector.toggleClassName("disabled", n)
-            }), this.bonusTable = a.appendChild(new u([{
-                id: "description"
-            }], null, {
-                noHeader: !0,
-                clickable: !1
-            })), window.gui.on("SetUpdateMessage", function(e) {
-                if (i.openState) {
-                    var t = window.gui.playerData.inventoryManager.getCorrectInventoryByCharacterId(e.characterId);
-                    if (t === i._currentInventory && i.currentSetIds.indexOf(e.setId) !== -1) {
-                        if (i.isLabyrinthMode) return void i._refreshLabyrinthSelector();
-                        for (var n = [].concat(e.setObjects), o = 0; o < i.currentSetIds.length; o += 1) {
-                            var a = i.currentSetIds[o];
-                            if (a !== e.setId) {
-                                var r = t.itemSets[a] || {};
-                                n = n.concat(r.setObjects || [])
+                    className: "selectorContainer"
+                }), this.selectorContainer.createChild("div", {
+                    className: "tableTitle",
+                    text: f("ui.set.bonus")
+                }), this.bonusSelector = this.selectorContainer.appendChild(new d), this.bonusSelector.on("change", function(e) {
+                    i.isLabyrinthMode ? (i._currentLabyrinthValue = e, i._updateBonusTableLabyrinth(e)) : i._updateBonusTable(e, i.combineBonusesCheckbox.isActivate())
+                }), this.combineBonusesCheckbox = this.selectorContainer.appendChild(new r(f("ui.set.addObjectBonus"))),
+                this.combineBonusesCheckbox.on("change", function(n) {
+                    n ? t() : e();
+                    var o = i.selectedItemIds.length;
+                    i.bonusSelector.select(n ? o : A), i.bonusSelector.toggleOption(o, n), i.bonusSelector.setEnable(!n), i.bonusSelector.toggleClassName("disabled", n)
+                }), this.bonusTable = a.appendChild(new u([{
+                    id: "description"
+                }], null, {
+                    noHeader: !0,
+                    clickable: !1
+                })), window.gui.on("SetUpdateMessage", function(e) {
+                    if (i.openState) {
+                        var t = window.gui.playerData.inventoryManager.getCorrectInventoryByCharacterId(e.characterId);
+                        if (t === i._currentInventory && i.currentSetIds.indexOf(e.setId) !== -1) {
+                            if (i.isLabyrinthMode) return void i._refreshLabyrinthSelector();
+                            for (var n = [].concat(e.setObjects), o = 0; o < i.currentSetIds.length; o += 1) {
+                                var a = i.currentSetIds[o];
+                                if (a !== e.setId) {
+                                    var r = t.itemSets[a] || {};
+                                    n = n.concat(r.setObjects || [])
+                                }
                             }
+                            i._updateEquippedItems(n)
                         }
-                        i._updateEquippedItems(n)
                     }
-                }
-            });
+                });
             var c = window.gui.playerData.inventoryManager;
             c.on("itemAdded", n), c.on("itemsAdded", n), c.on("itemDeleted", n), c.on("itemsDeleted", n)
         }), this.on("open", function(e) {
@@ -111805,7 +111810,7 @@
             t.getChild("breed").show();
             var n = window.gui.databases.Breeds[e.breed],
                 o = n ? n.shortNameId : "";
-            t.getChild("breed").setText(o);
+            t.getChild("breed").setText(o)
         }
         var a = t.getChild("characterDisplay");
         a.setLook(e.entityLook, {
@@ -114773,7 +114778,8 @@
         var e, t, i, n, o, a = u.getItemTypeMap(),
             r = this;
         this.itemFilter.on("filter", function(a, c, d) {
-            e = a, t = a !== l.filters.all, i = c, n = c !== l.subFilters.all, o = d ? s.simplifyString(d) : null, r.table.filter();
+            e = a, t = a !== l.filters.all, i = c, n = c !== l.subFilters.all, o = d ? s.simplifyString(d) : null,
+                r.table.filter();
             var u = r.table.rows.getChildren();
             if (u) {
                 var p = 0;
@@ -115632,7 +115638,7 @@
         }));
         var o = r(S.temples, !0);
         this._worldMap.setVisibilityOfIconType(S.temples, o), this._buttonBox.appendChild(this._createToggleButton("temples", o, h("ui.map.temple"), function() {
-            e._setIconsVisibleAndSaveUserPref(S.temples, this.selected)
+            e._setIconsVisibleAndSaveUserPref(S.temples, this.selected);
         }));
         var a = r(S.markets, !0);
         this._worldMap.setVisibilityOfIconType(S.markets, a), this._buttonBox.appendChild(this._createToggleButton("markets", a, h("ui.map.bidHouse"), function() {
@@ -116544,7 +116550,8 @@
         this.viewWidth = Math.min(this.cropping.w, this.canvas.width / this.pixelRatio), this.viewHeight = Math.min(this.cropping.h, this.canvas.height / this.pixelRatio), this.camera.setFieldOfView(this.viewWidth, this.viewHeight), this._setSceneTransform()
     }, a.prototype.setCanvasDimensions = function(e, t, i, n, o) {
         if (void 0 !== o && (this.canvas.style.position = o), this._viewWidth === e && this._viewHeight === t && this._viewLeft === i && this._viewTop === n) return !1;
-        this._viewWidth = e, this._viewHeight = t, this._viewLeft = i, this._viewTop = n, this.canvas.style.width = e.toString() + "px", this.canvas.style.height = t.toString() + "px", void 0 !== i && (this.canvas.style.left = i + "px"), void 0 !== n && (this.canvas.style.top = n + "px");
+        this._viewWidth = e, this._viewHeight = t, this._viewLeft = i, this._viewTop = n, this.canvas.style.width = e.toString() + "px", this.canvas.style.height = t.toString() + "px", void 0 !== i && (this.canvas.style.left = i + "px"),
+            void 0 !== n && (this.canvas.style.top = n + "px");
         var a = e * this.pixelRatio,
             r = t * this.pixelRatio;
         if (this.canvas.width = a, this.canvas.height = r, this.renderer.resetDimension(a, r), this.adjustToCanvasRatio) {
@@ -118672,7 +118679,7 @@
         })), this.tables.friends.on("rowTap", function() {
             window.gui.tooltipBox.closeTooltip()
         }), this.tables.friends.addFilter(function(t) {
-            return !!t && (!!e.showFriendOfflineCheckbox.isActivate() || (!t.stateIcon || !t.stateIcon.hasClassName("offline")))
+            return !!t && (!!e.showFriendOfflineCheckbox.isActivate() || (!t.stateIcon || !t.stateIcon.hasClassName("offline")));
         });
         var i = b.getValue("showFriendOffline", !0),
             n = t.createChild("div", {
@@ -118690,7 +118697,7 @@
             window.dofus.sendMessage("FriendSetWarnOnConnectionMessage", {
                 enable: e
             })
-        });
+        })
     }, n.prototype._buildEnemiesPanel = function() {
         var e = this,
             t = this.enemiesPanel;
@@ -120830,7 +120837,7 @@
     }
 
     function a(e) {
-        return h(e.allianceName).indexOf(this.searchedText) !== -1 || e.allianceTag.toLowerCase().indexOf(this.searchedText) !== -1
+        return h(e.allianceName).indexOf(this.searchedText) !== -1 || e.allianceTag.toLowerCase().indexOf(this.searchedText) !== -1;
     }
     i(1321);
     var r = i(553),
@@ -120851,8 +120858,7 @@
     }, n.prototype._onOpen = function() {
         this._hasDom || this._setupDom(), this._isListening || this._setupListeners()
     }, n.prototype._setupDom = function() {
-        this._hasDom = !0, this._queryTable = new p(this), this._queryTable.createMinAndMaxBox("GuildCount", c("ui.social.guilds"), b),
-            this._queryTable.createMinAndMaxBox("MemberCount", c("ui.common.members"), g), this._queryTable.createMinAndMaxBox("Subarea", c("ui.common.territory"), _), this._queryTable.createTextSearchBox("text"), this._queryTable.createSearchAndResetButton(this._sendQuery.bind(this));
+        this._hasDom = !0, this._queryTable = new p(this), this._queryTable.createMinAndMaxBox("GuildCount", c("ui.social.guilds"), b), this._queryTable.createMinAndMaxBox("MemberCount", c("ui.common.members"), g), this._queryTable.createMinAndMaxBox("Subarea", c("ui.common.territory"), _), this._queryTable.createTextSearchBox("text"), this._queryTable.createSearchAndResetButton(this._sendQuery.bind(this));
         var e = new f([{
             id: "emblem",
             format: function(e) {
@@ -123956,7 +123962,7 @@
             a !== m.ALIGNMENT_ANGEL && a !== m.ALIGNMENT_EVIL && (a = m.ALIGNMENT_NEUTRAL);
             var c = "gfx/alignments/wings/Artisan_tx_bg" + a + "_frame0.png";
             f.preloadImage(c, function(e) {
-                n.characterDisplay.setStyle("backgroundImage", e);
+                n.characterDisplay.setStyle("backgroundImage", e)
             }), n.nearCraftTable.setText(t.playerInfo.isInWorkshop ? l : g), n.coordinates.setText("-"), t.playerInfo.isInWorkshop && (n.coordinates.setText("( " + t.playerInfo.worldX + "," + t.playerInfo.worldY + " )"), h.getDataMap("SubAreas", [t.playerInfo.subAreaId], null, function(e, i) {
                 if (e) return console.error(e);
                 var o = i[t.playerInfo.subAreaId],
@@ -127116,8 +127122,9 @@
             }),
             o = n.appendChild(new l(d("ui.common.yes")));
         o.on("tap", function() {
-            c.close(e.id), a.goBackToSelectionOf("character")
-        }), this.windowTitle.setText(d("ui.common.gameover")), t.setHtml(d("ui.gameuicore.hardcoreDeath"))
+                c.close(e.id), a.goBackToSelectionOf("character")
+            }), this.windowTitle.setText(d("ui.common.gameover")),
+            t.setHtml(d("ui.gameuicore.hardcoreDeath"))
     }
 }, function(e, t) {}, function(e, t, i) {
     function n() {
@@ -128135,8 +128142,7 @@
                 highlightCarouselArticles: i._highlightCarouselElements,
                 highlightImageArticle: o
             };
-            return this._views[E].update(p), this._categoryToOpenWhenReady && (delete this.visitedCategories[N], this._navigateToCategory(this._categoryToOpenWhenReady)), this._subCategoryToOpenWhenReady && (delete this.visitedCategories[N],
-                this._navigateToSubCategory(this._subCategoryToOpenWhenReady)), r.isAvailable() && O.checkPendingPurchases(), this._articleIdToOpen ? O.getMegaShopArticle(this._articleIdToOpen.toString(), function(e, i) {
+            return this._views[E].update(p), this._categoryToOpenWhenReady && (delete this.visitedCategories[N], this._navigateToCategory(this._categoryToOpenWhenReady)), this._subCategoryToOpenWhenReady && (delete this.visitedCategories[N], this._navigateToSubCategory(this._subCategoryToOpenWhenReady)), r.isAvailable() && O.checkPendingPurchases(), this._articleIdToOpen ? O.getMegaShopArticle(this._articleIdToOpen.toString(), function(e, i) {
                 return e ? console.error(new Error("ShopWindow: Cannot find article: " + t._articleIdToOpen)) : (t.articlesMap[t._articleIdToOpen] = i, void t._displayItemDetails(t._articleIdToOpen))
             }) : void 0
         }
@@ -129127,7 +129133,7 @@
         p(D), D.on("tap", function() {
             n.selectOutfit({
                 right: !0
-            }), n.emit("noRebound");
+            }), n.emit("noRebound")
         });
         var B = z.createChild("div", {
                 className: "priceBottomSection"
@@ -130281,17 +130287,16 @@
             this._isTutorial = e.itemInstance.item.id === m.fakeShieldId, this._shieldsListButton.toggleClassName("disabled", this._isTutorial);
             var t = e.itemInstance.item.shieldModelId,
                 i = e.itemInstance.item.shieldBonuses;
-            e.maxQuantity = g.FORTIFY_MAX_FEED_QUANTITY,
-                this._shield = {
-                    shieldUID: e.itemInstance.objectUID,
-                    model: t,
-                    bonusesPerLevel: i,
-                    itemInstance: e.itemInstance
-                }, this._isTutorial ? (this._shield.model = 1, this._shield.bonusesPerLevel = [{
-                    effectId: 125,
-                    descriptionId: "#1{~1~2 to }#2 Vitality",
-                    bonusRatio: 1
-                }], this._updateTutorialShieldInformations(e.itemInstance), e.mode = "shieldTutorial") : (this._updateShieldInformations(e.itemInstance), e.mode = "shield", e.shouldDefaultMaxQuantity = !0), this.feedingBox.update(e)
+            e.maxQuantity = g.FORTIFY_MAX_FEED_QUANTITY, this._shield = {
+                shieldUID: e.itemInstance.objectUID,
+                model: t,
+                bonusesPerLevel: i,
+                itemInstance: e.itemInstance
+            }, this._isTutorial ? (this._shield.model = 1, this._shield.bonusesPerLevel = [{
+                effectId: 125,
+                descriptionId: "#1{~1~2 to }#2 Vitality",
+                bonusRatio: 1
+            }], this._updateTutorialShieldInformations(e.itemInstance), e.mode = "shieldTutorial") : (this._updateShieldInformations(e.itemInstance), e.mode = "shield", e.shouldDefaultMaxQuantity = !0), this.feedingBox.update(e)
         }), this.on("close", function() {
             this._isTutorial || this.feedingBox.removeFilter(), this._resetPreview()
         }), this.on("closed", function() {
@@ -134735,7 +134740,8 @@
         B = [],
         x = [],
         q = {};
-    q[N.CLASSIC] = R.length, q[N.CM] = B.length, q[N.RAID] = D.length, q[N.TOA] = x.length, t.reset = n, t.tagDungeon = o, t.getTagAmountByCategory = a, t.clearUnavailableTaggedDungeons = r, t.getDungeonsTag = s, t.getRaidsTag = c, t.getCMDungeonsTag = l, t.getToasTag = d, t.isQueued = u, t.isAcceptance = p, t.canTag = h, t.isDungeonTagged = f, t.isRaidTagged = m, t.isCMDungeonTagged = g, t.isToasTagged = b, t.isTagged = _, t.setTaggedList = M, t.setDungeonsTaggedList = A, t.setRaidsTaggedList = O, t.setCMDungeonsTaggedList = v, t.setToaTaggedList = y, t.cancel = w, t.update = z, t.seek = I, t.canEdit = T, t.isGroupReachingMax = C, t.isMatchmakingSuccessfull = E
+    q[N.CLASSIC] = R.length, q[N.CM] = B.length, q[N.RAID] = D.length, q[N.TOA] = x.length, t.reset = n, t.tagDungeon = o, t.getTagAmountByCategory = a, t.clearUnavailableTaggedDungeons = r, t.getDungeonsTag = s, t.getRaidsTag = c, t.getCMDungeonsTag = l, t.getToasTag = d, t.isQueued = u, t.isAcceptance = p, t.canTag = h, t.isDungeonTagged = f, t.isRaidTagged = m, t.isCMDungeonTagged = g, t.isToasTagged = b,
+        t.isTagged = _, t.setTaggedList = M, t.setDungeonsTaggedList = A, t.setRaidsTaggedList = O, t.setCMDungeonsTaggedList = v, t.setToaTaggedList = y, t.cancel = w, t.update = z, t.seek = I, t.canEdit = T, t.isGroupReachingMax = C, t.isMatchmakingSuccessfull = E
 }, function(e, t, i) {
     function n() {
         a.call(this, {
@@ -140795,7 +140801,7 @@
                 window.gui.menuBar.enableTutorialRestrictedFeatures(["bestiary"]), o.pointToWindowCloseButton("grimoire")
             },
             executeEnd: function() {
-                window.gui.menuBar.disableTutorialRestrictedFeatures(), window.gui.hintAnimationManager.stopHint()
+                window.gui.menuBar.disableTutorialRestrictedFeatures(), window.gui.hintAnimationManager.stopHint();
             },
             endingCondition: function(e, t) {
                 return t = t || {}, e === window.gui.scenarioManager.conditionTypeEnum.WINDOW_CLOSED && "grimoire" === t.windowId && window.dofus.sendMessage("QuestObjectiveValidationMessage", {
@@ -141483,10 +141489,10 @@
                     nbCells: 1
                 }), window.isoEngine.setUnblockedCells({
                     359: !0
-                }), window.isoEngine.setUnblockedNpcId(0)
+                }), window.isoEngine.setUnblockedNpcId(0);
             },
             executeEnd: function() {
-                window.gui.menuBar.disableTutorialRestrictedFeatures(), window.gui.hintAnimationManager.stopHint(), window.isoEngine.resetUnblockedCells(), window.isoEngine.resetUnblockedNpcId();
+                window.gui.menuBar.disableTutorialRestrictedFeatures(), window.gui.hintAnimationManager.stopHint(), window.isoEngine.resetUnblockedCells(), window.isoEngine.resetUnblockedNpcId()
             },
             endingCondition: function(e, t) {
                 return t = t || {}, e === window.gui.scenarioManager.conditionTypeEnum.FIGHT_TAP && 359 === t.cellId ? 1 : e === window.gui.scenarioManager.conditionTypeEnum.CHANGE_MAP ? -3 : 0
@@ -142213,7 +142219,7 @@
                 return t = t || {}, e === window.gui.scenarioManager.conditionTypeEnum.WINDOW_CLOSED && "help" === t.windowId ? (window.dofus.sendMessage("QuestObjectiveValidationMessage", {
                     questId: h,
                     objectiveId: 14076
-                }), 1) : 0;
+                }), 1) : 0
             }
         }, {
             behaviours: [],
@@ -142916,7 +142922,7 @@
                 window.gui.menuBar.disableTutorialRestrictedFeatures(), window.gui.hintAnimationManager.stopHint(), window.isoEngine.resetUnblockedCells(), window.isoEngine.resetUnblockedNpcId()
             },
             endingCondition: function(e) {
-                return e === window.gui.scenarioManager.conditionTypeEnum.SPELL_CASTED ? 1 : e === window.gui.scenarioManager.conditionTypeEnum.SPELL_CANCELED ? -1 : e === window.gui.scenarioManager.conditionTypeEnum.CHANGE_MAP ? -3 : 0
+                return e === window.gui.scenarioManager.conditionTypeEnum.SPELL_CASTED ? 1 : e === window.gui.scenarioManager.conditionTypeEnum.SPELL_CANCELED ? -1 : e === window.gui.scenarioManager.conditionTypeEnum.CHANGE_MAP ? -3 : 0;
             }
         }, {
             behaviours: [n.DISABLE_ALMANAX_NOTIF, n.DISABLE_FIGHT_LEAVE_BTN, n.DISABLE_FIGHT_BTN, n.DISABLE_SHOP_BUTTON, n.DISABLE_LEVEL_FIGHT_POPUP, n.DISABLE_BEGINNER_CHANNEL, n.DISABLE_DAMAGE_PREVIEW, n.DISABLE_BIDHOUSE],
@@ -144442,6 +144448,10 @@
             fr: "https://www.dofus-touch.com/fr/mmorpg/actualites/news/1769972-dungeon-rusher-pere-fwetar?refreshcache",
             es: "https://www.dofus-touch.com/es/mmorpg/actualidad/noticias/1769974-dungeon-rusher-pere-fwetar?refreshcache",
             en: "https://www.dofus-touch.com/en/mmorpg/news/announcements/1769973-dungeon-rusher-pere-fwetar?refreshcache"
+        }), new r("newYear", "20261231", new Date("2026-12-31T16:00:00.000Z").getTime(), new Date("2027-01-02T22:59:00.000Z").getTime(), {
+            fr: "https://www.dofus-touch.com/fr/mmorpg/actualites/news/1772324-bonus-xp-drop-bien-finir-annee?refreshcache",
+            es: "https://www.dofus-touch.com/es/mmorpg/actualidad/noticias/1772326-bonus-xp-dropeo-terminar-bien-ano?refreshcache",
+            en: "https://www.dofus-touch.com/en/mmorpg/news/announcements/1772325-xp-drop-bonus-end-year-right?refreshcache"
         }));
         for (var e = this._splashScreenNews.length - 1; e >= 0; e -= 1) {
             var t = this._splashScreenNews[e];
@@ -146108,7 +146118,7 @@
         a.call(this, "div", {
             className: "backgroundScreen",
             hidden: !0
-        }), this.addClassNames("bellaphoneRelease");
+        }), this.addClassNames("christmasSkin");
         var e = this;
         window.gui.on("connected", function() {
             e.hide()
@@ -146326,8 +146336,7 @@
         }), M.on("tap", function() {
             i.close()
         }), this.on("open", function(e) {
-            p = e.onValidate, A.disable(),
-                M.enable(), i.windowTitle.setText(r("ui.connection.legalAgreement")), b.setHtml(r("ui.legal.acceptNoTag")), m.link = r("ui.legal.linktou"), g.link = r("ui.legal.linkgcs"), M.setText(r("ui.common.cancel")), A.setText(r("ui.common.validation")), m.clearContent();
+            p = e.onValidate, A.disable(), M.enable(), i.windowTitle.setText(r("ui.connection.legalAgreement")), b.setHtml(r("ui.legal.acceptNoTag")), m.link = r("ui.legal.linktou"), g.link = r("ui.legal.linkgcs"), M.setText(r("ui.common.cancel")), A.setText(r("ui.common.validation")), m.clearContent();
             var t = r("ui.legal.readtou", m.link),
                 n = u.process(t);
             m.appendChild(n), g.clearContent();
@@ -147390,7 +147399,7 @@
         "0" === this._accountId && (this._accountId = "", a = "setAccountUid v1 failure: missing accountId but token " + e, this._logger.error(new Error(a))), "" === e && (a = "setAccountUid v1 failure: missing token but accountId " + this._accountId, this._logger.error(new Error(a))), this._setApplicationUsername(e, function(t) {
             if (t) {
                 var n = "setApplicationUsername v1 failure: for token " + e + " and accountId ";
-                n += o._accountId + " with the error " + t, o._logger.error(new Error(n));
+                n += o._accountId + " with the error " + t, o._logger.error(new Error(n))
             }
             i()
         })
@@ -148238,15 +148247,15 @@
     }, n.prototype.setInteractiveBlink = function(e) {
         this.interactiveBlink = e
     }, n.prototype._updateMapInfoData = function(e, t) {
-        this.mapRenderer.setStatedElements(e.statedElements), this.addChallenges(e.fights), this.background.addHintCellsMap(e.coloredCells), this.mapRenderer.setInteractiveElements(e.interactiveElements), this.mapRenderer.updateObstacles(e.obstacles), this.mapRenderer.updateHeroRestrictions(e.heroRestrictions), t && t.noMovementWaitReset || (this.isMovementWaitingForConfirmation = !1)
+        this.mapRenderer.setStatedElements(e.statedElements), this.addChallenges(e.fights), this.background.addHintCellsMap(e.coloredCells), this.mapRenderer.setInteractiveElements(e.interactiveElements),
+            this.mapRenderer.updateObstacles(e.obstacles), this.mapRenderer.updateHeroRestrictions(e.heroRestrictions), t && t.noMovementWaitReset || (this.isMovementWaitingForConfirmation = !1)
     }, n.prototype.onQuickReconnection = function(e) {
         if (!window.gui.isConnected) return e && e();
         if (window.gui.playerData && window.gui.playerData.isFighting) return e && e();
         if (this.endMovementCallback = null, this.isMovementCanceled = !1, this.isMovementWaitingForConfirmation = !1, this.mapRenderer.removeMovementFeedback(), this.actionQueue.clear(), this.isMapChanging = !0, this.interactiveMessageStack = [], m.isDialogActive()) return e && e();
-        window.foreground.lock("quickReconnection"),
-            this.lastMoveRequestTime = null, this.actorManager.pause(), window.dofus.sendMessage("MapInformationsRequestMessage", {
-                mapId: this.mapRenderer.mapId
-            });
+        window.foreground.lock("quickReconnection"), this.lastMoveRequestTime = null, this.actorManager.pause(), window.dofus.sendMessage("MapInformationsRequestMessage", {
+            mapId: this.mapRenderer.mapId
+        });
         var t = this;
         this.once("mapLoaded", function() {
             if (window.foreground.unlock("quickReconnection"), t.userPreviousPosition) {
@@ -149366,7 +149375,7 @@
     }
 
     function o() {
-        this._init = !1, this.auras = {}
+        this._init = !1, this.auras = {};
     }
     var a = i(721),
         r = i(13),
@@ -150452,7 +150461,7 @@
     }
 }, function(e, t, i) {
     function n(e) {
-        s.call(this, e), this.indexText = document.createElement("canvas"), this.indexText.width = e.w, this.indexText.height = e.h, this.indexTextContext = this.indexText.getContext("2d"), this.indexTextContext.font = "20px Verdana", this.indexTextContext.fillStyle = "rgba(0,0,0,0.6)", this.indexTextContext.textAlign = "center"
+        s.call(this, e), this.indexText = document.createElement("canvas"), this.indexText.width = e.w, this.indexText.height = e.h, this.indexTextContext = this.indexText.getContext("2d"), this.indexTextContext.font = "20px Verdana", this.indexTextContext.fillStyle = "rgba(0,0,0,0.6)", this.indexTextContext.textAlign = "center";
     }
     var o = i(13),
         a = i(966),
@@ -150479,8 +150488,7 @@
                         g = h.y - f;
                     if (t && t.indexOf(s) >= 0) {
                         var b = this.indexTextContext.fillStyle;
-                        this.indexTextContext.fillStyle = i,
-                            this.indexTextContext.fillText(s, m + u + 10, g + l), this.indexTextContext.fillStyle = b
+                        this.indexTextContext.fillStyle = i, this.indexTextContext.fillText(s, m + u + 10, g + l), this.indexTextContext.fillStyle = b
                     } else this.indexTextContext.fillText(s, m + u + 10, g + l)
                 }
             }
@@ -151315,7 +151323,8 @@
         }
         switch (void 0 !== e.alive && (this.isDead = !e.alive), e.npcId && (this.data.npcId = e.npcId, this.data.npcData = e._npcData), e.name && (this.data.name = e.name), e.contextualId && (this.data.actorId = e.contextualId), e.look && void 0 !== e.look.speed && (this.speedAdjust = e.look.speed), e._type) {
             case "GameRolePlayCharacterInformations":
-                this.data.accountId = e.accountId, this.data.playerId = e.contextualId, this.data.humanoidInfo = e.humanoidInfo, this.data.alignmentInfos = e.alignmentInfos, this.processHumanoidOptions();
+                this.data.accountId = e.accountId, this.data.playerId = e.contextualId, this.data.humanoidInfo = e.humanoidInfo,
+                    this.data.alignmentInfos = e.alignmentInfos, this.processHumanoidOptions();
                 break;
             case "GameRolePlayMutantInformations":
                 this.data.accountId = e.accountId, this.data.playerId = e.contextualId, this.data.humanoidInfo = e.humanoidInfo, this.data.monsterId = e.monsterId, this.data.powerLevel = e.powerLevel, this.processHumanoidOptions();
@@ -151325,8 +151334,7 @@
                 break;
             case "GameFightMonsterInformations":
             case "GameFightMonsterWithAlignmentInformations":
-                this.data.name = e._name, this.data.contextualId = e.contextualId, this.data.isBoss = e._isBoss, this.data.isSummon = e.stats && e.stats.summoned, this.data.creatureGenericId = e.creatureGenericId,
-                    this.data.creatureRaceId = e._creatureRaceId;
+                this.data.name = e._name, this.data.contextualId = e.contextualId, this.data.isBoss = e._isBoss, this.data.isSummon = e.stats && e.stats.summoned, this.data.creatureGenericId = e.creatureGenericId, this.data.creatureRaceId = e._creatureRaceId;
                 break;
             case "GameRolePlayGroupMonsterInformations":
                 this.data.alignmentSide = e.alignmentSide, this.data.contextualId = e.contextualId, this.data.hasHardcoreDrop = e.hasHardcoreDrop, this.data.keyRingBonus = e.keyRingBonus, this.data.lootShare = e.lootShare, this.data.staticInfos = e.staticInfos, this.data.scaleLevel = e.scaleLevel, e.hasHardcoreDrop && this.addIcon("hardcoreDrop");
@@ -157709,7 +157717,8 @@
             r = window.isoEngine.mapRenderer.grid.getSceneCoordinateFromCellId(t.cellId),
             c = r.x - (o + a) / 2 * (n - 1),
             l = 0;
-        for (i in t.icons) t.icons[i].isDisplayed && (t.icons[i].x = c + l * (o + a) - t.icons[i].w / 2, t.icons[i].y = r.y - 2.1 * s.CELL_HEIGHT, l++)
+        for (i in t.icons) t.icons[i].isDisplayed && (t.icons[i].x = c + l * (o + a) - t.icons[i].w / 2,
+            t.icons[i].y = r.y - 2.1 * s.CELL_HEIGHT, l++)
     }, o.prototype.setFightOption = function(e, t, i) {
         var n = this.teams[e];
         if (!n) return console.error(new Error("No team with id " + e + " in fight " + this.id));

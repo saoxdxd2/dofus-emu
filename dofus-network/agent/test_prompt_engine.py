@@ -246,16 +246,36 @@ def test_defeat_verbs_are_farm_orders_in_four_languages():
         assert not got.missing_target, text
 
 
+_CATALOGUE_CACHE = None
+_UNDERSTAND_FARM_CACHE = {}
+
+
+def _catalogue():
+    global _CATALOGUE_CACHE
+    if _CATALOGUE_CACHE is None:
+        _CATALOGUE_CACHE = json.loads(
+            (REPO_ROOT / "data" / "cache" / "monsters_full.json")
+            .read_text(encoding="utf-8"))
+    return _CATALOGUE_CACHE
+
+
+def _understand_farm(name: str):
+    key = name
+    if key not in _UNDERSTAND_FARM_CACHE:
+        _UNDERSTAND_FARM_CACHE[key] = understand(
+            "farm %s" % name, allow_llm=False, learner=False)
+    return _UNDERSTAND_FARM_CACHE[key]
+
+
 def test_every_boss_name_grounds_as_a_farm_target():
     """The catalogue ships 215 bosses; each must be reachable from a prompt."""
     from agent.prompt_engine import _GENERIC_TARGETS
-    catalogue = json.loads((REPO_ROOT / "data" / "cache" / "monsters_full.json")
-                           .read_text(encoding="utf-8"))
+    catalogue = _catalogue()
     bosses = [row for row in catalogue if row.get("is_boss")]
     assert len(bosses) >= 200
     for row in bosses:
         for name in (row.get("name_fr"), row.get("name_en")):
-            got = understand("farm %s" % name, allow_llm=False, learner=False)
+            got = _understand_farm(name)
             assert got.intent == "farm", name
             assert got.slots.get("mob") == name, (name, got.slots)
             assert not got.missing_target, name
@@ -296,8 +316,7 @@ def test_grounding_never_picks_a_different_monster():
     """The expensive failure is a name that resolves to *another* monster: the
     farm loop then fights the wrong thing. Checked over the whole table with
     the cheap grounding call."""
-    catalogue = json.loads((REPO_ROOT / "data" / "cache" / "monsters_full.json")
-                           .read_text(encoding="utf-8"))
+    catalogue = _catalogue()
     wrong = []
     for row in catalogue:
         for key in ("name_fr", "name_en"):
@@ -321,8 +340,7 @@ def test_the_risky_names_survive_the_full_pipeline():
 
     from agent.prompt_engine import _NAME_WORD_RE
 
-    catalogue = json.loads((REPO_ROOT / "data" / "cache" / "monsters_full.json")
-                           .read_text(encoding="utf-8"))
+    catalogue = _catalogue()
     risky = set()
     for row in catalogue:
         for key in ("name_fr", "name_en"):
@@ -336,7 +354,7 @@ def test_the_risky_names_survive_the_full_pipeline():
     assert len(risky) >= 500
     misses = []
     for name in sorted(risky):
-        got = understand("farm %s" % name, allow_llm=False, learner=False)
+        got = _understand_farm(name)
         mob = got.slots.get("mob")
         if got.intent != "farm" or not mob or fold(mob) != fold(name):
             misses.append((name, mob, got.intent))

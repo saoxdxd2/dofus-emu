@@ -62,14 +62,63 @@ Every argument passes through to `dofus-network/tools/gate.py` unchanged.
 ./gate.sh                 # local gate; JAX/Kaggle training suites are skipped
 ./gate.sh --training      # include those training suites (Kaggle/CI runs)
 ./gate.sh --list          # what would run
-./gate.sh --only combat   # suites whose path matches
+./gate.sh --only combat   # suites whose path matches (--only node / --only docs)
+./gate.sh --changed       # only suites affected by uncommitted changes vs HEAD
+./gate.sh --changed main  # only suites affected by changes vs a ref
+./gate.sh --history       # recent runs, flaky/slow suites, repeated reds
 ./gate.sh --strict        # warnings are failures
+./gate.sh --json out.json # machine-readable report (adds jobs/changed/flaky)
 ```
 
 Interpreter preference order (Linux has no embedded interpreter):
 `runtimes/python/bin/python3` -> `.venv/bin/python` -> `venv/bin/python` ->
 `python/bin/python3` -> `python3` -> `python`. Hard error if
 `dofus-network/tools/gate.py` is missing or no interpreter is found.
+
+Gate tiers and adaptation:
+
+- **Python suites**: every discovered `test_*.py` under `dofus-network`
+  (excluding `kaggle/`, `__pycache__`, `.venv`, `site-packages`). Parallel
+  worker pool, default `min(4, cpu_count)` reduced under low free memory;
+  `DOFUS_GATE_JOBS` or `--jobs` overrides. Failed suites retry once in
+  isolation before being reported.
+- **Node tier**: every root `tools/test_*.js` (including the previously
+  orphaned `test_autoupdate_linux.js` and `test_linux_client_boot.js`), plus
+  `tools/audit_tutorial_chain.js` and `node --check scripts/mobile-disguise.js`.
+  The gate sets `DOFUS_GATE_NODE_TIER=1` for `agent.regression`, which then
+  skips its own serial node loop so the same checks are not run twice.
+  `tools/test_linux_input.js` is in `NODE_ADVISORY` (stale assertions; runs and
+  prints but does not gate unless `--advisory-fails`).
+- **Docs tier**: `docs.facts` (`doc_facts --check`), `docs.indexes`
+  (`docs_navigable --check`), `docs.integrity` (`check_docs --check`: relative
+  links, closed fences, documented commands resolve, active docs indexed in
+  `llms.txt`).
+- **Regression**: `agent.regression` runs alone after the parallel pool and
+  keeps its own `--regression-timeout` (default 900 s).
+- **Heavy suites**: the same six paths as `run_pytest_heavy.sh` take the same
+  exclusive `flock` on `/tmp/opencode/pytest-heavy.lock` and are scheduled
+  serially (never in the parallel pool), so a `--training` run cannot OOM the
+  host against another agent.
+- **Adaptive timeouts**: `data/gate_history.json` (gitignored) records last
+  verdict/seconds/flakiness per suite; a suite whose last run exceeded half its
+  budget gets `max(budget, 2.5x last + 10)` capped by `--max-timeout` (600 s),
+  and a prior timeout doubles the budget. `combat/` suites use
+  `--combat-timeout` (default 240 s, they import JAX); `slow` suites (config or
+  `# gate: slow`) use `--max-timeout`. `--no-adaptive-timeout` pins the fixed
+  ceiling; `--no-history` disables reading/writing the file.
+- **Config and markers**: `dofus-network/gate.json` (or `$DOFUS_GATE_CONFIG` /
+  `--config`) accepts `training`, `advisory`, `heavy`, `slow`, `skip`,
+  `node_advisory` lists (additive to built-ins), `node`/`docs`/`history`
+  booleans, `jobs`, `timeout`, `combat_timeout`, `max_timeout`,
+  `regression_timeout`, `node_timeout`, `history_path`, and `env`. A suite can
+  classify itself with a comment line such as `# gate: advisory`,
+  `# gate: training`, `# gate: heavy`, `# gate: slow`, `# gate: skip`.
+- **Child env**: `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`,
+  `MKL_NUM_THREADS=1`, `NUMEXPR_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`,
+  `NUMBA_NUM_THREADS=1`, `JAX_PLATFORMS=cpu`,
+  `XLA_PYTHON_CLIENT_PREALLOCATE=false`,
+  `XLA_FLAGS=--xla_cpu_multi_thread_eigen=false` are `setdefault`-ed so the
+  caller's values win. Each suite still gets a disposable profile directory.
 
 ## sync / publish commands
 

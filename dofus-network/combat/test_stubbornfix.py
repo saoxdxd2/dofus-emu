@@ -297,7 +297,7 @@ class GreedyGateIntegrationTest(unittest.TestCase):
         with mock.patch.object(train, "make_eval_chunked_rollout", wrap), \
                 contextlib.redirect_stdout(io.StringIO()):
             train.train(args)
-        report = json.loads((Path(tmp) / "report.json").read_text())
+        report = json.loads((Path(tmp) / "report.json").read_text(encoding="utf-8"))
         return calls, report
 
     def test_full_eval_greedy_subset_sampled_by_default(self):

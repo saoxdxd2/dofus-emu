@@ -211,8 +211,53 @@ def pool_qualifies(flags: np.ndarray) -> bool:
 # BFS distance (vectorized frontier expansion over the walkable adjacency)
 # --------------------------------------------------------------------------
 
+def _load_grid_kernel():
+    import ctypes
+    lib_path = Path(__file__).with_name("_grid_kernel.so")
+    if not lib_path.is_file():
+        return None
+    try:
+        lib = ctypes.CDLL(str(lib_path))
+        lib.distance_matrix.argtypes = [
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int16),
+        ]
+        lib.distance_matrix.restype = None
+        lib.los_matrix.argtypes = [
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_int64, ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.los_matrix.restype = None
+        return lib
+    except OSError:
+        return None
+
+
+_GRID_KERNEL = _load_grid_kernel()
+_CONTENT_CACHE: Dict[Tuple[bytes, bool], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]] = {}
+
+
 def _distance_matrix(walkable: np.ndarray,
                      neigh: np.ndarray) -> np.ndarray:
+    if _GRID_KERNEL is not None and NB_CELLS <= 1024:
+        import ctypes
+        walk_u8 = np.ascontiguousarray(walkable, dtype=np.uint8)
+        neigh_i32 = np.ascontiguousarray(neigh, dtype=np.int32)
+        out = np.empty((NB_CELLS, NB_CELLS), dtype=np.int16)
+        _GRID_KERNEL.distance_matrix(
+            int(NB_CELLS),
+            walk_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            neigh_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
+        )
+        return out
     adj = np.zeros((NB_CELLS, NB_CELLS), dtype=bool)
     src = np.repeat(np.arange(NB_CELLS), 4)
     dst = neigh.ravel()
@@ -257,6 +302,22 @@ def _lookup_cells(px: np.ndarray, py: np.ndarray) -> np.ndarray:
 
 
 def _los_matrix(sees: np.ndarray) -> np.ndarray:
+    if _GRID_KERNEL is not None:
+        import ctypes
+        pts_i32 = np.ascontiguousarray(POINTS, dtype=np.int32)
+        lut_i32 = np.ascontiguousarray(POINT_LOOKUP, dtype=np.int32)
+        sees_u8 = np.ascontiguousarray(sees, dtype=np.uint8)
+        out_u8 = np.empty((NB_CELLS, NB_CELLS), dtype=np.uint8)
+        _GRID_KERNEL.los_matrix(
+            int(NB_CELLS),
+            pts_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            int(_MIN_X), int(_MIN_Y),
+            int(POINT_W), int(POINT_H),
+            lut_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            sees_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            out_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        )
+        return out_u8.astype(bool, copy=False)
     pts = POINTS.astype(np.float64)
     px = np.repeat(pts[:, 0], NB_CELLS).reshape(NB_CELLS, NB_CELLS)
     py = np.repeat(pts[:, 1], NB_CELLS).reshape(NB_CELLS, NB_CELLS)
@@ -449,6 +510,12 @@ def build_arena(map_id: int, flags: Optional[np.ndarray] = None,
                 with_los: bool = True) -> Arena:
     flags = np.asarray(load_flags(map_id) if flags is None else flags,
                        dtype=np.int32)
+    key = (flags.tobytes(), bool(with_los))
+    cached = _CONTENT_CACHE.get(key)
+    if cached is not None:
+        walk, sees, neigh, dist, los = cached
+        return Arena(map_id=int(map_id), flags=flags, walkable=walk, sees=sees,
+                     dist=dist, los=los, neigh=neigh)
     walk = is_walkable(flags)
     sees = sees_through(flags)
     neigh = GEOMETRY_NEIGHBOURS.copy()
@@ -456,6 +523,7 @@ def build_arena(map_id: int, flags: Optional[np.ndarray] = None,
     neigh = np.where(bad | ~walk[:, None], -1, neigh).astype(np.int32)
     dist = _distance_matrix(walk, neigh)
     los = _los_matrix(sees) if with_los else None
+    _CONTENT_CACHE[key] = (walk, sees, neigh, dist, los)
     return Arena(map_id=int(map_id), flags=flags, walkable=walk, sees=sees,
                  dist=dist, los=los, neigh=neigh)
 

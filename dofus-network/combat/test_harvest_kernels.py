@@ -251,7 +251,7 @@ def test_snapshot_logs_kills_bash_wrapped_sleeper_real_tree(tmp_path):
         elapsed = time.monotonic() - t0
         assert elapsed < 5, f"snapshot took {elapsed:.1f}s (orphan held pipe?)"
         assert rc == -9
-        child_pid = int(pidfile.read_text().strip())
+        child_pid = int(pidfile.read_text(encoding="utf-8").strip())
         # The orphan is reparented to init, which reaps it; poll briefly
         # instead of demanding ProcessLookupError the instant we return.
         deadline = time.monotonic() + 3
@@ -342,7 +342,7 @@ def test_pull_writes_inventory(tmp_path, capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert seen["argv"][0] == "kaggle"  # slot0 primary shape
-    inv = json.loads((slot_dir / "inventory.json").read_text())
+    inv = json.loads((slot_dir / "inventory.json").read_text(encoding="utf-8"))
     assert inv["counts"] == {"checkpoint": 1}
     assert inv["files"][0]["size_bytes"] == 42
     assert "inventory.json" in out
@@ -402,7 +402,7 @@ def test_lean_summary_and_append_eval_row(tmp_path):
     rows = tmp_path / "slot0" / "paired_eval.jsonl"
     hk.append_eval_row(rows, {"checkpoint": "a.pkl", "policy": lean})
     hk.append_eval_row(rows, {"checkpoint": "b.pkl", "error": "boom"})
-    lines = rows.read_text().splitlines()
+    lines = rows.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
     assert json.loads(lines[0])["checkpoint"] == "a.pkl"
     assert json.loads(lines[1])["error"] == "boom"

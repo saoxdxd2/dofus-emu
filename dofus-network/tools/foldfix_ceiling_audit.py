@@ -64,7 +64,7 @@ def _class_kit(adapter, gen, class_name, level=150):
     """GE-shaped kit: breed book at `level` + harvested weapon row,
     player_kit_pins (post-gate/floor), apply_pins top-4."""
     breeds = [json.loads(l) for l in
-              (ROOT / "data" / "game_graph" / "breeds.jsonl").read_text().splitlines() if l.strip()]
+              (ROOT / "data" / "game_graph" / "breeds.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     breed = next(b for b in breeds if class_name.lower() in str(b.get("name") or "").lower())
     by_spell = {}
     for line in (ROOT / "data" / "game_graph" / "spells.jsonl").read_text(encoding="utf-8").splitlines():
@@ -206,7 +206,7 @@ def main(argv=None) -> int:
     # Display-name tokens for breed lookup (slug -> breed substring).
     display = {}
     breeds = [json.loads(l) for l in
-              (ROOT / "data" / "game_graph" / "breeds.jsonl").read_text().splitlines() if l.strip()]
+              (ROOT / "data" / "game_graph" / "breeds.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     for slug in classes:
         b = next((x for x in breeds if slug in str(x.get("name") or "").lower()), None)
         display[slug] = str(b.get("name") or slug) if b else slug

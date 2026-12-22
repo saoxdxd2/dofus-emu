@@ -39,7 +39,9 @@ every one of them is indexed with a one-line description in `llms.txt`.
 ./gate.sh                          # green decision; JAX/Kaggle training suites skipped
 ./gate.sh --training               # include training suites (Kaggle/CI runs)
 ./gate.sh --list                   # what would run
-./gate.sh --only combat            # suites whose path matches
+./gate.sh --only combat            # suites whose path matches (also --only node, --only docs)
+./gate.sh --changed                # diff-scoped inner loop vs HEAD (or --changed REF)
+./gate.sh --history                # recent runs, flaky and slow suites
 ./gate.sh --strict                 # warnings are failures
 
 cd dofus-network
@@ -54,6 +56,15 @@ node tools/test_session_login.js   # login press policy (also test_login_ban.js,
 
 dotnet build desktop/DofusFarm.Desktop.csproj
 ```
+
+`dofus-network/tools/gate.py` runs the Python suites, the root Node tier
+(`tools/test_*.js`, tutorial audit, page syntax), the docs integrity tier
+(`doc_facts`, `docs_navigable`, `check_docs`), and `agent.regression`. It is
+configurable via `dofus-network/gate.json` / `$DOFUS_GATE_CONFIG` and per-file
+`# gate: training|advisory|heavy|skip` markers; heavy suites take the same
+`/tmp/opencode/pytest-heavy.lock` flock and run serially. `--changed` scopes
+the inner loop by imports/stems; `data/gate_history.json` drives adaptive
+timeouts and flakiness reporting. Full rules: `dofus-network/tools/AGENTS.md`.
 
 `run_pytest_heavy.sh` flock discipline: if ANY argument substring-names a heavy
 suite (`test_env_mechanics`, `test_live_adapter_mech`,

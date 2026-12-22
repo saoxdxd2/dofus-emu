@@ -95,10 +95,19 @@ class _PricedTouch:
         return {}
 
 
+_BUILD_CACHE = {}
+
+
+def _cached_build(key, *args, **kwargs):
+    if key not in _BUILD_CACHE:
+        _BUILD_CACHE[key] = build_dataset.build(*args, **kwargs)
+    return _BUILD_CACHE[key]
+
+
 class ContractEmissionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.data = build_dataset.build(8, 5)
+        cls.data = _cached_build("legacy_8_5", 8, 5)
 
     def test_every_contract_column_present_with_contract_shape(self):
         for col in CONTRACT:
@@ -188,7 +197,7 @@ class ContractEmissionTests(unittest.TestCase):
 
 class PricedEnemyRowTests(unittest.TestCase):
     def test_priced_touch_rows_reach_the_enemy_tables(self):
-        data = build_dataset.build(8, 11, touch=_PricedTouch(), stats={})
+        data = _cached_build("priced_8_11", 8, 11, touch=_PricedTouch(), stats={})
         for col in CONTRACT:
             self.assertIn(col, data, col)
         # Every drawn (alive) enemy's slot 0 is the priced kit row;
@@ -224,7 +233,7 @@ class Wave2ContractTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.data = build_dataset.build(8, 5)
+        cls.data = _cached_build("legacy_8_5", 8, 5)
 
     def test_every_wave2_column_present_with_contract_shape(self):
         for col in CONTRACT_WAVE2:
@@ -253,7 +262,7 @@ class Wave2ContractTests(unittest.TestCase):
             self.assertEqual(0, int(np.count_nonzero(data[col])), col)
 
     def test_priced_touch_rows_reach_wave2_enemy_tables(self):
-        data = build_dataset.build(8, 11, touch=_PricedTouch(), stats={})
+        data = _cached_build("priced_8_11", 8, 11, touch=_PricedTouch(), stats={})
         alive = data["alive"][:, 1:]
         self.assertTrue(bool(alive.any()))
         for key, want in PRICED_ROW.items():
@@ -287,18 +296,18 @@ class TriggerContractTests(unittest.TestCase):
                 "charge_spell", "charge_duration")
 
     def test_trigger_tables_mech_gated_present_with_shape(self):
-        legacy = build_dataset.build(8, 5)
+        legacy = _cached_build("legacy_8_5", 8, 5)
         for col in self.COLUMNS:
             self.assertNotIn(col, legacy, col)
-        mech = build_dataset.build(8, 5, mech_tables=True)
+        mech = _cached_build("mech_8_5", 8, 5, mech_tables=True)
         for col in self.COLUMNS:
             self.assertIn(col, mech, col)
             self.assertEqual((8, 5, 4), mech[col].shape, col)
             self.assertEqual(np.float32, mech[col].dtype, col)
 
     def test_priced_touch_rows_reach_the_trigger_enemy_tables(self):
-        data = build_dataset.build(8, 11, touch=_PricedTouch(), stats={},
-                                   mech_tables=True)
+        data = _cached_build("priced_mech_8_11", 8, 11, touch=_PricedTouch(), stats={},
+                             mech_tables=True)
         alive = data["alive"][:, 1:]
         self.assertTrue(bool(alive.any()))
         for key in self.ROW_KEYS:
@@ -308,7 +317,7 @@ class TriggerContractTests(unittest.TestCase):
                 err_msg=key)
 
     def test_priced_player_row_flows_through_fill_ally(self):
-        mech = build_dataset.build(8, 5, mech_tables=True)
+        mech = _cached_build("mech_8_5", 8, 5, mech_tables=True)
         tables = {k: v.copy() for k, v in mech.items()
                   if k.startswith("spell_")}
         spec = {

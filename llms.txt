@@ -6,12 +6,25 @@
 > trainer powers the combat core. Agent-facing documentation index; every
 > link is a doc in this repo.
 
-## Operating docs (AGENTS.md)
+## Operating docs
 
 - [AGENTS.md](AGENTS.md): repo-root operating doc — setup, ls-verified commands, flock discipline, cross-tree hard invariants
+- [rules.md](rules.md): system instruction — tool vocabulary, change policy, coding style, capability policy, orchestration
+- [README.md](README.md): project overview, components, runtime map, quick start, repo map
+- [resume.md](resume.md): fresh session snapshot — current state, verification commands, live baseline, next moves
 - [dofus-network/agent/AGENTS.md](dofus-network/agent/AGENTS.md): agent layer — ports, regression.py offline gate, routing rules, CPU-only runtime constraint
 - [dofus-network/combat/AGENTS.md](dofus-network/combat/AGENTS.md): combat package — env invariants, LEGACY_SHA256 pins, round cap 60, test commands
 - [dofus-network/tools/AGENTS.md](dofus-network/tools/AGENTS.md): tools tree — heavy-test flock discipline, gate.sh, sync/publish, Kaggle slot rules
+
+## Operating snapshots
+
+- [dofus-network/docs/HANDOFF.md](dofus-network/docs/HANDOFF.md): orientation router — verification commands, current state, private vocabulary, next steps
+- [dofus-network/docs/CURRENT.md](dofus-network/docs/CURRENT.md): current wiring snapshot — services, ports, bridge, data paths, desktop host, agent loop
+- [dofus-network/docs/AI_ARCHITECTURE.md](dofus-network/docs/AI_ARCHITECTURE.md): AI stack — prompt engine, planner, self-improvement, knowledge grounding, combat stack
+- [dofus-network/docs/KNOWN_GAPS.md](dofus-network/docs/KNOWN_GAPS.md): open gaps register with evidence (G1–G7, G31–G34)
+- [dofus-network/docs/BASELINE.md](dofus-network/docs/BASELINE.md): live evidence baseline and corrected quest-start arithmetic
+- [dofus-network/docs/ARCH_REASSESSMENT.md](dofus-network/docs/ARCH_REASSESSMENT.md): architecture decisions, boundaries, gate/doc strategy and open risks
+- [docs/AI_CLEANUP_AND_SELF_IMPROVEMENT.md](docs/AI_CLEANUP_AND_SELF_IMPROVEMENT.md): why Kaggle training stalled, prompt engine, self-improvement, cleanup, Rust assessment
 
 ## Agent
 

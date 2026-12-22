@@ -3131,8 +3131,8 @@ class ExecuteSpellTests(unittest.TestCase):
         raw_root = root / "recon" / "static" / "raw"
         if not (raw_root / "class_Spells.json").is_file():
             self.skipTest("raw shipped tables not present")
-        spells_raw = _json.loads((raw_root / "class_Spells.json").read_text("utf-8"))
-        levels_raw = _json.loads((raw_root / "class_SpellLevels.json").read_text("utf-8"))
+        spells_raw = _json.loads((raw_root / "class_Spells.json").read_text("utf-8", encoding="utf-8"))
+        levels_raw = _json.loads((raw_root / "class_SpellLevels.json").read_text("utf-8", encoding="utf-8"))
         by_spell = _levels_by_spell(self.adapter.levels)
         targets = {e["dice_num"] for lv in self.adapter.levels.values()
                    for e in lv["effects"] if e["effect_id"] in (792, 1160)}

@@ -337,8 +337,9 @@ def _write_default_regime(spec, regime=None) -> None:
     on every element (power is the caller's tier-channel write, so
     --build archetype splits keep working). Carried only: every
     DEFAULT_REGIME_SPEC_KEYS entry on the player slot. Enemy slots
-    keep whatever the adapter wrote (zeros on the new keys --
-    grade-real elsewhere); this helper never touches them. Tackle
+    keep whatever the adapter wrote (grade-real wisdom/pa_dodge/
+    pm_dodge since the w53 re-land; zeros on the other new keys);
+    this helper never touches them. Tackle
     pair: copied from the stamped lock/dodge on EVERY slot below
     (player regime row; adapter slots carry no lock/dodge, so 0.0).
     """
@@ -1054,10 +1055,21 @@ def main() -> int:
                         ecell = cand
                         break
                 _ei = 2
+            # w53: the fighter carries the claimed (monster_id, grade)
+            # row it was sampled from -- the adapter stamps that exact
+            # grade's resists/wisdom/dodges instead of re-resolving by
+            # name+hp (first-exact-life / same-name variant drift). MP
+            # is verbatim: fetched 0 stays 0 (the falsy `or 3` rewrote
+            # 3944/3972/4649 to 3); 3 binds only when the grade field
+            # is absent.
             fighters.append({"id": -1, "name": mon.get("name_id"), "cell": ecell,
                              "hp": grade.get("life_points") or 100,
                              "ap": grade.get("action_points") or 6,
-                             "mp": grade.get("movement_points") or 3, "is_me": False})
+                             "mp": (grade.get("movement_points")
+                                    if grade.get("movement_points") is not None else 3),
+                             "is_me": False,
+                             "claimed_monster_id": int(row["monster_id"]),
+                             "claimed_grade": grade.get("grade")})
             levels = [boss_level, int(grade.get("level") or 0)]
             mids = [0, int(row["monster_id"])]
             bosses = [False, True]
@@ -1085,10 +1097,16 @@ def main() -> int:
                         if 2 <= manhattan(pcell, cand) <= 10:
                             mcell = cand
                             break
+                # Claimed (monster_id, grade) + verbatim MP: see the
+                # boss fighter above (w53).
                 fighters.append({"id": -len(fighters), "name": mate.get("name_id"),
                                  "cell": mcell, "hp": mg.get("life_points") or 100,
                                  "ap": mg.get("action_points") or 6,
-                                 "mp": mg.get("movement_points") or 3, "is_me": False})
+                                 "mp": (mg.get("movement_points")
+                                        if mg.get("movement_points") is not None else 3),
+                                 "is_me": False,
+                                 "claimed_monster_id": int(mate_id),
+                                 "claimed_grade": mg.get("grade")})
                 levels.append(int(mg.get("level") or 0))
                 mids.append(int(mate_id))
                 bosses.append(bool(mate.get("is_boss") or mate.get("is_mini_boss")))
@@ -1206,10 +1224,16 @@ def main() -> int:
                     if 2 <= d <= 10:
                         ecell = cand
                         break
+            # Claimed (monster_id, grade) + verbatim MP: see the boss
+            # fighter above (w53).
             fighters.append({"id": -len(fighters), "name": mon.get("name_id"),
                              "cell": ecell, "hp": grade.get("life_points") or 100,
                              "ap": grade.get("action_points") or 6,
-                             "mp": grade.get("movement_points") or 3, "is_me": False})
+                             "mp": (grade.get("movement_points")
+                                    if grade.get("movement_points") is not None else 3),
+                             "is_me": False,
+                             "claimed_monster_id": int(mid),
+                             "claimed_grade": grade.get("grade")})
             levels.append(grade.get("level") or 0)
             mids.append(mid)
             bosses.append(bool(mon.get("is_boss") or mon.get("is_mini_boss")))

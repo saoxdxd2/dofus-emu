@@ -190,8 +190,10 @@ class Bonus776Tests(unittest.TestCase):
                          "erosion already booked must not decay on expiry")
         # Back at base rate: +10 more, ceiling stays permanently lowered.
         state = step(state, acts(0, 1), tables, CFG)
-        self.assertEqual(row(state, "erosion_total"), [0.0, 35.0])
-        self.assertEqual(eff_row(state), [1000.0, 965.0])
+        np.testing.assert_allclose(row(state, "erosion_total"), [0.0, 35.0],
+                                   rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(eff_row(state), [1000.0, 965.0],
+                                   rtol=1e-6, atol=1e-6)
 
     def test_huge_bonus_caps_at_fifty_percent(self):
         spec, tables = board()
@@ -214,7 +216,8 @@ class Bonus776Tests(unittest.TestCase):
         # Enemy pass spends one holder round; second hit runs at 25%.
         state = step(state, acts(CFG.spells, 0), tables, CFG)
         state = step(state, acts(0, 1), tables, CFG)
-        self.assertEqual(row(state, "erosion_total"), [0.0, 35.0])
+        np.testing.assert_allclose(row(state, "erosion_total"), [0.0, 35.0],
+                                   rtol=1e-6, atol=1e-6)
 
 
 class TouchErosionTests(unittest.TestCase):

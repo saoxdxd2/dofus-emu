@@ -181,7 +181,7 @@ def _run_train_capturing(tmp, extra):
                               wrap_baseline), \
             contextlib.redirect_stdout(io.StringIO()):
         train.train(args)
-    rows = json.loads((Path(tmp) / "report.json").read_text())["rows"]
+    rows = json.loads((Path(tmp) / "report.json").read_text(encoding="utf-8"))["rows"]
     return rows, captured
 
 

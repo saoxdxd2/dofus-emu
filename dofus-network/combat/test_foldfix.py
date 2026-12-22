@@ -333,17 +333,17 @@ class ShippedEniKitPinTests(unittest.TestCase):
         from combat.encounter.live_adapter import FightAdapter
         cls.adapter = FightAdapter(Config(), mech_tables=True)
         breeds = [json.loads(l) for l in
-                  (GG / "breeds.jsonl").read_text().splitlines() if l.strip()]
+                  (GG / "breeds.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
         cls.breed = next(b for b in breeds
                          if "eniripsa" in str(b.get("name") or "").lower())
         cls.breeds = breeds
         cls.by_spell = {}
-        for line in (GG / "spells.jsonl").read_text().splitlines():
+        for line in (GG / "spells.jsonl").read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             sp = json.loads(line)
             cls.by_spell[sp["spell_id"]] = sp
-        first = json.loads(sorted((GG / "live_fights").glob("fight_*.json"))[0].read_text())
+        first = json.loads(sorted((GG / "live_fights").glob("fight_*.json"))[0].read_text(encoding="utf-8"))
         cls.weapon = next((dict(s) for s in first.get("spells") or []
                            if s.get("is_weapon") or s.get("id") == 0), None)
 
@@ -617,15 +617,15 @@ class All16PinInvariantTests(unittest.TestCase):
         cls.adapter = FightAdapter(
             Config(allies=1, enemies=1, spells=4), mech_tables=True)
         cls.breeds = [json.loads(l) for l in
-                      (GG / "breeds.jsonl").read_text().splitlines()
+                      (GG / "breeds.jsonl").read_text(encoding="utf-8").splitlines()
                       if l.strip()]
         cls.by_spell = {}
-        for line in (GG / "spells.jsonl").read_text().splitlines():
+        for line in (GG / "spells.jsonl").read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             sp = json.loads(line)
             cls.by_spell[sp["spell_id"]] = sp
-        first = json.loads(sorted((GG / "live_fights").glob("fight_*.json"))[0].read_text())
+        first = json.loads(sorted((GG / "live_fights").glob("fight_*.json"))[0].read_text(encoding="utf-8"))
         cls.weapon = next((dict(s) for s in first.get("spells") or []
                            if s.get("is_weapon") or s.get("id") == 0), None)
 

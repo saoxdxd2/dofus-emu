@@ -355,7 +355,7 @@ class TrainOptIntegrationTest(unittest.TestCase):
             args = self._args(tmp, corpus, 16, iters=6, eval_every=2, mid=4)
             with mock.patch.object(train, "make_eval_chunked_rollout", wrap):
                 payload = self._run(args)
-            report = json.loads((Path(tmp) / "report.json").read_text())
+            report = json.loads((Path(tmp) / "report.json").read_text(encoding="utf-8"))
             # The eval rollouts really received the subset, then the corpus.
             self.assertEqual(calls, [("random", 4), ("heuristic", 4),
                                      ("random", 4), ("heuristic", 4),
@@ -399,7 +399,7 @@ class TrainOptIntegrationTest(unittest.TestCase):
                 self._run(args)
             self.assertEqual(calls, [("random", 8), ("heuristic", 8),
                                      ("random", 8), ("heuristic", 8)])
-            report = json.loads((Path(tmp) / "report.json").read_text())
+            report = json.loads((Path(tmp) / "report.json").read_text(encoding="utf-8"))
             rows = {r["iter"]: r for r in report["rows"]}
             self.assertEqual([rows[i]["eval_subset"] for i in (1, 2)],
                              [False, False])
@@ -435,7 +435,7 @@ class TrainOptIntegrationTest(unittest.TestCase):
                     mock.patch.object(train, "time", _Clock()):
                 payload = self._run(args)
             self.assertEqual(calls, [("random", 4), ("heuristic", 4)])
-            report = json.loads((Path(tmp) / "report.json").read_text())
+            report = json.loads((Path(tmp) / "report.json").read_text(encoding="utf-8"))
             self.assertEqual(report["selection"], "best_mid_eval")
             self.assertEqual(report["best_iter"], 0)  # full-only authority
             self.assertEqual(report["best_mid_iter"], 2)

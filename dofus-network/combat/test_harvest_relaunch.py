@@ -38,11 +38,11 @@ def make_slot(tmp_path: Path) -> Path:
     (slot / "encounter_policy_sram_default.pkl").write_bytes(SRAM_DEFAULT)
     (slot / "report_cra_default.json").write_text(json.dumps({
         "mobs_beaten": 12, "best_iter": 7, "eval_win_rate": 0.625,
-        "selection": "best_eval"}))
+        "selection": "best_eval"}), encoding="utf-8")
     (slot / "report_cra_boss.json").write_text(json.dumps({
-        "mobs_beaten": 3, "best_iter": 9}))
+        "mobs_beaten": 3, "best_iter": 9}), encoding="utf-8")
     (slot / "report_sram_default.json").write_text(json.dumps({
-        "mobs_beaten": 0, "best_iter": 2}))
+        "mobs_beaten": 0, "best_iter": 2}), encoding="utf-8")
     return slot
 
 
@@ -105,7 +105,7 @@ def test_inventory_prefers_inventory_json_when_present(tmp_path):
              for p in sorted(slot.iterdir())]
     (slot / "inventory.json").write_text(json.dumps({
         "slot": 0, "kernel": "tajdinenizar/dofusfarm-encounter-training",
-        "classes": ["cra", "sram"], "files": files}))
+        "classes": ["cra", "sram"], "files": files}), encoding="utf-8")
     inv = hr.build_inventory(slot)
     assert inv["source"] == "inventory.json"
     assert inv["classes"]["cra"]["reports"]["default"]["mobs_beaten"] == 12
@@ -128,7 +128,7 @@ def test_stage_selects_correct_files_alias_excluded_manifest_md5(tmp_path):
     assert (staging / "warmstart_cra_boss.pkl").read_bytes() == CRA_BOSS
     assert (staging / "warmstart_sram_default.pkl").read_bytes() == SRAM_DEFAULT
 
-    on_disk = json.loads((staging / "manifest.json").read_text())
+    on_disk = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
     assert on_disk == manifest
     by_dest = {f["dest"]: f for f in manifest["files"]}
     assert by_dest["warmstart_cra_default.pkl"] == {
@@ -161,7 +161,7 @@ def test_stage_refuses_nonempty_without_force_and_force_accumulates(tmp_path, ca
     slot = make_slot(tmp_path)
     staging = tmp_path / "warmstarts"
     staging.mkdir()
-    (staging / "junk.txt").write_text("keep me")
+    (staging / "junk.txt").write_text("keep me", encoding="utf-8")
     import pytest
     with pytest.raises(FileExistsError):
         hr.stage(slot, staging)
@@ -171,13 +171,13 @@ def test_stage_refuses_nonempty_without_force_and_force_accumulates(tmp_path, ca
     assert hr.main(["stage", str(slot), str(staging)]) == 2  # still refused
     assert hr.main(["stage", str(slot), str(staging), "--force"]) == 0
     capsys.readouterr()
-    assert (staging / "junk.txt").read_text() == "keep me"  # preserved
+    assert (staging / "junk.txt").read_text(encoding="utf-8") == "keep me"  # preserved
     assert (staging / "warmstart_cra_default.pkl").exists()
 
     # Re-staging with --force merges by dest: no duplicate manifest rows.
     assert hr.main(["stage", str(slot), str(staging), "--force"]) == 0
     capsys.readouterr()
-    manifest = json.loads((staging / "manifest.json").read_text())
+    manifest = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
     assert len(manifest["files"]) == 3
 
 
@@ -210,7 +210,7 @@ def test_stage_force_second_slot_overwrite_warns_and_accumulates_sources(
     (slot_b / "encounter_policy_cra_default.pkl").write_bytes(cra_default_v2)
     (slot_b / "encounter_policy_cra_boss.pkl").write_bytes(cra_boss_v2)
     (slot_b / "report_cra_default.json").write_text(json.dumps({
-        "mobs_beaten": 99, "best_iter": 1}))
+        "mobs_beaten": 99, "best_iter": 1}), encoding="utf-8")
 
     second = hr.stage(slot_b, staging, force=True)
     err = capsys.readouterr().err
@@ -232,7 +232,7 @@ def test_stage_force_second_slot_overwrite_warns_and_accumulates_sources(
     # as the latest call for schema compatibility.
     assert second["sources"] == [str(slot_a), str(slot_b)]
     assert second["source_dir"] == str(slot_b)
-    on_disk = json.loads((staging / "manifest.json").read_text())
+    on_disk = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
     assert on_disk["sources"] == [str(slot_a), str(slot_b)]
     by_dest = {f["dest"]: f for f in second["files"]}
     assert sorted(by_dest) == ["warmstart_cra_boss.pkl",

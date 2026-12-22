@@ -54,19 +54,33 @@ CODE_SPAN = re.compile(r"`[^`]*`")
 YEARS = {"2024", "2025", "2026"}
 ADJACENT = 16
 
-DOCS = [
-    REPO / "resume.md",
-    REPO / "README.md",
-    REPO / "rules.md",
-    BRAIN / "docs" / "CURRENT.md",
-    # The onboarding router quotes the size of every document it routes to, and quoted all
-    # four of them by hand: on 2026-11-13 it said "resume.md (≈5,850 lines)",
-    # "KNOWN_GAPS.md (8,253)" and "ARCH_REASSESSMENT.md (6,630)" while the tree held 5,969,
-    # 9,398 and 6,687, and it called the gate "2,220 checks" when it was 2,439. A map that
-    # lies about its own contents is worse than no map, which is the failure mode this tool
-    # exists to remove -- so the router is now checked like every other document.
-    BRAIN / "docs" / "HANDOFF.md",
-]
+def _discover_docs() -> List[Path]:
+    """Active markdown docs, discovered rather than hard-coded.
+
+    A doc added or renamed is checked automatically; vendor/third-party READMEs and
+    generated caches stay out. Order is stable (root first, then repo docs, then
+    dofus-network docs and nested AGENTS files).
+    """
+    found: List[Path] = []
+    seen = set()
+
+    def add(path: Path) -> None:
+        if path.is_file() and path not in seen:
+            seen.add(path)
+            found.append(path)
+
+    for name in ("README.md", "rules.md", "resume.md", "AGENTS.md"):
+        add(REPO / name)
+    for root in (REPO / "docs", BRAIN / "docs"):
+        if root.is_dir():
+            for path in sorted(root.rglob("*.md")):
+                add(path)
+    for rel in ("agent/AGENTS.md", "combat/AGENTS.md", "tools/AGENTS.md"):
+        add(BRAIN / rel)
+    return found
+
+
+DOCS = _discover_docs()
 
 
 # --------------------------------------------------------------------------- measuring

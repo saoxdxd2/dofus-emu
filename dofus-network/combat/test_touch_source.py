@@ -691,10 +691,10 @@ class PositionalRetentionRawTableTests(unittest.TestCase):
         raw = ROOT / "recon" / "static" / "raw"
         if not (raw / "class_SpellLevels.json").is_file():
             raise unittest.SkipTest("raw shipped tables not present")
-        cls.monsters_fr = json.loads((raw / "class_Monsters_fr.json").read_text("utf-8"))
-        levels = json.loads((raw / "class_SpellLevels.json").read_text("utf-8"))
+        cls.monsters_fr = json.loads((raw / "class_Monsters_fr.json").read_text("utf-8", encoding="utf-8"))
+        levels = json.loads((raw / "class_SpellLevels.json").read_text("utf-8", encoding="utf-8"))
         cls.touch = TouchData.__new__(TouchData)
-        cls.touch.monsters = json.loads((raw / "class_Monsters.json").read_text("utf-8"))
+        cls.touch.monsters = json.loads((raw / "class_Monsters.json").read_text("utf-8", encoding="utf-8"))
         cls.touch.levels = levels
         cls.touch.by_spell = {}
         for row in levels.values():
@@ -859,9 +859,9 @@ class ExecuteSpellTouchRawTableTests(unittest.TestCase):
         raw = ROOT / "recon" / "static" / "raw"
         if not (raw / "class_SpellLevels.json").is_file():
             raise unittest.SkipTest("raw shipped tables not present")
-        levels = json.loads((raw / "class_SpellLevels.json").read_text("utf-8"))
+        levels = json.loads((raw / "class_SpellLevels.json").read_text("utf-8", encoding="utf-8"))
         cls.touch = TouchData.__new__(TouchData)
-        cls.touch.monsters = json.loads((raw / "class_Monsters.json").read_text("utf-8"))
+        cls.touch.monsters = json.loads((raw / "class_Monsters.json").read_text("utf-8", encoding="utf-8"))
         cls.touch.levels = levels
         cls.touch.by_spell = {}
         for row in levels.values():
@@ -888,7 +888,7 @@ class ExecuteSpellTouchRawTableTests(unittest.TestCase):
         # for every executed-spell target. Only 2322/2323 differ, neither
         # a target (see ordering proof in test_live_adapter_mech).
         raw = ROOT / "recon" / "static" / "raw"
-        spells_raw = json.loads((raw / "class_Spells.json").read_text("utf-8"))
+        spells_raw = json.loads((raw / "class_Spells.json").read_text("utf-8", encoding="utf-8"))
         targets = {int(e["diceNum"])
                    for rows in self.touch.by_spell.values() for row in rows
                    for e in (row.get("effects") or [])
