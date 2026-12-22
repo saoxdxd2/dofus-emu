@@ -71,6 +71,7 @@ namespace DofusFarm.UI
         private TextBox _txtGoals;
         private RichTextBox _output;
         private Button _btnStart;
+        private Button _btnPrompt;
         private Button _btnStop;
         private Button _btnSend;
         private Button _btnKeys;
@@ -177,27 +178,34 @@ namespace DofusFarm.UI
             _chkDry.Location = new Point(528, 5);
             row1.Controls.Add(_chkDry);
 
-            _btnStart = MakeButton("Start", Color.FromArgb(22, 101, 52), Color.FromArgb(21, 128, 61), 760, 0, 92);
+            _btnStart = MakeButton("Start", Color.FromArgb(22, 101, 52), Color.FromArgb(21, 128, 61), 740, 0, 84);
             _btnStart.Click += delegate { StartAuto(false); };
             row1.Controls.Add(_btnStart);
 
-            _btnStop = MakeButton("Stop", Color.FromArgb(127, 29, 29), Color.FromArgb(185, 28, 28), 860, 0, 80);
+            // Next to Start, so the prompt an instance will act on is one click away
+            // instead of a text box shared by every client. F9 opens the same editor
+            // from anywhere in the window; the key shown here follows the binding.
+            _btnPrompt = MakeButton("Edit prompt", Color.FromArgb(51, 65, 85), Color.FromArgb(71, 85, 105), 828, 0, 116);
+            _btnPrompt.Click += delegate { EditPrompt(); };
+            row1.Controls.Add(_btnPrompt);
+
+            _btnStop = MakeButton("Stop", Color.FromArgb(127, 29, 29), Color.FromArgb(185, 28, 28), 952, 0, 64);
             _btnStop.Click += delegate { StopAuto("button"); };
             row1.Controls.Add(_btnStop);
 
-            _btnSend = MakeButton("Send order", Color.FromArgb(37, 99, 235), Color.FromArgb(59, 130, 246), 948, 0, 108);
+            _btnSend = MakeButton("Send order", Color.FromArgb(37, 99, 235), Color.FromArgb(59, 130, 246), 1024, 0, 88);
             _btnSend.Click += delegate { SendOrder(); };
             row1.Controls.Add(_btnSend);
 
-            var quickJoin = MakeButton("Join", Color.FromArgb(30, 58, 138), Color.FromArgb(37, 99, 235), 1070, 0, 62);
+            var quickJoin = MakeButton("Join", Color.FromArgb(30, 58, 138), Color.FromArgb(37, 99, 235), 1120, 0, 48);
             quickJoin.Click += delegate { Quick("fight.join", "{}"); };
             row1.Controls.Add(quickJoin);
 
-            var quickPass = MakeButton("Pass", Color.FromArgb(146, 64, 14), Color.FromArgb(180, 83, 9), 1140, 0, 62);
+            var quickPass = MakeButton("Pass", Color.FromArgb(146, 64, 14), Color.FromArgb(180, 83, 9), 1176, 0, 48);
             quickPass.Click += delegate { Quick("fight.pass", "{}"); };
             row1.Controls.Add(quickPass);
 
-            var quickHalt = MakeButton("Halt", Color.FromArgb(51, 65, 85), Color.FromArgb(71, 85, 105), 1210, 0, 62);
+            var quickHalt = MakeButton("Halt", Color.FromArgb(51, 65, 85), Color.FromArgb(71, 85, 105), 1232, 0, 48);
             quickHalt.Click += delegate { EmergencyStop(); };
             row1.Controls.Add(quickHalt);
 
@@ -425,7 +433,20 @@ namespace DofusFarm.UI
             // a tool for a step that no plan produced.
             _chkDry.Checked = _settings.DryRun;
             _txtGoals.Text = _settings.Goals;
+            UpdatePromptButtonLabel();
             RefreshTargets();
+        }
+
+        /// <summary>Show the prompt editor's current key on the button, so the
+        /// shortcut is visible where the action lives as well as on the Shortcuts page.</summary>
+        private void UpdatePromptButtonLabel()
+        {
+            if (_btnPrompt == null) return;
+            int code;
+            string key = _settings.Shortcuts != null
+                         && _settings.Shortcuts.TryGetValue("edit_prompt", out code) && code != 0
+                ? ((Keys)code).ToString() : null;
+            _btnPrompt.Text = string.IsNullOrEmpty(key) ? "Edit prompt" : "Edit prompt (" + key + ")";
         }
 
         /// <summary>
@@ -623,6 +644,7 @@ namespace DofusFarm.UI
         {
             HarvestUiIntoSettings();
             _settings.Save(_baseDir);
+            UpdatePromptButtonLabel();
         }
 
         private void OnModeChanged()
@@ -723,7 +745,7 @@ namespace DofusFarm.UI
                 Append("[ai] " + instanceId + ": no client window; not starting a loop");
                 return;
             }
-            string goals = _settings.Goals.Trim();
+            string goals = _settings.PromptFor(instanceId).Trim();
             if (goals.Length == 0)
             {
                 Append("[ai] " + instanceId + ": no goals, full auto (planner: quests first, then farm)");
@@ -792,7 +814,6 @@ namespace DofusFarm.UI
             }
 
             var sb = new StringBuilder();
-            sb.Append("--goals-file \"").Append(goalsFile).Append("\"");
             sb.Append(" --steps ").Append(steps.ToString());
             sb.Append(" --interval ").Append(interval.ToString(System.Globalization.CultureInfo.InvariantCulture));
             sb.Append(" --policy ").Append(policyOverride ?? _settings.Policy);
@@ -885,7 +906,24 @@ namespace DofusFarm.UI
                     // A stop file left from a previous per-instance stop would make
                     // this child exit on its first check, looking like it started.
                     try { if (File.Exists(childStop)) File.Delete(childStop); } catch (Exception ex) { Debug.WriteLine("[WARN] aipanel: " + ex.Message); }
-                    string args = sb.ToString()
+                    // Each named child gets its own prompt file when that instance has
+                    // its own prompt; otherwise it shares the goals file written above.
+                    // One shared file meant every client could only ever run the same
+                    // prompt, so per-instance prompts were impossible.
+                    string childGoals = goalsText;
+                    string childGoalsFile = goalsFile;
+                    if (!shared && !string.IsNullOrEmpty(instance))
+                    {
+                        string own = _settings.PromptFor(instance).Trim();
+                        if (own.Length > 0)
+                        {
+                            childGoals = own;
+                            childGoalsFile = Path.Combine(stateDir, "ai_goals." + instance + ".txt");
+                            File.WriteAllText(childGoalsFile, childGoals);
+                        }
+                    }
+                    string args = "--goals-file \"" + childGoalsFile + "\""
+                        + sb.ToString()
                         + " --stop-file \"" + childStop + "\""
                         + " --log \"" + childLog + "\""
                         + (string.IsNullOrEmpty(instance) ? "" : " --instance \"" + instance + "\"");
@@ -1465,7 +1503,100 @@ namespace DofusFarm.UI
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
                 _settings.Shortcuts = dlg.Result;
                 _settings.Save(_baseDir);
+                UpdatePromptButtonLabel();
                 Append("[ai] shortcuts saved");
+            }
+        }
+
+        /// <summary>
+        /// Edit the natural-language prompt the AI acts on. With exactly one target
+        /// instance selected this edits that instance's own prompt; with no selection
+        /// (or several) it edits the shared default. The instance-specific prompt is
+        /// what lets two clients run different orders at the same time.
+        /// </summary>
+        public void EditPrompt()
+        {
+            List<int> picked = SelectedSlots();
+            var instances = new List<string>();
+            foreach (int slot in picked)
+            {
+                string id = SlotName(slot);
+                if (!string.IsNullOrEmpty(id) && !id.StartsWith("Slot #")) instances.Add(id);
+            }
+            bool perInstance = instances.Count == 1;
+            string instanceId = perInstance ? instances[0] : null;
+            string current = perInstance ? _settings.PromptFor(instanceId) : _settings.Goals;
+            string who = perInstance
+                ? instanceId + " (this instance's own prompt)"
+                : (instances.Count > 1
+                    ? "all selected instances (" + string.Join(", ", instances.ToArray()) + ")"
+                    : "the shared default prompt (every instance without its own)");
+
+            using (var dlg = new Form())
+            {
+                dlg.Text = "Edit AI prompt - " + who;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.MinimizeBox = false;
+                dlg.MaximizeBox = false;
+                dlg.ClientSize = new Size(560, 320);
+                dlg.BackColor = Color.FromArgb(20, 22, 28);
+                dlg.ForeColor = Color.White;
+
+                var hint = new Label();
+                hint.Text = "Plain language, one goal per line (e.g. \"farm bouftous until 5000 kamas\").";
+                hint.ForeColor = Color.FromArgb(148, 163, 184);
+                hint.AutoSize = true;
+                hint.Location = new Point(12, 10);
+                dlg.Controls.Add(hint);
+
+                var box = new TextBox();
+                box.Multiline = true;
+                box.ScrollBars = ScrollBars.Vertical;
+                box.AcceptsReturn = true;
+                box.Location = new Point(12, 34);
+                box.Size = new Size(536, 228);
+                box.BackColor = Color.FromArgb(28, 30, 40);
+                box.ForeColor = Color.White;
+                box.BorderStyle = BorderStyle.FixedSingle;
+                box.Font = new Font("Consolas", 9.5f);
+                box.Text = current ?? "";
+                dlg.Controls.Add(box);
+
+                var ok = new Button();
+                ok.Text = "Save prompt";
+                ok.DialogResult = DialogResult.OK;
+                ok.Location = new Point(360, 276);
+                ok.Size = new Size(96, 28);
+                var cancel = new Button();
+                cancel.Text = "Cancel";
+                cancel.DialogResult = DialogResult.Cancel;
+                cancel.Location = new Point(464, 276);
+                cancel.Size = new Size(84, 28);
+                dlg.Controls.Add(ok);
+                dlg.Controls.Add(cancel);
+                dlg.AcceptButton = ok;
+                dlg.CancelButton = cancel;
+
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                string text = (box.Text ?? "").Trim();
+                if (perInstance)
+                {
+                    _settings.SetPrompt(instanceId, text);
+                    Append("[ai] prompt saved for " + instanceId);
+                }
+                else if (instances.Count > 1)
+                {
+                    foreach (string id in instances) _settings.SetPrompt(id, text);
+                    Append("[ai] prompt saved for " + string.Join(", ", instances.ToArray()));
+                }
+                else
+                {
+                    _settings.Goals = text;
+                    _txtGoals.Text = text;
+                    Append("[ai] default prompt saved");
+                }
+                SaveSettings();
             }
         }
 
@@ -1495,6 +1626,7 @@ namespace DofusFarm.UI
                 case "start_auto": StartAuto(true); break;
                 case "stop_all": StopAuto("shortcut"); break;
                 case "send_order": SendOrder(); break;
+                case "edit_prompt": EditPrompt(); break;
                 case "emergency": EmergencyStop(); break;
                 case "toggle_dry": ToggleDryRun(); break;
             }

@@ -1022,6 +1022,9 @@ class Autopilot:
         # store above, so a second posterior state is never forked. It records only;
         # it does not choose tools. Set by `main`; None leaves the loop as it was.
         self.schedule_tap = None
+        # Online prompt learning (agent/self_improve.py): which phrasings led to
+        # which outcomes in this session. Flushed at close; None keeps it optional.
+        self._improve = None
         self._retire_repeats = 0
         self._stall_unretired = 0
         self._tutorial_since = 0.0
@@ -1248,6 +1251,10 @@ class Autopilot:
         self.fights = FightAdvisor(store=self.knowledge,
                                    enemy_turn_price=_enemy_turn_price)
         self.fight_log = FightOutcomeLog()
+        # Per-target combat record (combat/mastery.py): which mobs and bosses
+        # this agent has actually beaten. Created on the first resolved fight;
+        # None keeps it optional for runs that never fight.
+        self._mastery = None
         self._character_at = 0.0     # last accepted sheet
         self._character_try = 0.0    # last attempt, successful or not
         self._character_key: Optional[str] = None
@@ -2123,10 +2130,52 @@ class Autopilot:
         # A fight can also end between two steps, so the resolution is driven
         # by the pending claim, not by watching `in_fight` go false.
         if self.fight_log.pending is not None and not now:
+            pending = self.fight_log.pending
             outcome = self.fight_log.resolve(after, session=self.session)
             self._record_fight_outcome(outcome, after)
+            self._note_mastery(pending, outcome)
             return None, outcome
         return None, None
+
+    def _note_mastery(self, pending: Optional[Dict[str, Any]],
+                      outcome: Optional[Dict[str, Any]]) -> None:
+        """Fold one resolved fight into the per-target mastery record.
+
+        The enemy members only exist on the pending estimate -- the outcome row
+        carries the verdict, not the group -- so the claim is read before
+        `resolve` clears it. An unresolved fight is recorded as unresolved, never
+        as a win or a loss. Never raises: a bookkeeping failure must not end a
+        run.
+        """
+        if not isinstance(pending, dict) or not isinstance(outcome, dict):
+            return
+        try:
+            mastery = getattr(self, "_mastery", None)
+            if mastery is None:
+                from combat.mastery import Mastery
+                mastery = Mastery()
+                self._mastery = mastery
+            estimate = pending.get("estimate") if isinstance(pending.get("estimate"), dict) else {}
+            enemies = estimate.get("enemies") if isinstance(estimate.get("enemies"), dict) else {}
+            members = enemies.get("members") if isinstance(enemies.get("members"), list) else []
+            player = estimate.get("player") if isinstance(estimate.get("player"), dict) else {}
+            won = outcome.get("won")
+            updated = mastery.record(
+                members,
+                won if isinstance(won, bool) else None,
+                session=str(outcome.get("session") or self.session or ""),
+                fight_id=outcome.get("fight_id"),
+                started_at=outcome.get("started_at") if outcome.get("started_at") is not None
+                else pending.get("at"),
+                hp_loss=outcome.get("hp_loss"),
+                player_level=player.get("level"),
+                source="live",
+            )
+            if updated:
+                logger.debug("[autopilot] mastery recorded fight %s for targets %s (won=%s)",
+                             outcome.get("fight_id"), updated, won)
+        except Exception as exc:  # noqa: BLE001 - bookkeeping must not end a run
+            logger.debug("[autopilot] mastery record skipped: %s", exc)
 
     # -- combat board capture ------------------------------------------------
 
@@ -2470,6 +2519,12 @@ class Autopilot:
         memory when the run has already ended. Measured 2026-10-31: one close over
         237k log lines took 33.5 s, 19 s of it the corpus rebuild.
         """
+        # In-process learning is cheap, so it is flushed *before* anything can
+        # return early: a run whose close pipeline is switched off (or a dry
+        # run) used to lose everything it had learned about the user's
+        # phrasings, because the flush sat below the guard.
+        self._flush_self_improve()
+        self._log_mastery_summary()
         if not session_close_enabled(dry_run=self.dry_run):
             return
         import subprocess
@@ -2478,7 +2533,7 @@ class Autopilot:
 
         try:
             process = subprocess.run(
-                [sys.executable, str(REPO_ROOT / "kaggle" / "toolkit" / "tools" / "session_close.py"), "--quiet"],
+                [sys.executable, str(REPO_ROOT / "tools" / "session_close.py"), "--quiet"],
                 cwd=str(REPO_ROOT), capture_output=True, text=True,
                 timeout=SESSION_CLOSE_TIMEOUT_S)
         except Exception as exc:  # noqa: BLE001 - bookkeeping must not end a run
@@ -3101,6 +3156,7 @@ class Autopilot:
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("[autopilot] measured flush skipped: %s", exc)
                 self._gate.observe(call.tool, call.args, verdict)
+                self._note_self_improve(goal, call, bool(step_ok), verdict)
                 # One settled transition -> at most one credited commitment.
                 self._commit_resolve(before, after, verdict, result)
                 if self._outcome_action_id is not None:
@@ -5125,6 +5181,62 @@ class Autopilot:
             self._recover_world(reason)
         return route
 
+    def _note_self_improve(self, goal: Any, call: Any, ok: bool,
+                           verdict: Any) -> None:
+        """Feed one settled prompt step to the online learner; never raises.
+
+        Only a step whose executed tool matches what the rule parse predicted
+        is attributed to the phrase (the filter lives in `SelfImprove.observe`),
+        so a planner detour is not mistaken for a misunderstood prompt.
+        """
+        if not goal or call is None:
+            return
+        try:
+            improve = getattr(self, "_improve", None)
+            if improve is None:
+                from agent.self_improve import SelfImprove
+                improve = SelfImprove()
+                self._improve = improve
+            improve.observe(goal, getattr(call, "tool", None), ok=ok, verdict=verdict)
+        except Exception as exc:  # noqa: BLE001 - learning must not end a run
+            logger.debug("[autopilot] self-improve observe skipped: %s", exc)
+
+    def _flush_self_improve(self) -> None:
+        """Persist the session's prompt learning; never raises."""
+        improve = getattr(self, "_improve", None)
+        if improve is None:
+            return
+        try:
+            improve.flush()
+        except Exception as exc:  # noqa: BLE001 - bookkeeping must not end a run
+            logger.debug("[autopilot] self-improve flush skipped: %s", exc)
+
+    def _log_mastery_summary(self) -> None:
+        """One line of per-target progress at session end; never raises.
+
+        This is where a run reports what it actually proved against the
+        catalogue denominator -- how many targets it has tracked, how many are
+        beaten or mastered, and how many of the game's bosses have fallen. It
+        is a report, not a gate: a session that ended with no new win still ran.
+        """
+        mastery = getattr(self, "_mastery", None)
+        if mastery is None:
+            return
+        try:
+            coverage = mastery.coverage()
+            tiers = coverage.get("tiers") or {}
+            logger.info(
+                "[autopilot] mastery: %d/%d targets tracked, %d beaten, %d mastered, "
+                "%d/%d bosses beaten",
+                int(coverage.get("tracked") or 0),
+                int(coverage.get("catalogue") or 0),
+                int(tiers.get("beaten") or 0) + int(tiers.get("mastered") or 0),
+                int(tiers.get("mastered") or 0),
+                int(coverage.get("bosses_beaten") or 0),
+                int(coverage.get("bosses") or 0))
+        except Exception as exc:  # noqa: BLE001 - bookkeeping must not end a run
+            logger.debug("[autopilot] mastery summary skipped: %s", exc)
+
     def _note_schedule(self, call: Any, result: Any, latency_ms: float,
                        observation: Any) -> None:
         """G126: one executed step -> one `ScheduleManager.record_action`/`report`.
@@ -5907,7 +6019,7 @@ def _default_measured_db(name: str) -> Optional[Path]:
 
 
 def _load_goals(args: argparse.Namespace) -> List[str]:
-    goals: List[str] = list(args.goal or [])
+    raw: List[str] = list(args.goal or [])
     if args.goals_file:
         path = Path(args.goals_file)
         if not path.exists():
@@ -5915,7 +6027,23 @@ def _load_goals(args: argparse.Namespace) -> List[str]:
         for line in path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if line and not line.startswith("#"):
-                goals.append(line)
+                raw.append(line)
+    # Natural-language prompts may carry compound orders ("kill 20 tofu then
+    # sell the loot") or negated clauses ("then don't sell anything"). Split
+    # them into ordered goals and drop forbidden clauses.
+    try:
+        from agent.prompt_engine import parse_goals
+    except Exception:  # noqa: BLE001 - the parser is an enhancement, never a gate
+        return raw
+    goals: List[str] = []
+    for item in raw:
+        try:
+            parsed = parse_goals(item)
+        except Exception:  # noqa: BLE001
+            goals.append(item)
+            continue
+        clauses = [u.text for u in parsed if u.text and not u.negated]
+        goals.extend(clauses or [item])
     return goals
 
 

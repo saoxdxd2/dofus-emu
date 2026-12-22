@@ -149,7 +149,6 @@ namespace DofusFarm.UI
         private readonly LogController _logController;
         private readonly InstanceController _instanceController;
         private readonly FarmController _farmController;
-        private readonly AiController _aiController;
 
         private Panel _headerPanel;
 
@@ -386,8 +385,6 @@ namespace DofusFarm.UI
             _instanceController = new InstanceController(_engine, _webViewBackend, Log);
 
             _farmController = new FarmController(_engine, _activeBackend, Log);
-
-            _aiController = new AiController(_aiPanel, Log, () => _isClosing);
 
             TryStartSingletonSentinel();
 

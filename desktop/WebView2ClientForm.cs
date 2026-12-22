@@ -2237,7 +2237,7 @@ namespace DofusFarm.Engine
                 }
                 if (_formIcon != null)
                 {
-                    try { _formIcon.Dispose(); } catch { }
+                    try { _formIcon.Dispose(); } catch (Exception exIcon) { Debug.WriteLine("[WARN] WebView2ClientForm: " + exIcon.Message); }
                     _formIcon = null;
                 }
             }

@@ -1,0 +1,297 @@
+{
+ "alias_index": {
+  "built_at": "2026-12-06T16:45:50",
+  "by_kind": {
+   "item": 2076,
+   "map": 8,
+   "monster": 722,
+   "npc": 2361
+  },
+  "entities": 5167,
+  "objectives": 16409,
+  "placeholders": 5570,
+  "present": true,
+  "quests": 3973
+ },
+ "catalogue": {
+  "ambiguous_names": [
+   {
+    "monster_ids": [
+     4192,
+     5361
+    ],
+    "name": "aggressive merkaptan"
+   },
+   {
+    "monster_ids": [
+     793,
+     4067
+    ],
+    "name": "al howin gobball"
+   },
+   {
+    "monster_ids": [
+     94,
+     4543
+    ],
+    "name": "alert golden dreggon"
+   },
+   {
+    "monster_ids": [
+     3736,
+     4516,
+     5167
+    ],
+    "name": "amorphid"
+   },
+   {
+    "monster_ids": [
+     500,
+     3106
+    ],
+    "name": "animated gift"
+   },
+   {
+    "monster_ids": [
+     52,
+     246
+    ],
+    "name": "arachnee"
+   },
+   {
+    "monster_ids": [
+     4344,
+     4643,
+     4685
+    ],
+    "name": "arak hai egg"
+   },
+   {
+    "monster_ids": [
+     52,
+     246
+    ],
+    "name": "arakna"
+   },
+   {
+    "monster_ids": [
+     259,
+     2630
+    ],
+    "name": "arakna mayor"
+   },
+   {
+    "monster_ids": [
+     52,
+     246
+    ],
+    "name": "arakne"
+   },
+   {
+    "monster_ids": [
+     259,
+     2630
+    ],
+    "name": "arakne majeure"
+   },
+   {
+    "monster_ids": [
+     3382,
+     4623,
+     5101
+    ],
+    "name": "asteraw"
+   },
+   {
+    "monster_ids": [
+     2866,
+     4589
+    ],
+    "name": "atomystique"
+   },
+   {
+    "monster_ids": [
+     3833,
+     3850,
+     3853
+    ],
+    "name": "auroraire"
+   },
+   {
+    "monster_ids": [
+     3833,
+     3850,
+     3853
+    ],
+    "name": "aurorario"
+   },
+   {
+    "monster_ids": [
+     3833,
+     3850,
+     3853
+    ],
+    "name": "aurour"
+   },
+   {
+    "monster_ids": [
+     4209,
+     4218,
+     4507
+    ],
+    "name": "ayin spyr"
+   },
+   {
+    "monster_ids": [
+     3535,
+     4196,
+     5365
+    ],
+    "name": "barbakle"
+   },
+   {
+    "monster_ids": [
+     1049,
+     4559
+    ],
+    "name": "barbrossa"
+   },
+   {
+    "monster_ids": [
+     3115,
+     3373
+    ],
+    "name": "bearendizer"
+   },
+   {
+    "monster_ids": [
+     453,
+     4279
+    ],
+    "name": "bearman"
+   },
+   {
+    "monster_ids": [
+     4496,
+     4497
+    ],
+    "name": "beelzebug"
+   },
+   {
+    "monster_ids": [
+     149,
+     4521
+    ],
+    "name": "black gobbly"
+   },
+   {
+    "monster_ids": [
+     796,
+     3333
+    ],
+    "name": "black tofu"
+   },
+   {
+    "monster_ids": [
+     600,
+     4549,
+     5115
+    ],
+    "name": "blodz uker"
+   }
+  ],
+  "ambiguous_names_count": 273,
+  "bosses": 215,
+  "missing_grades": [],
+  "missing_grades_count": 0,
+  "missing_levels": [],
+  "missing_levels_count": 0,
+  "missing_names": [],
+  "missing_names_count": 0,
+  "monsters": 2870,
+  "path": "data/cache/monsters_full.json"
+ },
+ "generated_at": "2026-12-22T21:15:07",
+ "knowledge_db": {
+  "bosses": 215,
+  "entities_by_kind": {
+   "achievement": 2781,
+   "area": 69,
+   "item": 21554,
+   "map": 15400,
+   "monster": 2870,
+   "npc": 6472,
+   "quest": 1976,
+   "subarea": 567
+  },
+  "extra_in_db": [],
+  "extra_in_db_count": 0,
+  "missing_in_db": [],
+  "missing_in_db_count": 0,
+  "monsters": 2870,
+  "path": "data/knowledge/dofus_knowledge.sqlite",
+  "present": true,
+  "tables": {
+   "achievement_objectives": 9173,
+   "achievements": 2781,
+   "entities": 51689,
+   "guide_refs": 0,
+   "items": 21554,
+   "meta": 21,
+   "monsters": 2870,
+   "npc_placements": 0,
+   "npcs": 6472,
+   "quest_objectives": 15543,
+   "quest_steps": 2225,
+   "quests": 1976
+  }
+ },
+ "mastery": {
+  "bosses": 215,
+  "bosses_beaten": 0,
+  "bosses_mastered": 0,
+  "catalogue": 2870,
+  "player_level": 23.0,
+  "tiers": {
+   "beaten": 4,
+   "failing": 1,
+   "mastered": 4,
+   "unresolved": 0,
+   "untried": 0
+  },
+  "tracked": 9,
+  "untried": 2861,
+  "updated_at": 1797971777.301079
+ },
+ "prompt_grounding": {
+  "ambiguous_name_instances": 903,
+  "names_checked": 5740,
+  "not_grounded": [
+   "Sac"
+  ],
+  "not_grounded_count": 1,
+  "pipeline_misses": [],
+  "pipeline_misses_count": 0,
+  "pipeline_names_checked": 1227,
+  "resolved_to_another_monster": [],
+  "resolved_to_another_monster_count": 0
+ },
+ "prompt_phrasing": {
+  "failures": [],
+  "generic_failures": [],
+  "generic_probes": 7,
+  "probes": 8
+ },
+ "summary": {
+  "ambiguous_name_instances": 903,
+  "boss_phrasings_ok": 8,
+  "bosses": 215,
+  "bosses_beaten": 0,
+  "bosses_mastered": 0,
+  "generic_boss_asks": 7,
+  "monsters": 2870,
+  "names_checked": 5740,
+  "names_not_grounded": 1,
+  "wrong_monster_resolutions": 0
+ }
+}

@@ -50,6 +50,12 @@ namespace DofusFarm.UI
         public int Steps = 0;
         public string Goals = "";
         public string Order = "";
+        // Per-instance prompts. One shared Goals string meant four clients could
+        // only ever be told the same thing; a client with its own entry here is
+        // driven by that prompt instead, and Goals remains the default for any
+        // instance without one (and for the old single-prompt workflows).
+        public Dictionary<string, string> Prompts =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         // action -> virtual key code. Ints, because Keys.ToString() ordering for
         // modifier combinations ("F12, Control" vs "Control, F12") is not stable
@@ -77,12 +83,13 @@ namespace DofusFarm.UI
             map["send_order"] = (int)Keys.F7;
             map["emergency"] = (int)Keys.F12;
             map["toggle_dry"] = (int)Keys.F8;
+            map["edit_prompt"] = (int)Keys.F9;
             return map;
         }
 
         public static string[] Actions()
         {
-            return new string[] { "start_auto", "stop_all", "send_order", "emergency", "toggle_dry" };
+            return new string[] { "start_auto", "stop_all", "send_order", "edit_prompt", "emergency", "toggle_dry" };
         }
 
         public static string ActionLabel(string action)
@@ -92,10 +99,30 @@ namespace DofusFarm.UI
                 case "start_auto": return "Start / resume the autonomous loop";
                 case "stop_all": return "Stop the loop";
                 case "send_order": return "Send the order in the box";
+                case "edit_prompt": return "Edit the AI prompt";
                 case "emergency": return "Emergency stop (all instances)";
                 case "toggle_dry": return "Toggle dry run";
                 default: return action;
             }
+        }
+
+        /// <summary>The prompt that drives this instance: its own when set, else the shared default.</summary>
+        public string PromptFor(string instanceId)
+        {
+            string own;
+            if (!string.IsNullOrEmpty(instanceId) && Prompts != null
+                && Prompts.TryGetValue(instanceId, out own) && !string.IsNullOrWhiteSpace(own))
+                return own;
+            return Goals ?? "";
+        }
+
+        /// <summary>Set (or clear, with an empty string) this instance's own prompt.</summary>
+        public void SetPrompt(string instanceId, string text)
+        {
+            if (string.IsNullOrEmpty(instanceId)) return;
+            if (Prompts == null) Prompts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(text)) Prompts.Remove(instanceId);
+            else Prompts[instanceId] = text.Trim();
         }
 
         public static void FillShortcutList(ListView list, Dictionary<string, int> bindings)
@@ -156,6 +183,12 @@ namespace DofusFarm.UI
                         default:
                             if (key.StartsWith("shortcut."))
                                 s.Shortcuts[key.Substring(9)] = ParseInt(val, (int)Keys.None);
+                            else if (key.StartsWith("prompt.") && key.Length > 7)
+                            {
+                                string instance = key.Substring(7);
+                                string prompt = Unescape(val);
+                                if (!string.IsNullOrWhiteSpace(prompt)) s.Prompts[instance] = prompt;
+                            }
                             break;
                     }
                 }
@@ -192,7 +225,19 @@ namespace DofusFarm.UI
                 sb.AppendLine("dry=" + (DryRun ? "1" : "0"));
                 sb.AppendLine("goals=" + Escape(Goals));
                 sb.AppendLine("order=" + Escape(Order));
-                sb.AppendLine("# Shortcuts (VK codes: F5=116, F6=117, F7=118, F8=119, F12=123)");
+                if (Prompts != null)
+                {
+                    var names = new List<string>(Prompts.Keys);
+                    names.Sort(StringComparer.OrdinalIgnoreCase);
+                    foreach (string instance in names)
+                    {
+                        if (string.IsNullOrWhiteSpace(instance)) continue;
+                        string prompt = Prompts[instance];
+                        if (string.IsNullOrWhiteSpace(prompt)) continue;
+                        sb.AppendLine("prompt." + instance + "=" + Escape(prompt));
+                    }
+                }
+                sb.AppendLine("# Shortcuts (VK codes: F5=116, F6=117, F7=118, F8=119, F9=120, F12=123)");
                 foreach (KeyValuePair<string, int> kv in Shortcuts)
                     sb.AppendLine("shortcut." + kv.Key + "=" + kv.Value.ToString());
                 File.WriteAllText(PathFor(baseDir), sb.ToString());

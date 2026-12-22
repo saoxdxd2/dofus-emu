@@ -67,7 +67,7 @@ def _class_kit(adapter, gen, class_name, level=150):
               (ROOT / "data" / "game_graph" / "breeds.jsonl").read_text().splitlines() if l.strip()]
     breed = next(b for b in breeds if class_name.lower() in str(b.get("name") or "").lower())
     by_spell = {}
-    for line in (ROOT / "data" / "game_graph" / "spells.jsonl").read_text().splitlines():
+    for line in (ROOT / "data" / "game_graph" / "spells.jsonl").read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         sp = json.loads(line)
@@ -87,7 +87,7 @@ def _class_kit(adapter, gen, class_name, level=150):
         rows.append({"id": sid, "level": 1, "spell_level_id": lv["level_id"],
                      "ap_cost": lv.get("ap_cost"), "min_range": lv.get("min_range"),
                      "range": lv.get("range")})
-    first = json.loads(sorted((ROOT / "data" / "game_graph" / "live_fights").glob("fight_*.json"))[0].read_text())
+    first = json.loads(sorted((ROOT / "data" / "game_graph" / "live_fights").glob("fight_*.json"))[0].read_text(encoding="utf-8"))
     weapon = next((dict(s) for s in first.get("spells") or []
                    if s.get("is_weapon") or s.get("id") == 0), None)
     if weapon is not None and all(r["id"] != 0 for r in rows):
@@ -270,7 +270,8 @@ def main(argv=None) -> int:
     payload = {"classes": results, "failures": failures,
                "method": "mono primary=kit-dominant damage element; "
                          "flat150/cast; boss-slot resists; adds take boss resists"}
-    (out_dir / "ceiling.json").write_text(json.dumps(payload, indent=1))
+    (out_dir / "ceiling.json").write_text(json.dumps(payload, indent=1),
+                                          encoding="utf-8")
     lines = ["| class | kit | nonweap | dpr_th | dpr_cd | worst_ttk |",
              "|---|---|---|---|---|---|"]
     for slug in classes:
@@ -278,7 +279,7 @@ def main(argv=None) -> int:
         lines.append(f"| {slug} | {r['kit']} | {r['non_weapon_dmg_slots']} | "
                      f"{r['repeatable_dpr_folded']} | {r['cooldown_realistic_dpr']} | "
                      f"{r['worst_boss_ttk_rounds']} |")
-    (out_dir / "ceiling.md").write_text("\n".join(lines) + "\n")
+    (out_dir / "ceiling.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"wrote {out_dir / 'ceiling.json'} and ceiling.md")
     if failures:
         print("CEILING GATE FAIL:")

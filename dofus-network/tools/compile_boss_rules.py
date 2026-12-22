@@ -67,7 +67,7 @@ def main() -> int:
     }
     print(json.dumps(report, indent=1))
     if args.json:
-        Path(args.json).write_text(json.dumps(report, indent=1))
+        Path(args.json).write_text(json.dumps(report, indent=1), encoding="utf-8")
     return 1 if problems else 0
 
 

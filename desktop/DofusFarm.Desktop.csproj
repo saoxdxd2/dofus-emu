@@ -87,7 +87,6 @@
     <Compile Include="InstanceController.cs" />
     <Compile Include="FarmController.cs" />
     <Compile Include="LogController.cs" />
-    <Compile Include="AiController.cs" />
     <Compile Include="win32.cs" />
     <Compile Include="Linux/LinuxProgram.cs" />
     <Compile Include="Linux/LinuxClientWindow.cs" />
@@ -143,7 +142,6 @@
     <Compile Include="InstanceController.cs" />
     <Compile Include="FarmController.cs" />
     <Compile Include="LogController.cs" />
-    <Compile Include="AiController.cs" />
     <Compile Include="program.cs" />
     <Compile Include="WebView2Backend.cs" />
     <Compile Include="WebView2ClientForm.cs" />

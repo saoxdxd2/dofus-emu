@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import threading
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -84,6 +85,7 @@ def _farm_target(goal: str) -> Optional[str]:
     return " ".join(words[:3]) or None
 
 
+@lru_cache(maxsize=1024)
 def _goal_mode(goal: str, legacy: bool = False) -> str:
     """Which planner owns this goal.
 
@@ -101,6 +103,20 @@ def _goal_mode(goal: str, legacy: bool = False) -> str:
         return "farm"
     if _RE_GOAL_AUTO_PLAY.search(text):
         return "auto"
+    # Paraphrases the keyword families miss ("could you clear the bouftou?",
+    # "farm bouftouu") route through the prompt understanding engine instead of
+    # falling through to a single-action order.
+    try:
+        from agent.prompt_engine import understand
+        intent = understand(text, allow_llm=False).intent
+        if intent == "auto":
+            return "auto"
+        if intent == "quest":
+            return "quest"
+        if intent == "farm":
+            return "farm"
+    except Exception:  # noqa: BLE001 - routing must not fail on a parser error
+        pass
     return "order"
 
 

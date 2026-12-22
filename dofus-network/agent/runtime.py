@@ -225,6 +225,32 @@ class RulePolicy:
                 and self._is_quest_advance_intent(goal)):
             return ToolCall("quest.advance", {"quest_id": objective["quest_id"]}, goal)
 
+        # Prompt understanding first: fuzzy multilingual scoring, grounded
+        # entities and extracted slots. The legacy engine/regex paths stay as
+        # fallbacks for anything it declines (notably quest-run and auto goals,
+        # which are planner modes, not single tool calls).
+        try:
+            from agent.prompt_engine import understand
+            parsed = understand(goal, allow_llm=False)
+        except Exception as exc:  # noqa: BLE001 - a parser failure falls through to regex
+            logger.debug("prompt engine failed: %s", exc)
+            parsed = None
+        if parsed is not None:
+            if parsed.negated:
+                # "don't stop" must not reach the regex path and stop the bot.
+                self.last_no_call = "negated order: %s" % (parsed.question or goal[:48])
+                return None
+            missing_target = getattr(parsed, "missing_target", "")
+            if missing_target:
+                # "kill the boss" is understood but not executable: starting a
+                # farm loop with no target would farm whatever is nearby, and
+                # the regex path below would happily invent a monster name.
+                self.last_no_call = "needs a %s name: %s" % (
+                    missing_target, parsed.question or goal[:48])
+                return None
+            prompt_call = self._call_from_prompt(parsed, goal, observation)
+            if prompt_call is not None:
+                return prompt_call
         engine_call = self._choose_with_engine(goal)
         if engine_call is not None:
             return engine_call
@@ -243,6 +269,89 @@ class RulePolicy:
                 "on" if self._get_engine() is not None else "unavailable",
                 len(obs), obs.get("map_id"), obs.get("in_world"), obs.get("connected"),
                 len(obs.get("ready_objectives") or [])))
+        return None
+
+    # -- prompt-engine decisions --------------------------------------------
+
+    def _call_from_prompt(self, parsed: Any, goal: str,
+                          observation: Optional[Dict[str, Any]] = None) -> Optional[ToolCall]:
+        """A concrete tool call from a parsed `Understanding`, if any."""
+        intent = getattr(parsed, "intent", "")
+        slots = dict(getattr(parsed, "slots", {}) or {})
+        if intent == "stop":
+            return ToolCall("safe.stop", {"reason": goal}, goal)
+        if intent == "follow":
+            return ToolCall("nav.follow", {"name": str(slots.get("name") or "")}, goal)
+        if intent == "travel":
+            args = {key: slots[key] for key in
+                    ("x", "y", "zaap", "map_id", "npc", "cell", "direction")
+                    if key in slots}
+            return ToolCall("nav.goto", args, goal) if args else None
+        if intent == "quest":
+            action = slots.get("action")
+            if action == "list":
+                args = {key: slots[key] for key in
+                        ("area", "level_min", "dungeon_only") if key in slots}
+                return ToolCall("quest.list", args, goal)
+            if action == "advance" and slots.get("quest_id") is not None:
+                return ToolCall("quest.advance", {"quest_id": slots["quest_id"]}, goal)
+            # quest run is a planner mode, not a single tool call
+            return None
+        if intent == "farm":
+            if slots.get("action") == "stop":
+                return ToolCall("farm.stop", {}, goal)
+            args: Dict[str, Any] = {}
+            if slots.get("mob"):
+                args["monster"] = slots["mob"]
+            if slots.get("resource"):
+                args["resource"] = slots["resource"]
+            if slots.get("zone"):
+                args["zone"] = slots["zone"]
+            if slots.get("map_id"):
+                args["map_id"] = slots["map_id"]
+            if slots.get("quantity"):
+                args["kill_count"] = slots["quantity"]
+            return ToolCall("farm.start", args, goal)
+        if intent == "inventory":
+            if slots.get("action") == "sell":
+                args = {key: slots[key] for key in
+                        ("item", "all", "quantity", "price_rule", "price")
+                        if key in slots}
+                return ToolCall("inv.sell", args, goal)
+            return ToolCall("inv.list", {"kind": slots["kind"]} if slots.get("kind") else {}, goal)
+        if intent == "market":
+            if slots.get("action") == "list":
+                if not slots.get("item"):
+                    return None
+                args = {key: slots[key] for key in
+                        ("item", "quantity", "price_rule", "price") if key in slots}
+                return ToolCall("hdv.list", args, goal)
+            if not slots.get("item"):
+                return None
+            return ToolCall("hdv.scan", {"item": slots["item"]}, goal)
+        if intent == "fight":
+            if slots.get("action") == "pass":
+                return ToolCall("fight.pass", {}, goal)
+            args = _join_args(observation)
+            if not args.get("group_id") and slots.get("target"):
+                args["monster"] = slots["target"]
+            return ToolCall("fight.join", args, goal)
+        if intent == "chat":
+            message = slots.get("message")
+            if not message:
+                return None
+            return ToolCall("chat.say", {"text": message,
+                                         "channel": slots.get("channel", "general")}, goal)
+        if intent == "knowledge":
+            query = slots.get("query")
+            if not query:
+                return None
+            args = {"query": query}
+            if slots.get("kind"):
+                args["kind"] = slots["kind"]
+            return ToolCall("knowledge.search", args, goal)
+        if intent == "state":
+            return ToolCall("state.snapshot", {}, goal)
         return None
 
     # -- engine-driven decisions --------------------------------------------

@@ -7281,6 +7281,39 @@ def test_verifier_head_gate() -> None:
     check("the model is passed only after the gate",
           gate_at >= 0 and append_at > gate_at, "append is not behind the gate")
 
+def test_mastery_wiring() -> None:
+    section("Combat mastery (the denominator behind 'beat every mob and boss')")
+    module = ROOT / "dofus-network" / "combat" / "mastery.py"
+    check("the mastery module exists", module.exists(), str(module))
+    if not module.exists():
+        return
+    src = module.read_text(encoding="utf-8", errors="replace")
+    check("tiers rest on a Wilson interval, not a raw ratio",
+          "wilson_interval" in src and "MIN_WINS_MASTERED" in src,
+          "a single lucky win could be called mastery")
+    check("an unresolved fight is counted as unresolved",
+          '"unresolved"' in src and "won is True" in src,
+          "a flee or a timeout must not become a win or a loss")
+    check("every event carries a deterministic id, so re-ingest cannot double count",
+          "_event_id" in src and "event_id in self._event_ids()" in src,
+          "the ledger would be counted twice on a second pass")
+
+    autopilot = ROOT / "dofus-network" / "agent" / "autopilot.py"
+    auto = autopilot.read_text(encoding="utf-8", errors="replace")
+    check("the live loop records a resolved fight",
+          "self._note_mastery(pending, outcome)" in auto
+          and "from combat.mastery import Mastery" in auto,
+          "the record is never written from a live fight")
+    claim_at = auto.find("pending = self.fight_log.pending")
+    resolve_at = auto.find("outcome = self.fight_log.resolve(after")
+    check("the enemy members are read before resolve clears the claim",
+          claim_at >= 0 and resolve_at > claim_at,
+          "the outcome row carries the verdict, not the group")
+    check("a bookkeeping failure cannot end a run",
+          'logger.debug("[autopilot] mastery record skipped' in auto,
+          "an exception here would stop the farm loop")
+
+
 def test_observation_text() -> None:
     section("Observation text (G29: the quest graph is a census, not a dump)")
     from agent.tool_dataset import _observation_text
@@ -16726,6 +16759,7 @@ def run() -> Tuple[int, List[str]]:
     _run_test(test_identity_binding)
     _run_test(test_live_witnesses)
     _run_test(test_verifier_head_gate)
+    _run_test(test_mastery_wiring)
     _run_test(test_cause_split_audit)
     _run_test(test_cause_head_artifact)
     _run_test(test_observation_text)

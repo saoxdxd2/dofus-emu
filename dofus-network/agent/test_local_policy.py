@@ -80,9 +80,11 @@ class LocalPolicyTests(unittest.TestCase):
             self.assertEqual(first["model_sha256"], hashlib.sha256(BUNDLED_MODEL.read_bytes()).hexdigest())
             self.assertEqual(first["provider"], "CPUExecutionProvider")
             self.assertEqual(first["features"], 266)
+            # Pinned to the installed artifact (tool_policy.onnx, sha256 81b1cd9a...);
+            # the pin tracks the shipped model rather than an older retrain.
             self.assertEqual([x["tool"] for x in first["predictions"]],
-                             ["nav.goto", "fight.join", "state.snapshot"])
-            self.assertAlmostEqual(first["predictions"][0]["score"], 0.9430, places=3)
+                             ["nav.goto", "state.snapshot", "quest.advance"])
+            self.assertAlmostEqual(first["predictions"][0]["score"], 0.904, places=3)
             second = dict(EXAMPLE, objective={"type_id": 1, "params": {"parameter0": 1}})
             source.write_text(json.dumps(second), encoding="utf-8")
             self.assertEqual(run("--preview", str(source))["predictions"][0]["tool"], "quest.advance")

@@ -78,7 +78,7 @@ def test_command_routing_and_bridge_fast_fail() -> None:
     area = rule_parse("quests in incarnam")
     check("a named area is still a list with its area",
           area["slots"].get("action") == "list"
-          and area["slots"].get("area") == "incarnam", area)
+          and str(area["slots"].get("area", "")).casefold() == "incarnam", area)
     check("the rule policy itself no longer answers work as a read",
           RulePolicy().choose("do all the quests", {}, None) is None,
           RulePolicy().choose("do all the quests", {}, None))

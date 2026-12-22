@@ -387,7 +387,7 @@ def main():
                                               and not f["head_on_head_scripted_win"]
                                               and not f["variations_that_win"])}
     report["summary"] = summary
-    Path(args.out).write_text(json.dumps(report, indent=1))
+    Path(args.out).write_text(json.dumps(report, indent=1), encoding="utf-8")
     print(json.dumps(summary, indent=1))
     print(f"wrote {args.out}")
 

@@ -174,7 +174,10 @@ class LearningServicesTests(unittest.TestCase):
                 patch("agent.jsonio.utf8_console"):
             with self.assertRaisesRegex(RuntimeError, "test failure"):
                 autopilot.main(["--goal", "test", "--instance", "cli", "--dry-run", "--no-memory"])
-        saved = json.loads((self.root / "posteriors.json").read_text(encoding="utf-8"))
+        # CLI children isolate mutable learning per instance (autopilot.main:
+        # isolate_experience=True), so the named child's snapshot lives under
+        # experience/<instance>/ while the ledger stays at the root.
+        saved = json.loads((self.root / "experience" / "cli" / "posteriors.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["events_seen"], 1)
         self.assertTrue((self.root / "objectives.cli.json").exists())
 

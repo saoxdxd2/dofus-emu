@@ -116,11 +116,26 @@ def _rule_policy() -> Any:
 
 
 def rule_parse(text: str) -> Dict[str, Any]:
-    """The rule/engine baseline in the command schema."""
+    """The rule/engine baseline in the command schema.
+
+    The hybrid prompt engine (`agent.prompt_engine`) runs first: fuzzy
+    multilingual cue scoring, entity grounding, per-intent slot extraction and
+    negation handling. The legacy engine/regex policy stays as a fallback so a
+    phrasing the new engine declines still gets its old answer.
+    """
     text = (text or "").strip()
     lang = _lang(text)
     if not text:
         return {"text": "", "lang": lang, "intent": "auto", "slots": {}, "source": "rule", "confidence": 1.0}
+    try:
+        from agent.prompt_engine import understand
+        parsed = understand(text, allow_llm=False, source="rule").to_command()
+        if parsed.get("intent") and parsed["intent"] != "unknown":
+            if lang != "auto":
+                parsed["lang"] = lang
+            return parsed
+    except Exception as exc:      # noqa: BLE001 - a broken parser must not lose the goal
+        logger.debug("[commands] prompt engine failed, legacy rules: %s", exc)
     try:
         call = _rule_policy().choose(text, {}, None)
     except Exception:      # noqa: BLE001 - a broken engine must not lose the goal
@@ -131,6 +146,17 @@ def rule_parse(text: str) -> Dict[str, Any]:
     defaults = {"auto": ("auto", {}, 0.7), "quest": ("quest", {"action": "run"}, 0.6), "farm": ("farm", {"action": "start"}, 0.6)}
     intent, slots, confidence = defaults.get(mode, ("unknown", {}, 0.0))
     return {"text": text, "lang": lang, "intent": intent, "slots": dict(slots), "source": "rule", "confidence": confidence}
+
+
+def _fallback_parse(text: str) -> Dict[str, Any]:
+    """Deterministic rules, or the optional LLM-assisted understanding when configured."""
+    if (os.environ.get("DOFUS_PROMPT_LLM_URL") or os.environ.get("DOFUS_LLM_URL") or "").strip():
+        try:
+            from agent.prompt_engine import understand
+            return understand(text, allow_llm=True, source="rule").to_command()
+        except Exception as exc:      # noqa: BLE001 - fall back to the offline rules
+            logger.debug("[commands] LLM understanding failed, offline rules: %s", exc)
+    return rule_parse(text)
 
 
 def _valid_prediction(prediction: Any) -> Optional[Dict[str, Any]]:
@@ -183,7 +209,7 @@ def parse_command(text: str, model: Any = None, threshold: float = 0.55) -> Dict
         except Exception:      # noqa: BLE001 - a broken model falls back
             prediction = None
         if prediction is None or (ambient and not model_enabled()):
-            return rule_parse(text)
+            return _fallback_parse(text)
         if prediction["confidence"] >= threshold:
             slots = prediction["slots"]
             tool = intent_tool(prediction["intent"], slots.get("action"))
@@ -194,4 +220,4 @@ def parse_command(text: str, model: Any = None, threshold: float = 0.55) -> Dict
                 except Exception as exc:
                     logger.debug("[commands] Slot grounding failed, using fallback slots: %s", exc)
             return {"text": text, "lang": _lang(text), "intent": prediction["intent"], "slots": slots, "source": "model", "confidence": prediction["confidence"]}
-    return rule_parse(text)
+    return _fallback_parse(text)

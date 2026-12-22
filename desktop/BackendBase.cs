@@ -43,7 +43,7 @@ namespace DofusFarm.Engine
 
         protected virtual void Log(string msg)
         {
-            try { OnLog?.Invoke(msg); } catch { }
+            try { OnLog?.Invoke(msg); } catch (Exception ex) { Debug.WriteLine("[WARN] BackendBase: " + ex.Message); }
         }
 
         protected void SetState(string instanceId, ClientInstanceState newState)
@@ -57,7 +57,7 @@ namespace DofusFarm.Engine
             var handler = OnAiRequest;
             if (handler != null)
             {
-                try { handler.Invoke(instanceId, action); } catch { }
+                try { handler.Invoke(instanceId, action); } catch (Exception ex) { Debug.WriteLine("[WARN] BackendBase: " + ex.Message); }
                 return true;
             }
             return false;

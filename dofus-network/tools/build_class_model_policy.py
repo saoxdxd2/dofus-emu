@@ -56,13 +56,14 @@ def main():
     args = ap.parse_args()
     classes = {}
     for path in sorted(glob.glob(args.reports)):
-        report = json.loads(Path(path).read_text())
+        report = json.loads(Path(path).read_text(encoding="utf-8"))
         slug = Path(path).stem.replace("v2compare_", "").replace("compare_", "")
         classes[slug] = decision(report)
         classes[slug]["boards"] = report.get("boards_path")
     payload = {"version": 1, "metric": "paired win-rate gap vs generalist, fresh-seed boards",
                "veto_rule": "ci95_upper < 0 or gap < -0.05", "classes": classes}
-    Path(args.out).write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n")
+    Path(args.out).write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n",
+                              encoding="utf-8")
     for slug, row in sorted(classes.items()):
         print(f"{slug:14s} {row['serve']:11s} {row['reason']}")
     print(f"wrote {args.out} ({len(classes)} classes)")
