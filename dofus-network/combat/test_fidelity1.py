@@ -7,13 +7,10 @@
     bypassed. Boards carrying spec `level` get the formula + chain
     train-pushes; boards without it keep the legacy flat-50 slide bit
     for bit (pinned at the end of the collision class).
-(C) Timed shields expire per grant (w52-healshield): duration from
-    `spell_buff_duration` (else `spell_duration`); each grant ticks
-    at its SOURCE's turn start (script.js:60086, :60753-64) and
-    expiry subtracts the grant's own delta (:61361-64). The scalar
-    `shield_rounds` mirror keeps its old holder-acted tick for
-    resumed-state compatibility but drives no pool when grant state
-    is carried; -1 permanent persists; no duration source (or a
+(C) Timed shields expire: `shield_rounds` arms from
+    `spell_buff_duration` (else `spell_duration`), ticks at the
+    holder's acted boundary like the buff pools, expiry zeroes the
+    remaining pool; -1 permanent persists; no duration source (or a
     0/no-duration row) keeps the never-expire legacy pool.
 (D) AP/MP buffs move CURRENT ap/mp immediately at cast (client
     script.js:61395-99), clamped >= 0, while `ap_mod`/`mp_mod` still
@@ -166,10 +163,8 @@ class GridCollisionFormulaTests(unittest.TestCase):
         self.assertEqual(934.0, float(np.asarray(state["hp"])[0, 1]))
         self.assertEqual(50.0, float(np.asarray(state["shield"])[0, 1]),
                          "formula collision must bypass the shield pool")
-        # Erosion books the full formula amount (pre-shield nominal),
-        # floored per hit (w52-fix-pricing booking at base 2591573):
-        # floor(66 * 10/100) = 6, not the float 6.6.
-        self.assertAlmostEqual(6.0, float(np.asarray(
+        # Erosion books the full formula amount (pre-shield nominal).
+        self.assertAlmostEqual(6.6, float(np.asarray(
             state["erosion_total"])[0, 1]), places=5)
 
     def test_chain_push_halves_secondary_victim(self):
@@ -317,15 +312,10 @@ PASS = SH_CFG.spells
 
 
 class ShieldExpiryTests(unittest.TestCase):
-    def test_timed_shield_expires_at_source_turn_start(self):
-        # Duration 2 via spell_buff_duration, self-shield (source =
-        # holder). w52-healshield per-grant expiry: the grant ticks at
-        # the SOURCE's turn start (script.js:60086, :60753-64) -- in
-        # team steps the flips INTO the holder's team (enemy-step
-        # closes) -- spending 2->1 at the first, 1->0 (its own 30
-        # subtracted) at the second. The legacy `shield_rounds`
-        # mirror still ticks holder-acted (2->1 at the cast turn's
-        # close, ->0 at the holder's next close) but drives no pool.
+    def test_timed_shield_expires_at_holder_boundary(self):
+        # Duration 2 via spell_buff_duration: armed 2 on the caster's
+        # turn, spent 1 at that turn's acted boundary, spent out (and
+        # the remaining pool zeroed) at the holder's NEXT turn close.
         extra = {"spell_buff_duration": [[[0.0, 2.0], [0.0, 2.0]]]}
         spec, tables = shield_board(extra=extra)
         state = initial_state(spec, tables, SH_CFG)
@@ -335,22 +325,16 @@ class ShieldExpiryTests(unittest.TestCase):
         self.assertEqual([1.0, 0.0], row(state, "shield_rounds"))
         state = step(state, s_acts(PASS, 0), tables, SH_CFG)  # enemy pass
         self.assertEqual([30.0, 0.0], row(state, "shield"),
-                         "first source turn start spends grant round 1")
+                         "enemy boundary must not tick the holder timer")
         self.assertEqual([1.0, 0.0], row(state, "shield_rounds"))
         state = step(state, s_acts(PASS, 0), tables, SH_CFG)  # holder pass
-        self.assertEqual([30.0, 0.0], row(state, "shield"),
-                         "holder close flips to the enemy: no source tick")
-        self.assertEqual([0.0, 0.0], row(state, "shield_rounds"))
-        state = step(state, s_acts(PASS, 0), tables, SH_CFG)  # enemy pass
         self.assertEqual([0.0, 0.0], row(state, "shield"),
-                         "second source turn start expires the grant")
+                         "timed shield must expire at the holder close")
         self.assertEqual([0.0, 0.0], row(state, "shield_rounds"))
 
     def test_spell_duration_fallback_arms_timer(self):
         # No buff-duration table: spell_duration on the shield row (2)
-        # arms the same grant (w52-healshield: expires at the second
-        # source turn start, the flip closing the second enemy step
-        # in this script -- see test_timed_shield_expires_at_source_turn_start).
+        # arms the same timer.
         extra = {"spell_duration": [[[0.0, 2.0], [0.0, 2.0]]]}
         spec, tables = shield_board(extra=extra)
         state = initial_state(spec, tables, SH_CFG)
@@ -358,9 +342,6 @@ class ShieldExpiryTests(unittest.TestCase):
         state = step(state, s_acts(1, 0), tables, SH_CFG)
         self.assertEqual([1.0, 0.0], row(state, "shield_rounds"))
         state = step(state, s_acts(PASS, 0), tables, SH_CFG)
-        state = step(state, s_acts(PASS, 0), tables, SH_CFG)
-        self.assertEqual([30.0, 0.0], row(state, "shield"),
-                         "one source tick spent; grant still live")
         state = step(state, s_acts(PASS, 0), tables, SH_CFG)
         self.assertEqual([0.0, 0.0], row(state, "shield"))
 
@@ -399,30 +380,22 @@ class ShieldExpiryTests(unittest.TestCase):
         state = step(state, s_acts(PASS, 0), tables, SH_CFG)
         self.assertEqual([30.0, 0.0], row(state, "shield"))
 
-    def test_sequential_twin_expires_at_source_turn_start(self):
+    def test_sequential_twin_expires_at_flip_close(self):
         cfg = replace(SH_CFG, sequential_casts=True)
         extra = {"spell_buff_duration": [[[0.0, 2.0], [0.0, 2.0]]]}
         spec, tables = shield_board(extra=extra, cfg=cfg)
         state = initial_state(spec, tables, cfg)
         # Player shields: the cost-12 cast empties AP, auto-done flips
-        # the turn in the same micro-step to the enemy (mirror rounds
-        # 2 -> 1 on the holder-close flip; the grant itself ticks only
-        # at the SOURCE's turn starts, script.js:60753-64).
+        # the turn in the same micro-step (rounds 2 -> 1 at that flip).
         state = step(state, s_acts(1, 0), tables, cfg)
         self.assertEqual([30.0, 0.0], row(state, "shield"))
         self.assertEqual([1.0, 0.0], row(state, "shield_rounds"))
-        # Enemy pass flips back to the player: source turn start #1,
-        # grant rounds 2 -> 1, shield stands (mirror unmoved).
+        # Enemy pass flips back (no holder tick on the enemy boundary).
         state = step(state, s_acts(PASS, 0), tables, cfg)
         self.assertEqual([30.0, 0.0], row(state, "shield"))
         self.assertEqual([1.0, 0.0], row(state, "shield_rounds"))
-        # Player pass flips to the enemy: mirror spends out, but no
-        # source turn start -- the grant still stands.
-        state = step(state, s_acts(PASS, 0), tables, cfg)
-        self.assertEqual([30.0, 0.0], row(state, "shield"))
-        self.assertEqual([0.0, 0.0], row(state, "shield_rounds"))
-        # Enemy pass flips back: source turn start #2 expires the
-        # grant by its own delta.
+        # Player pass closes the holder turn: rounds spend out, the
+        # remaining pool expires at that flip.
         state = step(state, s_acts(PASS, 0), tables, cfg)
         self.assertEqual([0.0, 0.0], row(state, "shield"))
         self.assertEqual([0.0, 0.0], row(state, "shield_rounds"))

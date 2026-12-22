@@ -378,54 +378,6 @@ def _token_policy_logits(params, toks, state, cfg):
         dest_cell=bool(getattr(cfg, "dest_cell", False)), mover_idx=mover)
 
 
-def _observe_shapes(state, tables, cfg):
-    """`(obs_shape, glob_shape, amask_shape)` `observe` would emit for
-    this state/tables/cfg -- shape metadata only, no tensor computed.
-
-    Mirrors `env.observe`'s presence-gated widths exactly (w52-perf):
-    actor block 7 + power feats (1 scalar, or `power.shape[2]` for a
-    per-element vector board) + 5 resists, + `len(RULE_KINDS)+2` on a
-    rule board; spell block 9, +5 with the full mech table set, +3
-    with the full summon table set, times the corpus spell axis;
-    +5 own-cell block iff the state carries the `cell_obs` marker.
-    Global vector 9, +4 pool block iff `pool_hp` in state, +4 rule
-    block on a rule board. `blind` zeroes values, never widths, so it
-    does not enter. Pinned against live `observe` shapes in
-    `test_w52_perf.py` so env width changes fail loudly here."""
-    batch, n = state["team"].shape
-    power_w = int(state["power"].shape[2]) if state["power"].ndim == 3 else 1
-    base = 7 + power_w + 5
-    has_rules = "rule_kind" in state
-    if has_rules:
-        base += len(RULE_KINDS) + 2
-    f_dim = 9
-    if all(key in tables for key in MECH_TABLES):
-        f_dim += 5
-    if all(key in tables for key in SUMMON_TABLES):
-        f_dim += 3
-    obs_w = base + int(tables["spell_ap"].shape[2]) * f_dim
-    if "cell_obs" in state:
-        obs_w += 5
-    glob_w = 9 + (4 if "pool_hp" in state else 0) + (4 if has_rules else 0)
-    return (batch, n, obs_w), (batch, glob_w), tuple(state["alive"].shape)
-
-
-def _zero_observe(state, tables, cfg):
-    """Zero `observe` twin at the live shapes (`_observe_shapes`).
-
-    Token-mode rollouts store this in place of the real legacy
-    observation: the token loss recomputes policy/value from `tok_*`
-    only (`make_loss` -> `model2.tokens_from_batch`), so the legacy
-    obs/glob/amask values are dead in token mode -- but their shapes
-    are load-bearing downstream (`prepare_batch` flattening and the
-    train loop's `batch["obs"].shape[0]` row counts), which is why
-    the placeholder keeps the exact widths instead of shrinking."""
-    obs_shape, glob_shape, amask_shape = _observe_shapes(state, tables, cfg)
-    return (jnp.zeros(obs_shape, dtype=jnp.float32),
-            jnp.zeros(glob_shape, dtype=jnp.float32),
-            jnp.zeros(amask_shape, dtype=bool))
-
-
 def _inject_token_static_tables(tables, spec, data_path):
     """Host-side token statics for one corpus, injected into `tables`
     (the `emp_has_kit` pattern; every array leads with the board axis,
@@ -722,17 +674,8 @@ def _segment_win_rates(seg_winner, seg_end, board_mask=None):
     `(None, None, None)` when the selection finished no segment,
     mirroring `_win_rate` on an empty mask.
     """
-    return _segment_win_rates_np(
-        np.asarray(seg_winner), np.asarray(seg_end), board_mask)
-
-
-def _segment_win_rates_np(sw, se, board_mask=None):
-    """Numpy core of `_segment_win_rates` for host-resident stamps.
-
-    The train loop transfers `seg_winner`/`seg_end` once per iteration
-    and scores the overall + subgroup rates from the same numpy arrays
-    (w52-perf: previously every subgroup call re-transferred both
-    arrays). Same arithmetic on the same values -- bit-identical."""
+    sw = np.asarray(seg_winner)
+    se = np.asarray(seg_end)
     if sw.ndim == 3:  # pmap [D, T, B] -> boards [D*B, T]
         sw_b = np.transpose(sw, (0, 2, 1)).reshape(-1, sw.shape[1])
         se_b = np.transpose(se, (0, 2, 1)).reshape(-1, se.shape[1])
@@ -1468,45 +1411,6 @@ def _slice_pmap_minibatch(batch: Dict[str, Any], start: int,
     return {k: v[:, start:start + per_device] for k, v in batch.items()}
 
 
-def _gather_pmap_minibatch(batch: Dict[str, Any], idx) -> Dict[str, Any]:
-    """Rows `idx` of each device's slice of a pmap batch (axis 1).
-
-    `idx` is one epoch-permutation slice `perm[start:start+width]`;
-    gathering it here replaces the train loop's whole-batch
-    `_permute_pmap_batch` copy + slice copy with a single per-step
-    gather of exactly the step's rows (w52-perf). Same rows, same
-    order: `_slice_pmap_minibatch(_permute_pmap_batch(b, p), s, w)`
-    is `{k: v[:, p[s:s+w]]}` by definition."""
-    return {k: v[:, idx] for k, v in batch.items()}
-
-
-def _gather_batch_rows(batch: Dict[str, Any], idx) -> Dict[str, Any]:
-    """Per-row leaves of a single-device batch gathered by `idx` (axis 0).
-
-    Row/non-row detection mirrors `_slice_single_minibatch`: leaves
-    whose leading axis is the per-row axis (`valid`/`obs` shape[0])
-    are gathered, 0-d scalars and non-row leaves pass through
-    untouched. Replaces the train loop's whole-batch permute copy:
-    gathering `perm[start:start+width]` per step touches each row
-    once per epoch instead of permute-copy + slice-copy (w52-perf);
-    the gathered rows are byte-identical to slicing the permuted
-    batch."""
-    row_count = None
-    for key in ("valid", "obs"):
-        if key in batch and jnp.asarray(batch[key]).ndim >= 1:
-            row_count = int(jnp.asarray(batch[key]).shape[0])
-            break
-    out: Dict[str, Any] = {}
-    for key, value in batch.items():
-        arr = jnp.asarray(value)
-        if arr.ndim == 0 or (row_count is not None
-                             and int(arr.shape[0]) != row_count):
-            out[key] = arr
-            continue
-        out[key] = arr[idx]
-    return out
-
-
 def _slice_single_minibatch(batch: Dict[str, Any], start: int, width: int,
                             pad_tail: bool = False) -> Dict[str, Any]:
     """Rows `[start:start+width]` of a single-device batch, tail-padded on request.
@@ -1834,22 +1738,6 @@ def _phi_from_state(state, cfg: Config):
     trajectory at that shape."""
     phi0, _ = _potentials_from_components(_phi_components_from_state(state, cfg))
     return jnp.where(state["done"], jnp.float32(0.0), phi0).astype(jnp.float32)
-
-
-def _phi_and_components(state, cfg: Config):
-    """`(phi, phi_comp)` collector stamps from ONE components compute.
-
-    The rollout bodies stamp both; `_phi_from_state` internally
-    recomputes the components `_phi_components_from_state` stamps, so
-    calling both per micro-step paid the pooled-or-dead `[B, N]` work
-    twice (w52-perf). Deriving phi from the stamped components via
-    `_potentials_from_components` is the identical expression
-    `_phi_from_state` evaluates (same done-row zeroing), so the
-    stamps are bit-identical."""
-    comp = _phi_components_from_state(state, cfg)
-    phi0, _ = _potentials_from_components(comp)
-    phi = jnp.where(state["done"], jnp.float32(0.0), phi0).astype(jnp.float32)
-    return phi, comp
 
 
 def _stamp_final(out, state, cfg: Config):
@@ -2228,20 +2116,13 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
         def body(carry, _):
             state, key = carry
             k1, k2 = jax.random.split(key)
+            obs, glob, amask = observe(state, tables, cfg, blind=blind)
             masks = action_masks(state, tables, cfg)
             toks = None
             if token_model:
-                # w52-perf: the token loss reads only `tok_*`
-                # (`make_loss` -> `model2.tokens_from_batch`), so the
-                # legacy observe is dead compute + dead storage in
-                # token mode. Stamp the zero twin at the live shapes
-                # (row-count/shape consumers downstream unchanged);
-                # legacy mode below keeps the real observe untouched.
-                obs, glob, amask = _zero_observe(state, tables, cfg)
                 toks = token_builder.build_tokens_from_state(state, tables, cfg)
                 logits = _token_policy_logits(params, toks, state, cfg)
             else:
-                obs, glob, amask = observe(state, tables, cfg, blind=blind)
                 logits = _policy_logits(params, obs, glob, amask, state, cfg)
             acts = sample_actions(k1, logits, masks, cfg)
             policy_logp = acts["logp"]
@@ -2271,10 +2152,6 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
                     acts = {**acts, "dest": jnp.where(
                         use_other[:, None], _other_dest, _policy_dest)}
                 own = ~use_other
-            # One components compute for both stamps (w52-perf; the
-            # phi stamp remains computed flag-off too -- trajectories
-            # carry the keys unconditionally, see test_padback pins).
-            _phi, _phi_comp = _phi_and_components(state, cfg)
             out = {
                 "obs": obs, "glob": glob, "amask": amask,
                 "move": acts["move"], "spell": acts["spell"],
@@ -2284,8 +2161,8 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
                 # from hp/max_hp/erosion_total in this same state; 0 on
                 # done rows. `prepare_batch` consumes it only under the
                 # --pbrs flag and never flattens it into the loss batch.
-                "phi": _phi,
-                "phi_comp": _phi_comp,
+                "phi": _phi_from_state(state, cfg),
+                "phi_comp": _phi_components_from_state(state, cfg),
                 "done_before": state["done"], "learned": own,
                 "move_mask": masks["move"], "spell_mask": masks["spell"],
                 "target_mask": masks["target"], "actor_mask": masks["actor"],
@@ -2444,30 +2321,24 @@ def make_rollout(cfg: Config, length: int, opponent: str = "self", blind: tuple 
             # pre-step). done_before is always False on learned rows by
             # construction (post-prefix, post-reset carry); terminal-only
             # rows stamp the pre-reset done=True.
+            obs, glob, amask = observe(state_row, tables, cfg, blind=blind)
             masks = action_masks(state_row, tables, cfg)
             toks = None
             if token_model:
-                # w52-perf: zero legacy twin in token mode, exactly as
-                # the legacy body (token loss reads `tok_*` only; the
-                # placeholder keeps the compacted batch's shapes).
-                obs, glob, amask = _zero_observe(state_row, tables, cfg)
                 toks = token_builder.build_tokens_from_state(
                     state_row, tables, cfg)
                 logits = _token_policy_logits(params, toks, state_row, cfg)
             else:
-                obs, glob, amask = observe(state_row, tables, cfg,
-                                           blind=blind)
                 logits = _policy_logits(params, obs, glob, amask,
                                         state_row, cfg)
             acts = sample_actions(k1, logits, masks, cfg)
-            _phi, _phi_comp = _phi_and_components(state_row, cfg)
             out = {
                 "obs": obs, "glob": glob, "amask": amask,
                 "move": acts["move"], "spell": acts["spell"],
                 "target": acts["target"], "logp": acts["logp"],
                 "value": logits["value"], "team": state_row["acting_team"],
-                "phi": _phi,
-                "phi_comp": _phi_comp,
+                "phi": _phi_from_state(state_row, cfg),
+                "phi_comp": _phi_components_from_state(state_row, cfg),
                 "done_before": jnp.where(prefix_terminal, True,
                                          state_row["done"]),
                 "learned": ~prefix_terminal & ~(enemy_row),
@@ -2807,6 +2678,7 @@ def _make_eval_body_fn(cfg: Config, opponent: str, player: str, blind: tuple,
         def body(carry, _):
             state, key = carry
             k1, k2 = jax.random.split(key)
+            obs, glob, amask = observe(state, tables, cfg, blind=blind)
             masks = action_masks(state, tables, cfg)
             if player == "random":
                 chosen = sample_random_actions(k1, masks, cfg)
@@ -2815,13 +2687,6 @@ def _make_eval_body_fn(cfg: Config, opponent: str, player: str, blind: tuple,
                     toks = token_builder.build_tokens_from_state(state, tables, cfg)
                     logits = _token_policy_logits(params, toks, state, cfg)
                 else:
-                    # w52-perf: observe only on the one branch that
-                    # reads it (legacy learned/greedy) -- the random
-                    # and token branches above never consumed obs,
-                    # and observe is pure (no RNG), so deferring it
-                    # cannot move any action.
-                    obs, glob, amask = observe(state, tables, cfg,
-                                               blind=blind)
                     logits = _policy_logits(params, obs, glob, amask, state, cfg)
                 _use_dest = (bool(getattr(cfg, "dest_cell", False))
                              and "dest" in masks and "dest" in logits)
@@ -3713,16 +3578,11 @@ def make_grad_step(loss_fn):
 
 
 def _cast_rate(traj: Dict[str, jax.Array], cfg: Config) -> float:
-    # w52-perf: reduce on device, transfer two count scalars in one
-    # sync. The old form pulled the full [T, B, N] spell + actor_mask
-    # trajectory to the host (~31MB/iter at ENTRY shape) just to sum
-    # them. Integer sums are exact, so the returned rate is identical.
-    actor = jnp.asarray(traj["actor_mask"]).astype(bool)
-    hit = (jnp.asarray(traj["spell"]) < cfg.spells) & actor
-    vals = np.asarray(jnp.stack([jnp.sum(hit), jnp.sum(actor)]))
-    if int(vals[1]) == 0:
+    spell = np.asarray(traj["spell"]).reshape(-1)
+    actor = np.asarray(traj["actor_mask"]).reshape(-1)
+    if actor.sum() == 0:
         return 0.0
-    return float(int(vals[0]) / int(vals[1]))
+    return float(((spell < cfg.spells) & actor).sum() / actor.sum())
 
 
 def train(args: argparse.Namespace) -> Dict[str, Any]:
@@ -3813,24 +3673,6 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             tables["emp_has_kit"] = jnp.asarray(emp_has)
             print(f"[empirical] kits {kits_path} shape={tuple(kits_mat.shape)} "
                   f"actors_with_kit={int(emp_has.sum())}/{emp_has.size}")
-            if not bool(emp_has.any()):
-                # w52-perf: zero usable-kit coverage over the whole
-                # corpus -> the blend in `_opponent_actions` picks
-                # the heuristic leg on every actor, so the empirical
-                # leg (its own internal `action_masks` recompute
-                # included) is pure waste. Downgrade exactly like the
-                # missing-kits branches above: actions bit-identical
-                # (blend `where(False, emp, heur)` == heur, dest leg
-                # included), and the empirical branch consumes no
-                # surviving RNG (the rollout key returned to `step`
-                # is the caller's split, never the opponent's).
-                # Subset tables (oversample/shards) can only lose
-                # coverage, never gain it, so the empty-corpus check
-                # stays sound downstream.
-                opponent = "heuristic"
-                kits_mat = None
-                print("[empirical] no actor carries a usable kit; "
-                      "falling back to heuristic opponent")
     require_stochastic_tables(tables, cfg, source=str(args.data))
     slots = int(spec["hp"].shape[1])
     if slots != cfg.n_actors:
@@ -4209,17 +4051,10 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             for _ep in range(args.epochs):
                 key, k_perm = jax.random.split(key)
                 perm = jax.random.permutation(k_perm, n0)
-                # w52-perf: gather each step's permuted rows directly
-                # instead of permuting a whole-batch copy per epoch
-                # and slicing a second copy out of it. The perm draw
-                # and the row order are unchanged (same key split,
-                # `batch[perm[s:s+w]]`), so every minibatch -- and
-                # therefore every gradient -- is identical.
+                shuffled = jax.tree_util.tree_map(lambda x: x[perm], batch)
                 for _mb_start in range(0, n0, args.minibatch):
                     _mb = _slice_single_minibatch(
-                        _gather_batch_rows(
-                            batch, perm[_mb_start:_mb_start + args.minibatch]),
-                        0, args.minibatch,
+                        shuffled, _mb_start, args.minibatch,
                         pad_tail=gather_active)
                     (loss, aux), grads = grad(params, _mb)
                     params, opt = adam_step(params, grads, opt, lr=args.lr)
@@ -4243,14 +4078,10 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             for _ep in range(args.epochs):
                 key, k_perm = jax.random.split(key)
                 perm = jax.random.permutation(k_perm, n_per_dev)
-                # w52-perf: per-step gather of the step's permuted
-                # rows (same permutation draw and row order as the
-                # old whole-batch permute + slice; see the
-                # single-device branch above).
+                shuffled = _permute_pmap_batch(batch, perm)
                 for _step in range(mb_steps):
-                    _mb = _gather_pmap_minibatch(
-                        batch, perm[_step * per_dev_mb:
-                                    (_step + 1) * per_dev_mb])
+                    _mb = _slice_pmap_minibatch(
+                        shuffled, _step * per_dev_mb, per_dev_mb)
                     (loss, aux), grads = grad(params, _mb)
                     _record_loss(loss[0], {k: v[0] for k, v in aux.items()})
                     grads = jax.tree_util.tree_map(lambda value: value[0], grads)
@@ -4265,32 +4096,6 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     (loss, aux), grads = grad(params, batch)
                     _record_loss(loss, aux)
                 params, opt = adam_step(params, grads, opt, lr=args.lr)
-        # Per-iteration host counts, reduced on device and transferred
-        # once below (w52-perf): [cast_hit, cast_actors, valid,
-        # learned, done, episodes]. Integer sums are exact, so every
-        # row field derived from them is identical to the old numpy
-        # reductions -- cast_rate included, which previously pulled
-        # the full [T, B, N] spell/actor_mask trajectory to the host
-        # (~31MB/iter at ENTRY shape) just to sum it. The episodes
-        # slot carries the unified segment count flag-on
-        # (`episodes_done` stamp when present, else the `seg_end`
-        # sum, evaluated exactly as the old branch did) and 0
-        # flag-off, where it is never read.
-        _cast_actor_dev = jnp.asarray(traj["actor_mask"]).astype(bool)
-        if unified_collector:
-            _episodes_src = (traj["episodes_done"]
-                             if "episodes_done" in traj else traj["seg_end"])
-            _episodes_dev = jnp.sum(jnp.asarray(_episodes_src))
-        else:
-            _episodes_dev = jnp.zeros((), dtype=jnp.int32)
-        _counts_dev = jnp.stack([
-            jnp.sum((jnp.asarray(traj["spell"]) < cfg.spells)
-                    & _cast_actor_dev),
-            jnp.sum(_cast_actor_dev),
-            jnp.sum(jnp.asarray(batch["valid"])),
-            jnp.sum(jnp.asarray(traj["learned"])),
-            jnp.sum(jnp.asarray(traj["done_before"])),
-            _episodes_dev])
         # Single host sync per iteration: stack [loss, *aux] per-step means
         # into one [1+K, steps] array and take float()s of its row means.
         # Row fields below keep reading losses[-1] (now the iteration mean,
@@ -4302,7 +4107,6 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         _means = _stacked.mean(axis=1)
         losses = [(float(_means[0]),
                    {_k: float(_means[_i + 1]) for _i, _k in enumerate(_aux_keys)})]
-        _counts = np.asarray(_counts_dev)
         # Training-row metrics reads of the `_stamp_final` stamps
         # (w51 S3 metrics gate): flag-on the traj winner/final_*
         # stamps describe the post-scan carry -- the reset tray for
@@ -4318,41 +4122,27 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         # expressions below. Eval/baseline reads further down keep
         # their legacy (non-unified) rollouts untouched.
         if unified_collector:
-            # One transfer of the seg stamps per iteration (w52-perf):
-            # the overall rate here and every subgroup rate below read
-            # these host arrays via `_segment_win_rates_np` instead of
-            # re-transferring both stamps per call.
-            _seg_winner_np = np.asarray(traj["seg_winner"])
-            _seg_end_np = np.asarray(traj["seg_end"])
             (player_win_rate, enemy_win_rate,
-             draw_rate) = _segment_win_rates_np(_seg_winner_np,
-                                                _seg_end_np)
-            episodes_done_total = int(_counts[5])
+             draw_rate) = _segment_win_rates(traj["seg_winner"],
+                                             traj["seg_end"])
+            if "episodes_done" in traj:
+                episodes_done_total = int(
+                    np.asarray(traj["episodes_done"]).sum())
+            else:
+                episodes_done_total = int(
+                    np.asarray(traj["seg_end"]).sum())
             rounds_val = None
             player_hp_left = None
             enemy_hp_left = None
         else:
-            # Two batched transfers (ints, floats) instead of five
-            # separate `np.asarray` syncs (w52-perf): the same arrays
-            # cross once, concatenated on device, and every numpy
-            # expression below runs on bit-identical values.
-            # hp_left diagnostics read the same EFFECTIVE denominators
-            # as the reward (absent/gate-off erosion returns base
-            # verbatim).
-            _nwin = int(jnp.asarray(traj["winner"]).size)
-            _ints_np = np.asarray(jnp.concatenate([
-                jnp.asarray(traj["winner"]).reshape(-1),
-                jnp.asarray(traj["final_round"]).reshape(-1)]))
-            win = _ints_np[:_nwin]
-            final_round = _ints_np[_nwin:]
-            _eff_max_dev = _effective_max_hp(
-                traj["final_max_hp"], traj.get("final_erosion_total"), cfg)
-            _nhp = int(jnp.asarray(traj["final_hp"]).size)
-            _floats_np = np.asarray(jnp.concatenate([
-                jnp.asarray(traj["final_hp"]).reshape(-1),
-                jnp.asarray(_eff_max_dev).reshape(-1)]))
-            final_hp = _floats_np[:_nhp].reshape(-1, cfg.n_actors)
-            final_max = _floats_np[_nhp:].reshape(-1, cfg.n_actors)
+            win = np.asarray(traj["winner"]).reshape(-1)
+            final_hp = np.asarray(traj["final_hp"]).reshape(-1, cfg.n_actors)
+            # hp_left diagnostics read the same EFFECTIVE denominators as
+            # the reward (absent/gate-off erosion returns base verbatim).
+            final_max = np.asarray(_effective_max_hp(
+                traj["final_max_hp"], traj.get("final_erosion_total"),
+                cfg)).reshape(-1, cfg.n_actors)
+            final_round = np.asarray(traj["final_round"]).reshape(-1)
             player_win_rate = float((win == 0).mean())
             enemy_win_rate = float((win == 1).mean())
             draw_rate = float((win == 2).mean())
@@ -4371,8 +4161,6 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         _last_loss, _last_aux = losses[-1]
         last_loss = float(_last_loss)
         last_aux = {k: float(v) for k, v in _last_aux.items()}
-        cast_rate_val = (0.0 if int(_counts[1]) == 0
-                         else float(int(_counts[0]) / int(_counts[1])))
         row = {
             "iter": it,
             "loss": last_loss,
@@ -4387,21 +4175,17 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             # [N_valid] (or max-padded pmap) slice, so reading its size
             # would silently report valid_steps twice. Flag-off the
             # two sizes are identical.
-            # w52-perf: counts from the one stacked device transfer
-            # above; batch_steps from shape metadata (no transfer at
-            # all -- the old form pulled the whole team array host-side
-            # just to read its size).
-            "batch_steps": int(jnp.asarray(traj["team"]).size),
-            "valid_steps": int(_counts[2]),
-            "learned_steps": int(_counts[3]),
-            "done_steps": int(_counts[4]),
+            "batch_steps": int(np.asarray(traj["team"]).size),
+            "valid_steps": int(np.asarray(batch["valid"]).sum()),
+            "learned_steps": int(np.asarray(traj["learned"]).sum()),
+            "done_steps": int(np.asarray(traj["done_before"]).sum()),
             "sim_steps": (int(np.asarray(traj["sim_steps"])) if "sim_steps" in traj
                           else int(length)),
             "adv": last_aux.get("adv"),
             "player_win": player_win_rate,
             "enemy_win": enemy_win_rate,
             "draw": draw_rate,
-            "cast_rate": cast_rate_val,
+            "cast_rate": _cast_rate(traj, cfg),
             "rounds": rounds_val,
             "player_hp_left": player_hp_left,
             "enemy_hp_left": enemy_hp_left,
@@ -4415,20 +4199,20 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             row["episodes_done"] = episodes_done_total
             row["episodes"] = episodes_done_total
             for group_size in range(1, cfg.enemies + 1):
-                row[f"player_win_group{group_size}"] = _segment_win_rates_np(
-                    _seg_winner_np, _seg_end_np,
+                row[f"player_win_group{group_size}"] = _segment_win_rates(
+                    traj["seg_winner"], traj["seg_end"],
                     board_mask=rollout_group_np == group_size)[0]
-            row["player_win_boss"] = _segment_win_rates_np(
-                _seg_winner_np, _seg_end_np,
+            row["player_win_boss"] = _segment_win_rates(
+                traj["seg_winner"], traj["seg_end"],
                 board_mask=rollout_boss_np)[0]
-            row["player_win_non_boss"] = _segment_win_rates_np(
-                _seg_winner_np, _seg_end_np,
+            row["player_win_non_boss"] = _segment_win_rates(
+                traj["seg_winner"], traj["seg_end"],
                 board_mask=~rollout_boss_np)[0]
-            row["player_win_first"] = _segment_win_rates_np(
-                _seg_winner_np, _seg_end_np,
+            row["player_win_first"] = _segment_win_rates(
+                traj["seg_winner"], traj["seg_end"],
                 board_mask=rollout_first_np == 0)[0]
-            row["player_win_second"] = _segment_win_rates_np(
-                _seg_winner_np, _seg_end_np,
+            row["player_win_second"] = _segment_win_rates(
+                traj["seg_winner"], traj["seg_end"],
                 board_mask=rollout_first_np == 1)[0]
         else:
             for group_size in range(1, cfg.enemies + 1):

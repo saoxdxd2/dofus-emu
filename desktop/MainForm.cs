@@ -147,16 +147,6 @@ namespace DofusFarm.UI
         private AgentDirectiveBridge _agentBridge;
 
         private readonly LogController _logController;
-
-        // Log() can be reached from InitializeComponent (via BuildPages)
-        // before the constructor assigns _logController. Queue those early
-        // lines (bounded) and flush them once the controller starts.
-        private readonly object _pendingLogLock = new object();
-
-        private readonly Queue<string> _pendingLogMessages = new Queue<string>();
-
-        private const int MaxPendingLogMessages = 512;
-
         private readonly InstanceController _instanceController;
         private readonly FarmController _farmController;
         private readonly AiController _aiController;
@@ -390,8 +380,6 @@ namespace DofusFarm.UI
             _logController = new LogController();
 
             _logController.Start();
-
-            FlushPendingLogMessages();
 
             InitializeEngine();
 
@@ -1002,11 +990,6 @@ namespace DofusFarm.UI
             _syncTimer.Tick += OnSyncTimerTick;
 
             if (refreshMs > 0) _syncTimer.Start();
-
-            // SafeUi drops work until the handle exists; force one rebuild
-            // as soon as it is created so a cold-start refresh dispatched
-            // pre-handle is retried immediately, not only on a later tick.
-            HandleCreated += delegate { RefreshGrid(true); };
 
 
 
@@ -2251,7 +2234,7 @@ namespace DofusFarm.UI
 
 
 
-            EnqueueLog(msg);
+            _logController.Enqueue(msg);
 
 
 
@@ -2288,60 +2271,6 @@ namespace DofusFarm.UI
                     });
 
                 }
-
-            }
-
-        }
-
-
-
-        private void EnqueueLog(string msg)
-
-        {
-
-            lock (_pendingLogLock)
-
-            {
-
-                LogController controller = _logController;
-
-                if (controller != null)
-
-                {
-
-                    controller.Enqueue(msg);
-
-                    return;
-
-                }
-
-                _pendingLogMessages.Enqueue(msg);
-
-                while (_pendingLogMessages.Count > MaxPendingLogMessages)
-
-                    _pendingLogMessages.Dequeue();
-
-            }
-
-        }
-
-
-
-        private void FlushPendingLogMessages()
-
-        {
-
-            LogController controller = _logController;
-
-            if (controller == null) return;
-
-            lock (_pendingLogLock)
-
-            {
-
-                while (_pendingLogMessages.Count > 0)
-
-                    controller.Enqueue(_pendingLogMessages.Dequeue());
 
             }
 
@@ -2844,10 +2773,7 @@ namespace DofusFarm.UI
 
                     if (!forceRedraw && string.Equals(newSig, _lastStateSignature, StringComparison.Ordinal)) return;
 
-                    // Assigned inside the SafeInvoke delegate below, only after
-                    // rows are built: pre-handle the dispatch is dropped, so
-                    // burning the signature here would suppress every later
-                    // timer tick for this state.
+                    _lastStateSignature = newSig;
 
 
 
@@ -3014,26 +2940,6 @@ namespace DofusFarm.UI
 
 
 
-                                    SetCellValue(row, 8, "AI");
-
-
-
-                                    SetCellValue(row, 9, "Edit");
-
-
-
-                                    SetCellValue(row, 10, "Clone");
-
-
-
-                                    SetCellValue(row, 11, "Reset");
-
-
-
-                                    SetCellValue(row, 12, "Delete");
-
-
-
                                 }
 
 
@@ -3054,7 +2960,7 @@ namespace DofusFarm.UI
 
 
 
-                                        "AI", "Edit", "Clone", "Reset", "Delete");
+                                        "Edit", "Clone", "Reset", "Delete");
 
 
 
@@ -3127,11 +3033,9 @@ namespace DofusFarm.UI
 
                             _lblActiveBadge.ForeColor = runningCount > 0 ? ColGreen : ColMuted;
 
-                            _lastStateSignature = newSig;
-
                         }
 
-                        finally { _grid.ResumeLayout(); _grid.Invalidate(); }
+                        finally { _grid.ResumeLayout(); }
 
                     });
 

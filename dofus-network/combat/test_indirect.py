@@ -180,17 +180,15 @@ class BuilderPinTests(unittest.TestCase):
 class ErodedDamageEnvTests(unittest.TestCase):
     def test_pays_pct_of_post_hit_eroded_pool_both_twins(self):
         # Target pre-eroded 200 (hp at its effective ceiling 800).
-        # Direct 100: hp 700, pool 210 (booking floor(100*.1)=10).
-        # 1094 pays floor(210*.22)=46 (fire res 0): hp 654; the
-        # payment itself erodes floor(46*.1)=4 (per-hit floor,
-        # w52-fix-pricing) -> pool 214.
+        # Direct 100: hp 700, pool 210. 1094 pays floor(210*.22)=46
+        # (fire res 0): hp 654; the payment itself erodes 4.6.
         for seq in (False, True):
             with self.subTest(sequential=seq):
                 spec, tables, acts = board(ERODED, hp=(1000.0, 800.0))
                 state = hand_eroded(initial_state(spec, tables, cfg(seq)), 1, 200.0)
                 out = step(state, acts, tables, cfg(seq))
                 self.assertEqual(row(out, "hp"), [1000.0, 654.0])
-                assert_row(self, out, "erosion_total", [0.0, 214.0])
+                assert_row(self, out, "erosion_total", [0.0, 214.6])
 
     def test_fire_resistance_scales_payment_no_power(self):
         # Fire res 50 on the target halves the payment: 23.1 -> 23.
@@ -201,16 +199,14 @@ class ErodedDamageEnvTests(unittest.TestCase):
                 spec, tables, acts = board(ERODED, hp=(1000.0, 800.0), res=res)
                 state = hand_eroded(initial_state(spec, tables, cfg(seq)), 1, 200.0)
                 out = step(state, acts, tables, cfg(seq))
-                # Direct hit is neutral-element (res slot 0), unscaled
-                # (booking floor(100*.1)=10 -> pool 210); 1094 pays 23
-                # and erodes floor(23*.1)=2: pool 212, hp 677.
+                # Direct hit is neutral-element (res slot 0), unscaled;
+                # 1094 pays 23 and erodes 2.3: pool 212.3, hp 677.
                 self.assertEqual(row(out, "hp"), [1000.0, 677.0])
-                assert_row(self, out, "erosion_total", [0.0, 212.0])
+                assert_row(self, out, "erosion_total", [0.0, 212.3])
 
     def test_shield_absorbs_after_pool_like_direct_hit(self):
         # Target shield 20: payment 46 spends shield first, HP loses
-        # 26; erosion still books the full pre-shield nominal 46:
-        # direct floor(100*.1)=10 + payout floor(46*.1)=4 -> 214.
+        # 26; erosion still books the full pre-shield nominal 46.
         for seq in (False, True):
             with self.subTest(sequential=seq):
                 spec, tables, acts = board(ERODED, hp=(1000.0, 800.0))
@@ -219,30 +215,29 @@ class ErodedDamageEnvTests(unittest.TestCase):
                 out = step(state, acts, tables, cfg(seq))
                 self.assertEqual(row(out, "hp"), [1000.0, 674.0])
                 self.assertEqual(row(out, "shield"), [0.0, 0.0])
-                assert_row(self, out, "erosion_total", [0.0, 214.0])
+                assert_row(self, out, "erosion_total", [0.0, 214.6])
 
     def test_pure_eroded_row_pays_on_preexisting_pool(self):
         # No direct damage line: the cast still pays 22% of the pool
-        # standing before it (200 -> 44), then erodes floor(44*.1)=4.
+        # standing before it (200 -> 44), then erodes 4.4.
         for seq in (False, True):
             with self.subTest(sequential=seq):
                 spec, tables, acts = board(ERODED, hp=(1000.0, 800.0), dmg=0.0)
                 state = hand_eroded(initial_state(spec, tables, cfg(seq)), 1, 200.0)
                 out = step(state, acts, tables, cfg(seq))
                 self.assertEqual(row(out, "hp"), [1000.0, 756.0])
-                assert_row(self, out, "erosion_total", [0.0, 204.0])
+                assert_row(self, out, "erosion_total", [0.0, 204.4])
 
     def test_zero_pool_pays_zero(self):
         # Fresh target: 22% of the post-hit pool (10) floors to 2,
-        # so only the direct line matters (+2, eroding floor(2*.1)=0;
-        # pool stays the direct booking floor(100*.1)=10).
+        # so only the direct line matters (+2, eroding 0.2).
         for seq in (False, True):
             with self.subTest(sequential=seq):
                 spec, tables, acts = board(ERODED)
                 out = step(initial_state(spec, tables, cfg(seq)), acts,
                            tables, cfg(seq))
                 self.assertEqual(row(out, "hp"), [1000.0, 898.0])
-                assert_row(self, out, "erosion_total", [0.0, 10.0])
+                assert_row(self, out, "erosion_total", [0.0, 10.2])
 
     def test_absent_table_is_legacy_bit_for_bit(self):
         for seq in (False, True):

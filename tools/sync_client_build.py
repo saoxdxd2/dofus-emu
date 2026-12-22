@@ -4,14 +4,6 @@
 Fetches manifest/assetsVersions from the Ankama login host, detects build drift,
 archives builds immutably, atomically swaps client/www/build, syncs metadata,
 and runs cell-flag drift detection when the build script changes.
-
-Single patch owner: the C# patcher (desktop/clientbundle.cs). This script is
-fetch + archive + RAW install only. It never writes client_version.json (the
-receipt): the receipt is written by the patcher in the same commit as the
-patched bytes it describes. The pre-fix split wrote receipt=manifest tokens
-here right after installing raw Ankama bytes, so the patcher then saw
-receipt==manifest and skipped patching entirely. This script may READ the
-receipt as a provenance hint (see release_plan) but never writes it.
 """
 from __future__ import annotations
 
@@ -44,12 +36,9 @@ STAMP_PATH = CLIENT_WWW / "build_stamp.json"
 GITIGNORE = ROOT / ".gitignore"
 UA = "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36"
 BUILD_FILES = ("script.js", "styles-native.css")
-RECEIPT = "client_version.json"  # owned by desktop/clientbundle.cs (the C# patcher); read-only here, never written
+RECEIPT = "client_version.json"
 SCRIPT_BACKUP = "build/script.js.bak"
-# RECEIPT is deliberately absent: python installs raw bytes and must not claim
-# patched state in the receipt. build_stamp.json (raw script_sha256/manifest
-# hashes) is python's own stamp and stays managed here.
-MANAGED = tuple("build/" + name for name in BUILD_FILES) + ("manifest.json", "assetsVersions.json", "build_stamp.json")
+MANAGED = tuple("build/" + name for name in BUILD_FILES) + ("manifest.json", "assetsVersions.json", "build_stamp.json", RECEIPT)
 WORK = ".client-update-python"
 WORK_OWNER = "Python build updater v1"
 LOCK = ".client-update-lock"
@@ -494,11 +483,11 @@ def release_plan(roots, manifest, assets, binaries, stamp):
             target = safe_path(root / name)
             if target.exists() and not target.is_file():
                 raise SyncError(f"Expected a regular release file at {target}")
-        # Read-only provenance hint (the patcher owns this file; see header).
-        # Never planned as a change here: writing manifest tokens after a raw
-        # install is exactly what made the patcher skip patching.
         receipt = load_json_file(root / RECEIPT)
         receipt = receipt if isinstance(receipt, dict) else {}
+        desired = {**receipt, **versions}
+        if receipt != desired:
+            changes[root / RECEIPT] = json_document(desired)
         local = load_json_file(root / "build_stamp.json")
         same_hash = isinstance(local, dict) and local.get("script_sha256") == stamp["script_sha256"]
         known_script |= same_hash
@@ -651,9 +640,7 @@ class ReleaseTransaction:
                 alert = check_cell_bits_drift(old, snapshot_cell_bits())
             else:
                 log("Build script unchanged; skipping beautify/cell-flag check")
-            # build_stamp.json lands last among the raw files; the receipt is not
-            # a target at all (patcher-owned, see header).
-            for index, _ in sorted(records, key=lambda row: self.targets[row[0]][0].name in ("build_stamp.json",)):
+            for index, _ in sorted(records, key=lambda row: self.targets[row[0]][0].name in (RECEIPT, "build_stamp.json")):
                 path, area = self.targets[index]
                 if path in changes:
                     path.parent.mkdir(parents=True, exist_ok=True)

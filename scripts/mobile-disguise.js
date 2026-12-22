@@ -2445,7 +2445,7 @@
                                     if (!row || row.at_action == null) return;
                                     const sigs = window.__agentBattleSigs || (window.__agentBattleSigs = {});
                                     const sig = [row.type, row.at_action, row.source, row.target,
-                                                 row.spell, row.loss, row.value, row.delta, row.amount].join('|');
+                                                 row.spell, row.loss, row.value, row.delta].join('|');
                                     if (sigs[sig]) return;
                                     sigs[sig] = 1;
                                     fightRing.push(row);
@@ -2500,7 +2500,7 @@
                                         const ring = window.__agentBattleRing || (window.__agentBattleRing = []);
                                         const sigs = window.__agentBattleSigs || (window.__agentBattleSigs = {});
                                         const sig = [grow.type, grow.at_action, grow.source, grow.target,
-                                                   grow.spell, grow.loss, grow.value, grow.delta, grow.amount].join('|');
+                                                   grow.spell, grow.loss, grow.value, grow.delta].join('|');
                                         if (!sigs[sig]) {
                                             sigs[sig] = 1;
                                             ring.push(grow);
@@ -4521,13 +4521,6 @@
                 permanent_damages: msg.permanentDamages != null
                     ? Number(msg.permanentDamages) : null,
                 shield_loss: msg.shieldLoss != null ? Number(msg.shieldLoss) : null,
-                // 308/309 dodge rows (GameActionFightDodgePointLossMessage) and
-                // ReduceDamagesMessage carry the figure in `amount`, not in
-                // loss/value/delta; dropping it made a dodge indistinguishable
-                // from a 0 AP/MP loss.
-                amount: msg.amount != null ? Number(msg.amount) : null,
-                key_movements: Array.isArray(msg.keyMovements)
-                    ? msg.keyMovements.slice(0, 32) : null,
                 fight_id: msg.fightId != null ? Number(msg.fightId) : null
             };
         };
@@ -4554,7 +4547,7 @@
                     const row = _agentBattleRow(mm, t);
                     if (!row || row.at_action == null) continue;
                     const sig = [row.type, row.at_action, row.source, row.target,
-                               row.spell, row.loss, row.value, row.delta, row.amount].join('|');
+                               row.spell, row.loss, row.value, row.delta].join('|');
                     if (sigs[sig]) continue;
                     sigs[sig] = 1;
                     ring.push(row);
@@ -5027,13 +5020,6 @@
                 if (_agentClientErrors.length) {
                     snap.client_errors = _agentClientErrors.slice(-5);
                 }
-                // Inbound chat, last 20 of the bounded (200) ring tapped at the
-                // same gui.chat seam as the client-errors hook above.
-                try { _agentHookChat(window.gui && window.gui.chat); }
-                catch (eHookChat) {}
-                snap.chat = (window.__agentChatRing || []).slice(-20);
-                snap.chat_truncated = (window.__agentChatRing || []).length > 20
-                    || (window.__agentChatDropped || 0) > 0;
 
                 // Quest state. Without it the planner is blind: it cannot tell which
                 // quests are open, which objective is current, or which one is ready to
@@ -6964,95 +6950,11 @@
                     return orig.apply(chat, arguments);
                 };
                 wrapped.__agentHooked = true;
-                // The chat hook below may already have wrapped logError; keep its
-                // marker on this wrapper or the next snapshot would stack a
-                // second copy of one of the two hooks.
-                wrapped.__agentChatHooked = !!orig.__agentChatHooked;
                 chat.logError = wrapped;
                 return true;
             };
         };
         const _agentHookClientErrors = _agentMakeErrorHook(_agentClientErrors);
-
-        // Inbound chat capture. Only outbound `chat.say` existed, so what other
-        // players (and the server) said never reached a snapshot. The bundle
-        // routes player chat (`ChatServerMessage` et al.) through
-        // `gui.chat._logNewMessage(msg)` with {channel, senderId, senderName,
-        // content}, and system text through `logMsg(text, channel)` /
-        // `logError(text)` -- the same seam `_agentHookClientErrors` uses -- so
-        // all three are tapped into one bounded ring. Wrappers call straight
-        // through and carry markers so a snapshot cannot stack a second copy;
-        // the logError wrapper propagates `__agentHooked` for the same reason
-        // the error hook propagates `__agentChatHooked` above.
-        const _agentChatRing = window.__agentChatRing
-            || (window.__agentChatRing = []);
-        const _agentChatPush = function(channel, sender, text) {
-            try {
-                const msg = String(text == null ? '' : text)
-                    .replace(/\s+/g, ' ').trim();
-                if (!msg) return;
-                _agentChatRing.push({
-                    channel: channel != null ? channel : null,
-                    sender: sender != null && sender !== '' ? String(sender) : null,
-                    text: msg.slice(0, 500),
-                    at: Date.now()
-                });
-                while (_agentChatRing.length > 200) {
-                    _agentChatRing.shift();
-                    window.__agentChatDropped = (window.__agentChatDropped || 0) + 1;
-                }
-            } catch (e) {}
-        };
-        const _agentHookChat = function(chat) {
-            if (!chat) return false;
-            let hooked = false;
-            try {
-                if (typeof chat.logMsg === 'function' && !chat.logMsg.__agentChatHooked) {
-                    const origLogMsg = chat.logMsg;
-                    const wrappedLogMsg = function(text, channel) {
-                        try {
-                            _agentChatPush(channel != null ? channel : null, null, text);
-                        } catch (e) {}
-                        return origLogMsg.apply(chat, arguments);
-                    };
-                    wrappedLogMsg.__agentChatHooked = true;
-                    chat.logMsg = wrappedLogMsg;
-                    hooked = true;
-                }
-                if (typeof chat.logError === 'function' && !chat.logError.__agentChatHooked) {
-                    const origLogError = chat.logError;
-                    const wrappedLogError = function(text) {
-                        try { _agentChatPush('error', null, text); } catch (e) {}
-                        return origLogError.apply(chat, arguments);
-                    };
-                    wrappedLogError.__agentChatHooked = true;
-                    wrappedLogError.__agentHooked = !!origLogError.__agentHooked;
-                    chat.logError = wrappedLogError;
-                    hooked = true;
-                }
-                if (typeof chat._logNewMessage === 'function'
-                        && !chat._logNewMessage.__agentChatHooked) {
-                    const origNewMessage = chat._logNewMessage;
-                    const wrappedNewMessage = function(msg) {
-                        try {
-                            if (msg && typeof msg === 'object') {
-                                _agentChatPush(
-                                    msg.channel != null ? msg.channel : null,
-                                    msg.senderName != null ? msg.senderName
-                                        : (msg.senderId != null ? msg.senderId
-                                            : msg.sender),
-                                    msg.content != null ? msg.content : msg.text);
-                            }
-                        } catch (e) {}
-                        return origNewMessage.apply(chat, arguments);
-                    };
-                    wrappedNewMessage.__agentChatHooked = true;
-                    chat._logNewMessage = wrappedNewMessage;
-                    hooked = true;
-                }
-            } catch (e) {}
-            return hooked;
-        };
 
         // What the tutorial currently allows.
         //
@@ -7602,7 +7504,7 @@
             const pd = (window.gui && window.gui.playerData) || null;
             const pos = (pd && pd.position) || {};
             const coords = pos.coordinates || {};
-            let mapId = pos.mapId != null ? pos.mapId
+            const mapId = pos.mapId != null ? pos.mapId
                 : (iso && iso.mapData && iso.mapData.mapId != null
                     ? iso.mapData.mapId : null);
             let playerCell = null;
@@ -7616,70 +7518,13 @@
             } catch (e) {}
             const mr = iso && iso.mapRenderer;
             const map = (mr && mr.map) || (iso && iso.mapData) || {};
-            if (mapId == null) {
-                // `isoEngine.mapData.mapId` is absent on this build (see the
-                // NPC reader above); the renderer keys its map by `id`
-                // (`setMap`: `this.mapId = i.id` in the bundle).
-                try {
-                    if (iso && iso.mapData && iso.mapData.id != null) mapId = iso.mapData.id;
-                    else if (mr && mr.map && mr.map.id != null) mapId = mr.map.id;
-                } catch (eMid) {}
-            }
             const dirs = ['left', 'right', 'top', 'bottom'];
             const keys = { left: 'leftNeighbourId', right: 'rightNeighbourId',
                          top: 'topNeighbourId', bottom: 'bottomNeighbourId' };
-            // Live page sources for neighbour ids when the picked map object
-            // carries none. Measured live 2026-12-16 (R4-stuck): map
-            // 150736385 reported neighbours {} and exits [] while manual edge
-            // walks crossed fine, because `_agentMapDetails` read fields only
-            // from the one picked object. `isoEngine.mapData` (the object
-            // `mapRenderer.setMap` installs as `mapRenderer.map`) and the
-            // fight manager's own map copy are the same live page's other
-            // holders; each is consulted only for a field the picked object
-            // lacks. Nothing here invents an id: a field on no live object
-            // stays missing, and the exit then falls back to the client's
-            // flagged cells with map_id null (below), never to a guess.
-            const fmLive = (window.gui && window.gui.fightManager)
-                || window.fightManager || null;
-            const altMaps = [];
-            try {
-                const cands = [iso && iso.mapData, mr && mr.map,
-                               fmLive && fmLive.map, fmLive && fmLive.mapData];
-                for (let ai = 0; ai < cands.length; ai++) {
-                    const cand = cands[ai];
-                    if (cand && cand !== map && altMaps.indexOf(cand) < 0) {
-                        altMaps.push(cand);
-                    }
-                }
-            } catch (eAlt) {}
-            const neighbourOf = function (src, d) {
-                try {
-                    if (!src) return null;
-                    const direct = src[keys[d]];
-                    if (direct != null && Number(direct) > 0) return Number(direct);
-                    const box = src.neighbours || src.neighbors;
-                    if (box && typeof box === 'object') {
-                        const boxed = box[d];
-                        const bn = (boxed && typeof boxed === 'object')
-                            ? (boxed.mapId != null ? boxed.mapId : boxed.id)
-                            : boxed;
-                        if (bn != null && Number(bn) > 0) return Number(bn);
-                    }
-                } catch (eNb) {}
-                return null;
-            };
             const byDir = {};
             let flagsAvailable = false;
-            let cells = map.cells || [];
-            if (!cells.length) {
-                for (let ai = 0; ai < altMaps.length; ai++) {
-                    if (altMaps[ai].cells && altMaps[ai].cells.length) {
-                        cells = altMaps[ai].cells;
-                        break;
-                    }
-                }
-            }
             try {
+                const cells = map.cells || [];
                 if (mr && typeof mr.getChangeMapFlags === 'function') {
                     flagsAvailable = true;
                     for (let c = 0; c < cells.length; c++) {
@@ -7724,7 +7569,6 @@
             const gate = (tutorial && tutorial.can_change_map) || null;
             const neighbours = {};
             const exits = [];
-            let exitsFallback = false;
             const walkTest = (mr && typeof mr.isWalkable === 'function')
                 ? function (i) { return mr.isWalkable(i); } : null;
             const borderCache = {};
@@ -7732,21 +7576,11 @@
                 const d = dirs[di];
                 const raw = map[keys[d]];
                 let nid = raw != null && Number(raw) > 0 ? Number(raw) : null;
-                let viaFallback = false;
-                if (nid == null) {
-                    // The picked object names no neighbour on this edge:
-                    // ask the page's other live map holders before giving
-                    // up on the edge (see altMaps above).
-                    for (let ai = 0; ai < altMaps.length && nid == null; ai++) {
-                        nid = neighbourOf(altMaps[ai], d);
-                    }
-                    viaFallback = nid != null;
-                }
                 if (nid != null) neighbours[d] = nid;
-                if (viaFallback) exitsFallback = true;
+                if (nid == null) continue;
                 let listed = (byDir[d] && byDir[d].length) ? byDir[d] : null;
-                let inferred = viaFallback;
-                if (!listed && nid != null) {
+                let inferred = false;
+                if (!listed) {
                     // No flagged cells on this edge: fall back to the border
                     // geometry. This build publishes `getChangeMapFlags` but
                     // no `c` bit on any cell (measured 2026-12-07: training
@@ -7758,28 +7592,11 @@
                     // the server may genuinely have no exit there (measured:
                     // every inferred bottom-row cell on 145490435 was refused)
                     // -- the edge-try rotation bounds that waste per cell.
-                    // Border cells alone prove nothing without a neighbour
-                    // id from some live object, so this stays gated on nid.
                     if (!borderCache[d]) {
-                        borderCache[d] = _agentBorderCells(d, cells, walkTest);
+                        borderCache[d] = _agentBorderCells(d, map.cells, walkTest);
                     }
                     listed = borderCache[d];
-                    if (listed.length) inferred = true;
-                }
-                if (nid == null) {
-                    // No live object names a destination on this edge, but
-                    // the client's own change-map flags mark exit cells
-                    // there: the exit is real, its destination is not ours
-                    // to invent. Flagged cells only -- border geometry
-                    // without a neighbour or a flag is not an exit.
-                    if (listed && listed.length) {
-                        exits.push({ direction: d, map_id: null,
-                                     blocked: !!(gate && gate[d] === false),
-                                     inferred: true,
-                                     cells: nearest(listed).slice(0, 6) });
-                        exitsFallback = true;
-                    }
-                    continue;
+                    inferred = listed.length > 0;
                 }
                 if (!listed || !listed.length) continue;
                 exits.push({ direction: d, map_id: nid,
@@ -7854,7 +7671,6 @@
                 terrain: terrain,
                 neighbours: neighbours,
                 exits: exits,
-                exits_source: exitsFallback ? 'live-page-fallback' : 'map',
                 doors: _agentDoorList(mapId),
                 npcs: npcs,
                 interactives: interactives,
@@ -9323,7 +9139,7 @@
                                     const ring = window.__agentBattleRing || (window.__agentBattleRing = []);
                                     const sigs = window.__agentBattleSigs || (window.__agentBattleSigs = {});
                                     const sig = [row.type, row.at_action, row.source, row.target,
-                                                 row.spell, row.loss, row.value, row.delta, row.amount].join('|');
+                                                 row.spell, row.loss, row.value, row.delta].join('|');
                                     if (!sigs[sig]) {
                                         sigs[sig] = 1;
                                         ring.push(row);
@@ -9858,9 +9674,7 @@
                                 loss: rr.loss,
                                 permanent_damages: rr.permanent_damages,
                                 shield_loss: rr.shield_loss,
-                                amount: rr.amount != null ? rr.amount : null,
-                                key_movements: rr.key_movements != null
-                                    ? rr.key_movements : null
+                                key_movements: null
                             });
                         }
                     }
@@ -9892,7 +9706,6 @@
                             loss: num(msg.loss),
                             permanent_damages: num(msg.permanentDamages),
                             shield_loss: num(msg.shieldLoss),
-                            amount: num(msg.amount),
                             key_movements: Array.isArray(msg.keyMovements)
                                 ? msg.keyMovements.slice(0, 32) : null
                         });
@@ -10129,8 +9942,7 @@
                             'no exit to the ' + dir + ' on map ' + here
                             + '; its exits are '
                             + exits.map(function (e) {
-                                return e.direction + '->'
-                                    + (e.map_id == null ? '?' : e.map_id);
+                                return e.direction + '->' + e.map_id;
                             }).join(', '));
                     }
                     if (!edge) {
@@ -10223,26 +10035,12 @@
                                       return dd.cell + '->' + dd.to_map;
                                   }).join(', ') : '; it publishes no door either'));
                     }
-                    wantMap = edge.map_id != null ? Number(edge.map_id) : null;
+                    wantMap = Number(edge.map_id);
                 }
 
                 // Cross to another map through the edge that leads there.
-                // A fallback exit may carry no destination map id (flagged
-                // cells, no live neighbour id): crossing by direction still
-                // works because the client's own transition resolves the
-                // neighbour itself, so `dir` alone enters here too.
-                if ((wantMap || dir)
-                        && (wantMap == null || Number(wantMap) !== Number(here))) {
+                if (wantMap && Number(wantMap) !== Number(here)) {
                     const crossing = dir ? exitFor(dir) : exitTo(wantMap);
-                    const crossingMap = (crossing && crossing.map_id != null)
-                        ? Number(crossing.map_id) : null;
-                    const requestCrossing = function () {
-                        if (crossingMap != null) {
-                            iso._requestMapChange(crossingMap, changeDir);
-                        } else if (typeof iso.gotoNeighbourMap === 'function') {
-                            iso.gotoNeighbourMap(changeDir, exitCell, 0, 0);
-                        }
-                    };
                     if (!crossing) {
                         // A remembered door on this map reaches the target directly.
                         // Stepping on the cell is the transition, so the walk *is* the
@@ -10287,19 +10085,10 @@
                             'map ' + wantMap + ' is not adjacent to ' + here
                             + '; take one of the exits: '
                             + exits.map(function (e) {
-                                return e.direction + '->'
-                                    + (e.map_id == null ? '?' : e.map_id);
+                                return e.direction + '->' + e.map_id;
                             }).join(', '));
                     }
-                    if (dir && wantMap != null && crossingMap == null) {
-                        return _agentResult(false, { map_id: here, target_map: wantMap,
-                            direction: dir, exits: exits },
-                            'the ' + dir + ' exit on map ' + here + ' is flagged'
-                            + ' but no live map object names its destination;'
-                            + ' ask by direction alone, not by map id');
-                    }
-                    if (dir && wantMap != null && crossingMap != null
-                            && crossingMap !== Number(wantMap)) {
+                    if (dir && Number(crossing.map_id) !== Number(wantMap)) {
                         return _agentResult(false, { map_id: here, target_map: wantMap,
                             direction: dir, exit_map: crossing.map_id, exits: exits },
                             'the ' + dir + ' exit leads to ' + crossing.map_id
@@ -10312,7 +10101,7 @@
                             'the tutorial restricts map changes on the ' + changeDir
                             + ' edge, so the ' + changeDir + ' neighbour '
                             + crossing.map_id + ' cannot be reached yet.',
-                            { map_id: here, target_map: crossingMap,
+                            { map_id: here, target_map: Number(crossing.map_id),
                               direction: changeDir });
                     }
                     let exitCell = wantCell;
@@ -10359,10 +10148,10 @@
                             'the client reports a ' + changeDir + ' neighbour but no '
                             + changeDir + ' border cell to walk to');
                     }
-                    const outcome = { from_map: here, to_map: crossingMap,
+                    const outcome = { from_map: here, to_map: Number(crossing.map_id),
                         requested_map: wantMap, direction: changeDir, cell: exitCell };
                     window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(), stage: 'walking_to_edge',
-                        from_map: here, to_map: crossingMap,
+                        from_map: here, to_map: Number(crossing.map_id),
                         direction: changeDir, cell: exitCell };
                     try {
                         // `gotoNeighbourMap` walks to the border and sends the change
@@ -10398,7 +10187,7 @@
                                     && typeof iso._requestMapChange === 'function') {
                                 window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(),
                                     stage: 'edge_step_off', from_map: here,
-                                    to_map: crossingMap,
+                                    to_map: Number(crossing.map_id),
                                     direction: changeDir, cell: exitCell, off: offEdge };
                                 // Walk back with the client's own two steps by hand
                                 // (walk, arrived on the cell, request the change)
@@ -10415,7 +10204,7 @@
                                             window.__agentLastNav = { action_id: args && args.__action_id || null,
                                                 at: Date.now(), stage: 'walk_stopped_short',
                                                 from_map: here,
-                                                to_map: crossingMap,
+                                                to_map: Number(crossing.map_id),
                                                 direction: changeDir, cell: exitCell,
                                                 off: offEdge,
                                                 reached: reachedBack == null ? null : Number(reachedBack),
@@ -10424,11 +10213,11 @@
                                         }
                                         window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(),
                                             stage: 'change_requested', from_map: here,
-                                            to_map: crossingMap,
+                                            to_map: Number(crossing.map_id),
                                             direction: changeDir, cell: exitCell,
                                             off: offEdge,
                                             via: '_movePlayerOnMap back onto the border cell, then _requestMapChange' };
-                                        requestCrossing();
+                                        iso._requestMapChange(Number(crossing.map_id), changeDir);
                                     });
                                 });
                                 // Fallback: a movement STARTING on an exit cell
@@ -10453,10 +10242,10 @@
                                             window.__agentLastNav = { action_id: args && args.__action_id || null,
                                                 at: Date.now(), stage: 'change_requested_at_edge',
                                                 from_map: here,
-                                                to_map: crossingMap,
+                                                to_map: Number(crossing.map_id),
                                                 direction: changeDir, cell: exitCell,
                                                 via: '_requestMapChange (step-off walk unconfirmed)' };
-                                            requestCrossing();
+                                            iso._requestMapChange(Number(crossing.map_id), changeDir);
                                         }
                                     } catch (eFb) {}
                                 }, 4000);
@@ -10465,11 +10254,11 @@
                                 return _agentResult(true, outcome);
                             }
                             if (typeof iso._requestMapChange === 'function') {
-                                requestCrossing();
+                                iso._requestMapChange(Number(crossing.map_id), changeDir);
                                 outcome.via = 'isoEngine._requestMapChange';
                                 window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(),
                                     stage: 'change_requested_at_edge', from_map: here,
-                                    to_map: crossingMap,
+                                    to_map: Number(crossing.map_id),
                                     direction: changeDir, cell: currentCell };
                                 return _agentResult(true, outcome);
                             }
@@ -10493,7 +10282,7 @@
                                 if (err) {
                                     window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(),
                                         stage: 'walk_failed', from_map: here,
-                                        to_map: crossingMap,
+                                        to_map: Number(crossing.map_id),
                                         direction: changeDir, cell: exitCell,
                                         error: String(err) };
                                     return;
@@ -10501,15 +10290,15 @@
                                 if (reached != null && Number(reached) !== Number(exitCell)) {
                                     window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(),
                                         stage: 'walk_stopped_short', from_map: here,
-                                        to_map: crossingMap,
+                                        to_map: Number(crossing.map_id),
                                         direction: changeDir, cell: exitCell,
                                         reached: reached };
                                     return;
                                 }
-                                requestCrossing();
+                                iso._requestMapChange(Number(crossing.map_id), changeDir);
                                 window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(),
                                     stage: 'change_requested', from_map: here,
-                                    to_map: crossingMap,
+                                    to_map: Number(crossing.map_id),
                                     direction: changeDir, cell: exitCell };
                             });
                         if (moved === 'no_path' || moved === 'unavailable') {
@@ -10520,7 +10309,7 @@
                         return _agentResult(true, outcome);
                     } catch (e) {
                         window.__agentLastNav = { action_id: args && args.__action_id || null, at: Date.now(), stage: 'map_change_failed',
-                            from_map: here, to_map: crossingMap,
+                            from_map: here, to_map: Number(crossing.map_id),
                             direction: changeDir, cell: exitCell, error: String(e) };
                         return _agentResult(false, outcome, 'map change failed: ' + e);
                     }
@@ -12132,35 +11921,6 @@
                     snap.inventory ? null : 'inventory is not exposed by this client build (probe: playerData.inventory missing)');
             },
             'state.snapshot': function() { return _agentResult(true, _agentSnapshot()); },
-            // The snapshot has no fighters/spells/cooldowns and only a 12-row
-            // battle-log tail; `fight.state` is the rich read. `state.full`
-            // bundles both in one call instead of making the caller know to
-            // ask twice: snapshot plus the fight.state body, unpacked from
-            // the existing handler's `_agentResult` JSON string. A fight
-            // handler that cannot answer (no combat managers) leaves
-            // `fight: null` and says why in `fight_error`; the snapshot is
-            // still returned.
-            'state.full': function(args) {
-                const snapshot = _agentSnapshot();
-                let fight = null;
-                let fightError = null;
-                try {
-                    const raw = _agentHandlers['fight.state'](args || {});
-                    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-                    if (parsed && parsed.ok) {
-                        fight = parsed.data || null;
-                    } else {
-                        fightError = (parsed && parsed.error) || 'fight.state unavailable';
-                    }
-                } catch (eFight) {
-                    fightError = String(eFight);
-                }
-                return _agentResult(true, {
-                    snapshot: snapshot,
-                    fight: fight,
-                    fight_error: fightError
-                });
-            },
             // Auto-login, without inventing an auth flow. The login screen is Ankama's own
             // native DOM UI (script.js builds `className:["btnPlay","greenButtonV2"]`), so the
             // game's buttons are real elements with their own listeners: this presses the one
@@ -12525,23 +12285,6 @@
                     'nothing on the login screen could be pressed (no visible button and no '
                     + 'loginScreen method)');
                 return _agentResult(true, out);
-            },
-            // Inbound chat ring (see `_agentHookChat`): last N retained
-            // messages, oldest first. `limit` is capped at the ring's own
-            // bound (200); `truncated` is true when older messages were
-            // evicted from the ring or fall outside the returned window.
-            'chat.recent': function(args) {
-                try { _agentHookChat(window.gui && window.gui.chat); } catch (e) {}
-                const ring = window.__agentChatRing || [];
-                const limit = _agentCap(args && args.limit, 1, 200, 50);
-                const messages = ring.slice(-limit);
-                const dropped = window.__agentChatDropped || 0;
-                return _agentResult(true, {
-                    messages: messages,
-                    truncated: dropped > 0 || ring.length > messages.length,
-                    dropped: dropped,
-                    retained: ring.length
-                });
             },
             'chat.say': function(args) {
                 const text = (args && args.text) || '';

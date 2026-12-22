@@ -894,181 +894,6 @@ namespace DofusFarm.Engine
             return changed;
         }
 
-        // Single patch owner: this patcher. tools/sync_client_build.py fetches,
-        // archives and installs RAW Ankama bytes and deliberately never writes
-        // client_version.json; the receipt is written here, in the same commit
-        // as the patched bytes it describes (BundleRelease.StageReceipt below).
-        // The pre-fix race: the python sync wrote receipt=manifest tokens after
-        // installing raw bytes, so the next run saw todo==0 here and the 23
-        // desktop patches were silently absent from the served bundle.
-        //
-        // The remaining half of that race is a bundle already on disk in the
-        // raw+receipt-current state (installed by the old python sync). Receipt
-        // equality then proves nothing about patched-ness, so a current receipt
-        // over a pristine live script still re-stages, patches, validates and
-        // commits. "Pristine" is only claimed on positive evidence, never on
-        // the mere absence of a backup:
-        //   - a .bak exists and the live script is byte-identical to it, and
-        //     the core rules would still match the live bytes; or
-        //   - no .bak exists and the live bytes hash-equal the raw script.js
-        //     of the archived build whose manifest token is the receipt token;
-        //     or
-        //   - no .bak exists and every core rule would still match the live
-        //     bytes (patched bytes have the core replacement applied instead,
-        //     which ApplyPatches reports as already-applied, not matched).
-        // A build the boot canary blacklisted is exempt: its vendor bytes are
-        // a verdict, not an accident, and re-patching it every launch would
-        // just churn downloads. No patch rules on disk (test fixtures) also
-        // exempt: there is nothing to apply, so "pristine" is meaningless.
-        private static string Sha256Hex(string path)
-        {
-            using (var sha = System.Security.Cryptography.SHA256.Create())
-            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                return BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
-        }
-
-        private static bool SameFileBytes(string a, string b)
-        {
-            try
-            {
-                if (!File.Exists(a) || !File.Exists(b)) return false;
-                if (new FileInfo(a).Length != new FileInfo(b).Length) return false;
-                return string.Equals(Sha256Hex(a), Sha256Hex(b), StringComparison.Ordinal);
-            }
-            catch { return false; }
-        }
-
-        private static List<string> ArchiveDirs(string bundleDir)
-        {
-            var dirs = new List<string>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            Action<string> add = candidate =>
-            {
-                if (string.IsNullOrEmpty(candidate)) return;
-                string full;
-                try { full = Path.GetFullPath(candidate); } catch { return; }
-                if (Directory.Exists(full) && seen.Add(full)) dirs.Add(full);
-            };
-            // bundleDir is <root>/client/www or <root>/desktop/client/www; the
-            // python sync archives under <root>/client/archives.
-            string cursor = bundleDir;
-            for (int i = 0; i < 5 && !string.IsNullOrEmpty(cursor); i++)
-            {
-                add(PlatformPaths.Combine(cursor, "archives"));
-                add(PlatformPaths.Combine(cursor, "client", "archives"));
-                DirectoryInfo parent = Directory.GetParent(cursor);
-                cursor = parent != null ? parent.FullName : null;
-            }
-            string root = null;
-            try { root = PlatformPaths.FindRoot(); } catch { }
-            if (!string.IsNullOrEmpty(root))
-            {
-                add(PlatformPaths.Combine(root, "client", "archives"));
-                add(PlatformPaths.Combine(root, "archives"));
-            }
-            return dirs;
-        }
-
-        private static string ArchiveScriptPath(string archiveDir)
-        {
-            string flat = Path.Combine(archiveDir, "script.js");
-            if (File.Exists(flat)) return flat;
-            string nested = Path.Combine(archiveDir, "build", "script.js");
-            return File.Exists(nested) ? nested : null;
-        }
-
-        private static string ArchiveFileFor(string archiveDir, string rel)
-        {
-            string nested = Path.Combine(archiveDir, rel.Replace('/', Path.DirectorySeparatorChar));
-            if (File.Exists(nested)) return nested;
-            string flat = Path.Combine(archiveDir, Path.GetFileName(rel));
-            return File.Exists(flat) ? flat : null;
-        }
-
-        private static bool ArchiveRawMatches(string bundleDir, string liveScript, string scriptToken)
-        {
-            foreach (string archives in ArchiveDirs(bundleDir))
-            {
-                foreach (string archive in Directory.GetDirectories(archives))
-                {
-                    try
-                    {
-                        string manifestPath = Path.Combine(archive, "manifest.json");
-                        if (!File.Exists(manifestPath)) continue;
-                        var tokens = BundleRelease.ParseManifest(File.ReadAllText(manifestPath, Encoding.UTF8));
-                        if (!tokens.TryGetValue("build/script.js", out var token) || token != scriptToken) continue;
-                        string raw = ArchiveScriptPath(archive);
-                        if (raw != null && SameFileBytes(liveScript, raw)) return true;
-                    }
-                    catch { /* a foreign directory under archives/ is not evidence */ }
-                }
-            }
-            return false;
-        }
-
-        private static bool CoreRulesWouldMatch(string scriptPath, List<Rule> rules)
-        {
-            int coreTotal = 0;
-            foreach (Rule r in rules) if (r.Core) coreTotal++;
-            if (coreTotal == 0) return false;
-            string js = File.ReadAllText(scriptPath, Encoding.UTF8);
-            List<string> matched, skipped;
-            ApplyPatches(js, rules, out matched, out skipped);
-            int coreHit = 0;
-            foreach (string id in matched)
-                foreach (Rule r in rules) if (r.Core && r.Id == id) coreHit++;
-            return coreHit >= coreTotal;
-        }
-
-        private static bool LiveScriptIsPristine(string dir, Dictionary<string, string> files,
-                                                  Dictionary<string, string> known, List<Rule> rules)
-        {
-            if (rules == null || rules.Count == 0) return false;
-            if (!files.TryGetValue("build/script.js", out var token)) return false;
-            if (!known.TryGetValue("build/script.js", out var current) || current != token) return false;
-            string live = BundleRelease.Target(dir, "build/script.js");
-            if (!HasAsset(dir, "build/script.js")) return false;
-            if (BootState.IsBad(BadBuilds(), token)) return false;
-            string backup = BundleRelease.Target(dir, BundleRelease.Backup);
-            if (File.Exists(backup))
-            {
-                if (!SameFileBytes(live, backup)) return false; // patched bytes differ from pristine .bak
-                return CoreRulesWouldMatch(live, rules);
-            }
-            if (ArchiveRawMatches(dir, live, token)) return true;
-            return CoreRulesWouldMatch(live, rules);
-        }
-
-        // Offline fallback: the last archived build under client/archives/
-        // (python archives every fetched release there, raw). Newest by
-        // directory write time; the caller logs which archive it fell back to.
-        private static bool TryLatestArchive(string bundleDir, out string archiveDir, out Dictionary<string, string> files)
-        {
-            archiveDir = null;
-            files = null;
-            string best = null;
-            DateTime bestAt = DateTime.MinValue;
-            foreach (string archives in ArchiveDirs(bundleDir))
-            {
-                foreach (string candidate in Directory.GetDirectories(archives))
-                {
-                    if (ArchiveScriptPath(candidate) == null) continue;
-                    if (!File.Exists(Path.Combine(candidate, "manifest.json"))) continue;
-                    DateTime at = Directory.GetLastWriteTimeUtc(candidate);
-                    if (best == null || at > bestAt) { best = candidate; bestAt = at; }
-                }
-            }
-            if (best == null) return false;
-            try
-            {
-                files = BundleRelease.ParseManifest(
-                    File.ReadAllText(Path.Combine(best, "manifest.json"), Encoding.UTF8));
-            }
-            catch { return false; }
-            archiveDir = best;
-            return true;
-        }
-
         /// <summary>Read only the remote manifest and compare every listed local asset.</summary>
         public static bool CheckForCdnUpdate(int proxyPort, out string currentVersion, out string latestVersion, Action<string> log = null)
         {
@@ -1096,11 +921,6 @@ namespace DofusFarm.Engine
                             : release.ContainsKey("build/script.js") ? "build/script.js" : release.Keys.First();
                         currentVersion = known.TryGetValue(name, out var token) && HasAsset(dir, name) ? token : "";
                         latestVersion = release[name];
-                        if (changed.Count == 0 && LiveScriptIsPristine(dir, release, known, LoadRules(out _)))
-                        {
-                            log?.Invoke("[UPDATER] served script.js is pristine despite a current receipt; patching is pending");
-                            return true;
-                        }
                         if (changed.Count == 0)
                         {
                             if (!known.Keys.Any(key => !release.ContainsKey(key))) return false;
@@ -1176,43 +996,12 @@ namespace DofusFarm.Engine
                     wc.Encoding = Encoding.UTF8;
 
                     string server = "https://" + NetworkSettings.For().LoginHost;
-                    // The live dt-proxy manifest is the single authority on every
-                    // launch. When it is unreachable the last archived build under
-                    // client/archives/ is the fallback (logged, by name); with no
-                    // archive either, the installed bundle is served as-is.
-                    Dictionary<string, string> files;
-                    string archiveDir = null;
-                    try
-                    {
-                        files = FetchManifest(wc, server);
-                    }
-                    catch (Exception ex)
-                    {
-                        if (!TryLatestArchive(dir, out archiveDir, out files))
-                        {
-                            log?.Invoke("[UPDATER] dt-proxy unreachable (" + ex.Message
-                                + "); no archived build under client/archives/; serving the installed bundle");
-                            return 0;
-                        }
-                        log?.Invoke("[UPDATER] dt-proxy unreachable (" + ex.Message
-                            + "); offline fallback: last archived build " + Path.GetFileName(archiveDir)
-                            + " under client/archives/");
-                    }
+                    var files = FetchManifest(wc, server);
                     var todo = ChangedFiles(dir, files, known);
                     // A launch-time repair can restore an older copy with the same
                     // receipt. Still fetch the release that was missing on entry.
                     if (scriptNeedsRepair && files.ContainsKey("build/script.js") && !todo.Contains("build/script.js"))
                         todo.Add("build/script.js");
-                    // Patch-even-if-receipt-current: receipt==manifest over a
-                    // pristine live script (the old python sync installed raw
-                    // bytes and wrote the receipt) must re-stage and patch, not
-                    // sail through as up-to-date.
-                    if (todo.Count == 0 && LiveScriptIsPristine(dir, files, known, rules))
-                    {
-                        todo.Add("build/script.js");
-                        log?.Invoke("[UPDATER] receipt matches the manifest but the served script.js is pristine"
-                            + " (no patch backup, or hashes equal the raw archive); re-staging it to patch");
-                    }
                     if (todo.Count == 0 && !known.Keys.Any(key => !files.ContainsKey(key))) return 0;
 
                     if (updatesDisabled)
@@ -1231,18 +1020,8 @@ namespace DofusFarm.Engine
                         {
                             string target = BundleRelease.Target(staging, rel);
                             Directory.CreateDirectory(Path.GetDirectoryName(target));
-                            if (archiveDir != null)
-                            {
-                                string local = ArchiveFileFor(archiveDir, rel);
-                                if (local == null)
-                                    throw new InvalidDataException("Archived asset is missing: " + rel);
-                                File.Copy(local, target);
-                            }
-                            else
-                            {
-                                string url = server + "/" + string.Join("/", rel.Split('/').Select(Uri.EscapeDataString));
-                                DownloadFile(wc, url, target);
-                            }
+                            string url = server + "/" + string.Join("/", rel.Split('/').Select(Uri.EscapeDataString));
+                            DownloadFile(wc, url, target);
                             if (!HasAsset(staging, rel))
                                 throw new InvalidDataException("Downloaded asset is empty or incomplete: " + rel);
                         }
@@ -1320,33 +1099,24 @@ namespace DofusFarm.Engine
                             return 0;
                         }
 
-                        // Fail open on non-core misses, the way an application-compat
-                        // layer does, reusing the degraded-not-blank logic above for
-                        // bad builds (:1071-1091 in the pre-fix numbering): pristine
-                        // bytes still boot, a refused update pins the old build
-                        // forever. Measured on 1.75.2: rules 6/7/11 rotted (needle
-                        // missing) and the old any-skip refusal discarded every
-                        // staged bundle, serving the pinned archive indefinitely.
-                        // Only a CORE miss refuses now (coreHit<coreTotal): the core
-                        // rule(s) are the ones with no degraded fallback. Non-core
-                        // misses adopt and are logged by id below, so a rotted rule
-                        // is visible hygiene (regenerate tools/patch-rules.txt),
-                        // never a launch blocker. Matching is still not sufficient
-                        // evidence of a good patch -- build 3.3.11 took 23/23 rules
-                        // and the patched series callback still double-fired -- so
-                        // the boot canary above remains the arbiter of patched bytes.
-                        if (patching && coreTotal > 0 && coreHit < coreTotal)
+                        // Fail open, the way an application-compat layer does. Before this, only
+                        // "no core patch matched" refused (coreTotal>0 && coreHit==0), and exactly
+                        // ONE of the 23 rules is core -- so a bundle that silently lost a dozen
+                        // anchors was adopted and ran half-patched. A half-patched loader is the
+                        // black screen, and pristine is the vendor's own behaviour: degraded, not
+                        // blank. Consequence, stated plainly: a rule that has genuinely rotted must
+                        // be pruned from patch-rules.txt or updates stop being adopted, because the
+                        // skipped names now block adoption. Matching is necessary but not sufficient
+                        // either -- build 3.3.11 took 23/23 rules and the patched series callback
+                        // still double-fired -- so js/compat-shim.js binds by name at runtime and
+                        // counts what actually fired.
+                        if (patching
+                            && (skippedTotal > 0 || (coreTotal > 0 && coreHit < coreTotal)))
                         {
-                            log?.Invoke("[UPDATER] staged bundle refused: core rule(s) did not match (core "
-                                + coreHit + "/" + coreTotal + ", skipped: " + skippedNames
-                                + "); keeping the working bundle");
+                            log?.Invoke("[UPDATER] staged bundle refused: " + skippedTotal
+                                + " rule(s) did not match (" + skippedNames + "), core "
+                                + coreHit + "/" + coreTotal + "; keeping the working bundle");
                             return 0;
-                        }
-                        if (patching && skippedTotal > 0)
-                        {
-                            log?.Invoke("[UPDATER] adopting despite " + skippedTotal
-                                + " non-core rule miss(es) (rotted patch rule id(s): " + skippedNames
-                                + "); core " + coreHit + "/" + coreTotal + " applied");
                         }
 
                         var changes = new List<string>(todo);
@@ -1354,16 +1124,7 @@ namespace DofusFarm.Engine
                             changes.Add(BundleRelease.Backup);
                         BundleRelease.StageReceipt(staging, files);
                         changes.Add(BundleRelease.Receipt);
-                        // Receipt verify (kept): the release staged above must still
-                        // be the release on offer at commit time, served script
-                        // verified patched-or-vendor bytes from exactly that
-                        // manifest — never silently raw bytes of some other build.
-                        // Offline, the archived manifest is re-read and compared
-                        // the same way instead of re-fetching.
-                        var confirmed = archiveDir != null
-                            ? BundleRelease.ParseManifest(File.ReadAllText(
-                                Path.Combine(archiveDir, "manifest.json"), Encoding.UTF8))
-                            : FetchManifest(wc, server);
+                        var confirmed = FetchManifest(wc, server);
                         if (files.Count != confirmed.Count
                             || files.Any(pair => !confirmed.TryGetValue(pair.Key, out var token) || token != pair.Value))
                             throw new IOException("Release changed during download; retrying on the next update.");

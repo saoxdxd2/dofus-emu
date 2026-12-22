@@ -289,39 +289,18 @@ STATE_TABLES = ("spell_state_add", "spell_state_remove", "spell_state_duration")
 # the fight plays bit-for-bit as before. The client's shieldPoints stat
 # ADDS on grant (script.js:61382 `o[stat] = max(o + e, 0)`, server-set
 # absolute thereafter at :62065) and absorbs damage before HP until
-# depleted. Expiry (w52-healshield, superseding the w49-fidelity1
-# single timer): when a duration source is carried
-# (`spell_buff_duration`, else `spell_duration`), every grant is also
-# recorded in padded per-fighter grant slots (`shield_grants` /
-# `shield_grant_rounds` / `shield_grant_src`, [B, N, G]) and ticks at
-# the SOURCE's turn start (client: buffs decrement at the source's
-# turn start, script.js:60086 + :60753-64 SOURCE mode, holder only as
-# the dead/missing-source fallback there; the `_pool_boundary` /
-# `_pool_boundary_seq` anchors the buff pools already use). Expiry
-# subtracts the expired grant's OWN original delta from the pool,
-# clamped >= 0 (client `disable()` -> `decrementStats(getDelta())`
-# script.js:61361-64 + :61439-40, `Math.max(o+e, 0)` :61383-85), so a
-# later grant from another source survives an earlier grant's expiry;
-# absorption does not amortise grant deltas (the client subtracts the
-# original `diceNum` delta, :61343). The scalar `shield_rounds` timer
-# is still armed/ticked beside the grants as a legacy mirror (holder
-# acted boundary, max-refresh, -1 permanent) for resumed-state
-# compatibility -- when grant state is carried it no longer drives
-# expiry, and a resumed pre-grant state (rounds carried, no grant
-# slots) keeps the old whole-pool tick bit for bit. Cap: G is bounded
-# by a table scan at build -- G = the `spell_shield` table's spell-slot
-# count S -- so at most S tracked grants per fighter; overflow evicts
-# the earliest-expiring finite grant (its delta is then never
-# subtracted). Splash/aura shield inflows add to the scalar pool with
-# no grant record (no duration source exists for them here), so they
-# never expire on their own and a grant expiry may eat into them via
-# the >= 0 clamp. A grant whose resolved duration records 0
-# (unrecorded) pins permanent (-1), and boards with no duration source
-# get no `shield_rounds`/grant state at all: both keep the pre-expiry
-# never-expire behaviour bit for bit.
+# depleted. Expiry (w49-fidelity1): when a duration source is carried
+# (`spell_buff_duration`, else `spell_duration`), grants arm one
+# `shield_rounds` timer beside the pool (buff-pool semantics: max-rounds
+# refresh, -1 permanent) ticked at the holder's acted boundary like the
+# buff pools; expiry zeroes the remaining pool (the client subtracts the
+# expired grant's amount, script.js:61439-40 -- one scalar pool cannot
+# track per-grant remainders, so a timed expiry also spends shield from
+# other grants, the documented single-slot limitation). A grant whose
+# resolved duration records 0 (unrecorded) pins the timer permanent, and
+# boards with no duration source get no `shield_rounds` state at all:
+# both keep the pre-expiry never-expire behaviour bit for bit.
 SHIELD_TABLES = ("spell_shield",)
-SHIELD_GRANT_STATE_KEYS = ("shield_grants", "shield_grant_rounds",
-                           "shield_grant_src")
 # Effect 776 (ACTION_CHARACTER_BOOST_PERMANENT_DAMAGE_PERCENT): a spell
 # carrying `spell_erosion_pct` (percent points, e.g. 15.0) arms that bonus
 # on its target for `spell_erosion_duration` of the target's own turns
@@ -395,42 +374,13 @@ SPLASH_TABLES = ("spell_splash_pct",)
 # readiness field is a spell-damage trigger, and shipped triggered
 # parry rows are instant-cast rows (2965, 1064). The pool ticks and
 # expires on the holder's acted boundary like the buff pools; death
-# clears it.
-#
-# INSTANT (`I`) ROWS (w52-healshield): mechanics prices `I` to mask 0
-# (the overwhelmingly common 160/161 case -- audit52/apmp #2), and the
-# client treats those rows as ordinary buffs onto the ONE global
-# dodgePA/dodgePM characteristic (script.js:49410 stat map,
-# :61383-85 clamped additions, :61439-40 per-buff expiry). They now
-# fold into standing carriage beside the triggered pool: an armed
-# mask-0 row adds its signed deltas to `parry_stand_ap` /
-# `parry_stand_mp` with one `parry_stand_rounds` timer (buff-pool
-# max-refresh semantics, holder-acted tick and death clear exactly
-# like the triggered pool) and never touches the triggered pool or
-# its mask -- an instant arm after a triggered arm no longer
-# overwrites the readiness mask to 0 and disarms it (the old
-# single-slot overwrite). Env cannot distinguish `I` from the other
-# mask-0 readiness tokens (`m`, empty -- mechanics.py:358-383), so
-# every mask-0 parry row takes the standing route. Base/global parry
-# is folded at `initial_state` where the spec carries it:
-# `parry_base_ap` = `pa_dodge` + floor((wisdom + wisdom*level/100)/10)
-# (and the `pm_dodge` twin), the client grade-display fold
-# (script.js:48391; wisdom/level default 0 where the spec omits them).
-# The effective standing stat is base + stand.
-#
-# CONSUMPTION STAYS AS-IS (w52-healshield): neither the standing
-# carriage nor the base fold is consumed anywhere -- `ap_delta` /
-# `mp_delta` still apply in full on a landed cast (the 308/309
-# dodge-point-loss roll formula is NEEDS-LIVE, SERVERCHECKLIST #3;
-# the client carries no roll -- audit52/apmp #1 -- so no roll is
-# invented here). Carried-only, exactly like the spec `ap_parry` /
-# `ap_reduction` keys before it.
+# clears it. Instant (`I`) rows arm a mask-0 pool that never fires --
+# the env carries no dodgePA/PM roll for AP/MP loss (1079/1080 price
+# guaranteed here too), so their dodge modifier is documented inert.
 PARRY_TABLES = ("spell_parry_ap", "spell_parry_mp", "spell_parry_duration",
                 "spell_parry_trigger_mask")
 PARRY_STATE_KEYS = ("parry_ap", "parry_mp", "parry_rounds",
-                    "parry_duration", "parry_trigger_mask",
-                    "parry_stand_ap", "parry_stand_mp",
-                    "parry_stand_rounds")
+                    "parry_duration", "parry_trigger_mask")
 # Invisibility (effect 150, w49-invisimpl per invisspec REPORT.md §1.5):
 # a dedicated rounds pool beside the erosion scalar pool, NOT the
 # effect-950 `state_id` slot (single/id-overwriting, holder-ticked) and
@@ -770,62 +720,11 @@ BEST_ELEM_TABLES = ("spell_best_damage",)
 #     priced onto the row by the builder (`heals` ctx stat; build packs
 #     carry no healBonus spec key -- see live_adapter), added only when
 #     the flat base is positive, exactly as script.js:86856.
-# Absent family = legacy heal (w52-healshield): the flat heal routes
-# through `_heal_routed_power` on the spell's OWN `spell_element`
-# column (the only per-spell element a legacy board carries; spell
-# 6871's water heal sits on a water-damage row) instead of the old
-# fire-slot-only `_heal_power` read. Boards whose heals ride
-# INT-element rows (neutral/fire `spell_element`) and scalar-power
-# boards read exactly the legacy slot/value, so they stay
-# bit-identical; a mixed damage/heal spell whose heal element differs
-# from its damage element still needs the routed table to price
-# right (builder-side, later wave).
+# Absent family = legacy single fire-slot heal (`_heal_power`) bit-identical.
 HEAL_ROUTE_TABLES = ("spell_heal_elem", "spell_heal_pct", "spell_heal_bonus")
 # Sentinel heal_elem codes (outside the 0..4 element order).
 _HEAL_ELEM_BEST = 5
 _HEAL_ELEM_NO_BOOST = 6
-
-# MP-based damage + no-boost + dispatch heal (w52-fix-pricing; damage
-# audit (j), heal audit (g), SERVERCHECKLIST rows 8/10/11/17). Id sets
-# extracted from client/beautified/script.js:66863 this session (see
-# mechanics.MP_BASED_ELEMENTS / NO_BOOST_EFFECTS for the resolution):
-#   spell_mp_damage / spell_mp_damage_elem -- effects 1012-1016 priced
-#     as a separate component (like `spell_best_damage`): the EV cannot
-#     ride `spell_damage_elem` today (builders price 1012-1016 other/0
-#     and a mixed-element cast would conflate the ratio), and the
-#     element is the effect row's own (mechanics.MP_BASED_ELEMENTS).
-#     `_computeDamage` applies R = currentMP/maxMP AFTER the resist
-#     multipliers, BEFORE the final trunc (:87065, :87160-63). Server
-#     current-vs-turn-start MP is NEEDS-LIVE (row 8): env reads the
-#     caster's MP at cast pricing (pre-spend snapshot -- the legacy
-#     whole-bar MP booking would zero it before pricing; grid
-#     tackle-keep rows read the post-walk remainder, the true current).
-#   spell_no_boost -- 1 when the priced damage row(s) are NO_BOOST
-#     damage (144, or 82 on the main steal-damage line): caster
-#     stat/power and the regime fixed flat are zeroed for the row
-#     (:87072 sets ignoreCasterStats -> :87088 zeroes u/a/s/w/O/h and
-#     helper `d` :86720 zeroes stat/statBonus/combo). Env has no
-#     baseDamageBonus/combo channels (damage audit (b)/(d) residual:
-#     the client's pre-add baseDamageBonus would still apply -- no env
-#     counterpart exists to keep), so zeroing power+fixed is the env
-#     equivalent. Auxiliary components (1200 best, MP-based) price on
-#     their own effect ids, which are NOT in NO_BOOST, and are not
-#     zeroed by this flag.
-#   spell_steal_no_boost -- 1 when the steal component is 82 (the only
-#     STEALING id in NO_BOOST): `spell_steal_element` cannot tell 82
-#     (neutral) from 95 (neutral), so the heal-back needs its own flag.
-#   spell_heal_dispatch_pct -- effect 90 percent points of the CASTER's
-#     current HP (script.js:86592 `diceNum * T/100`, floored :86857),
-#     through the heal pipeline (`heal` at the ally sites). Client
-#     preview flips a self-target to FIXED damage; server self-cast
-#     behaviour is unverified (row 17) -- env heals, per task.
-# All physics-only, NOT in MECH_TABLES, observe widths unchanged.
-# Presence-gated: absent tables gather None and every cast site keeps
-# the legacy arithmetic bit for bit. Builders emit none of these yet
-# (a later regen wave wires mechanics.*_columns_for_effects in).
-MP_BASED_TABLES = ("spell_mp_damage", "spell_mp_damage_elem")
-NO_BOOST_TABLES = ("spell_no_boost", "spell_steal_no_boost")
-HEAL_DISPATCH_TABLES = ("spell_heal_dispatch_pct",)
 
 # Glyph/trap zone entities (grid path only): per-cell state
 # (`zone_kind_cell`/`zone_owner`/`zone_dmg`/`zone_elem`/`zone_spell`/
@@ -839,19 +738,9 @@ HEAL_DISPATCH_TABLES = ("spell_heal_dispatch_pct",)
 # selects the raster: 1 circle (Manhattan disc), 2 cross (`X` orth
 # rays), 3 diagonal cross (`+`), 4 square (`G` Chebyshev),
 # 5 point (`P`), 6 forward line (`L`/`/`, caster->centre direction),
-# 7 both-ways line (`T`/`-`, along (dir_y, -dir_x)),
-# 8 ring (`O`, Manhattan ring == size), 9 orth no-centre (`Q`),
-# 10 diagonal no-centre (`#`), 11 star (`*`), 12 cone (`V`),
-# 13 Chebyshev no-centre (`W`), 14 behind-pair (`U`), 15 rings-to-39
-# (`I`), 16 rotated rect (`R`); 0/absent =
+# 7 both-ways line (`T`/`-`, along (dir_y, -dir_x)); 0/absent =
 # legacy diamond (arena BFS distance from the center cell <=
-# `spell_zone_radius`), bit-identical to the pre-shape packs. The
-# `spell_zone_min_size`/`spell_zone_width`/`spell_zone_min_width`/
-# `spell_zone_los` tables (presence-gated, absent reads 0/None) carry
-# the rest of the `parseZone` grammar: min-size bands rings/rays for
-# every code exactly as the client fns do (fallback 0 is the legacy
-# min-0 raster bit for bit), widths size the `R` rectangle, and the
-# LoS flag filters spawned cells to centre->cell LoS. Radius
+# `spell_zone_radius`), bit-identical to the pre-shape packs. Radius
 # is the first zone-string integer verbatim (`mechanics.zone_radius_of`),
 # sentinels included. Kind 3 (the mechanics lump 1009/1190/1191) is
 # the bomb mark: placement by this spawn, detonation by stepping on
@@ -862,8 +751,7 @@ HEAL_DISPATCH_TABLES = ("spell_heal_dispatch_pct",)
 ZONE_TABLES = ("spell_zone_kind", "spell_zone_radius", "spell_zone_damage",
                "spell_zone_spell", "spell_zone_endturn",
                "spell_zone_duration", "spell_zone_elem",
-               "spell_zone_shape", "spell_zone_min_size", "spell_zone_width",
-               "spell_zone_min_width", "spell_zone_los")
+               "spell_zone_shape")
 
 # Tackle (grid movement point loss; REPORT invisspec 2): per-actor fighter
 # stats `tackle_block` (on the tackler) / `tackle_evade` (on the mover),
@@ -880,59 +768,27 @@ ZONE_TABLES = ("spell_zone_kind", "spell_zone_radius", "spell_zone_damage",
 # (la:499-500), so no shipped pack activates tackle yet. Effects 752-755
 # (BOOST/DEBOOST_DODGE/TACKLE) and agility-buff coupling are deferred (no
 # agility pool exists); dodgePA/PM (the 308/309 steal channel) is a
-# distinct stat pair and is never read here. STATE gates ARE modelled
-# from the single-slot `state_id` channel (effect 950, `spell_state_add`,
-# present only when that state is carried): tackler excluded on
-# CANNOT_TACKLE(95) / CHARACTER_ROOTED(6), mover exempt on
-# CANNOT_BE_TACKLED(96) / ROOTED(6) (script.js:66986,67000-01 state ids;
-# canBeTackler/canBeTackled :157103-12). The client's `canTackle` flag
-# has no env channel: unverified: canTackle fighter flag — resolve from a
-# fighter-stats capture (no consumer site exists to wire it to).
+# distinct stat pair and is never read here. STATE_CANNOT_TACKLE(95) /
+# CANNOT_BE_TACKLED(96) / ROOTED(6) gates are NOT modelled (env has no
+# state-flag semantics; REPORT 2.2 debt).
 #
 # FORMULA (client movement preview, script.js:157114-36, found):
-#   p_keep = (max(evade,0)+2) / (max(block,0)+2) / 2      (can exceed 1)
+#   p_dodge = (max(evade,0)+2) / (max(block,0)+2) / 2      (can exceed 1)
 #   per adjacent tackler, lossMP += round(availMP*(1-p))   (~~(x+.5))
 #                            lossAP += round(availAP*(1-p))   (only if p<1)
+# charged per walk step whose ORIGIN cell neighbours the tackler
+# (:157185-98); stepping into melee is free, ring moves are charged in
+# preview (server U-T1 unverified). Losses sum linearly over tacklers.
 #
-# SERVER RULE (LIVE-PROVEN, w52 serverprobe rounds 3-4: trials3 blk3/ev0
-# 8/8 strict departures + AP3 variant, trials4 blk4 x13; SERVERCHECKLIST
-# rows 1-2): the loss is charged DETERMINISTICALLY, ONCE, at the
-# voluntary-departure ORIGIN per adjacent tackler -- never per step
-# (the req=1 trial still paid the full origin-priced loss, excluding
-# per-step rolls; intermediate -2 MP / -5 AP amounts on rows 127/101
-# exclude binary rolls). With MP/AP the mover's CURRENT pools at
-# departure: MP_loss = floor(MP*(1-p)+0.5), AP_loss likewise (blk3/ev0:
-# MP3->2, AP6->5, AP3->2 exact). achieved_steps = min(requested,
-# MP-MP_loss); the MP debit booked is MP_loss + achieved_steps (rows
-# 127 loss + 129 use for the steps actually walked) and AP_loss is
-# deducted in full -- when requested == MP (every proven cell) that
-# debit is the whole bar ("charging all 3 MP", RESULTS2 E2). If
-# MP_loss >= MP the whole move is silently rejected with ZERO debit
-# (blk4 x13: no movement, no 101/127 rows). Tackle taxes VOLUNTARY
-# walks only: pushback/forced displacement (`_grid_slide`), teleport/
-# swap/carry/throw and invisibility-break paths never reach
-# `_grid_exact_move` and stay exempt (preview :157034-37 agree).
-#
-# Residual cells still unverified: mover evade>0 departures (R4-3c
-# BLOCKED-on-enemy-AI, N=0 true departures) and the round-half-up .5
-# boundary at pools other than the proven MP3/AP6/AP3 cells -- the
-# formula above is applied as written in those cells.
-#
-# MULTI-TACKLER (untested live -- R4-3b BLOCKED-on-geometry, N=0):
-# per-tackler losses are each priced on the ORIGIN pools above (client
-# preview sums ~~(avail*(1-p)) per tackler on the same avail,
-# :157131-32), accumulated in slot order, and the move is rejected when
-# the accumulated MP_loss reaches MP. unverified: multi-tackler
-# stacking (parallel-origin-sum vs sequential-repricing on the
-# remainder) — resolve with a 2-tackler adjacency departure capture,
-# N>=10, decode summed 101/127 deltas (SERVERCHECKLIST row 2b).
-#
-# MP REMAINDER: after a TACKLED departure the unspent remainder
-# (MP - MP_loss - achieved) is preserved in state -- the bookkeeping
-# below overrides the legacy whole-bar spend only on a tackled
-# departure or a tackle rejection, so untackled walks and tackle-free
-# boards stay bit-for-bit legacy (incl. the p>=1 free board, whose
-# whole-bar spend the legacy twin in test_tackle pins).
+# SERVER ROLL MODEL: UNVERIFIED (U-T2). The client formula is an
+# *expectation*; whether the server applies it deterministically, rolls
+# binary per tackler, or rolls per step is unknown. v1 (this module)
+# charges the DETERMINISTIC EXPECTED LOSS per step -- matching the
+# preview expectation exactly -- and is flagged as a v1 deviation pending
+# the U-T2 raw-wire capture (fixed setup, MP in {1,3,6}, >=50 reps, decode
+# TackledMessage + PointsVariationMessage amounts). Do not read v1 numbers
+# as server-exact. Teleport/swap/carry/throw/slide are exempt (not walking
+# BFS, :157034-37 preview-consistent); only `_grid_exact_move` is charged.
 TACKLE_STATE_KEYS = ("tackle_block", "tackle_evade")
 
 
@@ -1288,15 +1144,8 @@ def _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx,
     if invis_to is not None:
         alive_a = alive_a & ~invis_to.reshape((batch,) + tail + (n,))
     actor_idx = jnp.arange(n).reshape((1,) * len(shape) + (n,))
-
-    def _fit_dyn(v):
-        # Per-pair slot arrays (zone-LoS candidate axis) pass through;
-        # scalar/[B] slots keep the legacy fit.
-        a = jnp.asarray(v)
-        return a if a.shape == shape else _grid_fit_batch(a, shape)
-
-    caster_a = _fit_dyn(caster_idx)
-    target_a = _fit_dyn(target_idx)
+    caster_a = _grid_fit_batch(caster_idx, shape)
+    target_a = _grid_fit_batch(target_idx, shape)
     look_flat = _POINT_LOOKUP_XP.reshape(-1)
 
     def _lookup(px, py):
@@ -1307,23 +1156,11 @@ def _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx,
                                            0, look_flat.shape[0] - 1))
         return jnp.where(inb, got, -1)
 
-    # Client cast-LoS rule (script.js:157261-74): a segment point blocks
-    # iff `(actorOnCell && notLastPoint) || !seesThrough(point)` -- ANY
-    # actor on the LAST point never blocks dynamically, not only the
-    # target slot. The last point is geometrically always the target
-    # cell (grid audit: 0/626080 pairs otherwise), so exempting the
-    # target CELL here is the client rule and also covers a second
-    # actor stacked/carried on the target cell, which the old
-    # target-slot-only exemption wrongly blocked.
-    target_cell_a = jnp.broadcast_to(cb_b, shape)
-
     def _occ(seg):
         return jnp.any(alive_a & (actor_idx != caster_a[..., None])
                        & (actor_idx != target_a[..., None])
                        & (cell_a == seg[..., None]) & (seg[..., None] >= 0)
-                       & (cell_a >= 0)
-                       & (seg[..., None] != target_cell_a[..., None]),
-                       axis=-1)
+                       & (cell_a >= 0), axis=-1)
 
     pos_x, pos_y = sx, sy
     blocked = jnp.zeros(shape, dtype=bool)
@@ -1371,98 +1208,51 @@ def _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx,
     return ~blocked
 
 
-# Distance-metric audit (grid audit REPORT s1/s3, w52): the arena BFS
-# matrix (`arena_dist_stack`, grid_arenas._distance_matrix) has two
-# consumers that must not be conflated. CAST consumers take the client
-# ring metric -- Manhattan, and for diagonal-gated spells ring index
-# |dx| -- computed from point coordinates, NEVER the BFS entry:
-#   * this fn `_grid_legality` (range band + alignment + LoS),
-#   * the snap-landing legal search in `_grid_exact_move`, which calls
-#     this fn, and the `range_ok` grid override at both step cast sites,
-#   * `action_masks` grid range interval (cast offer; over-admits as
-#     its comment states, step enforces).
-# MOVE consumers keep BFS pathfinding untouched:
-#   * the reachable-set BFS in `_grid_exact_move` (its unroll),
-#   * its scoring reference distance (`dist_ref`) and nearest-foe ref,
-#   * `_dest_mask` walk reachability (`dists <= mp`),
-#   * tackle adjacency (cardinal neighbours, Manhattan-1 == BFS-1).
-# The pairwise `dist` matrix (`_grid_recompute_dist`, spawn gather in
-# `initial_state`) stays BFS: it is the observation / hybrid-pairwise
-# quantity, and grid cast sites override it with this fn. Zone spawn
-# diamonds (`_zone_cast_apply` legacy branch) and aura membership
-# (`_aura_inside`) also still read BFS -- neither is cast-range
-# legality (zone/aura shape scope is a separate audit slice).
 def _grid_legality(ctx, arena, ca, cb, rmin, rmax, f, cell=None, alive=None,
                    caster_idx=None, target_idx=None, invis_to=None):
-    """Full grid cast legality for one (caster cell, target cell) pair set.
-
-    Range is the CLIENT ring metric, not arena BFS (script.js:65889-92
-    `getSpellRange`, ring fns :65763-86): plain spells take Manhattan
-    rings rmin..rmax (`n`); line spells take orth rays whose ring index
-    is the Manhattan distance (`o`); diagonal spells take diagonal
-    rays whose ring index is |dx| (`a`, so Manhattan reach is
-    2*rmax and rmax=1 still has its four diagonal neighbours); both
-    flags set = union. Obstacles never enter range generation; LoS
-    (static matrix + dynamic actors, only when the spell tests it) is
-    the separate gate. Occupancy is passed only at grid sites."""
-    ca_b, cb_b = jnp.broadcast_arrays(jnp.asarray(ca), jnp.asarray(cb))
-    xa = _POINTS_XP[jnp.clip(ca_b, 0, 559), 0]
-    ya = _POINTS_XP[jnp.clip(ca_b, 0, 559), 1]
-    xb = _POINTS_XP[jnp.clip(cb_b, 0, 559), 0]
-    yb = _POINTS_XP[jnp.clip(cb_b, 0, 559), 1]
-    adx = jnp.abs(xa - xb)
-    ady = jnp.abs(ya - yb)
-    manh = adx + ady
-    shape = manh.shape
-    lo = _grid_fit_batch(rmin, shape)
-    hi = _grid_fit_batch(rmax, shape)
-    in_plain = (manh >= lo) & (manh <= hi)
-    in_diag_ring = (adx >= lo) & (adx <= hi)
+    """Full grid cast legality for one (caster cell, target cell) pair set:
+    BFS range, static-LoS when the spell tests LoS, dynamic actor LoS on
+    top of it (only when occupancy is passed -- grid sites), and
+    line/diagonal alignment on point coordinates when the spell requires
+    it (both flags set = union, matching battle_solver's range ring)."""
+    gd = _grid_pair(ctx, arena, ca, cb).astype(jnp.float32)
+    shape = gd.shape
+    in_range = ((gd >= _grid_fit_batch(rmin, shape))
+                & (gd <= _grid_fit_batch(rmax, shape)))
+    xa = _POINTS_XP[jnp.clip(ca, 0, 559), 0]
+    ya = _POINTS_XP[jnp.clip(ca, 0, 559), 1]
+    xb = _POINTS_XP[jnp.clip(cb, 0, 559), 0]
+    yb = _POINTS_XP[jnp.clip(cb, 0, 559), 1]
     on_line = (xa == xb) | (ya == yb)
-    on_diag = adx == ady
+    on_diag = jnp.abs(xa - xb) == jnp.abs(ya - yb)
     req_line = _grid_fit_batch(f["cast_in_line"] > 0, shape)
     req_diag = _grid_fit_batch(f["cast_in_diagonal"] > 0, shape)
-    in_range = jnp.where(req_line & req_diag,
-                         (on_line & in_plain) | (on_diag & in_diag_ring),
-                         jnp.where(req_line, on_line & in_plain,
-                                   jnp.where(req_diag,
-                                             on_diag & in_diag_ring,
-                                             in_plain)))
-    los = _grid_pair(ctx, arena, ca_b, cb_b, stack_key="lstack",
-                     default=False)
+    aligned = jnp.where(req_line & req_diag, on_line | on_diag,
+                        jnp.where(req_line, on_line,
+                                  jnp.where(req_diag, on_diag, True)))
+    los = _grid_pair(ctx, arena, ca, cb, stack_key="lstack", default=False)
     if cell is not None and alive is not None and caster_idx is not None \
             and target_idx is not None:
-        dyn_ok = _grid_dyn_los_ok(ca_b, cb_b, cell, alive, caster_idx,
-                                  target_idx, invis_to=invis_to)
+        dyn_ok = _grid_dyn_los_ok(ca, cb, cell, alive, caster_idx, target_idx,
+                                  invis_to=invis_to)
     else:
         dyn_ok = jnp.ones(shape, dtype=bool)
     los_ok = jnp.where(_grid_fit_batch(f["test_los"] > 0, shape),
                        (los > 0) & dyn_ok, True)
-    return in_range & los_ok
+    return in_range & aligned & los_ok
 
 
 def _tackle_prep(ctx, cell, i, alive, team, carried_by, invis_rounds,
-                 tackle_block, tackle_evade, ap_now, mp_now=None,
-                 actor_state=None):
-    """Once-at-origin-per-tackler tackle inputs for mover slot `i`
-    (server rule, see the TACKLE_STATE_KEYS block): each adjacent
-    eligible tackler prices MP/AP loss on the mover's CURRENT pools
-    (`mp_now`/`ap_now` at departure), accumulated in slot order; the
-    move is rejected when the accumulated MP loss reaches MP.
-
-    Gates are the client canBeTackler/canBeTackled preview gates
-    (:157103-12) as far as env models them: tackler alive, enemy team,
-    not carried, on a valid cell, cardinally adjacent (Manhattan-1 --
-    the client's neighbour cells; BFS-1 coincides on walkable
-    occupancy), and -- only when the matching pool is carried in state
-    -- neither side invisible (`invis_rounds`, mover-side and
-    tackler-side alike, so an invisible mover's walk / invisibility
-    break is exempt) and neither side carrying the state-slot gates
-    (`actor_state` = the effect-950 `state_id` channel: tackler
-    excluded on 95 CANNOT_TACKLE / 6 ROOTED, mover exempt on
-    96 CANNOT_BE_TACKLED / 6 ROOTED). `mp_now=None` seeds the MP
-    channel from a zero budget (no walk can depart); `ap_now=None`
-    seeds the AP channel at 0."""
+                 tackle_block, tackle_evade, ap_now):
+    """Per-walk tackle inputs for mover slot `i`: the (1-p) loss fraction
+    per tackler slot, the [B, 560, N] tackler-adjacency of every cell, and
+    the mover's available AP seeding the AP channel. Gates are the client
+    canBeTackler/canBeTackled preview gates (:157103-18) as far as env
+    models them: tackler alive, enemy team, not carried, on a valid cell,
+    and -- only when an invisibility pool is carried in state under the
+    REPORT 1.5 name `invis_rounds` -- neither side invisible (states 1/2
+    excluded, mover-side and tackler-side alike); mover not carried.
+    `ap_now=None` seeds the AP channel at 0 (MP-only tackle)."""
     batch, n = cell.shape
     block = jnp.asarray(tackle_block, dtype=jnp.float32)
     evade_i = jnp.asarray(tackle_evade, dtype=jnp.float32)[:, i]
@@ -1474,45 +1264,19 @@ def _tackle_prep(ctx, cell, i, alive, team, carried_by, invis_rounds,
         eligible = eligible & (carried_by < 0)
     if invis_rounds is not None:
         eligible = eligible & ~(jnp.asarray(invis_rounds) > 0.0)
-    origin = cell[:, i]
-    if actor_state is not None:
-        st = jnp.asarray(actor_state)
-        eligible = eligible & (st != 95.0) & (st != 6.0)
-    mover_ok = jnp.ones((batch,), dtype=bool) & (origin >= 0)
+    mover_ok = jnp.ones((batch,), dtype=bool)
     if carried_by is not None:
         mover_ok = mover_ok & (carried_by[:, i] < 0)
     if invis_rounds is not None:
         mover_ok = mover_ok & ~(jnp.asarray(invis_rounds)[:, i] > 0.0)
-    if actor_state is not None:
-        mover_ok = mover_ok & (st[:, i] != 96.0) & (st[:, i] != 6.0)
-    oc = jnp.clip(origin, 0, 559)
-    cc = jnp.clip(cell, 0, 559)
-    adj = ((jnp.abs(_POINTS_XP[oc, 0][:, None] - _POINTS_XP[cc, 0])
-            + jnp.abs(_POINTS_XP[oc, 1][:, None] - _POINTS_XP[cc, 1])) == 1)
-    taxed = mover_ok[:, None] & eligible & adj & (p < 1.0)
-    mp0 = (jnp.zeros((batch,), dtype=jnp.float32) if mp_now is None
-           else jnp.maximum(jnp.asarray(mp_now, dtype=jnp.float32), 0.0))
+    frac = jnp.where(mover_ok[:, None] & eligible & (p < 1.0), 1.0 - p, 0.0)
+    cand = jnp.broadcast_to(jnp.arange(560)[None, :, None], (batch, 560, 1))
+    arena_b = jnp.broadcast_to(ctx["arena"][:, None, None], (batch, 560, 1))
+    adj_dist = _grid_pair(ctx, arena_b, cand, cell[:, None, :])  # [B, 560, N]
+    adj = (adj_dist == 1) & eligible[:, None, :]
     ap0 = (jnp.zeros((batch,), dtype=jnp.float32) if ap_now is None
-           else jnp.maximum(jnp.asarray(ap_now, dtype=jnp.float32), 0.0))
-    # Per-tackler origin-priced losses (round-half-up via floor(x+0.5),
-    # client :157131-32), summed in slot order -- jnp.sum IS that
-    # accumulation; the multi-tackler stacking choice is unverified
-    # (see the TACKLE_STATE_KEYS block).
-    loss_mp_j = jnp.where(taxed, jnp.floor(mp0[:, None] * (1.0 - p) + 0.5),
-                          0.0)
-    loss_ap_j = jnp.where(taxed, jnp.floor(ap0[:, None] * (1.0 - p) + 0.5),
-                          0.0)
-    mp_loss = jnp.sum(loss_mp_j, axis=1)
-    ap_loss = jnp.sum(loss_ap_j, axis=1)
-    rejected = jnp.any(taxed, axis=1) & (mp_loss >= mp0) & (mp0 > 0.0)
-    eff_steps = jnp.where(
-        rejected, 0,
-        jnp.clip(jnp.floor(mp0 - mp_loss), 0, _GRID_MAX_STEPS)).astype(
-            jnp.int32)
-    return {"mp_loss": mp_loss.astype(jnp.float32),
-            "ap_loss": ap_loss.astype(jnp.float32),
-            "eff_steps": eff_steps, "rejected": rejected,
-            "ap_now": ap0, "mp_now": mp0}
+           else jnp.asarray(ap_now, dtype=jnp.float32))
+    return {"frac": frac.astype(jnp.float32), "adj": adj, "ap_now": ap0}
 
 
 def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
@@ -1538,24 +1302,23 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
         maximises it -- with shortest path as the tie-break, so a pass or
         retreat still walks the full improving distance and a detour whose
         first step does not improve the arena distance is no longer a
-        freeze. Returns (cell matrix with slot i updated, AP loss [B],
-        MP spend [B], MP-keep flag [B]).
+        freeze. Returns (cell matrix with slot i updated, AP loss [B]).
 
     Tackle (`tackle` dict from `_tackle_prep`, grid boards carrying the
-    tackle stats only; server rule LIVE-PROVEN, see the
-    TACKLE_STATE_KEYS block): the origin-priced losses shrink the BFS
-    budget to `eff_steps = MP - MP_loss` (0 on rejection, which also
-    zeroes both losses) -- movement reachability is still this same
-    unit-cost BFS, only the budget changes, so the legacy loop below
-    serves both channels bit-for-bit (`tackle=None` untouched). On an
-    actual departure the walk sites deduct AP_loss and book
-    MP spend = MP_loss + steps actually walked (server rows 127+129;
-    at requested == MP that is the whole bar), keeping any remainder;
-    on a rejection or a start-cell landing nothing is debited and the
-    MP-keep flag tells the caller to leave the bar alone. A dest-cell
-    landing beyond `eff_steps` keeps the legacy scored fallback within
-    the effective budget (the BFS retains no parent path to truncate
-    along -- deviation, dest+tackle only)."""
+    tackle stats only): the BFS becomes node-valued -- each cell carries
+    the MP/AP remaining on its discovering path, and leaving a cell that
+    neighbours tackler(s) charges the deterministic expected loss
+    (REPORT 2.3/2.5; server roll UNVERIFIED U-T2, see TACKLE_STATE_KEYS).
+    A cell is reached only when the charged remainder stays >= 0, so a
+    priced-out short path does not block a later clean detour discovering
+    the same cell. First (shortest-depth) discovery still wins per cell,
+    with same-depth proposals resolved by (rem_mp, rem_ap) lexicographic
+    -- the client `update()` preference approximated (REPORT 2.5); the
+    landing score keeps its legacy primary keys and breaks ties by
+    (MP lost, AP lost) ascending. The AP remainder shortfall of the
+    chosen landing is returned for the walk sites to deduct from the
+    mover's current AP before cast legality. `tackle=None` is the legacy
+    unit-cost BFS, untouched."""
     arena = ctx["arena"]
     batch, n = cell.shape
     rows = jnp.arange(batch)
@@ -1586,23 +1349,69 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
     frontier = (cand == start_clip[:, None]) & (start >= 0)[:, None]
     nb_clip = jnp.clip(neigh, 0, 559)
     flat_idx = batch_idx[:, :, None] * 560 + nb_clip
-    # One unit-cost BFS serves both channels: tackle only replaces the
-    # per-row budget with the post-loss effective steps (its loss is
-    # origin-priced and constant per mover, so no node-valued remainder
-    # tracking is needed -- every path to a cell pays the same loss).
-    eff_budget = (budget_steps if tackle is None else tackle["eff_steps"])
-    for step_no in range(1, _GRID_MAX_STEPS + 1):
-        reach_nb = jnp.take(reach.reshape(-1), flat_idx, mode="clip")
-        occ_nb = jnp.take(occ.reshape(-1), flat_idx, mode="clip")
-        valid = (frontier[:, :, None] & (step_no <= eff_budget)[:, None, None]
-                 & (neigh >= 0) & ~occ_nb & (reach_nb >= 999))
-        hit = jnp.zeros((batch, 560), dtype=jnp.int32)
-        for k in range(4):
-            hit = at(hit)[batch_idx, nb_clip[:, :, k]].add(
-                valid[:, :, k].astype(jnp.int32))
-        new_frontier = hit > 0
-        reach = jnp.where(new_frontier, step_no, reach)
-        frontier = new_frontier
+    if tackle is None:
+        for step_no in range(1, _GRID_MAX_STEPS + 1):
+            reach_nb = jnp.take(reach.reshape(-1), flat_idx, mode="clip")
+            occ_nb = jnp.take(occ.reshape(-1), flat_idx, mode="clip")
+            valid = (frontier[:, :, None] & (step_no <= budget_steps)[:, None, None]
+                     & (neigh >= 0) & ~occ_nb & (reach_nb >= 999))
+            hit = jnp.zeros((batch, 560), dtype=jnp.int32)
+            for k in range(4):
+                hit = at(hit)[batch_idx, nb_clip[:, :, k]].add(
+                    valid[:, :, k].astype(jnp.int32))
+            new_frontier = hit > 0
+            reach = jnp.where(new_frontier, step_no, reach)
+            frontier = new_frontier
+        rem_mp = rem_ap = None
+    else:
+        # Node-valued BFS (parents are gathered, never scattered: the
+        # arena neighbour graph is symmetric, so a cell's parents are its
+        # own `neigh` row, and same-depth proposals resolve over the k
+        # axis with plain max -- no duplicate-index scatter anywhere).
+        frac = tackle["frac"]                    # [B, N] (1-p) per tackler
+        adj = tackle["adj"]                      # [B, 560, N] tacklers/cell
+        ap_now = tackle["ap_now"]                # [B]
+        neg = jnp.float32(-1.0e9)
+        rem_mp = jnp.full((batch, 560), neg, dtype=jnp.float32)
+        rem_mp = at(rem_mp)[rows, start_clip].set(
+            jnp.where(start >= 0, budget_steps.astype(jnp.float32), neg))
+        rem_ap = jnp.full((batch, 560), neg, dtype=jnp.float32)
+        rem_ap = at(rem_ap)[rows, start_clip].set(
+            jnp.where(start >= 0, ap_now, neg))
+        for step_no in range(1, _GRID_MAX_STEPS + 1):
+            # Expected loss charged on DEPARTURE from each cell, priced on
+            # that cell's remaining points (client :157193-98), summed
+            # linearly over adjacent tacklers with per-tackler rounding.
+            loss_mp = jnp.sum(
+                adj * jnp.floor(jnp.maximum(rem_mp, 0.0)[:, :, None]
+                                * frac[:, None, :] + 0.5), axis=2)
+            loss_ap = jnp.sum(
+                adj * jnp.floor(jnp.maximum(rem_ap, 0.0)[:, :, None]
+                                * frac[:, None, :] + 0.5), axis=2)
+            # mode="clip" on every take in this loop: flat_idx is
+            # in-bounds by construction (nb_clip in [0,559] per batch row),
+            # and explicit clip is accepted by both backends -- np.take's
+            # default mode="raise" is rejected by jax Array.take when an
+            # operand is a jax array (e.g. loss_* from a train-loaded spec)
+            # while env.jnp is the numpy fallback backend.
+            par_mp = jnp.take(rem_mp.reshape(-1), flat_idx, mode="clip")
+            par_ap = jnp.take(rem_ap.reshape(-1), flat_idx, mode="clip")
+            cand_mp = par_mp - jnp.take(loss_mp.reshape(-1), flat_idx, mode="clip") - 1.0
+            cand_ap = par_ap - jnp.take(loss_ap.reshape(-1), flat_idx, mode="clip")
+            par_frontier = jnp.take(frontier.reshape(-1), flat_idx, mode="clip")
+            valid = (par_frontier & (neigh >= 0)
+                     & (step_no <= budget_steps)[:, None, None]
+                     & ~occ[:, :, None] & (reach >= 999)[:, :, None]
+                     & (cand_mp >= 0.0))
+            best_mp = jnp.max(jnp.where(valid, cand_mp, neg), axis=2)
+            best_ap = jnp.max(
+                jnp.where(valid & (cand_mp == best_mp[:, :, None]),
+                          cand_ap, neg), axis=2)
+            new_frontier = jnp.any(valid, axis=2)
+            reach = jnp.where(new_frontier, step_no, reach)
+            rem_mp = jnp.where(new_frontier, best_mp, rem_mp)
+            rem_ap = jnp.where(new_frontier, best_ap, rem_ap)
+            frontier = new_frontier
     reachable = reach < 999
     arena_b = jnp.broadcast_to(arena[:, None], cand.shape)
     dist_ref = _grid_pair(ctx, arena_b, cand, ref_cell[:, None]).astype(jnp.int32)
@@ -1620,11 +1429,24 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
     score = jnp.where((snap & has_legal)[:, None],
                       jnp.where(legal_reach, snap_score, big),
                       jnp.where(reachable, greedy_score, big))
-    # Score ties imply equal BFS depth on both branches (reach carries
-    # the dominant / tie-break term), and the tackle loss is constant
-    # per mover, so the old (rem_mp, rem_ap) tie-break collapses to the
-    # legacy argmin -- kept for both channels.
-    best = jnp.argmin(score, axis=1)
+    if tackle is None:
+        best = jnp.argmin(score, axis=1)
+    else:
+        # Legacy primary keys first; ties break by points actually lost
+        # along the discovering path (MP, then AP) -- the client
+        # `update()` preference for higher remainders (:157234-43).
+        pen_mp = jnp.where(reachable,
+                           budget_steps.astype(jnp.float32)[:, None] - rem_mp,
+                           0.0)
+        pen_ap = jnp.where(reachable, ap_now[:, None] - rem_ap, 0.0)
+        cand_m = score == jnp.min(score, axis=1, keepdims=True)
+        m_mp = jnp.min(jnp.where(cand_m, pen_mp, 1.0e18), axis=1,
+                       keepdims=True)
+        cand_m = cand_m & (pen_mp == m_mp)
+        m_ap = jnp.min(jnp.where(cand_m, pen_ap, 1.0e18), axis=1,
+                       keepdims=True)
+        cand_m = cand_m & (pen_ap == m_ap)
+        best = jnp.argmax(cand_m.astype(jnp.int32), axis=1)
     chosen = cand[rows, best]
     if dest_cell is not None:
         # S5 dest landing: the NN's chosen cell wins whenever the BFS
@@ -1642,38 +1464,21 @@ def _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive, applies, approach,
         applies = applies | ok
     if tackle is None:
         ap_loss = jnp.zeros((batch,), dtype=jnp.float32)
-        mp_spend = jnp.zeros((batch,), dtype=jnp.float32)
-        mp_keep = jnp.zeros((batch,), dtype=bool)
     else:
-        # Tackle books only on an actual voluntary departure from the
-        # origin (landing != start, reached): AP_loss in full, MP spend
-        # = MP_loss + steps actually walked (`reach` depth of the
-        # landing -- server rows 127 loss + 129 use; the req=1 proven
-        # variant debits 2+1=3, trials3). A rejection, a start-cell
-        # (snap/hold) landing or an unreached dest books nothing. The
-        # MP-keep flag (tackled departure OR rejection) tells the walk
-        # sites to book `mp - mp_spend` instead of the legacy
-        # whole-bar spend, preserving any remainder; untackled
-        # departures keep the legacy spend bit-for-bit.
+        # AP shortfall of the path actually taken (0 on no-walk rows and
+        # on score-picked start landings, whose remainder is the seed).
         final_cell = jnp.where(applies, chosen, start)
-        steps_walked = jnp.take_along_axis(
-            reach, jnp.clip(final_cell, 0, 559)[:, None], axis=1)[:, 0]
-        departed = (applies & (final_cell >= 0) & (final_cell != start)
-                    & (steps_walked < 999))
-        tackled = departed & ((tackle["mp_loss"] + tackle["ap_loss"]) > 0.0)
-        ap_loss = jnp.where(departed, tackle["ap_loss"], 0.0)
-        mp_spend = jnp.where(departed,
-                             tackle["mp_loss"]
-                             + steps_walked.astype(jnp.float32), 0.0)
-        mp_keep = tackled | (applies & tackle["rejected"])
-    return (at(cell)[:, i].set(jnp.where(applies, chosen, start)),
-            ap_loss, mp_spend, mp_keep)
+        rem_ap_final = jnp.take_along_axis(
+            rem_ap, jnp.clip(final_cell, 0, 559)[:, None], axis=1)[:, 0]
+        ap_loss = jnp.where(applies & (final_cell >= 0),
+                            jnp.maximum(ap_now - rem_ap_final, 0.0), 0.0)
+    return at(cell)[:, i].set(jnp.where(applies, chosen, start)), ap_loss
 
 
 def _grid_move(ctx, cell, dist, i, tgt, alive, team, direction, budget,
                act, real, use_ref, f, cfg, carried_by=None, dest_cell=None,
                tackle_block=None, tackle_evade=None, ap_now=None,
-               invis_rounds=None, actor_state=None):
+               invis_rounds=None):
     """One grid walk (wave-1 movement rule): cells move on the arena graph,
     then every grid row's pairwise matrix is re-gathered from cells -- no
     delta maintenance in grid mode. Destination-cell move actions are
@@ -1717,26 +1522,24 @@ def _grid_move(ctx, cell, dist, i, tgt, alive, team, direction, budget,
     if tackle_block is not None and tackle_evade is not None:
         tackle = _tackle_prep(ctx, cell, i, alive, team, carried_by,
                               invis_rounds, tackle_block, tackle_evade,
-                              ap_now, mp_now=budget,
-                              actor_state=actor_state)
-    moved, ap_loss, mp_spend, mp_keep = _grid_exact_move(
-        ctx, cell, i, ref_cell, ref_idx, alive, applies, approach, steps,
-        snap_legal, f, f["rmin"], f["rmax"], carried_by=carried_by,
-        dest_cell=dest_cell, dest_on=dest_on, invis_rounds=invis_rounds,
-        team=team, tackle=tackle)
+                              ap_now)
+    moved, ap_loss = _grid_exact_move(ctx, cell, i, ref_cell, ref_idx, alive,
+                                      applies, approach, steps, snap_legal,
+                                      f, f["rmin"], f["rmax"],
+                                      carried_by=carried_by,
+                                      dest_cell=dest_cell, dest_on=dest_on,
+                                      invis_rounds=invis_rounds, team=team,
+                                      tackle=tackle)
     # `_grid_exact_move` already returned the start cell on rows where
     # neither the legacy gate nor a reached dest applied, so admitting
     # dest_on rows here cannot resurrect a scored walk.
     applies_out = applies if dest_on is None else (applies | dest_on)
     moved = jnp.where(applies_out[:, None], moved, cell)
     dist = _grid_recompute_dist(ctx, moved, dist, cfg)
-    # AP loss / MP spend are already gated on the walk actually
-    # applying inside `_grid_exact_move`; zero them on rows this
-    # wrapper masked back out.
+    # AP loss is already gated on the walk actually applying inside
+    # `_grid_exact_move`; zero it on rows this wrapper masked back out.
     ap_loss = jnp.where(applies_out, ap_loss, 0.0)
-    mp_spend = jnp.where(applies_out, mp_spend, 0.0)
-    mp_keep = applies_out & mp_keep
-    return moved, dist, ap_loss, mp_spend, mp_keep
+    return moved, dist, ap_loss
 
 
 def _collision_pay(caster_level, push_bonus, push_reduction, force, chain_index):
@@ -2853,108 +2656,46 @@ def _zone_trap_landings(hp, shield, zones, cell, landing_mask, team,
     return hp, shield, zones
 
 
-def _zone_shape_mask(grid, center, caster_cell, radius, shape_rows,
-                     min_size=None, width=None, min_width=None,
-                     zone_los=None, los_cell=None, los_alive=None):
+def _zone_shape_mask(grid, center, caster_cell, radius, shape_rows):
     """Geometric zone cells [B, 560] for one spawn, in lattice point
-    space (the client's `getSpellEffectZone` shape fns, module 496;
-    per-glyph loops script.js:65763-65858):
-    `C` Manhattan rings min..size (centre iff min == 0), `X`/`Q`
-    orth rays (`Q` never centres), `+`/`#` diagonal rays (`#` never
-    centres), `G` Chebyshev rings min..size, `P` centre, `L`/`/`
-    forward ray steps min..size along sign(centre - caster), `T`/`-`
-    both-ways steps min..size along (dir_y, -dir_x), `O` Manhattan
-    ring == size, `*` orth+diag star, `V` forward cone (step s
-    carries perpendicular offsets -s..s), `W` Chebyshev ring
-    points never centre and never corners, `U` two points per ring
-    behind the aim, `I` Manhattan
-    rings size..39, `R` rotated rectangle (forward steps
-    minSize..size x perpendicular minWidth..width, both signs).
-    `shape_rows` is the per-batch `spell_zone_shape` code;
-    `min_size`/`width`/`min_width` are the presence-gated
-    `parseZone` columns (None reads 0, the legacy min-0 raster bit
-    for bit); `zone_los` (None = table absent) filters to cells
-    with centre->cell LoS, the client's `g` (static sees segment
-    plus a living actor on an intermediate segment cell blocks,
-    target-cell occupancy never does). Code 0 is NOT decided here
-    -- the caller keeps the arena-BFS diamond for it. Cells are
-    gated to walkable lattice cells per arena (client walkable
-    flag); unwalkable/off-lattice candidates never spawn. Shared
-    by both step twins via `_zone_cast_apply` (single
-    implementation)."""
+    space (the client's `getSpellEffectZone` shape fns, module 496):
+    circle `C`/`O` = Manhattan disc, cross `X` = orth rays, `+` =
+    diagonal rays, square `G` = Chebyshev disc, point `P` = centre,
+    line `L`/`/` = forward ray along sign(centre - caster), `T`/`-`
+    = both-ways ray along (dir_y, -dir_x). `shape_rows` is the
+    per-batch `spell_zone_shape` code; code 0 (legacy) is NOT decided
+    here -- the caller keeps the arena-BFS diamond for it. Cells are
+    gated to walkable lattice cells per arena (client walkable flag);
+    unwalkable/off-lattice candidates never spawn. Shared by both
+    step twins via `_zone_cast_apply` (single implementation)."""
     cand = jnp.arange(_ZONE_CELLS)
     cen = jnp.clip(center, 0, _ZONE_CELLS - 1)
     cas = jnp.clip(caster_cell, 0, _ZONE_CELLS - 1)
-
-    def _row(v):
-        if v is None:
-            return jnp.zeros((cen.shape[0], 1), dtype=jnp.float32)
-        a = jnp.asarray(v)
-        return a[:, None] if a.ndim == 1 else a.reshape((cen.shape[0], 1))
-
     dx = _POINTS_XP[cand, 0][None, :] - _POINTS_XP[cen, 0][:, None]
     dy = _POINTS_XP[cand, 1][None, :] - _POINTS_XP[cen, 1][:, None]
     adx = jnp.abs(dx)
     ady = jnp.abs(dy)
-    manh = adx + ady
-    cheb = jnp.maximum(adx, ady)
     r = radius[:, None]
-    m = jnp.maximum(_row(min_size), 0.0)
-    lo1 = jnp.maximum(m, 1.0)
-    centre_ok = (m == 0)
-    wd = jnp.maximum(_row(width), 0.0)
-    mwd = jnp.maximum(_row(min_width), 0.0)
     dirx = jnp.sign(_POINTS_XP[cen, 0] - _POINTS_XP[cas, 0])[:, None]
     diry = jnp.sign(_POINTS_XP[cen, 1] - _POINTS_XP[cas, 1])[:, None]
     fwd = (dx * dirx + dy * diry)
     perp = jnp.abs(dx * diry - dy * dirx)
+    circle = (adx + ady) <= r
+    cross = ((dy == 0) & (adx <= r)) | ((dx == 0) & (ady <= r))
+    diag_cross = (adx == ady) & (adx <= r)
+    square = (jnp.maximum(adx, ady) <= r)
     point = (dx == 0) & (dy == 0)
-    orth = (dx == 0) | (dy == 0)
     has_dir = ((dirx != 0) | (diry != 0))
-    # Forward/perpendicular step counts along the (dir, perp) basis:
-    # a point at forward step s and perpendicular offset d has
-    # fwd == s*nrm and perp == |d|*nrm (nrm = |dirx|+|diry|), so the
-    # mod terms enforce the integer (s, d) lattice on diagonal dirs.
-    nrm = jnp.abs(dirx) + jnp.abs(diry)
-    nrm_safe = jnp.maximum(nrm, 1)
-    on_step = (jnp.mod(fwd, nrm_safe) == 0) & (jnp.mod(perp, nrm_safe) == 0)
-    manh_band = (manh >= lo1) & (manh <= r)
-    circle = (centre_ok & point) | manh_band
-    cross = orth & ((centre_ok & point) | manh_band)
-    diag_cross = (adx == ady) & ((centre_ok & point)
-                                 | ((adx >= lo1) & (adx <= r)))
-    square = (centre_ok & point) | ((cheb >= lo1) & (cheb <= r))
-    line = (((perp == 0) & has_dir & (fwd >= m * nrm) & (fwd <= r * nrm))
-            | (point & ~has_dir & (m <= r)))
+    line = (((perp == 0) & (fwd >= 0) & (fwd <= r * jnp.maximum(
+        jnp.abs(dirx) + jnp.abs(diry), 1)) & has_dir) | point)
     # `T` both-ways along (dir_y, -dir_x): zero dir (centre == caster)
     # degenerates to the centre, matching the client's sign vector.
     tdx = diry
     tdy = -dirx
     tfwd = jnp.abs(dx * tdx + dy * tdy)
     tperp = jnp.abs(dx * tdy - dy * tdx)
-    diag_line = (((tperp == 0) & has_dir & (tfwd >= m * nrm)
-                  & (tfwd <= r * nrm))
-                 | (point & ~has_dir & (m <= r)))
-    ring = (manh == r)
-    orth_nc = orth & manh_band
-    diag_nc = (adx == ady) & (adx >= lo1) & (adx <= r)
-    star = (centre_ok & point) | orth_nc | diag_nc
-    cone = ((has_dir & (fwd >= m * nrm) & (fwd <= r * nrm)
-             & (perp <= fwd) & on_step)
-            | (point & ~has_dir & (m <= r)))
-    # `W` fn `d` (:65826): Chebyshev rings WITHOUT the corners --
-    # orth points plus side points only, never (|dx| == |dy| > 0).
-    cheb_nc = (cheb >= lo1) & (cheb <= r) & (adx != ady)
-    back = -fwd
-    behind = (has_dir & (back >= lo1 * nrm) & (back <= r * nrm)
-              & (perp == back) & on_step)
-    behind_pair = (behind | (centre_ok & point)
-                   | (point & ~has_dir & ((m == 0) | (lo1 <= r))))
-    rings39 = ((r == 0) & point) | ((manh >= jnp.maximum(r, 1.0))
-                                    & (manh <= 39))
-    rect = ((has_dir & (fwd >= m * nrm) & (fwd <= r * nrm)
-             & (perp >= mwd * nrm) & (perp <= wd * nrm) & on_step)
-            | (point & ~has_dir & (m <= r) & (mwd <= wd)))
+    diag_line = (((tperp == 0) & (tfwd <= r * jnp.maximum(
+        jnp.abs(tdx) + jnp.abs(tdy), 1)) & has_dir) | point)
     shape = shape_rows[:, None]
     geom = jnp.where(shape == 1, circle,
                      jnp.where(shape == 2, cross,
@@ -2962,40 +2703,7 @@ def _zone_shape_mask(grid, center, caster_cell, radius, shape_rows,
                                          jnp.where(shape == 4, square,
                                                    jnp.where(shape == 5, point,
                                                              jnp.where(shape == 6, line,
-                                                                       jnp.where(shape == 7, diag_line,
-                                                                                 jnp.where(shape == 8, ring,
-                                                                                           jnp.where(shape == 9, orth_nc,
-                                                                                                     jnp.where(shape == 10, diag_nc,
-                                                                                                               jnp.where(shape == 11, star,
-                                                                                                                         jnp.where(shape == 12, cone,
-                                                                                                                                   jnp.where(shape == 13, cheb_nc,
-                                                                                                                                             jnp.where(shape == 14, behind_pair,
-                                                                                                                                                       jnp.where(shape == 15, rings39,
-                                                                                                 jnp.where(shape == 16, rect,
-                                                                                                           diag_line))))))))))))))))
-    if zone_los is not None:
-        los_on = _row(zone_los) > 0
-        static_ok = _grid_pair(
-            grid, grid["arena"][:, None], cen[:, None], cand[None, :],
-            stack_key="lstack", default=False).astype(bool)
-        los_ok = static_ok
-        if los_cell is not None and los_alive is not None:
-            _match = ((los_cell[:, None, :] == cand[None, :, None])
-                      & jnp.asarray(los_alive)[:, None, :]
-                      & (los_cell >= 0)[:, None, :])
-            cand_occ = jnp.where(
-                jnp.any(_match, axis=2),
-                jnp.argmax(_match.astype(jnp.int32), axis=2), -1)
-            _cmatch = ((los_cell == cen[:, None])
-                       & jnp.asarray(los_alive) & (los_cell >= 0))
-            cen_occ = jnp.where(
-                jnp.any(_cmatch, axis=1),
-                jnp.argmax(_cmatch.astype(jnp.int32), axis=1), -1)
-            dyn_ok = _grid_dyn_los_ok(
-                cen[:, None], cand[None, :], los_cell, los_alive,
-                cen_occ, cand_occ)
-            los_ok = static_ok & dyn_ok
-        geom = geom & jnp.where(los_on, los_ok, True)
+                                                                       diag_line))))))
     p = grid["wstack"].shape[0]
     walk = jnp.take(grid["wstack"].reshape(-1),
                     jnp.clip(grid["arena"], 0, p - 1)[:, None] * _ZONE_CELLS
@@ -3013,11 +2721,8 @@ def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
 
     Spawn: center is the target actor's cell as it stands now;
     shape code 0/absent-table keeps the legacy diamond of arena-BFS
-    distance <= zone radius bit for bit, codes 1..16 rasterize
-    geometrically via `_zone_shape_mask` (client EFFECT_SHAPES,
-    min-size/width/LoS columns presence-gated with 0/None
-    fallbacks, so a board without the new columns keeps the
-    min-0 raster of codes 1..7 exactly).
+    distance <= zone radius bit for bit, codes 1..7 rasterize
+    geometrically via `_zone_shape_mask` (client EFFECT_SHAPES).
     Multi-mark: the new mark takes the cell's first free placement
     slot (first slot with kind 0, so a hole left by a consumed mark
     is reused rather than overwriting a live mark; full cells drop
@@ -3072,13 +2777,8 @@ def _zone_cast_apply(grid, zones, cell, hp, shield, team, power_eff,
               & (dists < 999))
     shape_rows = f["zone_shape"].astype(jnp.int32)
     shaped = (spawn_on[:, None]
-              & _zone_shape_mask(
-                  grid, center, cell[rows, i], radius, shape_rows,
-                  min_size=f.get("zone_min_size"),
-                  width=f.get("zone_width"),
-                  min_width=f.get("zone_min_width"),
-                  zone_los=f.get("zone_los"),
-                  los_cell=cell, los_alive=(hp > 0.0))
+              & _zone_shape_mask(grid, center, cell[rows, i], radius,
+                                 shape_rows)
               & (center[:, None] >= 0))
     in_shape = jnp.where((shape_rows != 0)[:, None], shaped, legacy)
     # Placement slots: the new mark takes the cell's first free
@@ -3246,10 +2946,8 @@ def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
     Enemy-of-source victims take the damage vector priced
     source-power vs victim-resist for the aura element (floor,
     shield-absorbed once, Contrat x1.05 where gated); allied victims
-    take the heal vector priced on the source's heal-element stat
-    (w52-healshield: the aura's own element slot minus slot 0 via the
-    `_heal_routed_power` read -- neutral auras take the fire/int
-    default of the client heal switch, script.js:86843-55; scalar
+    take the heal vector priced on the source's INT-only heal stat
+    (the `_heal_stat_row` derivation: fire slot minus slot 0, scalar
     rows read themselves) plus the regime flat heal bonus once per
     positive pair on vec boards (`heals_flat`, the direct-heal rule),
     as shield points when a shield pool exists (the 1040 shield
@@ -3290,19 +2988,11 @@ def _aura_fire(hp, shield, aura, grid, cell, team, candidates, power_eff,
     elem_c = jnp.clip(elem, 0, 4)
     pwr_d = _zone_power(power_eff, src_idx, elem_c)
     if power_eff.ndim == 3:
-        # Element-routed heal stat (w52-healshield; w49-foldfix2 anchor
-        # rule kept): per-source slot at the aura's OWN element
-        # (neutral -> fire/int default, client heal switch
-        # script.js:86843-55), minus the slot-0 power anchor, clamped
-        # -- the `_heal_routed_power` read over the source axis, never
-        # the folded slot incl. %power. A best-element (3013) aura
-        # heal block reaches here already collapsed to the aura's one
-        # stored element (elem_c clips 0..4 at :3108); the argmax pick
-        # itself is builder-side (later wave).
-        _eh = jnp.where(elem_c == 0, _HEAL_POWER_INDEX, elem_c)
-        pwr_h = jnp.maximum(
-            jnp.take_along_axis(power_eff, _eh[:, :, None], axis=2)[:, :, 0]
-            - power_eff[:, :, 0], 0.0)
+        # Per-source `_heal_stat_row` (w49-foldfix2): heals scale on the
+        # INT element stat alone (fire slot minus the slot-0 power
+        # anchor), never on the folded fire slot incl. %power.
+        pwr_h = jnp.maximum(power_eff[:, :, _HEAL_POWER_INDEX]
+                            - power_eff[:, :, 0], 0.0)
     else:
         pwr_h = _zone_power(power_eff, src_idx,
                             jnp.full_like(elem_c, _HEAL_POWER_INDEX))
@@ -3677,18 +3367,6 @@ def initial_state(spec: Dict[str, jax.Array],
         state["shield"] = jnp.zeros((batch, cfg.n_actors))
         if "spell_buff_duration" in tables or "spell_duration" in tables:
             state["shield_rounds"] = jnp.zeros((batch, cfg.n_actors))
-            # Per-grant expiry slots (see SHIELD_TABLES): G bounded by
-            # the table scan -- the `spell_shield` table's spell-slot
-            # count S -- so a board's grant state shape is fixed at
-            # build from its own tables.
-            _sg = (int(tables["spell_shield"].shape[2])
-                   if tables["spell_shield"].ndim >= 3 else 1)
-            _sg = max(_sg, 1)
-            state["shield_grants"] = jnp.zeros((batch, cfg.n_actors, _sg))
-            state["shield_grant_rounds"] = jnp.zeros(
-                (batch, cfg.n_actors, _sg))
-            state["shield_grant_src"] = jnp.full(
-                (batch, cfg.n_actors, _sg), -1.0, dtype=jnp.float32)
     if "spell_invis_duration" in tables or (
             "spell_state_add" in tables
             and bool(jnp.any(tables["spell_state_add"] == 150.0))):
@@ -3770,33 +3448,6 @@ def initial_state(spec: Dict[str, jax.Array],
         state["parry_rounds"] = jnp.zeros((batch, cfg.n_actors))
         state["parry_duration"] = jnp.zeros((batch, cfg.n_actors))
         state["parry_trigger_mask"] = jnp.zeros((batch, cfg.n_actors))
-        # Standing carriage for instant (`I`, mask-0) parry rows (see
-        # PARRY_TABLES): summed signed deltas + one holder-ticked timer
-        # beside the triggered pool, created under the same gate.
-        state["parry_stand_ap"] = jnp.zeros((batch, cfg.n_actors))
-        state["parry_stand_mp"] = jnp.zeros((batch, cfg.n_actors))
-        state["parry_stand_rounds"] = jnp.zeros((batch, cfg.n_actors))
-    if "pa_dodge" in spec or "pm_dodge" in spec:
-        # Base/global parry fold (see PARRY_TABLES): the client grade
-        # display adds floor((wisdom + wisdom*level/100)/10) to both
-        # paDodge and pmDodge (script.js:48391) -- folded here at build
-        # where the spec carries the grade stats. Carried-only: no
-        # consumer reads it (ap/mp deltas still land in full).
-        _wis = (jnp.asarray(spec["wisdom"], dtype=jnp.float32)
-                if "wisdom" in spec
-                else jnp.zeros((batch, cfg.n_actors)))
-        _lvl = (jnp.asarray(spec["level"], dtype=jnp.float32)
-                if "level" in spec
-                else jnp.zeros((batch, cfg.n_actors)))
-        _fold = jnp.floor((_wis + _wis * _lvl / 100.0) / 10.0)
-        _pa = (jnp.asarray(spec["pa_dodge"], dtype=jnp.float32)
-               if "pa_dodge" in spec
-               else jnp.zeros((batch, cfg.n_actors)))
-        _pm = (jnp.asarray(spec["pm_dodge"], dtype=jnp.float32)
-               if "pm_dodge" in spec
-               else jnp.zeros((batch, cfg.n_actors)))
-        state["parry_base_ap"] = _pa + _fold
-        state["parry_base_mp"] = _pm + _fold
     if getattr(cfg, "contrat", True) and "spell_ids" in tables:
         # Contrat state (see the CONTRAT_* block): presence-gated on the
         # spell-id carriage a 8731 cast is recognised through, so a
@@ -4192,11 +3843,6 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("zone_kind", "spell_zone_kind", 0.0),
             ("zone_radius", "spell_zone_radius", 0.0),
             ("zone_shape", "spell_zone_shape", 0.0),
-            # Zone grammar columns (w52 zonesenv): absent tables read
-            # 0, which is the legacy min-0/width-0 raster bit for bit.
-            ("zone_min_size", "spell_zone_min_size", 0.0),
-            ("zone_width", "spell_zone_width", 0.0),
-            ("zone_min_width", "spell_zone_min_width", 0.0),
             ("zone_damage", "spell_zone_damage", 0.0),
             ("zone_spell", "spell_zone_spell", 0.0),
             ("zone_endturn", "spell_zone_endturn", 0.0),
@@ -4231,11 +3877,6 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
     # `duration`); a carried 0 there falls back the same way at the arm site.
     out["buff_duration"] = (tables["spell_buff_duration"][b, i, idx]
                             if "spell_buff_duration" in tables else None)
-    # Zone LoS likewise None-when-absent: the raster site gates the
-    # (static + dynamic) centre->cell LoS filter on it, so boards
-    # without spell_zone_los pay nothing and rasterise as today.
-    out["zone_los"] = (tables["spell_zone_los"][b, i, idx]
-                       if "spell_zone_los" in tables else None)
     # Kill-gate creature vector [B, K] (KILL_GATE_TABLES): gathered only
     # when the corpus carries it, else None -- the `is not None` check at
     # the kill sites mirrors `has_killgate` (tables), the Python branch
@@ -4268,15 +3909,7 @@ def _take_actor_spell(tables: Dict[str, jax.Array], i: int,
             ("best_damage", "spell_best_damage"),
             ("heal_elem", "spell_heal_elem"),
             ("heal_pct", "spell_heal_pct"),
-            ("heal_bonus", "spell_heal_bonus"),
-            # MP-based / no-boost / dispatch-heal scalars (MP_BASED_TABLES /
-            # NO_BOOST_TABLES / HEAL_DISPATCH_TABLES): same None-when-absent
-            # contract, so legacy boards keep the pre-w52 pricing verbatim.
-            ("mp_damage", "spell_mp_damage"),
-            ("mp_damage_elem", "spell_mp_damage_elem"),
-            ("no_boost", "spell_no_boost"),
-            ("steal_no_boost", "spell_steal_no_boost"),
-            ("heal_dispatch_pct", "spell_heal_dispatch_pct")):
+            ("heal_bonus", "spell_heal_bonus")):
         out[out_key] = (tables[table_key][b, i, idx]
                         if table_key in tables else None)
     if ("spell_self_damage_elem" in tables
@@ -4366,88 +3999,6 @@ def _pool_tick(rounds, pool, boundary):
     return new_rounds, jnp.where(expired, 0.0, pool)
 
 
-def _shield_grant_arm(amounts, rounds, srcs, rows, recip, src_actor,
-                      amount, dur, gained):
-    """Record one shield grant in the recipient's padded grant slots
-    (see SHIELD_TABLES): `amounts`/`rounds`/`srcs` are [B, N, G], the
-    grant lands in the first empty slot (rounds == 0 and amount == 0),
-    or -- when all G slots are live -- evicts the earliest-expiring
-    finite slot (permanent -1 slots key last; all-permanent evicts
-    slot 0). `dur` resolves like the scalar mirror beside it: negative
-    (permanent) or 0 (unrecorded) stores -1, positive floors at 1.
-    `src_actor` is the caster's python slot. Returns the three
-    mutated arrays."""
-    g = amounts.shape[2]
-    amt_r = jnp.take_along_axis(amounts, recip[:, None, None], axis=1)[:, 0]
-    rnd_r = jnp.take_along_axis(rounds, recip[:, None, None], axis=1)[:, 0]
-    src_r = jnp.take_along_axis(srcs, recip[:, None, None], axis=1)[:, 0]
-    slot_ar = jnp.arange(g)[None, :]
-    empty = (rnd_r == 0.0) & (amt_r == 0.0)
-    free = jnp.min(jnp.where(empty, slot_ar, g), axis=1)
-    evict = jnp.argmin(jnp.where(rnd_r < 0.0, 1e9, rnd_r), axis=1)
-    slot = jnp.where(free < g, free, evict)
-    write = (slot_ar == slot[:, None]) & gained[:, None]
-    new_rnd = jnp.where(dur < 0.0, -1.0,
-                        jnp.where(dur == 0.0, -1.0, jnp.maximum(dur, 1.0)))
-    amt_r = jnp.where(write, amount[:, None], amt_r)
-    rnd_r = jnp.where(write, new_rnd[:, None], rnd_r)
-    src_r = jnp.where(write, jnp.full_like(src_r, float(src_actor)), src_r)
-    return (at(amounts)[rows, recip].set(amt_r),
-            at(rounds)[rows, recip].set(rnd_r),
-            at(srcs)[rows, recip].set(src_r))
-
-
-def _shield_grant_boundary_team(srcs, team, alive, event_team, running):
-    """Per-grant source turn-start boundary [B, N, G] for the TEAM
-    step (see `_pool_boundary`): a grant ticks when its SOURCE
-    actor's team turn starts (the flip into that team); dead /
-    missing / unrecorded sources (-1, script.js:60764) fall back to
-    the HOLDER's team turn start."""
-    b, n, _g = srcs.shape
-    sidx = jnp.clip(srcs, 0, n - 1).astype(jnp.int32)
-    src_alive = jnp.take_along_axis(
-        jnp.broadcast_to(alive[:, None, :], (b, n, n)), sidx, axis=2)
-    src_ok = (srcs >= 0.0) & (srcs < float(n)) & src_alive
-    src_team = jnp.take_along_axis(
-        jnp.broadcast_to(team[:, None, :], (b, n, n)), sidx, axis=2)
-    src_start = running[:, None, None] & (src_team == event_team[:, None, None])
-    holder_start = running[:, None, None] & (team == event_team[:, None])[:, :, None]
-    return jnp.where(src_ok, src_start, holder_start)
-
-
-def _shield_grant_tick(amounts, rounds, srcs, shield, boundary):
-    """Spend one source turn-start tick on every grant slot and
-    subtract each expired grant's own delta from the scalar pool,
-    clamped >= 0 (script.js:61361-64, :61383-85). Permanent -1
-    rounds never move. Returns (amounts, rounds, srcs, shield)."""
-    new_rounds = jnp.where(boundary & (rounds > 0.0), rounds - 1.0, rounds)
-    expired = boundary & (rounds >= 0.0) & (new_rounds <= 0.0)
-    delta = jnp.sum(jnp.where(expired, amounts, 0.0), axis=2)
-    shield = jnp.maximum(shield - delta, 0.0)
-    amounts = jnp.where(expired, 0.0, amounts)
-    rounds = jnp.where(expired, 0.0, new_rounds)
-    srcs = jnp.where(expired, -1.0, srcs)
-    return amounts, rounds, srcs, shield
-
-
-def _shield_grant_tick_seq(amounts, rounds, srcs, shield, alive, dest,
-                           event):
-    """Seq twin of the team grant tick (see `_pool_boundary_seq`):
-    a grant ticks at its SOURCE actor's turn-start transition
-    (`event` = advance|flip onto `dest`); dead/missing/unrecorded
-    sources fall back to the HOLDER's turn start (script.js:60764)."""
-    b, n, _g = srcs.shape
-    sidx = jnp.clip(srcs, 0, n - 1).astype(jnp.int32)
-    src_alive = jnp.take_along_axis(
-        jnp.broadcast_to(alive[:, None, :], (b, n, n)), sidx, axis=2)
-    src_ok = (srcs >= 0.0) & (srcs < float(n)) & src_alive
-    src_start = event[:, None, None] & (dest[:, None, None] == sidx)
-    holder = jnp.arange(n)[None, :, None]
-    holder_start = event[:, None, None] & (holder == dest[:, None, None])
-    boundary = jnp.where(src_ok, src_start, holder_start)
-    return _shield_grant_tick(amounts, rounds, srcs, shield, boundary)
-
-
 def _parry_on_hit(ap, mp, ap_mod, mp_mod, mod_rounds,
                   parry_ap, parry_mp, parry_rounds, parry_duration,
                   parry_mask,
@@ -4495,39 +4046,24 @@ def _parry_on_hit(ap, mp, ap_mod, mp_mod, mod_rounds,
 
 def _parry_arm(parry_ap, parry_mp, parry_rounds, parry_duration,
                parry_mask,
-               stand_ap, stand_mp, stand_rounds,
                rows, tgt, legal, f_ap, f_mp, f_dur, f_mask):
-    """Arm/refresh the target's parry carriage from one legal cast
-    (see PARRY_TABLES): rows split on their priced readiness mask.
-    Triggered rows (mask != 0) keep the reactive pool exactly as
-    before: signed deltas ADD (the buff-pool rule), rounds refresh
-    by max with -1 permanent sticky, and the readiness mask is
-    overwritten by the arming triggered row's mask (one slot, the
-    state precedent -- the newest triggered source defines
-    readiness). Instant rows (mask == 0, the `I` case) fold into the
-    standing carriage instead: signed deltas ADD to
-    `stand_ap`/`stand_mp` under one max-refresh timer, and never
-    touch the pool or its mask, so an instant arm cannot disarm a
-    live triggered readiness by overwriting its mask to 0. Runs
+    """Arm/refresh the target's parry pool from one legal cast (see
+    PARRY_TABLES): signed deltas ADD (the buff-pool rule), rounds
+    refresh by max with -1 permanent sticky, and the readiness mask
+    is overwritten by the arming row's mask (one slot, the state
+    precedent -- the newest parry source defines readiness). Runs
     after the cast's own hit, so a damage+parry cast never fires on
-    the pool it just armed. Returns the eight mutated arrays."""
+    the pool it just armed. Returns the five mutated arrays."""
     armed = legal & ((f_ap != 0.0) | (f_mp != 0.0))
-    triggered = armed & (f_mask != 0.0)
-    instant = armed & (f_mask == 0.0)
-    parry_ap = at(parry_ap)[rows, tgt].add(jnp.where(triggered, f_ap, 0.0))
-    parry_mp = at(parry_mp)[rows, tgt].add(jnp.where(triggered, f_mp, 0.0))
+    parry_ap = at(parry_ap)[rows, tgt].add(jnp.where(armed, f_ap, 0.0))
+    parry_mp = at(parry_mp)[rows, tgt].add(jnp.where(armed, f_mp, 0.0))
     parry_rounds = at(parry_rounds)[rows, tgt].set(
-        _pool_rounds_after(parry_rounds[rows, tgt], triggered, f_dur))
+        _pool_rounds_after(parry_rounds[rows, tgt], armed, f_dur))
     parry_duration = at(parry_duration)[rows, tgt].set(
-        jnp.where(triggered, f_dur, parry_duration[rows, tgt]))
+        jnp.where(armed, f_dur, parry_duration[rows, tgt]))
     parry_mask = at(parry_mask)[rows, tgt].set(
-        jnp.where(triggered, f_mask, parry_mask[rows, tgt]))
-    stand_ap = at(stand_ap)[rows, tgt].add(jnp.where(instant, f_ap, 0.0))
-    stand_mp = at(stand_mp)[rows, tgt].add(jnp.where(instant, f_mp, 0.0))
-    stand_rounds = at(stand_rounds)[rows, tgt].set(
-        _pool_rounds_after(stand_rounds[rows, tgt], instant, f_dur))
-    return (parry_ap, parry_mp, parry_rounds, parry_duration, parry_mask,
-            stand_ap, stand_mp, stand_rounds)
+        jnp.where(armed, f_mask, parry_mask[rows, tgt]))
+    return parry_ap, parry_mp, parry_rounds, parry_duration, parry_mask
 
 
 def _contrat_mult(contrat_source, contrat_rounds, team, rows, tgt, i):
@@ -4727,35 +4263,12 @@ def erosion_rate(bonus):
     """Permanent fraction of one hit's HP-bound damage taken.
 
     Client `J = (10 + erosionPercentBonus)/100` (beautified/script.js
-    :87161): base 10% from the first hit, `bonus` in percent points
-    from effect 776 while active on the victim. w52-fix-pricing: the
-    old [0, 50]% clip is REMOVED -- the preview never clamps and the
-    <=50% cap was a server-cap assumption with no probe behind it
-    (SERVERCHECKLIST row 11). The floor at 0 stays (a bonus below -10
-    cannot un-erode). unverified: behaviour at bonus > 40 (rate above
-    50%) -- the clip question needs a live carrier (row 11, NEEDS-LIVE);
-    env follows the uncapped preview until then."""
-    return jnp.maximum((10.0 + bonus) / 100.0, 0.0)
-
-
-def _erode_amount(bonus, loss):
-    """One hit's booked erosion: `floor(loss * (10+bonus)/100)`.
-
-    ULP guard (w52-fix-erosionulp): compute `loss * (10+bonus) / 100`
-    -- percent points BEFORE the division -- plus a 1e-4 guard inside
-    the floor, never `floor(erosion_rate(bonus) * loss)`. In compiled
-    float32 (jit/lax.scan training rollouts) XLA reassociates
-    `rate * loss` to just below integer boundaries the eager path
-    lands exactly on: 10 * 0.1 compiles to 0.99999994 (floor 0, not
-    1) and 50 * 0.8 to 39.999996 (floor 39, not 40). The direct form
-    is exact for integer-valued products (100/100 = 1, 4000/100 = 40
-    in float32 under both eager and compiled evaluation), and the
-    1e-4 guard absorbs any remaining sub-1e-4 float32 deficit at a
-    boundary without moving non-boundary products (the row-10
-    witnesses 47->4, 19->1, 56->5, 49->4 sit >= 0.1 below their next
-    integer). The pct floor at 0 matches `erosion_rate`."""
-    pct = jnp.maximum(10.0 + bonus, 0.0)
-    return jnp.floor(jnp.maximum(loss, 0.0) * pct / 100.0 + 1e-4)
+    :87161, scout REPORT.md §1.1): base 10% from the first hit, `bonus`
+    in percent points from effect 776 while active on the victim,
+    clamped to [0, 50]% total. The 50% cap is a server-cap assumption
+    retained on web/forum evidence; the client preview itself does
+    not clamp (REPORT.md s3)."""
+    return jnp.clip((10.0 + bonus) / 100.0, 0.0, 0.50)
 
 
 def _eff_max(max_hp, eroded):
@@ -4782,21 +4295,15 @@ def _erode_at(eroded, bonus, rows, tgt, loss):
     erodes too; the client preview Q never sees the shield). Not
     capped at the victim's remaining HP -- a killing blow erodes by
     its full presented loss, exactly as the nominal `dealt` the rest
-    of the cast arithmetic already carries. w52-fix-pricing: the
-    booking is `floor(loss * (10+bonus)/100)` PER HIT on the loss
-    actually booked -- the server fit is ANSWERED at bonus 0
-    (SERVERCHECKLIST row 10: permanent_damages = floor(loss*0.1),
-    47 -> 4, 19 -> 1, 56 -> 5 over trials2/3 LifePointsLost rows;
-    the preview accrual `spellErosionLifePoints += Q*J` at :87163 is
-    the float twin the server truncates per hit). The w49
-    base-resist repricing at the direct cast sites is removed with
-    it: those sites now hand in the effective-resist nominal (the
-    same `hit` the payout booked, less pool absorb). The amount
-    comes from `_erode_amount` (w52-fix-erosionulp ULP guard:
-    percent points before /100, +1e-4 inside the floor) so a
-    true-boundary product books correctly in compiled code too."""
-    return at(eroded)[rows, tgt].add(
-        _erode_amount(bonus[rows, tgt], loss))
+    of the cast arithmetic already carries. Touch rule
+    (w49-erosiontouch): at the cast-site bookings the loss handed in
+    is repriced against BASE (equipment) resist only -- the raw
+    `res` state, ignoring spell-granted resist buffs (`resist_mod`)
+    and shield absorption -- so a buffed/shielded victim erodes as
+    if unbuffed. (Zone-segment and stored DOT-tick bookings still
+    reconstruct the effective-resist nominal; see those sites.)"""
+    rate = erosion_rate(bonus[rows, tgt])
+    return at(eroded)[rows, tgt].add(rate * jnp.maximum(loss, 0.0))
 
 
 def _erode_vec(eroded, bonus, loss):
@@ -4804,10 +4311,8 @@ def _erode_vec(eroded, bonus, loss):
     (boundary ticks, pool strikes, glyphs, measured zone deltas).
     Same booking point: nominal post-resist, pre-shield damage --
     zone-segment callers pass HP loss PLUS shield spent in the
-    segment to reconstruct it (w49-fidelity1). Per-hit floor like
-    `_erode_at` (w52-fix-pricing; SERVERCHECKLIST row 10) via the
-    shared `_erode_amount` ULP guard (w52-fix-erosionulp)."""
-    return eroded + _erode_amount(bonus, loss)
+    segment to reconstruct it (w49-fidelity1)."""
+    return eroded + erosion_rate(bonus) * jnp.maximum(loss, 0.0)
 
 
 def _cap_at_eff(hp, max_hp, eroded, rows, tgt):
@@ -4881,13 +4386,6 @@ def _limit_ok(f, cast_turn, cast_target, cast_fight, cast_cd, rows, i, idx, tgt)
 
     A limit <= 0 is unlimited. The per-target count is keyed by the chosen
     target slot regardless of team, so ally/self/enemy casts all count.
-    Per-target scope is LIVE-PROVEN (serverprobe R4-7, trials4): the key
-    is per-(spell, target) within a turn (second cast on A rejected, same
-    turn cast on B free), resets per turn, and a cell-form cast counts
-    against the actor standing on that cell -- in env action space the
-    target cell is the occupant slot's cell (`tgt_cell = cell[tgt]`), so
-    keying on `tgt` is exactly the occupant keying. Per-turn / per-fight
-    / cooldown semantics are unchanged (0 = unlimited).
     """
     turn_ok = (f["max_cast_turn"] <= 0.0) | (cast_turn[rows, i, idx] < f["max_cast_turn"])
     fight_ok = (f["max_cast_fight"] <= 0.0) | (cast_fight[rows, i, idx] < f["max_cast_fight"])
@@ -5055,12 +4553,9 @@ def _power_for(power: jax.Array, i: int, element: jax.Array) -> jax.Array:
 
 
 def _heal_stat_row(power_row: jax.Array) -> jax.Array:
-    """One actor row's INT heal stat (%): scalar rows read themselves;
-    per-element rows read the fire/intelligence slot minus slot 0.
-    Retained for the heuristic mirror (heuristic.py) and INT-row
-    bit-identity reference: the env cast sites now route legacy heals
-    by element through `_heal_routed_power` (w52-healshield), of which
-    this is the fire-slot special case. Slot 0 anchors the scalar power
+    """One actor row's heal-scaling element stat (%): scalar rows read
+    themselves (legacy heal unchanged); per-element rows read the
+    fire/intelligence slot minus slot 0. Slot 0 anchors the scalar power
     base on folded rows (150) and is 0 on budget-split rows, so the
     difference is the fire element stat alone -- heals scale on the
     element stat, not on %power (client `_getComputedHealDamages`:
@@ -5281,47 +4776,6 @@ def _price_steal(base: jax.Array, power: jax.Array, res: jax.Array,
     return _dmg_final(halved, flat, _cap_player_resist(res, player))
 
 
-def _mp_ratio(mp_cur: jax.Array, mp_max: jax.Array) -> jax.Array:
-    """Client MP ratio `R = movementPoints / maxMovementPoints`
-    (script.js:87065), read at cast pricing. `mp_max` is the effective
-    maximum (base + mp_mod, the refill reading); a zero maximum reads
-    ratio 0 (the client's divide is unguarded there, but no fighter
-    casts with a zero bar). No upper clip -- the preview does not clip
-    (`movementPoints` can exceed `maxMovementPoints` under buffs).
-    unverified: server current-vs-turn-start MP source (SERVERCHECKLIST
-    row 8, NEEDS-LIVE) -- env captures the pre-spend MP at the cast
-    sites (see MP_BASED_TABLES), the closest env reading of "current"."""
-    return jnp.where(mp_max > 0.0,
-                     jnp.maximum(mp_cur, 0.0) / jnp.maximum(mp_max, 1.0),
-                     jnp.zeros_like(mp_cur))
-
-
-def _price_mp_damage(base: jax.Array, power: jax.Array, res: jax.Array,
-                     flat=0.0, player=None, mp_ratio=1.0,
-                     mult_pct=None) -> jax.Array:
-    """MP-based damage (effects 1012-1016) through the client pipeline.
-
-    S1 floor after power and the dealt multiplier at S4 (:86726) run
-    exactly like `_price_damage`; then the S5/S6 line of :87160-63
-    with R inserted AFTER the resist multiplier and the unsigned clip,
-    BEFORE the final trunc (`Q.applyMultiplier(R)` :87160,
-    `Q.truncate()` :87163): `floor(max(powered-flat,0)
-    * (100-res)/100 * R)`. The client stages trunc only at the end,
-    so env's S1 floor is the one staged trunc before R, matching
-    `d` (:86723-25). Hand check (damage audit (j)): EV 200.5 at power
-    1650%, res 0, R=2/6: S1
-    floor(200.5*17.5)=3508, *(2/6) -> floor(1169.33)=1169, the client's
-    `trunc(floor(...)/3)`. `fixed` (regime flat) is deliberately not a
-    parameter: like the 1200 component it is paid once on the spell's
-    main damage line (see `_best_damage`)."""
-    powered = _dmg_powered(base, power)
-    if mult_pct is not None:
-        powered = powered * mult_pct / 100.0
-    q = (jnp.maximum(powered - flat, 0.0)
-         * (100.0 - _cap_player_resist(res, player)) / 100.0 * mp_ratio)
-    return jnp.floor(q)
-
-
 def _elem_priced(dmg_vec: jax.Array, power_vec: jax.Array,
                 res_vec: jax.Array, flat_vec=None,
                 player=None, mult_pct=None, fixed_vec=None) -> jax.Array:
@@ -5386,7 +4840,7 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
                contrat_mult=None, flat_red=None,
                dealt_mult_pct=None,
                received_mult_pct=None, caster_heals_flat=None,
-               caster_fixed_flat=None, res_base=None, mp_ratio=None):
+               caster_fixed_flat=None, res_base=None):
     """One landed cast's boss-rule physics, applied at the point of the event.
 
     Only called when the state carries `rule_kind`; the no-rule path keeps the
@@ -5438,24 +4892,7 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
     char_flat_vec = (0.0 if flat_red is None
                      else _gather_target(flat_red, tgt))
     dmg_power = _power_row_pick(power_i, f["element"])
-    # Legacy heal routes on the spell's own element (w52-healshield,
-    # like the cast sites below); overwritten by the routed heal when
-    # `spell_heal_elem` is carried. INT-element rows (neutral/fire)
-    # read the same fire slot as the old `_heal_stat_row`.
-    heal_power = _heal_routed_power(power_i, f["element"])
-    # NO_BOOST (w52-fix-pricing): a flagged cast ignores caster stats on
-    # its MAIN damage line -- power zeroed here (scalar + vec below)
-    # and the regime fixed flat zeroed where it is added (client
-    # :87072/:87088, helper `d` :86720; see NO_BOOST_TABLES). Aux
-    # components (best/MP below) are not in the NO_BOOST set and keep
-    # their own power. `f.get` is None on boards without the table.
-    _nb_rule = (f.get("no_boost") is not None) & (f["no_boost"] > 0.0) \
-        if f.get("no_boost") is not None else None
-    if _nb_rule is not None:
-        dmg_power = jnp.where(_nb_rule, 0.0, dmg_power)
-    _fixed_rule = caster_fixed_flat
-    if _fixed_rule is not None and _nb_rule is not None:
-        _fixed_rule = jnp.where(_nb_rule, 0.0, _fixed_rule)
+    heal_power = _heal_stat_row(power_i)
     if f.get("damage_elem") is not None:
         # Per-element twin of the scalar below: each element's raw damage
         # scales by its own power slot (S1-floored), takes its own
@@ -5470,21 +4907,17 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         # dominant `spell_element` column, as before.
         res_vec = _gather_target(res, tgt) - strip_row
         res_vec = jnp.where(vulnerable[:, None], 0.0, res_vec)
-        _p_elems_rule = _power_row_elems(power_i)
-        if _nb_rule is not None:
-            _p_elems_rule = jnp.where(_nb_rule[:, None], 0.0, _p_elems_rule)
-        raw_vec = _dmg_powered(f["damage_elem"], _p_elems_rule)
+        raw_vec = _dmg_powered(f["damage_elem"], _power_row_elems(power_i))
         if dealt_mult_pct is not None:
             # Dealt multiplier at S4 (client :86726): after the S1
             # floor above, before flat/resist; no truncation here.
             raw_vec = raw_vec * dealt_mult_pct[:, None] / 100.0
         total_raw = jnp.sum(raw_vec, axis=1)
         share = raw_vec / jnp.where(total_raw > 0.0, total_raw, 1.0)[:, None]
-        if _fixed_rule is not None:
+        if caster_fixed_flat is not None:
             # Fixed damage (w49-foldfix): distributed by the same raw
             # shares, pre-resist, before the rule flat reduction below.
-            # NO_BOOST rows arrive here already zeroed (`_fixed_rule`).
-            raw_vec = raw_vec + share * _fixed_rule[:, None]
+            raw_vec = raw_vec + share * caster_fixed_flat[:, None]
         raw_vec = jnp.where(
             (kind_t == _R_FLAT)[:, None],
             jnp.maximum(raw_vec - share * p1t[:, None], 0.0), raw_vec)
@@ -5507,8 +4940,8 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         raw = _dmg_powered(f["damage"], dmg_power)
         if dealt_mult_pct is not None:
             raw = raw * dealt_mult_pct / 100.0
-        if _fixed_rule is not None:
-            raw = raw + _fixed_rule
+        if caster_fixed_flat is not None:
+            raw = raw + caster_fixed_flat
         raw = jnp.where(kind_t == _R_FLAT, jnp.maximum(raw - p1t, 0.0), raw)
         damage = _dmg_final(raw, char_flat,
                             _cap_player_resist(resist, tgt_player))
@@ -5545,24 +4978,13 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
             _eff_t = _eff_max(_eff_t, _gather_target(eroded, tgt))
         heal = _routed_heal(f["heal"], power_i, f["heal_elem"],
                             f["heal_bonus"], f["heal_pct"], _eff_t)
-    if f.get("heal_dispatch_pct") is not None:
-        # Effect 90 (w52-fix-pricing): pct% of the CASTER's current HP
-        # through the heal pipeline (client :86592 dispatch term,
-        # floored per effect :86857; unconditional on the flat base,
-        # like the 1109 pct term -- the row's own flat base is 0).
-        heal = heal + jnp.floor(f["heal_dispatch_pct"]
-                                * jnp.maximum(hp[rows, caster], 0.0) / 100.0)
-    if caster_heals_flat is not None and not (
-            f.get("heal_elem") is not None
-            and f.get("heal_bonus") is not None):
-        # Flat heal bonus (client healBonus, only on a positive base).
-        # SINGLE-PAY (w52-fix-pricing; heal audit (b)#9): the per-row
-        # `spell_heal_bonus` inside `_routed_heal` and this regime
-        # `heals` flat are two representations of the ONE client
-        # healBonus characteristic (:86856 pays it once per effect,
-        # after the floor, unscaled). When the routed table carried
-        # the bonus, the regime flat must not pay a second time;
-        # boards without `spell_heal_bonus` keep the regime pay.
+    if caster_heals_flat is not None:
+        # Flat heal bonus (client healBonus, only on a positive base) --
+        # foldfix staging retained after the routed heal: the per-spell
+        # `spell_heal_bonus` inside `_routed_heal` and the regime
+        # `heals` flat here are disjoint sources on shipped packs
+        # (BD/GE spell bonus 0 + spec heals 50; live spec carries no
+        # `heals`), so each pays exactly once.
         heal = heal + jnp.where(f["heal"] > 0.0, caster_heals_flat, 0.0)
     if f.get("best_damage") is not None:
         # 1200 component at the caster's best element, against that
@@ -5587,27 +5009,6 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         damage_base = damage_base + _best_damage(
             f["best_damage"], power_i, _bres_base_row, char_flat_vec,
             tgt_player, mult_pct=dealt_mult_pct)
-    if f.get("mp_damage") is not None and mp_ratio is not None:
-        # MP-based component (1012-1016, w52-fix-pricing): priced beside
-        # the 1200 component at its own effect element against the
-        # stripped/vulnerable resistance row, through `_price_mp_damage`
-        # (R after resist, before trunc -- client :87160-63). Added at
-        # the source anchor like `best_damage` (phase/received/contrat
-        # do not reprice it here -- boss-rule residual, as authored for
-        # 1200). No base-resist twin: erosion books the actual loss
-        # below since w52-fix-pricing.
-        _mp_elem_r = f["mp_damage_elem"].astype(jnp.int32)
-        _mp_res_r = jnp.take_along_axis(
-            jnp.where(vulnerable[:, None], 0.0,
-                      _gather_target(res, tgt) - strip_row),
-            _mp_elem_r[:, None], axis=1)[:, 0]
-        _mp_flat_r = (jnp.take_along_axis(char_flat_vec,
-                                          _mp_elem_r[:, None], axis=1)[:, 0]
-                      if getattr(char_flat_vec, "ndim", 0) == 2
-                      else char_flat_vec)
-        damage = damage + _price_mp_damage(
-            f["mp_damage"], _power_row_pick(power_i, _mp_elem_r), _mp_res_r,
-            _mp_flat_r, tgt_player, mp_ratio, mult_pct=dealt_mult_pct)
     hit = jnp.where(landed & ~invuln, jnp.maximum(damage, 0.0), 0.0)
     mend = jnp.where(legal & f["ally"], heal, 0.0)
 
@@ -5683,15 +5084,14 @@ def _rule_cast(hp, max_hp, team, alive, dist, legacy, power_i, res, round_b, act
         # is already its pre-shield nominal). The mend half of this
         # cast (ally heal / heal-on-hit) is then capped at the lowered
         # ceiling, exactly like the non-rule cast site.
-        # w52-fix-pricing: book the loss ACTUALLY booked -- the
-        # effective-resist pre-shield nominal `dealt_pre_shield`
-        # (post-pool, pre-shield; the client Q at :87163), not the
-        # w49 base-resist repricing (`hit_base`, still computed above
-        # for the reroute bookkeeping but no longer the booking).
-        # Floor-per-hit lives in `_erode_at` (SERVERCHECKLIST row 10).
+        # Touch booking (w49-erosiontouch): base-resist twin of the
+        # pre-shield nominal -- `hit_base` less the guard reroute and
+        # less the summon-pool share the swarm actually absorbed.
+        # With no `res_base` handed in this is `dealt_pre_shield`
+        # verbatim (hit_base tracked the payout hit).
         eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
-                           jnp.maximum(dealt_pre_shield, 0.0))
-        eroded = _erode_at(eroded, erosion_bonus, rows, guard_idx, redir)
+                           jnp.maximum(hit_base - _rpool_abs, 0.0))
+        eroded = _erode_at(eroded, erosion_bonus, rows, guard_idx, redir_base)
         hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
     hp = at(hp)[rows, guard_idx].add(-redir)
 
@@ -6045,22 +5445,6 @@ def step(state: Dict[str, jax.Array],
     if has_shield_expiry:
         shield_rounds = state.get(
             "shield_rounds", jnp.full((batch, cfg.n_actors), -1.0))
-    # Per-grant shield expiry (w52-healshield; see SHIELD_TABLES):
-    # active only when grant state is actually carried (created by
-    # `initial_state` under the same duration gate, or hand-carried).
-    # A resumed pre-grant state keeps the whole-pool mirror tick bit
-    # for bit.
-    has_shield_grants = has_shield and "shield_grants" in state
-    if has_shield_grants:
-        shield_grants = state["shield_grants"]
-        shield_grant_rounds = state.get(
-            "shield_grant_rounds", jnp.zeros_like(shield_grants))
-        shield_grant_src = state.get(
-            "shield_grant_src", jnp.full(shield_grants.shape, -1.0))
-        if not has_shield_expiry:
-            has_shield_expiry = True
-            shield_rounds = state.get(
-                "shield_rounds", jnp.full((batch, cfg.n_actors), -1.0))
     # Client collision formula inputs (fidelity1): presence-gated on
     # the `level` state initial_state carried from the spec.
     has_level = "level" in state
@@ -6101,16 +5485,6 @@ def step(state: Dict[str, jax.Array],
             "parry_duration", jnp.zeros((batch, cfg.n_actors)))
         parry_mask = state.get(
             "parry_trigger_mask", jnp.zeros((batch, cfg.n_actors)))
-        # Standing instant-parry carriage (w52-healshield; see
-        # PARRY_TABLES): default-filled beside the pools. The base
-        # fold (`parry_base_ap/mp`, seeded from spec at build) is not
-        # read here -- it rides the `{**state}` passthrough untouched.
-        parry_stand_ap = state.get(
-            "parry_stand_ap", jnp.zeros((batch, cfg.n_actors)))
-        parry_stand_mp = state.get(
-            "parry_stand_mp", jnp.zeros((batch, cfg.n_actors)))
-        parry_stand_rounds = state.get(
-            "parry_stand_rounds", jnp.zeros((batch, cfg.n_actors)))
     has_contrat = bool(getattr(cfg, "contrat", True)) and (
         "spell_ids" in tables
         or any(key in state for key in CONTRAT_STATE_KEYS))
@@ -6266,10 +5640,6 @@ def step(state: Dict[str, jax.Array],
         tackle_block = tackle_evade = tackle_invis = None
     has_best = "spell_best_damage" in tables
     has_heal_route = any(key in tables for key in HEAL_ROUTE_TABLES)
-    # w52-fix-pricing presence gates (MP_BASED_TABLES / NO_BOOST_TABLES):
-    # absent tables keep every cast-site branch on the legacy path.
-    has_mp_based = "spell_mp_damage" in tables
-    has_no_boost = "spell_no_boost" in tables
     # Boss-rule physics is presence-gated on the corpus column. With no `rule_kind` every
     # block below is skipped and the old fight is reproduced bit for bit.
     has_rules = "rule_kind" in state
@@ -6437,8 +5807,6 @@ def step(state: Dict[str, jax.Array],
         _dest_abs_i = (_dest_abs_from_raw(cell[:, i],
                                           dest_row_all[rows, i])
                        if (_dest_on_cfg and grid is not None) else None)
-        _tackle_mp_spend = jnp.zeros((batch,), dtype=jnp.float32)
-        _tackle_mp_keep = jnp.zeros((batch,), dtype=bool)
         if grid is not None:
             # Grid rows walk cells on the arena graph and re-gather dist;
             # fallback rows keep the pairwise delta path (delta above).
@@ -6447,22 +5815,18 @@ def step(state: Dict[str, jax.Array],
             # carried actor follows the carrier's new cell.
             _old_i_cell = cell[:, i]
             _walk_act = act & (carried_by[:, i] < 0)
-            (new_cell, grid_dist, _tackle_ap_loss, _tackle_mp_spend,
-             _tackle_mp_keep) = _grid_move(
+            new_cell, grid_dist, _tackle_ap_loss = _grid_move(
                 grid, cell, dist, i, tgt, alive, team, direction, budget,
                 _walk_act, real, use_ref, f, cfg, carried_by=carried_by,
                 dest_cell=_dest_abs_i, tackle_block=tackle_block,
                 tackle_evade=tackle_evade, ap_now=ap[:, i],
-                invis_rounds=invis_rounds, actor_state=state_id)
+                invis_rounds=invis_rounds)
             cell = jnp.where(grid["row_valid"][:, None], new_cell, cell)
             if has_tackle:
-                # Tackle AP loss of the walk just taken, deducted before
-                # cast legality below. MP side: on a tackled departure
-                # or a rejection `_tackle_mp_keep` books spend =
-                # MP_loss + achieved steps (rejection: spend 0, bar
-                # untouched) at the spend site below; every other row
-                # keeps the legacy whole-bar spend bit-for-bit (see the
-                # TACKLE_STATE_KEYS block).
+                # Tackle AP shortfall of the walk just taken, deducted
+                # before cast legality below (MP side already shaped the
+                # reachable landings; the whole MP bar is still spent --
+                # see TACKLE_STATE_KEYS / REPORT 2.5).
                 ap = at(ap)[:, i].set(jnp.where(
                     _walk_act, jnp.maximum(ap[:, i] - _tackle_ap_loss, 0.0),
                     ap[:, i]))
@@ -6575,28 +5939,7 @@ def step(state: Dict[str, jax.Array],
                                      act, dist_legacy, cfg)
         else:
             dist = _apply_move_delta(dist, i, delta, act, dist_legacy, cfg)
-        # MP spend: legacy whole-bar, except tackled departures /
-        # tackle rejections (`_tackle_mp_keep`), which book
-        # MP_loss + achieved steps and preserve any remainder (a
-        # rejection books 0 -- whole move silently refused, bar and
-        # AP untouched). CAST (pairwise rows): range reads the board
-        # `dist` input (Manhattan on vector boards); line/diagonal/LoS
-        # have no geometry off-grid and stay step-enforced grid-only
-        # below -- see the metric audit above `_grid_legality`.
-        # MP-based ratio source (w52-fix-pricing): capture the caster's
-        # MP BEFORE this spend zeroes the bar -- the legacy whole-bar
-        # booking would otherwise read ratio 0 at every cast pricing
-        # below. Tackle-keep rows (a real partial walk) read the
-        # post-walk remainder instead, the true current MP.
-        _mp_cast_pre = mp[:, i]
-        mp = at(mp)[:, i].set(jnp.where(
-            act, jnp.where(_tackle_mp_keep,
-                           jnp.maximum(mp[:, i] - _tackle_mp_spend, 0.0),
-                           0.0), mp[:, i]))
-        _mp_ratio_cast = (_mp_ratio(
-            jnp.where(_tackle_mp_keep, mp[:, i], _mp_cast_pre),
-            jnp.maximum(state["mp_max"][:, i] + mp_mod[rows, i], 0.0))
-            if has_mp_based else None)
+        mp = at(mp)[:, i].set(jnp.where(act, 0.0, mp[:, i]))
 
         # -- cast (repeat while AP allows), at the distance just landed on --
         tgt_team = _gather_target(team, tgt)
@@ -6605,8 +5948,8 @@ def step(state: Dict[str, jax.Array],
         in_range = (dist[rows, i, tgt] >= f["rmin"]) & (dist[rows, i, tgt] <= f["rmax"])
         range_ok = jnp.where(f["ally"] & dist_legacy, jnp.ones_like(in_range), in_range)
         if grid is not None:
-            # Grid rows judge range on client Manhattan rings +
-            # alignment/LoS (`_grid_legality`), never the pairwise entry.
+            # Grid rows judge range on arena BFS distance + alignment/LoS,
+            # never on the pairwise entry.
             tgt_cell = cell[rows, tgt]
             g_ok = _grid_legality(grid, grid["arena"], cell[:, i], tgt_cell,
                                   f["rmin"], f["rmax"], f, cell=cell,
@@ -6633,34 +5976,13 @@ def step(state: Dict[str, jax.Array],
         # (neutral -> earth), heals the fire/intelligence slot. On a scalar
         # board both pickers return the legacy scalar, unchanged.
         spell_power = _power_for(power_eff, i, f["element"])
-        if f.get("heal_elem") is not None:
+        heal_power = _heal_power(power_eff, i)
+        if has_heal_route and f.get("heal_elem") is not None:
             # Routed heals scale on the heal element's slot (best/no-boost
             # sentinels included); reassigning `heal_power` routes the
-            # HoT arm ticks below through the same slot.
+            # HoT arm ticks below through the same slot. Legacy boards
+            # (no tables) keep the fire-slot read untouched.
             heal_power = _heal_routed_power(power_eff[:, i], f["heal_elem"])
-        else:
-            # Legacy element-routed heal (w52-healshield): no
-            # `spell_heal_elem` table -- route by the spell's own
-            # element column through the same picker (spell 6871's
-            # water heal scales on CHA; INT rows neutral/fire read the
-            # legacy fire slot, scalar rows read themselves, both
-            # bit-identical).
-            heal_power = _heal_routed_power(power_eff[:, i], f["element"])
-        # NO_BOOST (w52-fix-pricing): a flagged cast prices its MAIN
-        # damage line at power 0 with the regime fixed flat zeroed
-        # (client :87072/:87088 + `d` :86720; see NO_BOOST_TABLES).
-        # `dmg_power`/`fixed_row` feed only the main scalar/vec lines
-        # below -- DOT ticks keep `spell_power`, and the best/MP
-        # components keep their own (non-NO_BOOST) effect power.
-        dmg_power = spell_power
-        fixed_row = fixed_flat_state[:, i] if has_fixed_flat else None
-        dmg_power_elems = _power_for_elems(power_eff, i)
-        if has_no_boost and f.get("no_boost") is not None:
-            _nb = f["no_boost"] > 0.0
-            dmg_power = jnp.where(_nb, 0.0, dmg_power)
-            dmg_power_elems = jnp.where(_nb[:, None], 0.0, dmg_power_elems)
-            if fixed_row is not None:
-                fixed_row = jnp.where(_nb, 0.0, fixed_row)
         base_dmg = f["damage"]
         _charge_amt = jnp.zeros((batch,))
         if has_charge:
@@ -6702,12 +6024,14 @@ def step(state: Dict[str, jax.Array],
             _epct, _spct = _mult_factors(dealt_mult, received_mult, dist,
                                          rows, i, tgt)
         scalar_damage = _price_damage(
-            base_dmg, dmg_power, resist, flat_scalar, tgt_player,
-            mult_pct=_epct, fixed=fixed_row)
-        scalar_damage_base = _price_damage(base_dmg, dmg_power,
+            base_dmg, spell_power, resist, flat_scalar, tgt_player,
+            mult_pct=_epct,
+            fixed=fixed_flat_state[:, i] if has_fixed_flat else None)
+        scalar_damage_base = _price_damage(base_dmg, spell_power,
                                            resist_base, flat_scalar,
                                            tgt_player, mult_pct=_epct,
-                                           fixed=fixed_row)
+                                           fixed=fixed_flat_state[:, i]
+                                           if has_fixed_flat else None)
         if f["damage_elem"] is not None:
             # Per-element pricing (see DAMAGE_ELEM_TABLES): each nonzero
             # element prices through the same stages against its own
@@ -6726,16 +6050,18 @@ def step(state: Dict[str, jax.Array],
                                          .astype(_dmg_elem.dtype)
                                          * _charge_amt[:, None])
             damage = _vec_or_scalar(
-                _elem_total(_dmg_elem, dmg_power_elems,
+                _elem_total(_dmg_elem, _power_for_elems(power_eff, i),
                             _gather_target(res_eff, tgt), flat_vec, tgt_player,
                             mult_pct=_epct,
-                            flat=fixed_row),
+                            flat=fixed_flat_state[:, i] if has_fixed_flat
+                            else None),
                 scalar_damage, f["damage_elem"])
             damage_base = _vec_or_scalar(
-                _elem_total(_dmg_elem, dmg_power_elems,
+                _elem_total(_dmg_elem, _power_for_elems(power_eff, i),
                             _gather_target(res, tgt), flat_vec, tgt_player,
                             mult_pct=_epct,
-                            flat=fixed_row),
+                            flat=fixed_flat_state[:, i] if has_fixed_flat
+                            else None),
                 scalar_damage_base, f["damage_elem"])
         else:
             damage = scalar_damage
@@ -6760,25 +6086,6 @@ def step(state: Dict[str, jax.Array],
                 f["best_damage"], power_eff[:, i],
                 _gather_target(res, tgt), _best_flat, tgt_player,
                 mult_pct=_epct)
-        if has_mp_based and f.get("mp_damage") is not None:
-            # MP-based component (1012-1016, w52-fix-pricing): priced
-            # apart at its own effect element through `_price_mp_damage`
-            # (R after resist, before trunc -- client :87160-63) and
-            # added BEFORE the received/contrat floors below, like the
-            # 1200 component. The base-resist twin mirrors it for the
-            # (now erosion-unused) `damage_base` bookkeeping path.
-            _mp_elem = f["mp_damage_elem"].astype(jnp.int32)
-            _mp_flat = (0.0 if flat_red is None else _element_resist(
-                flat_red, tgt, _mp_elem))
-            _mp_pwr = _power_for(power_eff, i, _mp_elem)
-            damage = damage + _price_mp_damage(
-                f["mp_damage"], _mp_pwr,
-                _element_resist(res_eff, tgt, _mp_elem), _mp_flat,
-                tgt_player, _mp_ratio_cast, mult_pct=_epct)
-            damage_base = damage_base + _price_mp_damage(
-                f["mp_damage"], _mp_pwr,
-                _element_resist(res, tgt, _mp_elem), _mp_flat,
-                tgt_player, _mp_ratio_cast, mult_pct=_epct)
         if _spct is not None:
             damage = jnp.floor(damage * _spct / 100.0)
             damage_base = jnp.floor(damage_base * _spct / 100.0)
@@ -6795,20 +6102,9 @@ def step(state: Dict[str, jax.Array],
                         if has_erosion else _gather_target(max_hp, tgt))
             heal = _routed_heal(f["heal"], power_eff[:, i], f["heal_elem"],
                                 f["heal_bonus"], f["heal_pct"], _eff_tgt)
-        if f.get("heal_dispatch_pct") is not None:
-            # Effect 90 (w52-fix-pricing): pct% of the CASTER's current
-            # HP (client :86592, floored :86857), through the heal
-            # pipeline; unconditional on the flat base, like 1109.
-            heal = heal + jnp.floor(f["heal_dispatch_pct"]
-                                    * jnp.maximum(hp[rows, i], 0.0) / 100.0)
-        if has_heals_flat and not (
-                has_heal_route and f.get("heal_elem") is not None
-                and f.get("heal_bonus") is not None):
-            # SINGLE-PAY (w52-fix-pricing; heal audit (b)#9): when the
-            # routed heal already paid `spell_heal_bonus`, this regime
-            # `heals` flat is the same ONE client healBonus (:86856)
-            # in a second representation and must not pay again. See
-            # `_rule_cast`.
+        if has_heals_flat:
+            # Foldfix regime flat retained after the routed heal (each
+            # flat source pays exactly once; see `_rule_cast`).
             heal = heal + jnp.where(f["heal"] > 0.0,
                                     heals_flat_state[:, i], 0.0)
         # Steal heal-back (82/91-95/1207): 50% of the steal component's
@@ -6825,14 +6121,6 @@ def step(state: Dict[str, jax.Array],
         steal_resist = _element_resist(res_eff, tgt, f["steal_element"])
         steal_flat = (0.0 if flat_red is None else _element_resist(
             flat_red, tgt, f["steal_element"]))
-        if f.get("steal_no_boost") is not None:
-            # Steal 82 (w52-fix-pricing): the only STEALING id in
-            # NO_BOOST -- its heal-back ignores caster stats exactly
-            # like its damage line (client :87072 fires in both
-            # `_computeDamage` calls, :86817/:86825-27). 91-95/1207
-            # keep full power through the same `_price_steal`.
-            steal_power = jnp.where(f["steal_no_boost"] > 0.0, 0.0,
-                                    steal_power)
         steal_heal = _price_steal(steal_comp, steal_power, steal_resist,
                                   steal_flat, tgt_player)
         if has_self:
@@ -6873,10 +6161,7 @@ def step(state: Dict[str, jax.Array],
                 self_damage_base = _price_damage(
                     f["self_damage"], tgt_elem0_power,
                     self_resist_base, self_flat, self_player)
-            # Element-routed like the direct heal (w52-healshield):
-            # the inverted self-heal scales on the exec caster's stat
-            # for this spell's element column (INT rows unchanged).
-            tgt_heal_power = _heal_routed_power(tgt_power, f["element"])
+            tgt_heal_power = _heal_stat_row(tgt_power)
             self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_heal_power) / 100.0)
             if has_heals_flat:
                 self_heal = self_heal + jnp.where(
@@ -6954,8 +6239,7 @@ def step(state: Dict[str, jax.Array],
                                                     if has_heals_flat else None),
                                  caster_fixed_flat=(fixed_flat_state[:, i]
                                                     if has_fixed_flat else None),
-                                 res_base=res,
-                                 mp_ratio=_mp_ratio_cast)
+                                 res_base=res)
                 hp = out["hp"]
                 if has_erosion:
                     eroded = out["eroded"]
@@ -7023,14 +6307,14 @@ def step(state: Dict[str, jax.Array],
                     # ceiling stays the owner's BASE max (known
                     # deviation: pools are not eroded). The mend half
                     # is capped at the lowered ceiling.
-                    # w52-fix-pricing: book the loss ACTUALLY booked --
-                    # the effective-resist pre-shield nominal `hit`
-                    # (summon-pool share excluded as before), NOT the
-                    # w49 base-resist repricing. Floor-per-hit lives in
-                    # `_erode_at` (SERVERCHECKLIST row 10); the
-                    # `damage_base` twin above is now unused here.
+                    # Touch (w49-erosiontouch): book the BASE-resist
+                    # twin of the pre-shield nominal (summon-pool share
+                    # excluded as before), not the buffed payout hit.
+                    _hit_base = jnp.where(legal & ~f["ally"],
+                                          jnp.maximum(damage_base, 0.0), 0.0)
                     eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
-                                       jnp.maximum(hit - pool_absorb, 0.0))
+                                       jnp.maximum(_hit_base - pool_absorb,
+                                                   0.0))
                     hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
             if has_splash:
                 # Shield Splash (2850/2851): `splash_pct` percent of
@@ -7075,7 +6359,7 @@ def step(state: Dict[str, jax.Array],
                     # capped at the lowered ceiling.
                     eroded = _erode_at(
                         eroded, erosion_bonus, rows, i,
-                        jnp.where(legal, jnp.maximum(self_damage, 0.0),
+                        jnp.where(legal, jnp.maximum(self_damage_base, 0.0),
                                   0.0))
                     hp = at(hp)[:, i].set(jnp.minimum(
                         hp[:, i],
@@ -7233,14 +6517,6 @@ def step(state: Dict[str, jax.Array],
                                   _pool_rounds_after(shield_rounds[rows, recip],
                                                      gained & (_sdur != 0.0),
                                                      _sdur)))
-                    if has_shield_grants:
-                        # Per-grant record (w52-healshield): source is
-                        # the caster `i` whichever side receives.
-                        (shield_grants, shield_grant_rounds,
-                         shield_grant_src) = _shield_grant_arm(
-                             shield_grants, shield_grant_rounds,
-                             shield_grant_src,
-                             rows, recip, i, f["shield"], _sdur, gained)
             if has_erosion and has_erosion_tables:
                 # Effect 776 arms on the cast TARGET (the fighter whose
                 # incoming-erosion rate rises; shipped rows are victim-
@@ -7285,9 +6561,18 @@ def step(state: Dict[str, jax.Array],
                     _epay_flat, _epay_res)
                 _epay = jnp.where(landed & (f["eroded_pct"] > 0.0),
                                   jnp.maximum(_epay_nom, 0.0), 0.0)
-                # w52-fix-pricing: the erosion booking below reads the
-                # payout actually booked (`_epay` at effective resist),
-                # not a base-resist repricing of it (w49 twin removed).
+                # Touch booking twin (w49-erosiontouch): same % of the
+                # post-hit pool priced at BASE resist. The payout above
+                # is unchanged (non-goal); only its erosion booking differs.
+                _epay_res_base = _cap_player_resist(
+                    _element_resist(res, tgt, f["eroded_elem"]),
+                    _gather_target(team, tgt) == 0)
+                _epay_base = jnp.where(
+                    landed & (f["eroded_pct"] > 0.0),
+                    jnp.maximum(_dmg_final(
+                        _dmg_powered(_gather_target(eroded, tgt)
+                                     * f["eroded_pct"] / 100.0, 0.0),
+                        _epay_flat, _epay_res_base), 0.0), 0.0)
                 _epool_abs = jnp.zeros_like(_epay)
                 if has_summons:
                     _estand = jnp.where(hp[rows, tgt] > 0.0,
@@ -7308,7 +6593,7 @@ def step(state: Dict[str, jax.Array],
                     hp = at(hp)[rows, tgt].add(_es_abs)
                     shield = at(shield)[rows, tgt].set(_es_stand - _es_abs)
                 eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
-                                   jnp.maximum(_epay - _epool_abs, 0.0))
+                                   jnp.maximum(_epay_base - _epool_abs, 0.0))
                 hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
             if has_parry:
                 # Parry pool arm on the cast target (see PARRY_TABLES),
@@ -7318,11 +6603,9 @@ def step(state: Dict[str, jax.Array],
                          else f["duration"])
                 _pdur = jnp.where(_pdur == 0.0, f["duration"], _pdur)
                 (parry_ap, parry_mp, parry_rounds, parry_duration,
-                 parry_mask, parry_stand_ap, parry_stand_mp,
-                 parry_stand_rounds) = _parry_arm(
+                 parry_mask) = _parry_arm(
                     parry_ap, parry_mp, parry_rounds, parry_duration,
-                    parry_mask, parry_stand_ap, parry_stand_mp,
-                    parry_stand_rounds,
+                    parry_mask,
                     rows, tgt, legal, f["parry_ap"], f["parry_mp"],
                     _pdur, f["parry_trigger_mask"])
             if has_invis:
@@ -8368,14 +7651,6 @@ def step(state: Dict[str, jax.Array],
         # Death clears the expiry timer beside the pool (revive rules
         # must not resurrect shield timing, fidelity1).
         shield_rounds = jnp.where(alive, shield_rounds, 0.0)
-    if has_shield_grants:
-        # Death clears the grant records beside the pool
-        # (w52-healshield; a revive must not resurrect shield timing).
-        shield_grants = jnp.where(alive[:, :, None], shield_grants, 0.0)
-        shield_grant_rounds = jnp.where(
-            alive[:, :, None], shield_grant_rounds, 0.0)
-        shield_grant_src = jnp.where(
-            alive[:, :, None], shield_grant_src, -1.0)
     if has_summons:
         # Summons die with the summoner (w49-summonowner): the dead owner's
         # whole pool -- hp, damage, bodies -- is zeroed beside shield. This
@@ -8402,12 +7677,6 @@ def step(state: Dict[str, jax.Array],
         parry_rounds = jnp.where(alive, parry_rounds, 0.0)
         parry_duration = jnp.where(alive, parry_duration, 0.0)
         parry_mask = jnp.where(alive, parry_mask, 0.0)
-        # Standing instant-parry carriage clears beside the pool; the
-        # spec-seeded base fold is a characteristic, not a buff, and
-        # survives (rides the state passthrough).
-        parry_stand_ap = jnp.where(alive, parry_stand_ap, 0.0)
-        parry_stand_mp = jnp.where(alive, parry_stand_mp, 0.0)
-        parry_stand_rounds = jnp.where(alive, parry_stand_rounds, 0.0)
     if has_invis:
         # Death clears invisibility beside the pools (revive does not
         # restore it -- invisspec §1.5.6).
@@ -8549,24 +7818,10 @@ def step(state: Dict[str, jax.Array],
             erosion_actor_src = jnp.where(erosion_rounds == 0.0, -1.0,
                                           erosion_actor_src)
     if has_shield_expiry:
-        # Shield expiry (fidelity1 timer; w52-healshield grants): with
-        # grant state carried, the scalar timer ticks holder-acted as
-        # the legacy mirror only (no pool effect) and the grants drive
-        # expiry at the SOURCE's turn start -- this flip into
-        # `next_acting` -- subtracting each expired grant's own delta
-        # (script.js:60753-64, :61361-64). Without grant state the old
-        # whole-pool tick runs bit for bit (-1 permanent never moves).
-        if has_shield_grants:
-            shield_rounds, _ = _pool_tick(shield_rounds, shield, acted)
-            (shield_grants, shield_grant_rounds, shield_grant_src,
-             shield) = _shield_grant_tick(
-                 shield_grants, shield_grant_rounds, shield_grant_src,
-                 shield,
-                 _shield_grant_boundary_team(
-                     shield_grant_src, team, alive, next_acting,
-                     ~state["done"]))
-        else:
-            shield_rounds, shield = _pool_tick(shield_rounds, shield, acted)
+        # Shield expiry on the same acted boundary (fidelity1): the
+        # tick zeroes the remaining pool when the timer spends out
+        # (-1 permanent never moves, like every pool family).
+        shield_rounds, shield = _pool_tick(shield_rounds, shield, acted)
     if has_charge:
         # The charge slot ticks at the same acted boundary (see
         # TRIGGER_TABLES); expiry drops the ref beside the points.
@@ -8581,14 +7836,6 @@ def step(state: Dict[str, jax.Array],
         _, parry_mp = _pool_tick(parry_rounds, parry_mp, acted)
         parry_rounds = _pr_nr
         parry_mask = jnp.where(parry_rounds == 0.0, 0.0, parry_mask)
-        # Standing instant-parry carriage ticks beside the pool on the
-        # same holder boundary (w52-healshield; expiry zeroes the
-        # summed standing deltas, never the spec base fold).
-        _ps_nr, parry_stand_ap = _pool_tick(
-            parry_stand_rounds, parry_stand_ap, acted)
-        _, parry_stand_mp = _pool_tick(
-            parry_stand_rounds, parry_stand_mp, acted)
-        parry_stand_rounds = _ps_nr
     if has_invis:
         # Invisibility ticks on its holder's acted boundary exactly
         # like the 776 bonus above (U-I6: the client buff tick is
@@ -8667,10 +7914,6 @@ def step(state: Dict[str, jax.Array],
         out["shield"] = shield
     if has_shield_expiry:
         out["shield_rounds"] = shield_rounds
-    if has_shield_grants:
-        out["shield_grants"] = shield_grants
-        out["shield_grant_rounds"] = shield_grant_rounds
-        out["shield_grant_src"] = shield_grant_src
     if has_erosion:
         out["erosion_total"] = eroded
         out["erosion_bonus"] = erosion_bonus
@@ -8682,9 +7925,6 @@ def step(state: Dict[str, jax.Array],
         out["parry_rounds"] = parry_rounds
         out["parry_duration"] = parry_duration
         out["parry_trigger_mask"] = parry_mask
-        out["parry_stand_ap"] = parry_stand_ap
-        out["parry_stand_mp"] = parry_stand_mp
-        out["parry_stand_rounds"] = parry_stand_rounds
     if has_invis:
         out["invis_rounds"] = invis_rounds
         out["invis_level"] = invis_level
@@ -8888,19 +8128,6 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         or "spell_duration" in tables)
     if has_shield_expiry:
         shield_rounds = state.get("shield_rounds", jnp.full((batch, n), -1.0))
-    # Per-grant shield expiry, seq twin of the team entry block
-    # (w52-healshield): active only when grant state is carried.
-    has_shield_grants = has_shield and "shield_grants" in state
-    if has_shield_grants:
-        shield_grants = state["shield_grants"]
-        shield_grant_rounds = state.get(
-            "shield_grant_rounds", jnp.zeros_like(shield_grants))
-        shield_grant_src = state.get(
-            "shield_grant_src", jnp.full(shield_grants.shape, -1.0))
-        if not has_shield_expiry:
-            has_shield_expiry = True
-            shield_rounds = state.get(
-                "shield_rounds", jnp.full((batch, n), -1.0))
     # Client collision formula inputs, seq twin (presence-gated level).
     has_level = "level" in state
     if has_level:
@@ -8909,10 +8136,6 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         push_reduction_arr = state.get("push_reduction", jnp.zeros((batch, n)))
     has_best = "spell_best_damage" in tables
     has_heal_route = any(key in tables for key in HEAL_ROUTE_TABLES)
-    # w52-fix-pricing presence gates (MP_BASED_TABLES / NO_BOOST_TABLES):
-    # absent tables keep every cast-site branch on the legacy path.
-    has_mp_based = "spell_mp_damage" in tables
-    has_no_boost = "spell_no_boost" in tables
     has_erosion = bool(getattr(cfg, "erosion", True))
     has_erosion_tables = "spell_erosion_pct" in tables
     # Eroded-HP damage needs the erosion pool to exist; shield splash
@@ -8937,14 +8160,6 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         parry_rounds = state.get("parry_rounds", jnp.zeros((batch, n)))
         parry_duration = state.get("parry_duration", jnp.zeros((batch, n)))
         parry_mask = state.get("parry_trigger_mask", jnp.zeros((batch, n)))
-        # Standing instant-parry carriage, seq twin of the team entry
-        # block (w52-healshield).
-        parry_stand_ap = state.get(
-            "parry_stand_ap", jnp.zeros((batch, n)))
-        parry_stand_mp = state.get(
-            "parry_stand_mp", jnp.zeros((batch, n)))
-        parry_stand_rounds = state.get(
-            "parry_stand_rounds", jnp.zeros((batch, n)))
     has_contrat = bool(getattr(cfg, "contrat", True)) and (
         "spell_ids" in tables
         or any(key in state for key in CONTRAT_STATE_KEYS))
@@ -9153,30 +8368,21 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         _dest_abs_i = (_dest_abs_from_raw(cell[:, i],
                                           dest_row_all[rows, i])
                        if (_dest_on_cfg and grid is not None) else None)
-        _tackle_mp_spend = jnp.zeros((batch,), dtype=jnp.float32)
-        _tackle_mp_keep = jnp.zeros((batch,), dtype=bool)
         if grid is not None:
             # Carried holders do not walk (team twin); a landed walk stamps
             # prev_cell with the pre-walk cell, carried actors follow.
             _old_i_cell = cell[:, i]
             _walk_act = act & do_walk & (carried_by[:, i] < 0)
-            (new_cell, grid_dist, _tackle_ap_loss, _tackle_mp_spend,
-             _tackle_mp_keep) = _grid_move(
+            new_cell, grid_dist, _tackle_ap_loss = _grid_move(
                 grid, cell, dist, i, tgt, alive, team, direction, budget,
                 _walk_act, _walk_act & ~is_pass,
                 use_ref, f, cfg, carried_by=carried_by,
                 dest_cell=_dest_abs_i, tackle_block=tackle_block,
                 tackle_evade=tackle_evade, ap_now=ap[:, i],
-                invis_rounds=invis_rounds,
-                # Seq twin: the micro-step's only actor walks before any
-                # cast can update `state_id`, so the carried snapshot IS
-                # current here (and reading `state` directly keeps the
-                # gate live on boards whose state channel was injected
-                # without STATE tables, where the local stays undefined).
-                actor_state=state.get("state_id"))
+                invis_rounds=invis_rounds)
             cell = jnp.where(grid["row_valid"][:, None], new_cell, cell)
             if has_tackle:
-                # Tackle AP loss of the walk just taken, seq twin of
+                # Tackle AP shortfall of the walk just taken, seq twin of
                 # the team site: deducted before this micro-step's cast.
                 ap = at(ap)[:, i].set(jnp.where(
                     _walk_act, jnp.maximum(ap[:, i] - _tackle_ap_loss, 0.0),
@@ -9285,20 +8491,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         else:
             dist = _apply_move_delta(dist, i, delta, act & do_walk, dist_legacy, cfg)
         moved = at(moved)[:, i].set(jnp.where(do_walk, True, moved[:, i]))
-        # MP spend, seq twin of the team site: tackled departures /
-        # rejections book MP_loss + achieved (rejection: 0, bar kept);
-        # everything else keeps the legacy whole-bar spend. The
-        # pre-spend MP capture mirrors the team site's MP-ratio source
-        # (w52-fix-pricing; see there).
-        _mp_cast_pre = mp[:, i]
-        mp = at(mp)[:, i].set(jnp.where(
-            do_walk, jnp.where(_tackle_mp_keep,
-                               jnp.maximum(mp[:, i] - _tackle_mp_spend, 0.0),
-                               0.0), mp[:, i]))
-        _mp_ratio_cast = (_mp_ratio(
-            jnp.where(_tackle_mp_keep, mp[:, i], _mp_cast_pre),
-            jnp.maximum(state["mp_max"][:, i] + mp_mod[rows, i], 0.0))
-            if has_mp_based else None)
+        mp = at(mp)[:, i].set(jnp.where(do_walk, 0.0, mp[:, i]))
 
         tgt_team = _gather_target(team, tgt)
         same_side = tgt_team == team[:, i]
@@ -9327,29 +8520,11 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # Same per-element picks as the legacy body: spell element for
         # damage/ticks (neutral -> earth), fire slot for heals.
         spell_power = _power_for(power_eff, i, f["element"])
-        if f.get("heal_elem") is not None:
+        heal_power = _heal_power(power_eff, i)
+        if has_heal_route and f.get("heal_elem") is not None:
             # Seq twin of the team body's routed-heal slot pick (HoT arms
             # below read the same reassigned `heal_power`).
             heal_power = _heal_routed_power(power_eff[:, i], f["heal_elem"])
-        else:
-            # Legacy element-routed heal, seq twin (w52-healshield):
-            # route by the spell's own element column (see team site).
-            heal_power = _heal_routed_power(power_eff[:, i], f["element"])
-        # NO_BOOST (w52-fix-pricing): a flagged cast prices its MAIN
-        # damage line at power 0 with the regime fixed flat zeroed
-        # (client :87072/:87088 + `d` :86720; see NO_BOOST_TABLES).
-        # `dmg_power`/`fixed_row` feed only the main scalar/vec lines
-        # below -- DOT ticks keep `spell_power`, and the best/MP
-        # components keep their own (non-NO_BOOST) effect power.
-        dmg_power = spell_power
-        fixed_row = fixed_flat_state[:, i] if has_fixed_flat else None
-        dmg_power_elems = _power_for_elems(power_eff, i)
-        if has_no_boost and f.get("no_boost") is not None:
-            _nb = f["no_boost"] > 0.0
-            dmg_power = jnp.where(_nb, 0.0, dmg_power)
-            dmg_power_elems = jnp.where(_nb[:, None], 0.0, dmg_power_elems)
-            if fixed_row is not None:
-                fixed_row = jnp.where(_nb, 0.0, fixed_row)
         _charge_amt = jnp.zeros((batch,))
         if has_charge:
             # 293 charge, seq twin of the team pricing (see there); the
@@ -9384,12 +8559,14 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             _epct, _spct = _mult_factors(dealt_mult, received_mult, dist,
                                          rows, i, tgt)
         scalar_damage = _price_damage(
-            base_dmg, dmg_power, resist, flat_scalar, tgt_player,
-            mult_pct=_epct, fixed=fixed_row)
-        scalar_damage_base = _price_damage(base_dmg, dmg_power,
+            base_dmg, spell_power, resist, flat_scalar, tgt_player,
+            mult_pct=_epct,
+            fixed=fixed_flat_state[:, i] if has_fixed_flat else None)
+        scalar_damage_base = _price_damage(base_dmg, spell_power,
                                            resist_base, flat_scalar,
                                            tgt_player, mult_pct=_epct,
-                                           fixed=fixed_row)
+                                           fixed=fixed_flat_state[:, i]
+                                           if has_fixed_flat else None)
         if getattr(cfg, "stochastic_damage", False) and key is not None \
                 and "spell_dmg_min" in tables and jax is not None:
             _idx = jnp.minimum(s, tables["spell_dmg_min"].shape[2] - 1)
@@ -9400,11 +8577,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 jnp.floor(_dmin + jax.random.uniform(k_dmg, (batch,)) * (_dmax - _dmin + 1.0)),
                 _dmax)
             damage = _price_damage(
-                _roll, dmg_power, resist, flat_scalar, tgt_player,
-                mult_pct=_epct, fixed=fixed_row)
-            damage_base = _price_damage(_roll, dmg_power, resist_base,
+                _roll, spell_power, resist, flat_scalar, tgt_player,
+                mult_pct=_epct,
+                fixed=fixed_flat_state[:, i] if has_fixed_flat else None)
+            damage_base = _price_damage(_roll, spell_power, resist_base,
                                         flat_scalar, tgt_player,
-                                        mult_pct=_epct, fixed=fixed_row)
+                                        mult_pct=_epct, fixed=fixed_flat_state[:, i] if has_fixed_flat else None)
         elif f["damage_elem"] is not None:
             # Same per-element pricing as the legacy body, including the
             # zero-vector scalar fallback. The stochastic branch above
@@ -9421,16 +8599,18 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                                          .astype(_dmg_elem.dtype)
                                          * _charge_amt[:, None])
             damage = _vec_or_scalar(
-                _elem_total(_dmg_elem, dmg_power_elems,
+                _elem_total(_dmg_elem, _power_for_elems(power_eff, i),
                             _gather_target(res_eff, tgt), flat_vec, tgt_player,
                             mult_pct=_epct,
-                            flat=fixed_row),
+                            flat=fixed_flat_state[:, i] if has_fixed_flat
+                            else None),
                 scalar_damage, f["damage_elem"])
             damage_base = _vec_or_scalar(
-                _elem_total(_dmg_elem, dmg_power_elems,
+                _elem_total(_dmg_elem, _power_for_elems(power_eff, i),
                             _gather_target(res, tgt), flat_vec, tgt_player,
                             mult_pct=_epct,
-                            flat=fixed_row),
+                            flat=fixed_flat_state[:, i] if has_fixed_flat
+                            else None),
                 scalar_damage_base, f["damage_elem"])
         else:
             damage = scalar_damage
@@ -9450,25 +8630,6 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 f["best_damage"], power_eff[:, i],
                 _gather_target(res, tgt), _best_flat, tgt_player,
                 mult_pct=_epct)
-        if has_mp_based and f.get("mp_damage") is not None:
-            # MP-based component (1012-1016, w52-fix-pricing): priced
-            # apart at its own effect element through `_price_mp_damage`
-            # (R after resist, before trunc -- client :87160-63) and
-            # added BEFORE the received/contrat floors below, like the
-            # 1200 component. The base-resist twin mirrors it for the
-            # (now erosion-unused) `damage_base` bookkeeping path.
-            _mp_elem = f["mp_damage_elem"].astype(jnp.int32)
-            _mp_flat = (0.0 if flat_red is None else _element_resist(
-                flat_red, tgt, _mp_elem))
-            _mp_pwr = _power_for(power_eff, i, _mp_elem)
-            damage = damage + _price_mp_damage(
-                f["mp_damage"], _mp_pwr,
-                _element_resist(res_eff, tgt, _mp_elem), _mp_flat,
-                tgt_player, _mp_ratio_cast, mult_pct=_epct)
-            damage_base = damage_base + _price_mp_damage(
-                f["mp_damage"], _mp_pwr,
-                _element_resist(res, tgt, _mp_elem), _mp_flat,
-                tgt_player, _mp_ratio_cast, mult_pct=_epct)
         if _spct is not None:
             damage = jnp.floor(damage * _spct / 100.0)
             damage_base = jnp.floor(damage_base * _spct / 100.0)
@@ -9485,16 +8646,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                         if has_erosion else _gather_target(max_hp, tgt))
             heal = _routed_heal(f["heal"], power_eff[:, i], f["heal_elem"],
                                 f["heal_bonus"], f["heal_pct"], _eff_tgt)
-        if f.get("heal_dispatch_pct") is not None:
-            # Effect 90 (w52-fix-pricing), seq twin of the team site:
-            # pct% of the CASTER's current HP (:86592/:86857).
-            heal = heal + jnp.floor(f["heal_dispatch_pct"]
-                                    * jnp.maximum(hp[rows, i], 0.0) / 100.0)
-        if has_heals_flat and not (
-                has_heal_route and f.get("heal_elem") is not None
-                and f.get("heal_bonus") is not None):
-            # SINGLE-PAY (w52-fix-pricing), seq twin of the team site:
-            # see `_rule_cast` / the team heal block.
+        if has_heals_flat:
             heal = heal + jnp.where(f["heal"] > 0.0,
                                     heals_flat_state[:, i], 0.0)
         # Steal heal-back channel, mirroring the team body: priced on
@@ -9504,14 +8656,6 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         steal_resist = _element_resist(res_eff, tgt, f["steal_element"])
         steal_flat = (0.0 if flat_red is None else _element_resist(
             flat_red, tgt, f["steal_element"]))
-        if f.get("steal_no_boost") is not None:
-            # Steal 82 (w52-fix-pricing): the only STEALING id in
-            # NO_BOOST -- its heal-back ignores caster stats exactly
-            # like its damage line (client :87072 fires in both
-            # `_computeDamage` calls, :86817/:86825-27). 91-95/1207
-            # keep full power through the same `_price_steal`.
-            steal_power = jnp.where(f["steal_no_boost"] > 0.0, 0.0,
-                                    steal_power)
         steal_heal = _price_steal(steal_comp, steal_power, steal_resist,
                                   steal_flat, tgt_player)
         if has_self:
@@ -9545,8 +8689,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 self_damage_base = _price_damage(
                     f["self_damage"], tgt_elem0_power,
                     self_resist_base, self_flat, self_player)
-            # Element-routed self-heal, seq twin (w52-healshield).
-            tgt_heal_power = _heal_routed_power(tgt_power, f["element"])
+            tgt_heal_power = _heal_stat_row(tgt_power)
             self_heal = jnp.floor(f["self_heal"] * (100.0 + tgt_heal_power) / 100.0)
             if has_heals_flat:
                 self_heal = self_heal + jnp.where(
@@ -9599,8 +8742,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                                                 if has_heals_flat else None),
                              caster_fixed_flat=(fixed_flat_state[:, i]
                                                 if has_fixed_flat else None),
-                             res_base=res,
-                             mp_ratio=_mp_ratio_cast)
+                             res_base=res)
             hp = out["hp"]; rule_window = out["rule_window"]
             if has_erosion:
                 eroded = out["eroded"]
@@ -9645,10 +8787,12 @@ def _step_sequential(state, actions, tables, cfg, key=None):
             if has_erosion:
                 # Seq twin of the team cast-site erosion: client booking
                 # point (post-pool, pre-shield), mend capped at eff.
-                # w52-fix-pricing: the effective-resist loss actually
-                # booked (`hit`), not the w49 base-resist twin.
+                # Touch (w49-erosiontouch): BASE-resist twin of the
+                # pre-shield nominal, as at the team site.
+                _hit_base = jnp.where(legal & ~f["ally"],
+                                      jnp.maximum(damage_base, 0.0), 0.0)
                 eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
-                                   jnp.maximum(hit - pool_absorb, 0.0))
+                                   jnp.maximum(_hit_base - pool_absorb, 0.0))
                 hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
         if has_splash:
             # Seq twin of the team Shield Splash payment: pct% of the
@@ -9677,7 +8821,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 # Seq twin of the team self-hit erosion + ceiling cap.
                 eroded = _erode_at(
                     eroded, erosion_bonus, rows, i,
-                    jnp.where(legal, jnp.maximum(self_damage, 0.0), 0.0))
+                    jnp.where(legal, jnp.maximum(self_damage_base, 0.0), 0.0))
                 hp = at(hp)[:, i].set(jnp.minimum(
                     hp[:, i],
                     jnp.maximum(max_hp[rows, i] - eroded[rows, i], 1.0)))
@@ -9787,13 +8931,6 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                               _pool_rounds_after(shield_rounds[rows, recip],
                                                  gained & (_sdur != 0.0),
                                                  _sdur)))
-                if has_shield_grants:
-                    # Per-grant record, seq twin (w52-healshield).
-                    (shield_grants, shield_grant_rounds,
-                     shield_grant_src) = _shield_grant_arm(
-                         shield_grants, shield_grant_rounds,
-                         shield_grant_src,
-                         rows, recip, i, f["shield"], _sdur, gained)
         if has_erosion and has_erosion_tables:
             # Seq twin of the team 776 arm: percent points ADD on the
             # target, max-rounds refresh, after this cast's own hit.
@@ -9824,8 +8961,17 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _epay_flat, _epay_res)
             _epay = jnp.where(landed & (f["eroded_pct"] > 0.0),
                               jnp.maximum(_epay_nom, 0.0), 0.0)
-            # w52-fix-pricing, seq twin of the team site: book the
-            # payout actually booked (`_epay`), no base-resist twin.
+            # Touch booking twin (w49-erosiontouch), as at the team site:
+            # payout unchanged, booking priced at BASE resist.
+            _epay_res_base = _cap_player_resist(
+                _element_resist(res, tgt, f["eroded_elem"]),
+                _gather_target(team, tgt) == 0)
+            _epay_base = jnp.where(
+                landed & (f["eroded_pct"] > 0.0),
+                jnp.maximum(_dmg_final(
+                    _dmg_powered(_gather_target(eroded, tgt)
+                                 * f["eroded_pct"] / 100.0, 0.0),
+                    _epay_flat, _epay_res_base), 0.0), 0.0)
             _epool_abs = jnp.zeros_like(_epay)
             if has_summons:
                 _estand = jnp.where(hp[rows, tgt] > 0.0,
@@ -9846,7 +8992,7 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 hp = at(hp)[rows, tgt].add(_es_abs)
                 shield = at(shield)[rows, tgt].set(_es_stand - _es_abs)
             eroded = _erode_at(eroded, erosion_bonus, rows, tgt,
-                               jnp.maximum(_epay - _epool_abs, 0.0))
+                               jnp.maximum(_epay_base - _epool_abs, 0.0))
             hp = _cap_at_eff(hp, max_hp, eroded, rows, tgt)
         if has_parry:
             # Parry pool arm, seq twin of the team site.
@@ -9855,11 +9001,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                      else f["duration"])
             _pdur = jnp.where(_pdur == 0.0, f["duration"], _pdur)
             (parry_ap, parry_mp, parry_rounds, parry_duration,
-             parry_mask, parry_stand_ap, parry_stand_mp,
-             parry_stand_rounds) = _parry_arm(
+             parry_mask) = _parry_arm(
                 parry_ap, parry_mp, parry_rounds, parry_duration,
-                parry_mask, parry_stand_ap, parry_stand_mp,
-                parry_stand_rounds,
+                parry_mask,
                 rows, tgt, legal, f["parry_ap"], f["parry_mp"],
                 _pdur, f["parry_trigger_mask"])
         if has_invis:
@@ -10815,14 +9959,6 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         # Death clears the expiry timer beside the pool (revive rules
         # must not resurrect shield timing, fidelity1).
         shield_rounds = jnp.where(alive, shield_rounds, 0.0)
-    if has_shield_grants:
-        # Death clears the grant records beside the pool
-        # (w52-healshield; a revive must not resurrect shield timing).
-        shield_grants = jnp.where(alive[:, :, None], shield_grants, 0.0)
-        shield_grant_rounds = jnp.where(
-            alive[:, :, None], shield_grant_rounds, 0.0)
-        shield_grant_src = jnp.where(
-            alive[:, :, None], shield_grant_src, -1.0)
     if has_summons:
         # Summons die with the summoner (w49-summonowner): the dead owner's
         # whole pool -- hp, damage, bodies -- is zeroed beside shield. This
@@ -10849,12 +9985,6 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         parry_rounds = jnp.where(alive, parry_rounds, 0.0)
         parry_duration = jnp.where(alive, parry_duration, 0.0)
         parry_mask = jnp.where(alive, parry_mask, 0.0)
-        # Standing instant-parry carriage clears beside the pool; the
-        # spec-seeded base fold is a characteristic, not a buff, and
-        # survives (rides the state passthrough).
-        parry_stand_ap = jnp.where(alive, parry_stand_ap, 0.0)
-        parry_stand_mp = jnp.where(alive, parry_stand_mp, 0.0)
-        parry_stand_rounds = jnp.where(alive, parry_stand_rounds, 0.0)
     if has_invis:
         # Death clears invisibility beside the pools (revive does not
         # restore it -- invisspec §1.5.6).
@@ -10922,14 +10052,9 @@ def _step_sequential(state, actions, tables, cfg, key=None):
     ap_mod = jnp.where(expired, 0.0, ap_mod)
     mp_mod = jnp.where(expired, 0.0, mp_mod)
     if has_shield_expiry:
-        # Shield expiry mirror tick at the flip that closes the
-        # holder's turn, seq twin of the team block (fidelity1 timer;
-        # w52-healshield: with grant state carried the mirror tick
-        # drives no pool -- grants tick at source turn starts below,
-        # beside the other source-anchored pools).
-        shield_rounds, _mirr_pool = _pool_tick(shield_rounds, shield, _pb)
-        if not has_shield_grants:
-            shield = _mirr_pool
+        # Shield expiry at the flip that closes the holder's turn,
+        # seq twin of the team acted tick (fidelity1).
+        shield_rounds, shield = _pool_tick(shield_rounds, shield, _pb)
     if has_charge:
         # Seq twin of the team charge tick (see there).
         charge_rounds, charge_mod = _pool_tick(charge_rounds, charge_mod, _pb)
@@ -10941,12 +10066,6 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         _, parry_mp = _pool_tick(parry_rounds, parry_mp, _pb)
         parry_rounds = _pr_nr
         parry_mask = jnp.where(parry_rounds == 0.0, 0.0, parry_mask)
-        # Standing instant-parry carriage, seq twin (w52-healshield).
-        _ps_nr, parry_stand_ap = _pool_tick(
-            parry_stand_rounds, parry_stand_ap, _pb)
-        _, parry_stand_mp = _pool_tick(
-            parry_stand_rounds, parry_stand_mp, _pb)
-        parry_stand_rounds = _ps_nr
     if has_invis:
         # Seq twin of the team acted-boundary invisibility tick.
         invis_rounds, invis_level = _pool_tick(invis_rounds, invis_level, _pb)
@@ -11051,16 +10170,6 @@ def _step_sequential(state, actions, tables, cfg, key=None):
                 _pool_boundary_seq(alive, erosion_actor_src, new_turn_pos, _evt))
             erosion_actor_src = jnp.where(erosion_rounds == 0.0, -1.0,
                                           erosion_actor_src)
-    if has_shield_grants:
-        # Per-grant shield expiry at the SOURCE's turn start, seq
-        # twin of the team grant tick (w52-healshield): runs beside
-        # the other source-anchored pools on this micro-step's
-        # turn-start event, independent of the pools/erosion gate so
-        # a shield-only board still ticks.
-        (shield_grants, shield_grant_rounds, shield_grant_src,
-         shield) = _shield_grant_tick_seq(
-             shield_grants, shield_grant_rounds, shield_grant_src,
-             shield, alive, new_turn_pos, advance | flip)
     next_round = state["round"] + (flip & (acting == 1)).astype(jnp.int32)
     team_alive = jnp.stack([
         jnp.any(alive & (team == t), axis=1) for t in range(2)], axis=1)
@@ -11104,10 +10213,6 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["shield"] = shield
     if has_shield_expiry:
         out["shield_rounds"] = shield_rounds
-    if has_shield_grants:
-        out["shield_grants"] = shield_grants
-        out["shield_grant_rounds"] = shield_grant_rounds
-        out["shield_grant_src"] = shield_grant_src
     if has_erosion:
         out["erosion_total"] = eroded
         out["erosion_bonus"] = erosion_bonus
@@ -11119,9 +10224,6 @@ def _step_sequential(state, actions, tables, cfg, key=None):
         out["parry_rounds"] = parry_rounds
         out["parry_duration"] = parry_duration
         out["parry_trigger_mask"] = parry_mask
-        out["parry_stand_ap"] = parry_stand_ap
-        out["parry_stand_mp"] = parry_stand_mp
-        out["parry_stand_rounds"] = parry_stand_rounds
     if has_invis:
         out["invis_rounds"] = invis_rounds
         out["invis_level"] = invis_level
@@ -11592,23 +10694,14 @@ def action_masks(state: Dict[str, jax.Array], tables: Dict[str, jax.Array],
             _cast_cd = jnp.zeros((batch, n, _s_dim))
     _gctx = _grid_ctx(state)
     if _gctx is not None:
-        # Grid rows mask on the CAST metric (client Manhattan rings,
-        # see the audit above `_grid_legality`): the interval below is
-        # over Manhattan distance, so it over-admits around walls --
-        # line/diagonal/LoS and BFS reachability stay step-enforced
-        # (movement can change alignment), exactly like pairwise masks
-        # over-admit pre-walk. MOVE reachability (`_dest_mask`) keeps
-        # arena BFS.
-        _cells = _gctx["cell"]
-        _clip = jnp.clip(_cells, 0, 559)
-        _raw = (jnp.abs(_POINTS_XP[_clip, 0][:, :, None]
-                        - _POINTS_XP[_clip, 0][:, None, :])
-                + jnp.abs(_POINTS_XP[_clip, 1][:, :, None]
-                          - _POINTS_XP[_clip, 1][:, None, :])).astype(
-                              jnp.float32)
+        # Grid rows mask on raw arena BFS distance (999 unreachable -> no
+        # reachable interval); line/diagonal/LoS stay step-enforced this
+        # wave (movement can change alignment), so masks may over-admit
+        # aligned spells exactly like pairwise masks over-admit pre-walk.
+        _raw = _grid_pair_matrix(_gctx, _gctx["cell"])
         _valid = (_gctx["row_valid"][:, None, None]
-                  & (_cells[:, :, None] >= 0)
-                  & (_cells[:, None, :] >= 0))
+                  & (_gctx["cell"][:, :, None] >= 0)
+                  & (_gctx["cell"][:, None, :] >= 0))
         pair = jnp.where(_valid, _raw, pair)
 
     _rmax_grid = _rmax_eff_grid(state, tables, tables["spell_rmax"])

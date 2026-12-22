@@ -81,23 +81,6 @@ check('a message with no type is not a row', api.row({ loss: 1 }) === null,
 check('a missing field stays null, not NaN',
     api.row({ _messageType: 'GameFightTurnStartMessage' }).loss === null,
     'undefined coerced into a number would poison the log');
-const dodgeRow = api.row({ _messageType: 'GameActionFightDodgePointLossMessage',
-                           actionId: 308, sourceId: 11, targetId: -4,
-                           amount: 2, effectId: 96 }, undefined);
-check('a 308 dodge row keeps its amount',
-    dodgeRow && dodgeRow.at_action === 308 && dodgeRow.amount === 2
-    && dodgeRow.target === -4 && dodgeRow.effect === 96,
-    JSON.stringify(dodgeRow));
-check('a row with no amount field stays null, not NaN',
-    api.row({ _messageType: 'GameActionFightSpellCastMessage' }).amount === null,
-    'undefined coerced into a number would poison the log');
-const moveRow = api.row({ _messageType: 'GameActionFightMoveMessage', actionId: 1,
-                          keyMovements: Array.from({ length: 40 }, (_, i) => i) },
-                        undefined);
-check('key_movements survive the row builder, capped at 32',
-    moveRow && Array.isArray(moveRow.key_movements)
-    && moveRow.key_movements.length === 32 && moveRow.key_movements[31] === 31,
-    moveRow && JSON.stringify(moveRow.key_movements));
 
 // --- reader: tap first
 const tapWin = {
@@ -156,31 +139,6 @@ const harvestedLog = apiHarvest.log(240);
 check('the reader sees harvested rows',
     harvestedLog.length === 2 && harvestedLog[1].loss === 33,
     JSON.stringify(harvestedLog));
-
-// --- dedupe: rows that differ only by `amount` are different rows ---
-// 308/309 dodge messages carry the figure in `amount` alone; a signature
-// without it collapsed a 1-AP dodge and a 3-AP dodge into one ring row.
-const dodgeWin = {
-    gui: { fightManager: { fightMessagesStack: [
-        { _messageType: 'GameActionFightDodgePointLossMessage', actionId: 308,
-          targetId: -4, amount: 1 },
-        { _messageType: 'GameActionFightDodgePointLossMessage', actionId: 308,
-          targetId: -4, amount: 3 },
-        { _messageType: 'GameActionFightDodgePointLossMessage', actionId: 308,
-          targetId: -4, amount: 1 }
-    ] } },
-    __agentBattleRing: []
-};
-const dodgeApi = build(dodgeWin);
-const dodgeAdded = dodgeApi.harvest();
-check('dedupe sigs distinguish rows that differ only by amount',
-    dodgeAdded === 2 && dodgeWin.__agentBattleRing.length === 2
-    && dodgeWin.__agentBattleRing[0].amount === 1
-    && dodgeWin.__agentBattleRing[1].amount === 3,
-    dodgeAdded + ':' + JSON.stringify(dodgeWin.__agentBattleRing));
-check('the reader returns the amount the harvester kept',
-    dodgeApi.log(12).map(r => r.amount).join(',') === '1,3',
-    JSON.stringify(dodgeApi.log(12)));
 
 console.log(fail ? 'FAILURES: ' + fail : 'battle log suite: all checks passed');
 process.exit(fail ? 1 : 0);

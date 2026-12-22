@@ -11,7 +11,6 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using DofusFarm.Contracts;
-using DofusFarm.Json;
 using DofusFarm.UI;
 
 namespace DofusFarm.Engine
@@ -20,9 +19,6 @@ namespace DofusFarm.Engine
     //
     //   POST /directive  {"id","ts","directive","tool","args","source","target_instance"?}
     //   GET  /agent/health
-    //   GET  /v1/state|state/full|fight|map|inventory|chat|errors|instances
-    //        (?instance=/?slot=/?limit=) -- read-only views synthesized onto
-    //        the same directive machinery; POST /directive stays the write path.
     //
     // The payload is forwarded verbatim to the injected client script as
     // window.__agentDirective(<payload>) and the client's JSON string result is
@@ -338,62 +334,10 @@ namespace DofusFarm.Engine
                 string path = parts.Length > 1 ? parts[1] : "/";
                 int queryAt = path.IndexOf('?');
                 string route = queryAt >= 0 ? path.Substring(0, queryAt) : path;
-                string queryString = queryAt >= 0 ? path.Substring(queryAt + 1) : "";
 
                 if (method == "GET" && route.Equals("/agent/health", StringComparison.OrdinalIgnoreCase))
                 {
                     WriteResponse(stream, 200, HealthJson());
-                    return;
-                }
-                // Read-only REST views. The host/origin/token guards above run
-                // before routing, so these inherit them unchanged. Each route
-                // synthesizes a directive envelope and reuses the same target
-                // resolution and per-instance runner as POST /directive;
-                // /v1/instances is answered host-side with no page call.
-                if (method == "GET" && route.Equals("/v1/instances", StringComparison.OrdinalIgnoreCase))
-                {
-                    WriteResponse(stream, 200, InstancesJson());
-                    return;
-                }
-                string v1Tool;
-                bool v1ErrorsOnly;
-                if (method == "GET" && TryV1Tool(route, out v1Tool, out v1ErrorsOnly))
-                {
-                    Dictionary<string, string> queryParams = ParseQueryString(queryString);
-                    string v1Target = "";
-                    string qInstance;
-                    if (queryParams.TryGetValue("instance", out qInstance))
-                        v1Target = qInstance ?? "";
-                    int v1Slot = -1;
-                    string qSlot;
-                    if (queryParams.TryGetValue("slot", out qSlot) && !string.IsNullOrEmpty(qSlot))
-                    {
-                        int parsedSlot;
-                        if (!int.TryParse(qSlot, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedSlot)
-                            || parsedSlot < 0)
-                        {
-                            WriteResponse(stream, 400, "{\"ok\":false,\"error\":\"invalid slot query parameter\"}");
-                            return;
-                        }
-                        v1Slot = parsedSlot;
-                    }
-                    var v1Args = new Dictionary<string, object>();
-                    string qLimit;
-                    long parsedLimit;
-                    if (queryParams.TryGetValue("limit", out qLimit)
-                        && long.TryParse(qLimit, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedLimit)
-                        && parsedLimit > 0)
-                        v1Args["limit"] = parsedLimit;
-                    string v1Id = "v1-" + Guid.NewGuid().ToString("N");
-                    string v1Body = BuildV1Envelope(v1Id, v1Tool, v1Target, v1Slot, v1Args);
-                    if (v1ErrorsOnly)
-                    {
-                        await DispatchErrorsAsync(stream, v1Id, v1Body, v1Tool, v1Target, v1Slot).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        await DispatchDirectiveAsync(stream, v1Id, v1Body, v1Tool, v1Target, v1Slot).ConfigureAwait(false);
-                    }
                     return;
                 }
                 if (!(method == "POST" && route.Equals("/directive", StringComparison.OrdinalIgnoreCase)))
@@ -432,223 +376,43 @@ namespace DofusFarm.Engine
                 string target = envelope.TargetInstance ?? "";
                 int slot = envelope.TargetSlot.HasValue ? (int)envelope.TargetSlot.Value : -1;
 
+                List<string> targets = ResolveTargets(target, slot);
+                if (targets.Count == 0)
+                {
+                    WriteResponse(stream, 200, FailureJson(id, "no client instance is running (start one in DofusFarm first)"));
+                    return;
+                }
+
                 string label = string.IsNullOrEmpty(tool) ? directive : tool;
-                await DispatchDirectiveAsync(stream, id, body, label, target, slot).ConfigureAwait(false);
-            }
-        }
-
-        // -- directive dispatch (shared by POST /directive and GET /v1/*) -----------
-
-        /// <summary>
-        /// Resolve targets for an already-parsed (or synthesized) envelope and
-        /// run it: one instance answers directly, several fan out concurrently
-        /// and every answer is returned in order. This is the verbatim dispatch
-        /// POST /directive always used; the GET routes arrive here with a
-        /// synthesized envelope body instead of a request body.
-        /// </summary>
-        private async Task DispatchDirectiveAsync(NetworkStream stream, string id, string body,
-            string label, string target, int slot)
-        {
-            List<string> targets = ResolveTargets(target, slot);
-            if (targets.Count == 0)
-            {
-                WriteResponse(stream, 200, FailureJson(id, "no client instance is running (start one in DofusFarm first)"));
-                return;
-            }
-
-            if (targets.Count == 1)
-            {
-                WriteResponse(stream, 200,
-                    await RunOneAsync(id, body, label, targets[0],
-                        string.IsNullOrEmpty(target) && slot < 1).ConfigureAwait(false));
-                return;
-            }
-
-            // Several instances were addressed. Each page answers with its own
-            // envelope and the caller gets them all, in order: one client being
-            // down or slow must not erase the answers of the others, and a
-            // "success" that only reached the first window would be a lie.
-            // Dispatched concurrently across slots so one slow or hung WebView2
-            // does not block the other slots behind it.
-            var answers = new List<string>(targets.Count);
-            var tasks = new Task<string>[targets.Count];
-            for (int i = 0; i < targets.Count; i++)
-            {
-                string one = targets[i];
-                tasks[i] = Task.Run(() => RunOneAsync(id, body, label, one, false));
-            }
-            string[] results = await Task.WhenAll(tasks).ConfigureAwait(false);
-            for (int i = 0; i < results.Length; i++) answers.Add(results[i]);
-
-            WriteResponse(stream, 200, "{\"ok\":true,\"id\":" + JsonQuote(id)
-                + ",\"targets\":" + JsonQuote(string.Join(",", targets.ToArray()))
-                + ",\"results\":[" + string.Join(",", answers.ToArray()) + "]}");
-            Log("[AGENT] " + label + " -> " + string.Join(",", targets.ToArray())
-                + " (fanned out to " + targets.Count.ToString() + ")");
-        }
-
-        /// <summary>
-        /// GET /v1/errors: run `state.snapshot` through the same machinery, then
-        /// shrink each answer envelope to the snapshot's client_errors + auth
-        /// instead of returning the whole snapshot twice over.
-        /// </summary>
-        private async Task DispatchErrorsAsync(NetworkStream stream, string id, string body,
-            string label, string target, int slot)
-        {
-            List<string> targets = ResolveTargets(target, slot);
-            if (targets.Count == 0)
-            {
-                WriteResponse(stream, 200, FailureJson(id, "no client instance is running (start one in DofusFarm first)"));
-                return;
-            }
-
-            if (targets.Count == 1)
-            {
-                string raw = await RunOneAsync(id, body, label, targets[0],
-                    string.IsNullOrEmpty(target) && slot < 1).ConfigureAwait(false);
-                WriteResponse(stream, 200, ErrorsOnlyJson(raw, id, targets[0]));
-                return;
-            }
-
-            var answers = new List<string>(targets.Count);
-            var tasks = new Task<string>[targets.Count];
-            for (int i = 0; i < targets.Count; i++)
-            {
-                string one = targets[i];
-                tasks[i] = Task.Run(() => RunOneAsync(id, body, label, one, false));
-            }
-            string[] results = await Task.WhenAll(tasks).ConfigureAwait(false);
-            for (int i = 0; i < results.Length; i++)
-                answers.Add(ErrorsOnlyJson(results[i], id, targets[i]));
-
-            WriteResponse(stream, 200, "{\"ok\":true,\"id\":" + JsonQuote(id)
-                + ",\"targets\":" + JsonQuote(string.Join(",", targets.ToArray()))
-                + ",\"results\":[" + string.Join(",", answers.ToArray()) + "]}");
-            Log("[AGENT] " + label + " -> " + string.Join(",", targets.ToArray())
-                + " (fanned out to " + targets.Count.ToString() + ")");
-        }
-
-        /// <summary>GET /v1/* route -> directive tool. `/v1/state/full` is
-        /// matched before `/v1/state` would matter (exact matches, so order
-        /// between them is only for the reader).</summary>
-        private static bool TryV1Tool(string route, out string tool, out bool errorsOnly)
-        {
-            errorsOnly = false;
-            if (route.Equals("/v1/state", StringComparison.OrdinalIgnoreCase)) { tool = "state.snapshot"; return true; }
-            if (route.Equals("/v1/state/full", StringComparison.OrdinalIgnoreCase)) { tool = "state.full"; return true; }
-            if (route.Equals("/v1/fight", StringComparison.OrdinalIgnoreCase)) { tool = "fight.state"; return true; }
-            if (route.Equals("/v1/map", StringComparison.OrdinalIgnoreCase)) { tool = "debug.map"; return true; }
-            if (route.Equals("/v1/inventory", StringComparison.OrdinalIgnoreCase)) { tool = "inv.list"; return true; }
-            if (route.Equals("/v1/chat", StringComparison.OrdinalIgnoreCase)) { tool = "chat.recent"; return true; }
-            if (route.Equals("/v1/errors", StringComparison.OrdinalIgnoreCase)) { tool = "state.snapshot"; errorsOnly = true; return true; }
-            tool = null;
-            return false;
-        }
-
-        /// <summary>Synthesized bridge_directive envelope for a GET route.
-        /// Absent optionals stay absent, exactly as a POST body may omit them;
-        /// `slot` is present only when the caller sent ?slot=.</summary>
-        private static string BuildV1Envelope(string id, string tool, string target, int slot,
-            Dictionary<string, object> args)
-        {
-            var envelope = new Dictionary<string, object>();
-            envelope["id"] = id;
-            envelope["tool"] = tool;
-            envelope["args"] = args ?? new Dictionary<string, object>();
-            envelope["source"] = "bridge:v1";
-            if (!string.IsNullOrEmpty(target)) envelope["target_instance"] = target;
-            if (slot >= 0) envelope["target_slot"] = (long)slot;
-            return JsonText.Serialize(envelope);
-        }
-
-        private static Dictionary<string, string> ParseQueryString(string query)
-        {
-            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (string.IsNullOrEmpty(query)) return map;
-            foreach (string part in query.Split('&'))
-            {
-                if (part.Length == 0) continue;
-                int eq = part.IndexOf('=');
-                string key = eq >= 0 ? part.Substring(0, eq) : part;
-                string value = eq >= 0 ? part.Substring(eq + 1) : "";
-                try { key = Uri.UnescapeDataString(key); } catch { }
-                try { value = Uri.UnescapeDataString(value); } catch { }
-                map[key] = value;
-            }
-            return map;
-        }
-
-        private string InstancesJson()
-        {
-            var ids = new List<string>();
-            try
-            {
-                if (_backend != null)
+                if (targets.Count == 1)
                 {
-                    foreach (string active in _backend.GetActiveInstanceIds())
-                        if (!string.IsNullOrEmpty(active)) ids.Add(active);
-                }
-            }
-            catch (Exception ex) { _log?.Invoke("[WARN] AgentBridge.InstancesJson: " + ex.Message); }
-            var quoted = new List<string>();
-            foreach (string one in ids) quoted.Add(JsonQuote(one));
-            return "{\"ok\":true,\"instances\":[" + string.Join(",", quoted.ToArray())
-                + "],\"count\":" + ids.Count.ToString(CultureInfo.InvariantCulture) + "}";
-        }
-
-        /// <summary>Shrink a state.snapshot answer envelope to
-        /// {client_errors, auth}. Failure envelopes (no snapshot anywhere in
-        /// them) pass through untouched. client_errors is [] -- not absent --
-        /// when the snapshot carried none, so an errors reader never has to
-        /// guess whether "no key" means "no errors" or "no snapshot".</summary>
-        private static string ErrorsOnlyJson(string envelopeJson, string fallbackId, string fallbackTarget)
-        {
-            try
-            {
-                Dictionary<string, object> env = JsonText.TryParseObject(envelopeJson);
-                if (env == null) return envelopeJson;
-                Dictionary<string, object> snapshot = JsonText.Object(env, "snapshot");
-                Dictionary<string, object> result = JsonText.Object(env, "result");
-                if (snapshot == null && result != null)
-                    snapshot = JsonText.Object(result, "data");
-                if (snapshot == null) return envelopeJson;
-
-                object clientErrors;
-                if (!snapshot.TryGetValue("client_errors", out clientErrors) || clientErrors == null)
-                    clientErrors = new List<object>();
-                object auth;
-                if (!snapshot.TryGetValue("auth", out auth)) auth = null;
-
-                var data = new Dictionary<string, object>();
-                data["client_errors"] = clientErrors;
-                data["auth"] = auth;
-
-                Dictionary<string, object> newResult;
-                if (result != null)
-                {
-                    newResult = new Dictionary<string, object>(result);
-                    newResult["data"] = data;
-                }
-                else
-                {
-                    newResult = new Dictionary<string, object>();
-                    newResult["ok"] = true;
-                    newResult["data"] = data;
-                    newResult["error"] = null;
+                    WriteResponse(stream, 200,
+                        await RunOneAsync(id, body, label, targets[0],
+                            string.IsNullOrEmpty(target) && slot < 1).ConfigureAwait(false));
+                    return;
                 }
 
-                var outEnv = new Dictionary<string, object>();
-                object okValue;
-                outEnv["ok"] = env.TryGetValue("ok", out okValue) ? okValue : (object)true;
-                outEnv["id"] = JsonText.String(env, "id", fallbackId) ?? fallbackId;
-                outEnv["target"] = JsonText.String(env, "target", fallbackTarget) ?? fallbackTarget;
-                outEnv["result"] = newResult;
-                return JsonText.Serialize(outEnv);
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("[WARN] AgentBridge.ErrorsOnlyJson: " + ex.Message);
-                return envelopeJson;
+                // Several instances were addressed. Each page answers with its own
+                // envelope and the caller gets them all, in order: one client being
+                // down or slow must not erase the answers of the others, and a
+                // "success" that only reached the first window would be a lie.
+                // Dispatched concurrently across slots so one slow or hung WebView2
+                // does not block the other slots behind it.
+                var answers = new List<string>(targets.Count);
+                var tasks = new Task<string>[targets.Count];
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    string one = targets[i];
+                    tasks[i] = Task.Run(() => RunOneAsync(id, body, label, one, false));
+                }
+                string[] results = await Task.WhenAll(tasks).ConfigureAwait(false);
+                for (int i = 0; i < results.Length; i++) answers.Add(results[i]);
+
+                WriteResponse(stream, 200, "{\"ok\":true,\"id\":" + JsonQuote(id)
+                    + ",\"targets\":" + JsonQuote(string.Join(",", targets.ToArray()))
+                    + ",\"results\":[" + string.Join(",", answers.ToArray()) + "]}");
+                Log("[AGENT] " + label + " -> " + string.Join(",", targets.ToArray())
+                    + " (fanned out to " + targets.Count.ToString() + ")");
             }
         }
 

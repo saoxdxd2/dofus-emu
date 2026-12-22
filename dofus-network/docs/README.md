@@ -1,6 +1,6 @@
 # Docs map
 
-Twenty-five documents in `dofus-network/docs/` besides this map, plus `docs/archive/` — one file holding
+Twenty documents in `dofus-network/docs/` besides this map, plus `docs/archive/` — one file holding
 the thirteen `KNOWN_GAPS.md` entries whose own heading said `(fixed ...)`, moved verbatim on
 2026-11-13 when the register gained its index. The benchmark/eval JSON the
 architecture docs cite live in `dofus-network/docs/benchmarks/`; those are data, not documentation.
@@ -42,7 +42,6 @@ in the same table.
 | `LITERATURE_2026.md` | Six 2026 papers read against failures already measured here; each states the claim, then what it explains. Two of them say a design choice in this repo is wrong | yes — read before inventing a method |
 | `OBJECTIVE_LEDGER.md` | Confirmation at the level of the objective: hypotheses, sweeps, stale premises | yes — ledger design |
 | `CAPABILITY_REGISTRY.md` | The tools as data: names, params, descriptions | prose count predates the live 28; `data/capabilities.json` is authoritative |
-| `MECHANICS_TACKLE.md` | Tackle/dodge-lock: fitted server formula, stat sourcing, escapes/gates, open residual cells, bridge-nav caveat — every number cited to probe/audit evidence | yes — evidence 2026-12-15; residual cells open (§4 there) |
 | `WIRING_AUDIT.md` | What the running loop actually uses, checked at construction sites | yes — audited 2026-11-06 |
 | `docs/archive/dofus-network/AGENT2_DESIGN.md` | An earlier second-agent design — **moved out 2026-11-07** | **superseded by `PLANNING.md`** |
 | `SECOND_AGENT.md` | Another second-agent write-up | design/history; `CURRENT.md` §2 is the live loop |
@@ -56,7 +55,6 @@ in the same table.
 - *"What do I build next?"* → `COMBAT_POLICY_PLAN.md` for combat, `CURRENT.md` §6 then
   `WIRING_AUDIT.md` otherwise
 - *"How does this message look on the wire?"* → `PROTOCOL_NOTES.md`
-- *"How is tackle/lock priced, and what is still untested?"* → `MECHANICS_TACKLE.md`
 - *"Why is it designed this way?"* → `ARCH_REASSESSMENT.md`, then `PROJECT_LOG.md`
 - *"How does the model train and serve?"* → `PIPELINE.md` → `CURRENT.md` §5
 - *"How do failures become data?"* → `LEARNING.md`
